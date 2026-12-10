@@ -1,0 +1,10 @@
+# Architecture decisions
+
+These records explain the decisions behind Hive and the trade-offs that led to them.
+
+- [0001 · Evaluate the React UI before building the Rust backend](0001-ui-before-backend.md)
+- [0002 · Track cross-team conversations as linked tickets](0002-conversation-tickets.md)
+- [0003 · Give the assignee’s direct manager final approval](0003-direct-manager-approval.md)
+- [0004 · Develop features test-first and require CI before merge](0004-test-driven-development-and-ci.md)
+
+When a decision changes, link the earlier record to its replacement so readers can follow the history.

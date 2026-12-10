@@ -1,0 +1,7 @@
+# Project background
+
+Hive grew out of the owner’s experience with Paperclip and n8n. Setting up a company in Paperclip took time, and it was difficult to see why work had stalled. In n8n, the owner wanted an agent to find a colleague when a question arose, even if the two agents had never been connected in a workflow.
+
+Paperclip’s task assignments and n8n’s agent tools informed the design. [Paperclip delegation guide](https://github.com/paperclipai/paperclip/blob/master/docs/guides/board-operator/delegation.md) · [n8n AI Agent Tool](https://github.com/n8n-io/n8n-docs/blob/main/docs/integrations/builtin/cluster-nodes/sub-nodes/n8n-nodes-langchain.toolaiagent.md)
+
+[Architecture decisions](adr/README.md) · [Agent guide](../AGENTS.md)

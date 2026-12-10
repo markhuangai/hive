@@ -1,0 +1,51 @@
+name: Pull request checks
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Hive CI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check patch whitespace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            BASE_SHA=$(git hash-object -w -t tree /dev/null)
+          fi
+          git diff --check "$BASE_SHA" HEAD
+
+      - name: Check local Markdown links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          lycheeVersion: v0.24.2
+          args: --offline --include-fragments=anchor-only --no-progress './**/*.md'
+
+      - name: Require frontend tests with the first UI implementation
+        run: |
+          files=$(git ls-files -- web/package.json 'web/*.[jt]s' 'web/*.[jt]sx' 'web/*.[cm][jt]s' 'web/*.html' 'web/*.css')
+          if [[ -n "$files" ]]; then
+            echo "::error::Replace the frontend guard with UI tests, a production build, and Playwright checks."
+            exit 1
+          fi
+
+      - name: Require backend tests with the first Rust implementation
+        run: |
+          files=$(git ls-files -- server/Cargo.toml 'server/*.rs')
+          if [[ -n "$files" ]]; then
+            echo "::error::Replace the backend guard with Rust checks, tests, and a release build."
+            exit 1
+          fi
