@@ -1,0 +1,108 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  languages:
+    name: Detect CodeQL languages
+    runs-on: ubuntu-24.04
+    outputs:
+      languages: ${{ steps.detect.outputs.languages }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select languages with source files
+        id: detect
+        shell: bash
+        run: |
+          languages=(actions)
+          javascript_files=$(git ls-files -- '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' '*.mts' '*.cts')
+          rust_files=$(git ls-files -- '*.rs')
+          if [[ -n "$javascript_files" ]]; then
+            languages+=(javascript-typescript)
+          fi
+          if [[ -n "$rust_files" ]]; then
+            languages+=(rust)
+          fi
+          printf 'languages=%s\n' "$(jq -cn '$ARGS.positional' --args "${languages[@]}")" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: languages
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.languages.outputs.languages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: matrix.language == 'javascript-typescript'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          category: /language:${{ matrix.language }}
+
+  result:
+    name: CodeQL analysis
+    needs: [languages, analyze]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - name: Require all language analyses
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LANGUAGES: ${{ needs.languages.outputs.languages }}
+        with:
+          script: |
+            if (!process.env.LANGUAGES) {
+              core.setFailed('CodeQL language detection did not produce a matrix.');
+              return;
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo,
+              run_id: context.runId,
+              filter: 'all',
+              per_page: 100,
+            });
+            for (const language of JSON.parse(process.env.LANGUAGES)) {
+              const executions = jobs.filter(job => job.name === `Analyze (${language})` &&
+                job.run_attempt <= Number(process.env.GITHUB_RUN_ATTEMPT));
+              const latestAttempt = Math.max(...executions.map(job => job.run_attempt));
+              const matches = executions.filter(job => job.run_attempt === latestAttempt);
+              if (matches.length !== 1 || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
+                core.setFailed(`CodeQL ${language} has no successful latest execution.`);
+              }
+            }
