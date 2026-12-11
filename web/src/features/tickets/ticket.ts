@@ -1,0 +1,178 @@
+import { z } from 'zod';
+import { AgentIdSchema, type Agent } from '../agents/agent';
+import { CompanyIdSchema } from '../organization/company';
+import { BoardIdSchema, type TicketPrefix } from './board';
+
+export const TicketIdSchema = z.string().startsWith('ticket-').brand<'TicketId'>();
+export type TicketId = z.infer<typeof TicketIdSchema>;
+
+export const TicketKeySchema = z
+  .string()
+  .regex(/^[A-Z0-9]{1,4}-[1-9][0-9]*$/)
+  .brand<'TicketKey'>();
+export type TicketKey = z.infer<typeof TicketKeySchema>;
+
+export const MessageIdSchema = z.string().startsWith('msg-').brand<'MessageId'>();
+export type MessageId = z.infer<typeof MessageIdSchema>;
+
+export const ActivityIdSchema = z.string().startsWith('activity-').brand<'ActivityId'>();
+export type ActivityId = z.infer<typeof ActivityIdSchema>;
+
+export const OperationIdSchema = z.string().trim().min(1).brand<'OperationId'>();
+export type OperationId = z.infer<typeof OperationIdSchema>;
+
+export const OwnerActorSchema = z.object({ kind: z.literal('owner') });
+export type OwnerActor = z.infer<typeof OwnerActorSchema>;
+
+export const AgentActorSchema = z.object({ kind: z.literal('agent'), agentId: AgentIdSchema });
+export type AgentActor = z.infer<typeof AgentActorSchema>;
+
+export const ActorSchema = z.discriminatedUnion('kind', [OwnerActorSchema, AgentActorSchema]);
+export type Actor = z.infer<typeof ActorSchema>;
+
+export const TicketKindSchema = z.literal('work');
+export type TicketKind = z.infer<typeof TicketKindSchema>;
+
+export const TicketStateSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('todo') }),
+  z.object({
+    status: z.literal('in-progress'),
+    claimedAt: z.iso.datetime(),
+    claimedByAgentId: AgentIdSchema,
+  }),
+]);
+export type TicketState = z.infer<typeof TicketStateSchema>;
+export type TicketStatus = TicketState['status'];
+
+export const TicketSchema = z.object({
+  id: TicketIdSchema,
+  key: TicketKeySchema,
+  number: z.number().int().positive(),
+  boardId: BoardIdSchema,
+  companyId: CompanyIdSchema,
+  kind: TicketKindSchema,
+  state: TicketStateSchema,
+  requester: ActorSchema,
+  assigneeAgentId: AgentIdSchema,
+  nextActor: ActorSchema,
+  openingMessageId: MessageIdSchema,
+  openingMessage: z.string().trim().min(1),
+  messageCount: z.number().int().positive(),
+  activityCount: z.number().int().positive(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+export type Ticket = z.infer<typeof TicketSchema>;
+
+export const TicketMessageSchema = z.object({
+  id: MessageIdSchema,
+  ticketId: TicketIdSchema,
+  sequence: z.number().int().positive(),
+  actor: ActorSchema,
+  body: z.string().trim().min(1),
+  createdAt: z.iso.datetime(),
+  operationId: OperationIdSchema,
+});
+export type TicketMessage = z.infer<typeof TicketMessageSchema>;
+
+export const TicketActivitySchema = z.discriminatedUnion('kind', [
+  z.object({
+    id: ActivityIdSchema,
+    ticketId: TicketIdSchema,
+    sequence: z.number().int().positive(),
+    at: z.iso.datetime(),
+    operationId: OperationIdSchema,
+    kind: z.literal('ticket-created'),
+    actor: ActorSchema,
+    toStatus: z.literal('todo'),
+  }),
+  z.object({
+    id: ActivityIdSchema,
+    ticketId: TicketIdSchema,
+    sequence: z.number().int().positive(),
+    at: z.iso.datetime(),
+    operationId: OperationIdSchema,
+    kind: z.literal('ticket-claimed'),
+    actor: AgentActorSchema,
+    fromStatus: z.literal('todo'),
+    toStatus: z.literal('in-progress'),
+  }),
+]);
+export type TicketActivity = z.infer<typeof TicketActivitySchema>;
+
+export const TicketCounterSchema = z.object({
+  boardId: BoardIdSchema,
+  lastNumber: z.number().int().nonnegative(),
+});
+export type TicketCounter = z.infer<typeof TicketCounterSchema>;
+
+export const RecordedOperationSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('ticket.create'),
+    operationId: OperationIdSchema,
+    ticketId: TicketIdSchema,
+    messageId: MessageIdSchema,
+    activityId: ActivityIdSchema,
+    recordedAt: z.iso.datetime(),
+  }),
+  z.object({
+    kind: z.literal('ticket.claim'),
+    operationId: OperationIdSchema,
+    ticketId: TicketIdSchema,
+    activityId: ActivityIdSchema,
+    recordedAt: z.iso.datetime(),
+  }),
+  z.object({
+    kind: z.literal('ticket.message.append'),
+    operationId: OperationIdSchema,
+    ticketId: TicketIdSchema,
+    messageId: MessageIdSchema,
+    recordedAt: z.iso.datetime(),
+  }),
+]);
+export type RecordedOperation = z.infer<typeof RecordedOperationSchema>;
+
+export interface TicketDetail {
+  ticket: Ticket;
+  messages: TicketMessage[];
+  activities: TicketActivity[];
+}
+
+export function newTicketId(): TicketId {
+  return TicketIdSchema.parse(`ticket-${crypto.randomUUID()}`);
+}
+
+export function formatTicketKey(prefix: TicketPrefix, number: number): TicketKey {
+  return TicketKeySchema.parse(`${prefix}-${String(number)}`);
+}
+
+export function newMessageId(): MessageId {
+  return MessageIdSchema.parse(`msg-${crypto.randomUUID()}`);
+}
+
+export function newActivityId(): ActivityId {
+  return ActivityIdSchema.parse(`activity-${crypto.randomUUID()}`);
+}
+
+export function newOperationId(): OperationId {
+  return OperationIdSchema.parse(`op-${crypto.randomUUID()}`);
+}
+
+export function formatActorName(actor: Actor, rootAgent: Agent): string {
+  if (actor.kind === 'owner') {
+    return 'Owner';
+  }
+  return actor.agentId === rootAgent.id ? rootAgent.name : 'Agent';
+}
+
+export function formatTicketStatus(status: TicketStatus): string {
+  return status === 'todo' ? 'To Do' : 'In Progress';
+}
+
+const TICKET_KIND_LABELS: Readonly<Record<TicketKind, string>> = {
+  work: 'Work',
+};
+
+export function formatTicketKind(kind: TicketKind): string {
+  return TICKET_KIND_LABELS[kind];
+}

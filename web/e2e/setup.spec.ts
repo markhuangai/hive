@@ -44,12 +44,19 @@ async function expectRootBoard(
   company: string,
   rootManager: string,
   prefix: string,
+  options: { empty?: boolean } = { empty: true },
 ): Promise<void> {
   await expect(page.getByRole('heading', { level: 1, name: company })).toBeVisible();
   await expect(page.getByRole('heading', { name: `${rootManager}’s board` })).toBeVisible();
   await expect(page.getByTestId('ticket-prefix')).toHaveText(prefix);
-  await expect(page.getByText('No tickets yet')).toBeVisible();
-  await expect(page.getByText(/(company|agent|board)-[0-9a-f]{8}-/)).toHaveCount(0);
+  if (options.empty !== false) {
+    await expect(page.getByText('No tickets yet')).toBeVisible();
+  } else {
+    await expect(page.locator('[data-ticket-card-id="NS-1"]')).toBeVisible();
+    await expect(page.locator('[data-ticket-card-id="NS-2"]')).toBeVisible();
+    await expect(page.locator('[data-ticket-card-id]')).toHaveCount(2);
+  }
+  await expect(page.getByText(/(company|agent|board|ticket)-[0-9a-f]{8}-/)).toHaveCount(0);
 }
 
 /** IDs are internal, so tests read them from the workspace's diagnostics export instead of the screen. */
@@ -236,7 +243,7 @@ test('the sample opened before setup returns to setup and keeps its own records'
 }) => {
   await openHive(page);
   await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
-  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS');
+  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS', { empty: false });
   await expect(page.getByText('You are viewing the Northstar Studio sample.')).toBeVisible();
   const sample = await readIds(page);
 
@@ -244,7 +251,7 @@ test('the sample opened before setup returns to setup and keeps its own records'
   await expect(page.getByRole('heading', { name: 'Set up your company' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
-  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS');
+  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS', { empty: false });
   expect(await readIds(page)).toEqual(sample);
   await page.getByRole('button', { name: 'Leave sample' }).click();
   await expect(page.getByRole('heading', { name: 'Set up your company' })).toBeVisible();
@@ -260,7 +267,7 @@ test('the sample opened before setup returns to setup and keeps its own records'
 test('the sample opened after setup returns to the same real board', async ({ page }) => {
   await openHive(page);
   await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
-  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS');
+  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS', { empty: false });
   const sample = await readIds(page);
   await page.getByRole('button', { name: 'Leave sample' }).click();
 
@@ -270,7 +277,7 @@ test('the sample opened after setup returns to the same real board', async ({ pa
   const owner = await readIds(page);
 
   await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
-  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS');
+  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS', { empty: false });
   expect(await readIds(page)).toEqual(sample);
 
   await page.getByRole('button', { name: 'Leave sample' }).click();
