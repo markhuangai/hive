@@ -148,6 +148,7 @@ test('setup opens the empty root board and reload or retry keeps the same IDs', 
   await openHive(page);
   const staleTab = await context.newPage();
   await openHive(staleTab);
+  await expect(staleTab.getByRole('heading', { name: 'Set up your company' })).toBeVisible();
 
   await fillSetup(page, 'Acme Robotics', 'Dana Ruiz');
   await page.getByRole('button', { name: 'Create company' }).click();
@@ -279,6 +280,51 @@ test('the sample opened after setup returns to the same real board', async ({ pa
       prefixes: 1,
     });
   }
+});
+
+test('a reopen failure still lets the owner export diagnostics', async ({ page }) => {
+  await openHive(page);
+  await fillSetup(page, 'Acme Robotics', 'Dana Ruiz');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  const { companyId } = await readIds(page);
+
+  await page.evaluate(async (id) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('hive-owner');
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+      request.onerror = () => {
+        reject(new Error(request.error?.name ?? 'open failed'));
+      };
+    });
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('companies', 'readwrite');
+      const companies = transaction.objectStore('companies');
+      const read = companies.get(id);
+      read.onsuccess = () => {
+        companies.put({ ...(read.result as object), name: '' });
+      };
+      transaction.oncomplete = () => {
+        resolve();
+      };
+      transaction.onerror = () => {
+        reject(new Error(transaction.error?.name ?? 'write failed'));
+      };
+    });
+    db.close();
+  }, companyId);
+
+  await page.reload();
+  await expect(page.getByRole('alert')).toContainText('InvalidStoredData');
+  const diagnostics = await exportDiagnostics(page);
+  expect(diagnostics.events.at(-1)).toMatchObject({
+    level: 'error',
+    event: 'workspace.reopen',
+    outcome: 'failed',
+    attemptedOperation: 'reopen',
+    errorType: 'InvalidStoredData',
+  });
 });
 
 test('storage cleared by another tab is reported on screen and in the console', async ({

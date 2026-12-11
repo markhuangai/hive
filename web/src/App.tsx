@@ -26,7 +26,7 @@ type View =
       saving: boolean;
     }
   | { kind: 'board'; store: WorkspaceStore; workspace: Workspace; notice: string | null }
-  | { kind: 'unavailable'; failure: StorageFailure };
+  | { kind: 'unavailable'; store: WorkspaceStore | null; failure: StorageFailure };
 
 interface AppProps {
   openWorkspace: (kind: WorkspaceKind) => Promise<OpenResult>;
@@ -45,7 +45,7 @@ async function enterWorkspace(store: WorkspaceStore): Promise<View> {
     return { kind: 'board', store, workspace: reopened.workspace, notice: null };
   }
   if (reopened.status === 'failed') {
-    return { kind: 'unavailable', failure: reopened.failure };
+    return { kind: 'unavailable', store, failure: reopened.failure };
   }
   if (store.kind === 'owner') {
     return { kind: 'setup', store, fieldErrors: [], failure: null, saving: false };
@@ -56,7 +56,7 @@ async function enterWorkspace(store: WorkspaceStore): Promise<View> {
     case 'existing':
       return { kind: 'board', store, workspace: seeded.workspace, notice: null };
     case 'failed':
-      return { kind: 'unavailable', failure: seeded.failure };
+      return { kind: 'unavailable', store, failure: seeded.failure };
     case 'rejected':
       throw new Error('The built-in sample names were rejected');
   }
@@ -89,7 +89,7 @@ export function App({ openWorkspace }: AppProps) {
       const opened = await openWorkspace(activeKind);
       if (!isCurrent()) return;
       if (opened.status === 'failed') {
-        setView({ kind: 'unavailable', failure: opened.failure });
+        setView({ kind: 'unavailable', store: null, failure: opened.failure });
         return;
       }
       unsubscribe = opened.store.onStorageClosed(() => {
@@ -145,7 +145,7 @@ export function App({ openWorkspace }: AppProps) {
     downloadJson(`hive-diagnostics-${store.kind}-${stamp}.json`, result.diagnostics);
   }
 
-  const store = view.kind === 'setup' || view.kind === 'board' ? view.store : null;
+  const store = view.kind === 'loading' ? null : view.store;
   const busy = view.kind === 'setup' && view.saving;
 
   return (
