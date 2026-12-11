@@ -14,7 +14,7 @@ jobs:
     name: Hive CI
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -29,18 +29,49 @@ jobs:
           git diff --check "$BASE_SHA" HEAD
 
       - name: Check local Markdown links
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        uses: lycheeverse/lychee-action@v2
         with:
           lycheeVersion: v0.24.2
           args: --offline --include-fragments=anchor-only --no-progress './**/*.md'
 
-      - name: Require frontend tests with the first UI implementation
-        run: |
-          files=$(git ls-files -- web/package.json 'web/*.[jt]s' 'web/*.[jt]sx' 'web/*.[cm][jt]s' 'web/*.html' 'web/*.css')
-          if [[ -n "$files" ]]; then
-            echo "::error::Replace the frontend guard with UI tests, a production build, and Playwright checks."
-            exit 1
-          fi
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Type-check the UI
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Lint the UI
+        working-directory: web
+        run: npm run lint
+
+      - name: Check UI formatting
+        working-directory: web
+        run: npm run format:check
+
+      - name: Run UI unit tests
+        working-directory: web
+        run: npm run test:unit
+
+      - name: Build the production UI
+        working-directory: web
+        run: npm run build
+
+      - name: Run Playwright against the production build
+        working-directory: web
+        run: npm run test:e2e
 
       - name: Require backend tests with the first Rust implementation
         run: |

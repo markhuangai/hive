@@ -1,0 +1,147 @@
+import { z } from 'zod';
+import { COUNTERS_KEY, SCHEMA_VERSION, type HiveDb, type WorkspaceKind } from './database';
+
+export const DIAGNOSTIC_CAPACITY = 500;
+
+export type DiagnosticLevel = 'info' | 'warn' | 'error';
+export type DiagnosticEventName = 'workspace.setup' | 'workspace.reopen';
+export type StorageOperation = 'open' | 'setup' | 'reopen' | 'export';
+export type DiagnosticOutcome =
+  'created' | 'existing' | 'rejected' | 'reopened' | 'setup-required' | 'failed';
+
+/** Fields are identifiers and codes only; names typed by the owner never belong here. */
+export interface DiagnosticEventInput {
+  at: string;
+  level: DiagnosticLevel;
+  event: DiagnosticEventName;
+  operationId: string;
+  workspaceKind: WorkspaceKind;
+  schemaVersion: number;
+  outcome: DiagnosticOutcome;
+  companyId?: string;
+  rootAgentId?: string;
+  boardId?: string;
+  prefix?: string;
+  reason?: string;
+  attemptedOperation?: StorageOperation;
+  errorType?: string;
+}
+
+const DiagnosticEventSchema = z.object({
+  sequence: z.number().int().positive(),
+  at: z.string(),
+  level: z.enum(['info', 'warn', 'error']),
+  event: z.enum(['workspace.setup', 'workspace.reopen']),
+  operationId: z.string(),
+  workspaceKind: z.enum(['owner', 'sample']),
+  schemaVersion: z.number().int(),
+  outcome: z.enum(['created', 'existing', 'rejected', 'reopened', 'setup-required', 'failed']),
+  companyId: z.string().optional(),
+  rootAgentId: z.string().optional(),
+  boardId: z.string().optional(),
+  prefix: z.string().optional(),
+  reason: z.string().optional(),
+  attemptedOperation: z.enum(['open', 'setup', 'reopen', 'export']).optional(),
+  errorType: z.string().optional(),
+});
+export type DiagnosticEvent = z.infer<typeof DiagnosticEventSchema>;
+
+const DiagnosticCountersSchema = z.object({ droppedCount: z.number().int().nonnegative() });
+export type DiagnosticCounters = z.infer<typeof DiagnosticCountersSchema>;
+
+export interface DiagnosticExport {
+  format: 'hive-diagnostics';
+  formatVersion: 1;
+  workspaceKind: WorkspaceKind;
+  schemaVersion: number;
+  exportedAt: string;
+  capacity: number;
+  retainedCount: number;
+  droppedCount: number;
+  firstRetainedSequence: number | null;
+  events: DiagnosticEvent[];
+}
+
+export type DiagnosticFields = Omit<DiagnosticEventInput, 'at' | 'workspaceKind' | 'schemaVersion'>;
+
+export function errorType(error: unknown): string {
+  return error instanceof Error || error instanceof DOMException ? error.name : 'UnknownError';
+}
+
+export interface DiagnosticLog {
+  record(fields: DiagnosticFields): Promise<void>;
+  exportAll(): Promise<DiagnosticExport>;
+}
+
+export function createDiagnosticLog(
+  workspaceKind: WorkspaceKind,
+  db: HiveDb | null,
+  capacity = DIAGNOSTIC_CAPACITY,
+): DiagnosticLog {
+  async function persist(event: DiagnosticEventInput, database: HiveDb): Promise<void> {
+    const transaction = database.transaction(['diagnostics', 'diagnosticCounters'], 'readwrite');
+    const events = transaction.objectStore('diagnostics');
+    const counters = transaction.objectStore('diagnosticCounters');
+    await events.add(event);
+    const excess = (await events.count()) - capacity;
+    if (excess > 0) {
+      let cursor = await events.openCursor();
+      for (let removed = 0; cursor && removed < excess; removed += 1) {
+        await cursor.delete();
+        cursor = await cursor.continue();
+      }
+      const current = await counters.get(COUNTERS_KEY);
+      await counters.put({ droppedCount: (current?.droppedCount ?? 0) + excess }, COUNTERS_KEY);
+    }
+    await transaction.done;
+  }
+
+  return {
+    async record(fields) {
+      const event: DiagnosticEventInput = {
+        at: new Date().toISOString(),
+        workspaceKind,
+        schemaVersion: SCHEMA_VERSION,
+        ...fields,
+      };
+      console[event.level](`Hive ${event.event} ${event.outcome}`, JSON.stringify(event));
+      try {
+        if (!db) {
+          throw new DOMException('Workspace database is not open', 'InvalidStateError');
+        }
+        await persist(event, db);
+      } catch (error) {
+        console.error(
+          'Hive could not record a diagnostic event',
+          JSON.stringify({ event, writeErrorType: errorType(error) }),
+        );
+      }
+    },
+
+    async exportAll() {
+      if (!db) {
+        throw new DOMException('Workspace database is not open', 'InvalidStateError');
+      }
+      const transaction = db.transaction(['diagnostics', 'diagnosticCounters'], 'readonly');
+      const [storedEvents, storedCounters] = await Promise.all([
+        transaction.objectStore('diagnostics').getAll(),
+        transaction.objectStore('diagnosticCounters').get(COUNTERS_KEY),
+        transaction.done,
+      ]);
+      const events = z.array(DiagnosticEventSchema).parse(storedEvents);
+      const counters = DiagnosticCountersSchema.parse(storedCounters ?? { droppedCount: 0 });
+      return {
+        format: 'hive-diagnostics',
+        formatVersion: 1,
+        workspaceKind,
+        schemaVersion: SCHEMA_VERSION,
+        exportedAt: new Date().toISOString(),
+        capacity,
+        retainedCount: events.length,
+        droppedCount: counters.droppedCount,
+        firstRetainedSequence: events[0]?.sequence ?? null,
+        events,
+      };
+    },
+  };
+}
