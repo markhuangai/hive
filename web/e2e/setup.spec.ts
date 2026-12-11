@@ -260,6 +260,7 @@ test('the sample opened before setup returns to setup and keeps its own records'
 test('the sample opened after setup returns to the same real board', async ({ page }) => {
   await openHive(page);
   await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
+  await expectRootBoard(page, 'Northstar Studio', 'Mira Chen', 'NS');
   const sample = await readIds(page);
   await page.getByRole('button', { name: 'Leave sample' }).click();
 
@@ -295,6 +296,7 @@ test('a reopen failure still lets the owner export diagnostics', async ({ page }
   await openHive(page);
   await fillSetup(page, 'Acme Robotics', 'Dana Ruiz');
   await page.getByRole('button', { name: 'Create company' }).click();
+  await expectRootBoard(page, 'Acme Robotics', 'Dana Ruiz', 'AR');
   const { companyId } = await readIds(page);
 
   await page.evaluate(async (id) => {
