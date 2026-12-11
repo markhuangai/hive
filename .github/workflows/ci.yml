@@ -34,13 +34,44 @@ jobs:
           lycheeVersion: v0.24.2
           args: --offline --include-fragments=anchor-only --no-progress './**/*.md'
 
-      - name: Require frontend tests with the first UI implementation
-        run: |
-          files=$(git ls-files -- web/package.json 'web/*.[jt]s' 'web/*.[jt]sx' 'web/*.[cm][jt]s' 'web/*.html' 'web/*.css')
-          if [[ -n "$files" ]]; then
-            echo "::error::Replace the frontend guard with UI tests, a production build, and Playwright checks."
-            exit 1
-          fi
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Type-check the UI
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Lint the UI
+        working-directory: web
+        run: npm run lint
+
+      - name: Check UI formatting
+        working-directory: web
+        run: npm run format:check
+
+      - name: Run UI unit tests
+        working-directory: web
+        run: npm run test:unit
+
+      - name: Build the production UI
+        working-directory: web
+        run: npm run build
+
+      - name: Run Playwright against the production build
+        working-directory: web
+        run: npm run test:e2e
 
       - name: Require backend tests with the first Rust implementation
         run: |

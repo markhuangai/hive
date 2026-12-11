@@ -1,0 +1,345 @@
+:root {
+  --paper: #edf0ea;
+  --card: #fafbf8;
+  --ink: #17201c;
+  --muted: #56615b;
+  --line: #c7cfc8;
+  --wax: #b5740a;
+  --wax-ink: #8a5600;
+  --danger: #a3262a;
+  --font-display: 'Avenir Next', Avenir, 'Segoe UI Variable Display', 'Helvetica Neue', sans-serif;
+  --font-body: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  color: var(--ink);
+  background: var(--paper);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(1.9rem, 4vw, 2.6rem);
+  font-weight: 650;
+  line-height: 1.1;
+}
+
+h2 {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+h3 {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+button {
+  font: inherit;
+  font-size: 0.9rem;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.45rem 0.85rem;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--ink);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+button.primary {
+  color: var(--card);
+  background: var(--ink);
+  border-color: var(--ink);
+  font-weight: 600;
+  padding: 0.65rem 1.2rem;
+}
+
+button.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+:focus-visible {
+  outline: 3px solid var(--wax);
+  outline-offset: 2px;
+}
+
+.app {
+  min-height: 100vh;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  padding: 0.75rem clamp(1rem, 4vw, 2.5rem);
+  border-bottom: 1px solid var(--line);
+}
+
+.wordmark {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.1rem;
+  letter-spacing: 0.04em;
+  margin-right: auto;
+}
+
+.sample-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.3rem 0.3rem 0.3rem 0.85rem;
+  border: 1px dashed var(--wax);
+  border-radius: 8px;
+}
+
+.sample-banner p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--wax-ink);
+}
+
+main {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 5vw, 3.5rem) clamp(1rem, 4vw, 2.5rem);
+}
+
+.loading {
+  color: var(--muted);
+}
+
+.storage-notice,
+.app > .failure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 1rem clamp(1rem, 4vw, 2.5rem) 0;
+}
+
+.storage-notice {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--wax);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.failure {
+  padding: 0.75rem 1rem;
+  border-left: 4px solid var(--danger);
+  background: var(--card);
+  color: var(--danger);
+}
+
+.setup {
+  max-width: 32rem;
+}
+
+.lede {
+  color: var(--muted);
+  margin: 0.75rem 0 2rem;
+}
+
+.setup-form {
+  display: grid;
+  gap: 1.25rem;
+  justify-items: start;
+}
+
+.field {
+  display: grid;
+  gap: 0.35rem;
+  width: 100%;
+}
+
+.field label {
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.field input {
+  font: inherit;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--ink);
+}
+
+.field input[aria-invalid='true'] {
+  border-color: var(--danger);
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.field-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 0.9rem;
+}
+
+.board-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1.5rem;
+  margin-bottom: 2.5rem;
+}
+
+.root-manager {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+}
+
+.root-manager strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* The prefix is the first thing this board issues, so it is drawn as the stamp on a ticket. */
+.prefix-stamp {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas:
+    'label label'
+    'value hint';
+  align-items: center;
+  column-gap: 0.85rem;
+  max-width: 22rem;
+  padding: 0.6rem 1rem 0.75rem;
+  border: 2px solid var(--wax);
+  border-radius: 4px;
+  background: var(--card);
+  transform: rotate(-1.5deg);
+}
+
+.stamp-label {
+  grid-area: label;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--wax-ink);
+}
+
+.stamp-value {
+  grid-area: value;
+  font-family: var(--font-mono);
+  font-size: 2rem;
+  font-weight: 700;
+  color: var(--wax-ink);
+}
+
+.stamp-value::after {
+  content: '-';
+  opacity: 0.55;
+}
+
+.stamp-hint {
+  grid-area: hint;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.notice {
+  margin: 0 0 1.5rem;
+  padding: 0.75rem 1rem;
+  border-left: 4px solid var(--wax);
+  background: var(--card);
+}
+
+.empty {
+  margin: 0.4rem 0 1.25rem;
+  color: var(--muted);
+}
+
+.lanes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.lane {
+  min-height: 11rem;
+  padding: 1rem;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+}
+
+.lane p {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.workspace-ids {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 2rem;
+  margin: 3rem 0 0;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.workspace-ids dt {
+  font-weight: 600;
+}
+
+.workspace-ids dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.unavailable {
+  max-width: 36rem;
+}
+
+.unavailable p {
+  margin: 0.75rem 0 1.25rem;
+}
+
+@media (max-width: 40rem) {
+  .lanes {
+    grid-template-columns: 1fr;
+  }
+
+  .lane {
+    min-height: 5rem;
+  }
+}
