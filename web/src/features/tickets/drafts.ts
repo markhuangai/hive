@@ -47,10 +47,26 @@ export function saveDraft(workspace: WorkspaceKind, scope: string, draft: Compos
 export function rotateDraftOperationId(
   workspace: WorkspaceKind,
   scope: string,
-  body: string,
+  submitted: ComposerDraft,
 ): ComposerDraft {
-  const next: ComposerDraft = { body, operationId: newOperationId() };
-  saveDraft(workspace, scope, next);
+  const next: ComposerDraft = { body: submitted.body, operationId: newOperationId() };
+  try {
+    const key = draftStorageKey(workspace, scope);
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) {
+      saveDraft(workspace, scope, next);
+    } else {
+      const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
+      if (
+        !parsed.success ||
+        (parsed.data.operationId === submitted.operationId && parsed.data.body === submitted.body)
+      ) {
+        saveDraft(workspace, scope, next);
+      }
+    }
+  } catch {
+    // Ignore storage errors and still rotate the in-memory operation ID.
+  }
   return next;
 }
 

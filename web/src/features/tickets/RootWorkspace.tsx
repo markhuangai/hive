@@ -206,29 +206,33 @@ export function RootWorkspace({
 
   return (
     <div className="workspace-sheet-body">
-      <RootBoard
-        workspaceKind={workspaceKind}
-        workspace={workspace}
-        tickets={tickets}
-        activeActor={activeActor}
-        notice={notice}
-        actionError={actionError}
-        claiming={claiming}
-        selectedDrawerTicketId={drawerTicket?.id ?? null}
-        chatOpen={drawer.kind === 'chat'}
-        chatTriggerRef={chatTriggerRef}
-        restoreFocusTicketKey={effectiveRestoreFocusKey}
-        onFocusRestored={handleBoardFocusRestored}
-        onSelectTicketDrawer={(ticketId) => {
-          setDrawer({ kind: 'ticket', ticketId });
-        }}
-        onOpenChatDrawer={() => {
-          setDrawer((current) => (current.kind === 'chat' ? { kind: 'closed' } : { kind: 'chat' }));
-        }}
-        onClaimTicket={(ticketId) => {
-          void handleDrawerClaimTicket(ticketId);
-        }}
-      />
+      <div className="board-layer" inert={drawer.kind !== 'closed'}>
+        <RootBoard
+          workspaceKind={workspaceKind}
+          workspace={workspace}
+          tickets={tickets}
+          activeActor={activeActor}
+          notice={notice}
+          actionError={actionError}
+          claiming={claiming}
+          selectedDrawerTicketId={drawerTicket?.id ?? null}
+          chatOpen={drawer.kind === 'chat'}
+          chatTriggerRef={chatTriggerRef}
+          restoreFocusTicketKey={effectiveRestoreFocusKey}
+          onFocusRestored={handleBoardFocusRestored}
+          onSelectTicketDrawer={(ticketId) => {
+            setDrawer({ kind: 'ticket', ticketId });
+          }}
+          onOpenChatDrawer={() => {
+            setDrawer((current) =>
+              current.kind === 'chat' ? { kind: 'closed' } : { kind: 'chat' },
+            );
+          }}
+          onClaimTicket={(ticketId) => {
+            void handleDrawerClaimTicket(ticketId);
+          }}
+        />
+      </div>
 
       {drawer.kind !== 'closed' && (
         <div

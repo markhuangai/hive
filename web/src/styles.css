@@ -685,6 +685,13 @@ button.primary:hover:not(:disabled),
   min-height: 0;
 }
 
+.board-layer {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .board {
   flex: 1;
   display: flex;
@@ -1098,6 +1105,12 @@ button.primary:hover:not(:disabled),
   font-weight: 600;
 }
 
+.ticket-drawer-header {
+  flex: none;
+  max-height: 48%;
+  overflow-y: auto;
+}
+
 .drawer-title-block {
   padding: 0.85rem 0.95rem 0.7rem;
   display: grid;
@@ -1118,6 +1131,8 @@ button.primary:hover:not(:disabled),
   font-weight: 600;
   line-height: 1.35;
   overflow-wrap: anywhere;
+  max-height: 4.5rem;
+  overflow-y: auto;
 }
 
 .drawer-alert {

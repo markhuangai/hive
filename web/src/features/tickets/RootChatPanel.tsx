@@ -169,7 +169,7 @@ export function RootChatPanel({
     }
     const nextDraft =
       result.status === 'rejected' && result.reason === 'operation-id-conflict'
-        ? rotateDraftOperationId(workspaceKind, 'new', submitted.body)
+        ? rotateDraftOperationId(workspaceKind, 'new', submitted)
         : submitted;
     setComposerState({
       key: composerKey,
@@ -196,7 +196,7 @@ export function RootChatPanel({
     }
     const nextDraft =
       result.status === 'rejected' && result.reason === 'operation-id-conflict'
-        ? rotateDraftOperationId(workspaceKind, draftScope, submitted.body)
+        ? rotateDraftOperationId(workspaceKind, draftScope, submitted)
         : submitted;
     setComposerState({
       key: composerKey,

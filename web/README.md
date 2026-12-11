@@ -37,4 +37,4 @@ npm run test:e2e
 
 ## Diagnostics
 
-**Export diagnostics** downloads the current workspace's recent setup, reopen, ticket creation, claim, and message events as JSON. Hive keeps the latest 500 events per workspace and reports how many older ones were dropped. Events carry identifiers, actors, sequences, states, and outcome codes, never typed names or message text. Each event is also written to the browser console, and a failure to save one is reported there.
+**Export diagnostics** downloads the current workspace's recent setup, reopen, ticket creation, claim, and message events as JSON. Hive keeps the latest 500 events per workspace and reports how many older ones were dropped. Events carry identifiers, actors, sequences, states, outcome codes, and company-derived board prefixes and ticket keys (such as `AR-1`), never raw company or agent names or message text. Each event is also written to the browser console, and a failure to save one is reported there.

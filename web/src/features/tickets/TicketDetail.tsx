@@ -203,7 +203,7 @@ export function TicketDetail(props: TicketDetailProps) {
       return;
     }
     if (result.status === 'rejected' && result.reason === 'operation-id-conflict') {
-      setDraft(rotateDraftOperationId(workspaceKind, draftScope, submitted.body));
+      setDraft(rotateDraftOperationId(workspaceKind, draftScope, submitted));
     }
     setComposerError(describeAppendError(result, rootAgent.name));
   }
