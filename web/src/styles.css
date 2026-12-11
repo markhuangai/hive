@@ -900,7 +900,7 @@ button.primary:hover:not(:disabled),
   border-radius: var(--radius-card);
   box-shadow: var(--card-shadow);
   overflow: hidden;
-  animation: card-arrive 200ms var(--ease-out) both;
+  animation: card-arrive 200ms var(--ease-out);
   transition:
     border-color 160ms ease,
     transform 180ms var(--ease-out),
@@ -921,14 +921,39 @@ button.primary:hover:not(:disabled),
   transform: scale(0.985);
 }
 
+.ticket-card-content,
 .ticket-card-link {
   display: grid;
   gap: 0.45rem;
+}
+
+.ticket-card-content {
+  position: relative;
   padding: 0.65rem 0.7rem;
+}
+
+.ticket-card-link {
   text-decoration: none;
 }
 
+/* Extend the preview target across the card while keeping the ticket number independently clickable. */
+.ticket-card-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.ticket-card-top .ticket-key-link {
+  position: relative;
+  z-index: 1;
+}
+
 .ticket-card-link:focus-visible {
+  outline: none;
+}
+
+.ticket-card-link:focus-visible::after {
+  outline: 2.5px solid var(--accent);
   outline-offset: -3px;
 }
 

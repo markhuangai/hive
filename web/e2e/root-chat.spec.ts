@@ -72,6 +72,126 @@ async function exportDiagnostics(page: Page): Promise<DiagnosticExport> {
   return JSON.parse(await readFile(await download.path(), 'utf8')) as DiagnosticExport;
 }
 
+test('drafts belong to the company and ticket that created them', async ({
+  page,
+  context,
+  browser,
+}) => {
+  await setUpCompany(page, 'Acme Robotics', 'Rowan');
+  const chat = await openRootChat(page, 'Rowan');
+  await chat.getByLabel('Message to Rowan').fill('First company request');
+  await chat.getByRole('button', { name: 'Send request' }).click();
+  await chat.getByLabel('Reply as Owner').fill('First company reply draft');
+  await chat.getByRole('button', { name: 'New request' }).click();
+  await chat.getByLabel('Message to Rowan').fill('First company new draft');
+
+  await page.reload();
+  await openRootChat(page, 'Rowan');
+  await expect(chat.getByLabel('Message to Rowan')).toHaveValue('First company new draft');
+  await chat.getByRole('link', { name: 'Open AR-1' }).click();
+  await page.getByRole('tab', { name: 'Conversation' }).click();
+  await expect(page.getByLabel('Reply as Owner')).toHaveValue('First company reply draft');
+
+  // Restore localStorage without IndexedDB, as when only the workspace database is cleared.
+  const fresh = await browser.newContext({
+    baseURL: new URL(page.url()).origin,
+    storageState: await context.storageState({ indexedDB: false }),
+  });
+  try {
+    const second = await fresh.newPage();
+    await setUpCompany(second, 'Atlas Research', 'Dana');
+    const secondChat = await openRootChat(second, 'Dana');
+    await expect.soft(secondChat.getByLabel('Message to Dana')).toHaveValue('');
+    await secondChat.getByLabel('Message to Dana').fill('Second company request');
+    await secondChat.getByRole('button', { name: 'Send request' }).click();
+    await expect(secondChat.getByLabel('Reply as Owner')).toHaveValue('');
+    await secondChat.getByRole('link', { name: 'Open AR-1' }).click();
+    await second.getByRole('tab', { name: 'Conversation' }).click();
+    await expect(second.getByLabel('Reply as Owner')).toHaveValue('');
+  } finally {
+    await fresh.close();
+  }
+});
+
+test('a rejected claim is announced only in the thread that attempted it', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/sample');
+  await page.getByRole('radio', { name: 'Mira Chen (Root manager)' }).check();
+  const chat = await openRootChat(page, 'Mira Chen');
+  await chat.getByRole('button', { name: /NS-2 To Do/ }).click();
+  await chat.getByRole('button', { name: 'Claim NS-2' }).click();
+  await expect(chat.getByRole('alert')).toContainText('already working on NS-1');
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  await chat.getByRole('button', { name: /NS-1 In Progress/ }).click();
+  await expect(chat.getByRole('alert')).toHaveCount(0);
+  await chat.getByRole('button', { name: /NS-2 To Do/ }).click();
+  await expect(chat.getByRole('alert')).toHaveCount(0);
+  await chat.getByRole('button', { name: 'Claim NS-2' }).click();
+  await expect(chat.getByRole('alert')).toBeVisible();
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.locator('[data-ticket-card-id="NS-1"]').click();
+  await expect(page.getByTestId('ticket-header')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('opening a chat thread reflects a claim and follow-up made in another tab', async ({
+  page,
+  context,
+}) => {
+  await setUpCompany(page, 'Acme Robotics', 'Rowan');
+  const chat = await openRootChat(page, 'Rowan');
+  await chat.getByLabel('Message to Rowan').fill('Prepare a checklist');
+  await chat.getByRole('button', { name: 'Send request' }).click();
+  await expect(chat.getByRole('link', { name: 'Open AR-1' })).toBeVisible();
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
+
+  const other = await context.newPage();
+  await other.goto('/owner/tickets/AR-1');
+  await other.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await other.getByRole('button', { name: 'Claim AR-1' }).click();
+  await expect(other.getByTestId('ticket-state')).toHaveText('In Progress');
+  await other.getByRole('tab', { name: 'Conversation' }).click();
+  await other.getByLabel('Follow-up as Rowan').fill('Which release?');
+  await other.getByRole('button', { name: 'Send reply' }).click();
+  await expect(other.getByRole('list').getByText('Which release?')).toBeVisible();
+
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await openRootChat(page, 'Rowan');
+  await expect(chat.getByRole('list').getByText('Which release?')).toBeVisible();
+  await expect(chat.locator('.thread-active-bar')).toContainText('In Progress');
+  await expect(chat.getByRole('button', { name: /AR-1 In Progress/ })).toBeVisible();
+  await expect(chat.getByRole('button', { name: 'Claim AR-1' })).toHaveCount(0);
+});
+
+test('the board ticket number opens its full page directly', async ({ page }) => {
+  await page.goto('/sample');
+  const board = page.getByRole('region', { name: 'To Do' });
+  await board.getByText('NS-2', { exact: true }).click();
+  await expect(page).toHaveURL(/\/sample\/tickets\/NS-2$/);
+  await expect(page.getByRole('heading', { name: 'NS-2', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(board.locator('[data-ticket-card-id="NS-2"]')).toBeFocused();
+  const key = board.getByRole('link', { name: 'NS-2', exact: true });
+  await expect(key).toHaveAttribute('href', '/sample/tickets/NS-2');
+  await key.press('Enter');
+  await expect(page).toHaveURL(/\/sample\/tickets\/NS-2$/);
+});
+
+test('a board card lifts on hover after its entrance animation finishes', async ({ page }) => {
+  await page.goto('/sample');
+  const card = page.getByRole('region', { name: 'To Do' }).getByRole('article');
+  await card.evaluate(async (element) => {
+    await Promise.all(element.getAnimations().map((animation) => animation.finished));
+  });
+  await card.hover();
+  await expect
+    .poll(() =>
+      card.evaluate((element) => new DOMMatrixReadOnly(getComputedStyle(element).transform).m42),
+    )
+    .toBe(-2);
+});
+
 test('a 5-column board opens a compact right drawer, expands to full-page detail by ticket key or chat link, and persists theme preference', async ({
   page,
 }) => {

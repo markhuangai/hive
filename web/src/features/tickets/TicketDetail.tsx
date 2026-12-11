@@ -11,6 +11,7 @@ import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, Workspace } from '../../workspace/store';
 import {
   clearDraft,
+  draftStorageKey,
   loadDraft,
   rotateDraftOperationId,
   saveDraft,
@@ -132,7 +133,7 @@ export function TicketDetail(props: TicketDetailProps) {
   } = props;
   const { ticket, messages, activities } = detail;
   const { rootAgent } = workspace;
-  const draftScope = `ticket:${ticket.key}`;
+  const draftKey = draftStorageKey(workspaceKind, workspace.company.id, ticket.id);
   const boardHref = formatRoute({ kind: 'board', workspace: workspaceKind });
   const ticketHref = formatRoute({
     kind: 'ticket',
@@ -147,7 +148,7 @@ export function TicketDetail(props: TicketDetailProps) {
   const [activeTab, setActiveTab] = useState<DetailTab>(
     variant === 'drawer' ? 'conversation' : 'overview',
   );
-  const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(workspaceKind, draftScope));
+  const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(draftKey));
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -162,7 +163,7 @@ export function TicketDetail(props: TicketDetailProps) {
   function updateDraftBody(body: string) {
     const next: ComposerDraft = { body, operationId: draft.operationId };
     setDraft(next);
-    saveDraft(workspaceKind, draftScope, next);
+    saveDraft(draftKey, next);
     if (composerError !== null) {
       setComposerError(null);
     }
@@ -199,11 +200,11 @@ export function TicketDetail(props: TicketDetailProps) {
     const result = await onAppendMessage(ticket.id, submitted.body, submitted.operationId);
     setSending(false);
     if (result.status === 'appended' || result.status === 'replayed') {
-      setDraft(clearDraft(workspaceKind, draftScope, submitted));
+      setDraft(clearDraft(draftKey, submitted));
       return;
     }
     if (result.status === 'rejected' && result.reason === 'operation-id-conflict') {
-      setDraft(rotateDraftOperationId(workspaceKind, draftScope, submitted));
+      setDraft(rotateDraftOperationId(draftKey, submitted));
     }
     setComposerError(describeAppendError(result, rootAgent.name));
   }

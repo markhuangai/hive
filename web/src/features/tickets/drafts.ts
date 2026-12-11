@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { WorkspaceKind } from '../../workspace/database';
-import { newOperationId, OperationIdSchema, type OperationId } from './ticket';
+import type { CompanyId } from '../organization/company';
+import { newOperationId, OperationIdSchema, type OperationId, type TicketId } from './ticket';
 
 export interface ComposerDraft {
   body: string;
@@ -12,13 +13,19 @@ const StoredDraftSchema = z.object({
   operationId: OperationIdSchema,
 });
 
-function draftStorageKey(workspace: WorkspaceKind, scope: string): string {
-  return `hive-draft:${workspace}:${scope}`;
+type DraftStorageKey = `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId | 'new'}`;
+
+export function draftStorageKey(
+  workspace: WorkspaceKind,
+  companyId: CompanyId,
+  ticketId?: TicketId,
+): DraftStorageKey {
+  return `hive-draft:${workspace}:${companyId}:${ticketId ?? 'new'}`;
 }
 
-export function loadDraft(workspace: WorkspaceKind, scope: string): ComposerDraft {
+export function loadDraft(key: DraftStorageKey): ComposerDraft {
   try {
-    const raw = window.localStorage.getItem(draftStorageKey(workspace, scope));
+    const raw = window.localStorage.getItem(key);
     if (raw !== null) {
       const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
@@ -31,9 +38,8 @@ export function loadDraft(workspace: WorkspaceKind, scope: string): ComposerDraf
   return { body: '', operationId: newOperationId() };
 }
 
-export function saveDraft(workspace: WorkspaceKind, scope: string, draft: ComposerDraft): void {
+export function saveDraft(key: DraftStorageKey, draft: ComposerDraft): void {
   try {
-    const key = draftStorageKey(workspace, scope);
     if (draft.body.trim() === '') {
       window.localStorage.removeItem(key);
     } else {
@@ -45,23 +51,21 @@ export function saveDraft(workspace: WorkspaceKind, scope: string, draft: Compos
 }
 
 export function rotateDraftOperationId(
-  workspace: WorkspaceKind,
-  scope: string,
+  key: DraftStorageKey,
   submitted: ComposerDraft,
 ): ComposerDraft {
   const next: ComposerDraft = { body: submitted.body, operationId: newOperationId() };
   try {
-    const key = draftStorageKey(workspace, scope);
     const raw = window.localStorage.getItem(key);
     if (raw === null) {
-      saveDraft(workspace, scope, next);
+      saveDraft(key, next);
     } else {
       const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
       if (
         !parsed.success ||
         (parsed.data.operationId === submitted.operationId && parsed.data.body === submitted.body)
       ) {
-        saveDraft(workspace, scope, next);
+        saveDraft(key, next);
       }
     }
   } catch {
@@ -70,13 +74,8 @@ export function rotateDraftOperationId(
   return next;
 }
 
-export function clearDraft(
-  workspace: WorkspaceKind,
-  scope: string,
-  submitted?: ComposerDraft,
-): ComposerDraft {
+export function clearDraft(key: DraftStorageKey, submitted?: ComposerDraft): ComposerDraft {
   try {
-    const key = draftStorageKey(workspace, scope);
     if (submitted === undefined) {
       window.localStorage.removeItem(key);
     } else {

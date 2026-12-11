@@ -1,7 +1,7 @@
 import { useEffect, useRef, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { Workspace } from '../../workspace/store';
-import type { Actor, Ticket, TicketId } from './ticket';
+import type { Actor, Ticket, TicketId, TicketKey } from './ticket';
 import { TicketCard } from './TicketCard';
 
 interface RootBoardProps {
@@ -17,6 +17,7 @@ interface RootBoardProps {
   chatTriggerRef: RefObject<HTMLButtonElement | null>;
   restoreFocusTicketKey: string | null;
   onFocusRestored: () => void;
+  onOpenTicket: (ticketKey: TicketKey) => void;
   onSelectTicketDrawer: (ticketId: TicketId) => void;
   onOpenChatDrawer: () => void;
   onClaimTicket: (ticketId?: TicketId) => void;
@@ -48,6 +49,7 @@ export function RootBoard({
   chatTriggerRef,
   restoreFocusTicketKey,
   onFocusRestored,
+  onOpenTicket,
   onSelectTicketDrawer,
   onOpenChatDrawer,
   onClaimTicket,
@@ -177,6 +179,7 @@ export function RootBoard({
                     activeActor={activeActor}
                     claiming={claiming}
                     selected={selectedDrawerTicketId === ticket.id}
+                    onOpenTicket={onOpenTicket}
                     onSelectTicket={onSelectTicketDrawer}
                     onClaimTicket={(ticketId) => {
                       onClaimTicket(ticketId);

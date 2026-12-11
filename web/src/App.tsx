@@ -183,7 +183,11 @@ export function App({ openWorkspace }: AppProps) {
   const [activeActor, setActiveActor] = useState<Actor>({ kind: 'owner' });
   const [closedKinds, setClosedKinds] = useState<ReadonlySet<WorkspaceKind>>(new Set());
   const [exportFailure, setExportFailure] = useState<StorageFailure | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [claimFeedback, setClaimFeedback] = useState<{
+    operationId: OperationId;
+    error?: string;
+  } | null>(null);
+  const actionError = claimFeedback?.error ?? null;
   const [claiming, setClaiming] = useState(false);
   const [restoreFocusTicketKey, setRestoreFocusTicketKey] = useState<string | null>(null);
   const [boardDrawerMode, setBoardDrawerMode] = useState<RightDrawerMode>('closed');
@@ -242,7 +246,7 @@ export function App({ openWorkspace }: AppProps) {
         window.history.pushState(historyState, '', nextUrl);
       }
       routeGenRef.current += 1;
-      setActionError(null);
+      setClaimFeedback(null);
       setPendingBoardDrawer(options?.openChatOnBoard === true ? 'chat' : 'closed');
       if (nextRoute.workspace !== currentRoute.workspace) {
         workspaceGenRef.current += 1;
@@ -266,7 +270,7 @@ export function App({ openWorkspace }: AppProps) {
       const nextRoute = parseRoute(window.location.pathname);
       const state = event.state as HistoryState | null;
       routeGenRef.current += 1;
-      setActionError(null);
+      setClaimFeedback(null);
       setPendingBoardDrawer('closed');
       if (nextRoute.workspace !== currentRoute.workspace) {
         workspaceGenRef.current += 1;
@@ -362,8 +366,9 @@ export function App({ openWorkspace }: AppProps) {
     setRestoreFocusTicketKey(null);
   }, []);
 
-  const handleDrawerModeChange = useCallback((mode: RightDrawerMode) => {
+  const handleDrawerSelectionChange = useCallback((mode: RightDrawerMode) => {
     setBoardDrawerMode(mode);
+    setClaimFeedback(null);
   }, []);
 
   function switchWorkspace(kind: WorkspaceKind) {
@@ -490,7 +495,7 @@ export function App({ openWorkspace }: AppProps) {
     body: string,
     operationId: OperationId,
   ): Promise<CreateTicketResult> {
-    setActionError(null);
+    setClaimFeedback(null);
     const result = await store.createRootRequest({ body, operationId });
     if (result.status === 'created' || result.status === 'replayed') {
       await refreshTickets(store);
@@ -506,7 +511,7 @@ export function App({ openWorkspace }: AppProps) {
   ): Promise<AppendMessageResult> {
     const expectedWorkspaceGen = workspaceGenRef.current;
     const expectedRouteGen = routeGenRef.current;
-    setActionError(null);
+    setClaimFeedback(null);
     const result = await store.appendTicketMessage({
       ticketId,
       actor: activeActor,
@@ -543,8 +548,8 @@ export function App({ openWorkspace }: AppProps) {
     const expectedWorkspaceGen = workspaceGenRef.current;
     const expectedRouteGen = routeGenRef.current;
     setClaiming(true);
-    setActionError(null);
     const operationId = newOperationId();
+    setClaimFeedback({ operationId });
     const result = await store.claimRootTicket(
       ticketId !== undefined ? { operationId, ticketId } : { operationId },
     );
@@ -571,9 +576,10 @@ export function App({ openWorkspace }: AppProps) {
       }
       return;
     }
-    if (routeGenRef.current === expectedRouteGen) {
-      setActionError(describeClaimError(result, rootName));
-    }
+    const error = describeClaimError(result, rootName);
+    setClaimFeedback((current) =>
+      current?.operationId === operationId ? { operationId, error } : current,
+    );
   }
 
   async function exportDiagnostics(store: WorkspaceStore) {
@@ -633,7 +639,7 @@ export function App({ openWorkspace }: AppProps) {
               activeActor={activeActor}
               onChange={(nextActor) => {
                 setActiveActor(nextActor);
-                setActionError(null);
+                setClaimFeedback(null);
               }}
             />
           )}
@@ -836,7 +842,7 @@ export function App({ openWorkspace }: AppProps) {
                 drawerCommand={drawerCommand}
                 restoreFocusTicketKey={restoreFocusTicketKey}
                 onFocusRestored={clearRestoreFocus}
-                onDrawerModeChange={handleDrawerModeChange}
+                onDrawerSelectionChange={handleDrawerSelectionChange}
                 onOpenTicket={(ticketKey: TicketKey) => {
                   navigate({ kind: 'ticket', workspace: activeKind, ticketKey });
                 }}

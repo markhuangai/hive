@@ -4,6 +4,7 @@ import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, CreateTicketResult, Workspace } from '../../workspace/store';
 import {
   clearDraft,
+  draftStorageKey,
   loadDraft,
   rotateDraftOperationId,
   saveDraft,
@@ -24,10 +25,11 @@ interface RootChatPanelProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   tickets: readonly Ticket[];
-  selectedTicketId: TicketId | null;
+  selectedTicket: Ticket | null;
   selectedDetail: TicketDetail | null;
   detailLoading: boolean;
   detailError: string | null;
+  claimError: string | null;
   activeActor: Actor;
   claiming: boolean;
   onSelectThread: (ticketId: TicketId | null) => void;
@@ -105,10 +107,11 @@ export function RootChatPanel({
   workspaceKind,
   workspace,
   tickets,
-  selectedTicketId,
+  selectedTicket,
   selectedDetail,
   detailLoading,
   detailError,
+  claimError,
   activeActor,
   claiming,
   onSelectThread,
@@ -121,9 +124,7 @@ export function RootChatPanel({
 }: RootChatPanelProps) {
   const { rootAgent } = workspace;
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const selectedTicket = tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
-  const draftScope = selectedTicket ? `ticket:${selectedTicket.key}` : 'new';
-  const composerKey = `${workspaceKind}:${draftScope}`;
+  const composerKey = draftStorageKey(workspaceKind, workspace.company.id, selectedTicket?.id);
 
   const [composerState, setComposerState] = useState<{
     key: string;
@@ -131,7 +132,7 @@ export function RootChatPanel({
     error: string | null;
   }>(() => ({
     key: composerKey,
-    draft: loadDraft(workspaceKind, draftScope),
+    draft: loadDraft(composerKey),
     error: null,
   }));
   const [sending, setSending] = useState(false);
@@ -141,13 +142,13 @@ export function RootChatPanel({
   }, []);
 
   const activeDraft =
-    composerState.key === composerKey ? composerState.draft : loadDraft(workspaceKind, draftScope);
+    composerState.key === composerKey ? composerState.draft : loadDraft(composerKey);
   const composerError = composerState.key === composerKey ? composerState.error : null;
 
   function updateDraftBody(body: string) {
     const next: ComposerDraft = { body, operationId: activeDraft.operationId };
     setComposerState({ key: composerKey, draft: next, error: null });
-    saveDraft(workspaceKind, draftScope, next);
+    saveDraft(composerKey, next);
   }
 
   async function handleNewRequestSubmit(event: SubmitEvent<HTMLFormElement>) {
@@ -161,7 +162,7 @@ export function RootChatPanel({
     if (result.status === 'created' || result.status === 'replayed') {
       setComposerState({
         key: composerKey,
-        draft: clearDraft(workspaceKind, 'new', submitted),
+        draft: clearDraft(composerKey, submitted),
         error: null,
       });
       onSelectThread(result.ticket.id);
@@ -169,7 +170,7 @@ export function RootChatPanel({
     }
     const nextDraft =
       result.status === 'rejected' && result.reason === 'operation-id-conflict'
-        ? rotateDraftOperationId(workspaceKind, 'new', submitted)
+        ? rotateDraftOperationId(composerKey, submitted)
         : submitted;
     setComposerState({
       key: composerKey,
@@ -189,14 +190,14 @@ export function RootChatPanel({
     if (result.status === 'appended' || result.status === 'replayed') {
       setComposerState({
         key: composerKey,
-        draft: clearDraft(workspaceKind, draftScope, submitted),
+        draft: clearDraft(composerKey, submitted),
         error: null,
       });
       return;
     }
     const nextDraft =
       result.status === 'rejected' && result.reason === 'operation-id-conflict'
-        ? rotateDraftOperationId(workspaceKind, draftScope, submitted)
+        ? rotateDraftOperationId(composerKey, submitted)
         : submitted;
     setComposerState({
       key: composerKey,
@@ -239,8 +240,9 @@ export function RootChatPanel({
       <div className="drawer-scroll">
         {tickets.length > 0 && (
           <ul className="thread-list" aria-label={`Threads with ${rootAgent.name}`}>
-            {tickets.map((ticket) => {
-              const isSelected = selectedTicket?.id === ticket.id;
+            {tickets.map((boardTicket) => {
+              const isSelected = selectedTicket?.id === boardTicket.id;
+              const ticket = isSelected ? selectedTicket : boardTicket;
               const href = formatRoute({
                 kind: 'ticket',
                 workspace: workspaceKind,
@@ -340,7 +342,7 @@ export function RootChatPanel({
                   {formatTicketStatus(selectedTicket.state.status)}
                 </span>
               </div>
-              {activeActor.kind === 'agent' && selectedTicket.state.status === 'todo' && (
+              {activeActor.kind === 'agent' && selectedDetail?.ticket.state.status === 'todo' && (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -354,6 +356,11 @@ export function RootChatPanel({
               )}
             </div>
 
+            {claimError && (
+              <div className="failure" role="alert">
+                {claimError}
+              </div>
+            )}
             {detailError !== null ? (
               <div className="failure" role="alert">
                 <p>{detailError}</p>

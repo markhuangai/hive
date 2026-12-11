@@ -33,7 +33,7 @@ interface RootWorkspaceProps {
   drawerCommand: { seq: number; mode: 'closed' | 'chat' } | null;
   restoreFocusTicketKey: string | null;
   onFocusRestored: () => void;
-  onDrawerModeChange: (mode: RightDrawerMode) => void;
+  onDrawerSelectionChange: (mode: RightDrawerMode) => void;
   onOpenTicket: (ticketKey: TicketKey) => void;
   onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
   onAppendMessage: (
@@ -63,7 +63,7 @@ export function RootWorkspace({
   drawerCommand,
   restoreFocusTicketKey,
   onFocusRestored,
-  onDrawerModeChange,
+  onDrawerSelectionChange,
   onOpenTicket,
   onCreateRequest,
   onAppendMessage,
@@ -92,12 +92,12 @@ export function RootWorkspace({
     });
   }, [drawerCommand]);
 
-  useEffect(() => {
-    onDrawerModeChange(drawer.kind);
-  }, [drawer.kind, onDrawerModeChange]);
-
   const activeTicketId: TicketId | null =
     drawer.kind === 'ticket' ? drawer.ticketId : drawer.kind === 'chat' ? chatTicketId : null;
+  useEffect(() => {
+    onDrawerSelectionChange(drawer.kind);
+  }, [drawer.kind, activeTicketId, onDrawerSelectionChange]);
+
   const activeTicket =
     activeTicketId !== null
       ? (tickets.find((ticket) => ticket.id === activeTicketId) ?? null)
@@ -213,13 +213,14 @@ export function RootWorkspace({
           tickets={tickets}
           activeActor={activeActor}
           notice={notice}
-          actionError={actionError}
+          actionError={drawer.kind === 'closed' ? actionError : null}
           claiming={claiming}
           selectedDrawerTicketId={drawerTicket?.id ?? null}
           chatOpen={drawer.kind === 'chat'}
           chatTriggerRef={chatTriggerRef}
           restoreFocusTicketKey={effectiveRestoreFocusKey}
           onFocusRestored={handleBoardFocusRestored}
+          onOpenTicket={onOpenTicket}
           onSelectTicketDrawer={(ticketId) => {
             setDrawer({ kind: 'ticket', ticketId });
           }}
@@ -257,10 +258,11 @@ export function RootWorkspace({
             workspaceKind={workspaceKind}
             workspace={workspace}
             tickets={tickets}
-            selectedTicketId={activeTicket?.id ?? null}
+            selectedTicket={activeDetail?.ticket ?? activeTicket}
             selectedDetail={activeDetail}
             detailLoading={detailLoading}
             detailError={detailError}
+            claimError={actionError}
             activeActor={activeActor}
             claiming={claiming}
             onSelectThread={setChatTicketId}

@@ -8,6 +8,7 @@ import {
   type Actor,
   type Ticket,
   type TicketId,
+  type TicketKey,
 } from './ticket';
 
 interface TicketCardProps {
@@ -17,6 +18,7 @@ interface TicketCardProps {
   activeActor: Actor;
   claiming: boolean;
   selected: boolean;
+  onOpenTicket: (ticketKey: TicketKey) => void;
   onSelectTicket: (ticketId: TicketId) => void;
   onClaimTicket: (ticketId: TicketId) => void;
 }
@@ -32,6 +34,7 @@ export function TicketCard({
   activeActor,
   claiming,
   selected,
+  onOpenTicket,
   onSelectTicket,
   onClaimTicket,
 }: TicketCardProps) {
@@ -40,32 +43,46 @@ export function TicketCard({
 
   return (
     <article className={selected ? 'ticket-card is-selected' : 'ticket-card'}>
-      <a
-        className="ticket-card-link"
-        href={href}
-        data-ticket-card-id={ticket.key}
-        aria-expanded={selected}
-        onClick={(event) => {
-          if (isPlainLeftClick(event)) {
-            event.preventDefault();
-            onSelectTicket(ticket.id);
-          }
-        }}
-      >
+      <div className="ticket-card-content">
         <div className="ticket-card-top">
-          <span className="ticket-key">{ticket.key}</span>
+          <a
+            className="ticket-key-link"
+            href={href}
+            onClick={(event) => {
+              if (isPlainLeftClick(event)) {
+                event.preventDefault();
+                onOpenTicket(ticket.key);
+              }
+            }}
+          >
+            {ticket.key}
+          </a>
           <span className={isInProgress ? 'chip chip-live' : 'chip'}>
             {formatTicketKind(ticket.kind)}
           </span>
         </div>
-        <p className="ticket-card-summary">{ticket.openingMessage}</p>
-        <div className="ticket-card-meta">
-          <span>Next: {formatActorName(ticket.nextActor, rootAgent)}</span>
-          <span className="ticket-card-msgs">
-            {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
-          </span>
-        </div>
-      </a>
+        <a
+          className="ticket-card-link"
+          href={href}
+          data-ticket-card-id={ticket.key}
+          aria-label={`Preview ${ticket.key} — ${ticket.openingMessage}`}
+          aria-expanded={selected}
+          onClick={(event) => {
+            if (isPlainLeftClick(event)) {
+              event.preventDefault();
+              onSelectTicket(ticket.id);
+            }
+          }}
+        >
+          <p className="ticket-card-summary">{ticket.openingMessage}</p>
+          <div className="ticket-card-meta">
+            <span>Next: {formatActorName(ticket.nextActor, rootAgent)}</span>
+            <span className="ticket-card-msgs">
+              {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
+            </span>
+          </div>
+        </a>
+      </div>
       {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
         <div className="ticket-card-actions">
           <button
