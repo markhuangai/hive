@@ -9,7 +9,13 @@ import {
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, Workspace } from '../../workspace/store';
-import { clearDraft, loadDraft, saveDraft, type ComposerDraft } from './drafts';
+import {
+  clearDraft,
+  loadDraft,
+  rotateDraftOperationId,
+  saveDraft,
+  type ComposerDraft,
+} from './drafts';
 import {
   formatActorName,
   formatTicketKind,
@@ -164,13 +170,17 @@ export function TicketDetail({
   async function handleReplySubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending) return;
+    const submitted = draft;
     setSending(true);
     setComposerError(null);
-    const result = await onAppendMessage(ticket.id, draft.body, draft.operationId);
+    const result = await onAppendMessage(ticket.id, submitted.body, submitted.operationId);
     setSending(false);
     if (result.status === 'appended' || result.status === 'replayed') {
-      setDraft(clearDraft(workspaceKind, draftScope));
+      setDraft(clearDraft(workspaceKind, draftScope, submitted));
       return;
+    }
+    if (result.status === 'rejected' && result.reason === 'operation-id-conflict') {
+      setDraft(rotateDraftOperationId(workspaceKind, draftScope, submitted.body));
     }
     setComposerError(describeAppendError(result, rootAgent.name));
   }

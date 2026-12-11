@@ -246,6 +246,13 @@ function assertContiguousSequences(items: readonly { sequence: number }[], label
   }
 }
 
+function actorsEqual(left: Actor, right: Actor): boolean {
+  if (left.kind !== right.kind) {
+    return false;
+  }
+  return left.kind === 'owner' || (right.kind === 'agent' && left.agentId === right.agentId);
+}
+
 function workspaceFields(workspace: Workspace) {
   return {
     companyId: workspace.company.id,
@@ -489,6 +496,19 @@ function createWorkspaceStore(
           ]);
           const ticket = parseStored(TicketSchema, rawTicket, 'ticket');
           const message = parseStored(TicketMessageSchema, rawMessage, 'ticket message');
+          if (message.body !== trimmed) {
+            await log.record({
+              level: 'warn',
+              event: 'ticket.create',
+              operationId: input.operationId,
+              actor: OWNER_ACTOR,
+              ticketId: ticket.id,
+              ticketKey: ticket.key,
+              outcome: 'rejected',
+              reason: 'operation-id-conflict',
+            });
+            return { status: 'rejected', reason: 'operation-id-conflict' };
+          }
           await log.record({
             level: 'warn',
             event: 'ticket.create',
@@ -622,7 +642,10 @@ function createWorkspaceStore(
         const rawOperation = await transaction.objectStore('operations').get(input.operationId);
         if (rawOperation !== undefined) {
           const existingOp = parseStored(RecordedOperationSchema, rawOperation, 'operation');
-          if (existingOp.kind !== 'ticket.claim') {
+          if (
+            existingOp.kind !== 'ticket.claim' ||
+            (input.ticketId !== undefined && existingOp.ticketId !== input.ticketId)
+          ) {
             await transaction.done;
             await log.record({
               level: 'warn',
@@ -869,6 +892,19 @@ function createWorkspaceStore(
           ]);
           const ticket = parseStored(TicketSchema, rawTicket, 'ticket');
           const message = parseStored(TicketMessageSchema, rawMessage, 'ticket message');
+          if (message.body !== trimmed || !actorsEqual(message.actor, input.actor)) {
+            await log.record({
+              level: 'warn',
+              event: 'ticket.message.append',
+              operationId: input.operationId,
+              actor: input.actor,
+              ticketId: ticket.id,
+              ticketKey: ticket.key,
+              outcome: 'rejected',
+              reason: 'operation-id-conflict',
+            });
+            return { status: 'rejected', reason: 'operation-id-conflict' };
+          }
           await log.record({
             level: 'warn',
             event: 'ticket.message.append',

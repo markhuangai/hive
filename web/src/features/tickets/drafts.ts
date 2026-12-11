@@ -44,9 +44,38 @@ export function saveDraft(workspace: WorkspaceKind, scope: string, draft: Compos
   }
 }
 
-export function clearDraft(workspace: WorkspaceKind, scope: string): ComposerDraft {
+export function rotateDraftOperationId(
+  workspace: WorkspaceKind,
+  scope: string,
+  body: string,
+): ComposerDraft {
+  const next: ComposerDraft = { body, operationId: newOperationId() };
+  saveDraft(workspace, scope, next);
+  return next;
+}
+
+export function clearDraft(
+  workspace: WorkspaceKind,
+  scope: string,
+  submitted?: ComposerDraft,
+): ComposerDraft {
   try {
-    window.localStorage.removeItem(draftStorageKey(workspace, scope));
+    const key = draftStorageKey(workspace, scope);
+    if (submitted === undefined) {
+      window.localStorage.removeItem(key);
+    } else {
+      const raw = window.localStorage.getItem(key);
+      if (raw !== null) {
+        const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
+        if (
+          parsed.success &&
+          parsed.data.operationId === submitted.operationId &&
+          parsed.data.body === submitted.body
+        ) {
+          window.localStorage.removeItem(key);
+        }
+      }
+    }
   } catch {
     // Ignore storage errors and still rotate the in-memory operation ID.
   }

@@ -100,6 +100,10 @@ test('a root request opens the same ticket detail by keyboard from the board car
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/\/owner\/tickets\/AR-1$/);
   await expectDetailHeader(page, expectedHeader);
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(boardCard).toBeFocused();
 });
 
 test('Rowan claims, asks a follow-up, owner replies, reload preserves tabs, and phone return restores focus', async ({
@@ -238,6 +242,28 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
   await staleTab.getByRole('button', { name: 'Send reply' }).click();
   await expect(staleTab.locator('ol.message-list > li')).toHaveCount(4);
   await expect(staleTab.locator('ol.message-list > li').nth(3)).toContainText(secretWords);
+
+  // If a second tab edits a shared draft after the first tab commits it, conflict preserves the
+  // edited text and rotates the operation ID so retrying saves the edited message.
+  const sharedDraft = 'Original note before edit.';
+  const editedDraft = 'Updated note after first tab committed.';
+  await page.getByLabel('Reply as Owner').fill(sharedDraft);
+  const editingTab = await context.newPage();
+  await editingTab.goto('/owner/tickets/AR-1');
+  await editingTab.getByRole('tab', { name: 'Conversation' }).click();
+  await expect(editingTab.getByLabel('Reply as Owner')).toHaveValue(sharedDraft);
+
+  await page.getByRole('button', { name: 'Send reply' }).click();
+  await expect(page.locator('ol.message-list > li')).toHaveCount(5);
+
+  await editingTab.getByLabel('Reply as Owner').fill(editedDraft);
+  await editingTab.getByRole('button', { name: 'Send reply' }).click();
+  await expect(editingTab.getByRole('alert')).toContainText('conflicted with a previous operation');
+  await expect(editingTab.getByLabel('Reply as Owner')).toHaveValue(editedDraft);
+
+  await editingTab.getByRole('button', { name: 'Send reply' }).click();
+  await expect(editingTab.locator('ol.message-list > li')).toHaveCount(6);
+  await expect(editingTab.locator('ol.message-list > li').nth(5)).toContainText(editedDraft);
 
   const diagnostics = await exportDiagnostics(page);
   const replayed = diagnostics.events.find(

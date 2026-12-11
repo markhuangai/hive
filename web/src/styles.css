@@ -429,6 +429,10 @@ main {
   background: #f3f6f0;
 }
 
+.ticket-card-link:focus-visible {
+  outline-offset: -3px;
+}
+
 .ticket-card-top {
   display: flex;
   align-items: center;

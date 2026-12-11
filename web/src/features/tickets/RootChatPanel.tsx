@@ -2,7 +2,13 @@ import { useState, type MouseEvent, type SubmitEvent } from 'react';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, CreateTicketResult, Workspace } from '../../workspace/store';
-import { clearDraft, loadDraft, saveDraft, type ComposerDraft } from './drafts';
+import {
+  clearDraft,
+  loadDraft,
+  rotateDraftOperationId,
+  saveDraft,
+  type ComposerDraft,
+} from './drafts';
 import {
   formatActorName,
   formatTicketStatus,
@@ -21,9 +27,11 @@ interface RootChatPanelProps {
   selectedTicketId: TicketId | null;
   selectedDetail: TicketDetail | null;
   detailLoading: boolean;
+  detailError: string | null;
   activeActor: Actor;
   claiming: boolean;
   onSelectThread: (ticketId: TicketId | null) => void;
+  onRetryDetail: () => void;
   onOpenTicket: (ticketKey: TicketKey) => void;
   onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
   onAppendMessage: (
@@ -99,9 +107,11 @@ export function RootChatPanel({
   selectedTicketId,
   selectedDetail,
   detailLoading,
+  detailError,
   activeActor,
   claiming,
   onSelectThread,
+  onRetryDetail,
   onOpenTicket,
   onCreateRequest,
   onAppendMessage,
@@ -136,18 +146,27 @@ export function RootChatPanel({
   async function handleNewRequestSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending) return;
+    const submitted = activeDraft;
     setSending(true);
-    setComposerState({ key: composerKey, draft: activeDraft, error: null });
-    const result = await onCreateRequest(activeDraft.body, activeDraft.operationId);
+    setComposerState({ key: composerKey, draft: submitted, error: null });
+    const result = await onCreateRequest(submitted.body, submitted.operationId);
     setSending(false);
     if (result.status === 'created' || result.status === 'replayed') {
-      setComposerState({ key: composerKey, draft: clearDraft(workspaceKind, 'new'), error: null });
+      setComposerState({
+        key: composerKey,
+        draft: clearDraft(workspaceKind, 'new', submitted),
+        error: null,
+      });
       onSelectThread(result.ticket.id);
       return;
     }
+    const nextDraft =
+      result.status === 'rejected' && result.reason === 'operation-id-conflict'
+        ? rotateDraftOperationId(workspaceKind, 'new', submitted.body)
+        : submitted;
     setComposerState({
       key: composerKey,
-      draft: activeDraft,
+      draft: nextDraft,
       error: describeCreateError(result),
     });
   }
@@ -155,25 +174,26 @@ export function RootChatPanel({
   async function handleReplySubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending || !selectedTicket) return;
+    const submitted = activeDraft;
     setSending(true);
-    setComposerState({ key: composerKey, draft: activeDraft, error: null });
-    const result = await onAppendMessage(
-      selectedTicket.id,
-      activeDraft.body,
-      activeDraft.operationId,
-    );
+    setComposerState({ key: composerKey, draft: submitted, error: null });
+    const result = await onAppendMessage(selectedTicket.id, submitted.body, submitted.operationId);
     setSending(false);
     if (result.status === 'appended' || result.status === 'replayed') {
       setComposerState({
         key: composerKey,
-        draft: clearDraft(workspaceKind, draftScope),
+        draft: clearDraft(workspaceKind, draftScope, submitted),
         error: null,
       });
       return;
     }
+    const nextDraft =
+      result.status === 'rejected' && result.reason === 'operation-id-conflict'
+        ? rotateDraftOperationId(workspaceKind, draftScope, submitted.body)
+        : submitted;
     setComposerState({
       key: composerKey,
-      draft: activeDraft,
+      draft: nextDraft,
       error: describeAppendError(result, rootAgent.name),
     });
   }
@@ -303,7 +323,14 @@ export function RootChatPanel({
             )}
           </div>
 
-          {detailLoading && !selectedDetail ? (
+          {detailError !== null ? (
+            <div className="failure" role="alert">
+              <p>{detailError}</p>
+              <button type="button" onClick={onRetryDetail}>
+                Retry loading thread
+              </button>
+            </div>
+          ) : detailLoading && !selectedDetail ? (
             <p className="loading">Loading thread…</p>
           ) : (
             <ol className="message-list">

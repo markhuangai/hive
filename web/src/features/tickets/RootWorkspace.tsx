@@ -31,6 +31,10 @@ interface RootWorkspaceProps {
   onClaimTicket: (ticketId?: TicketId) => void;
 }
 
+type DetailLoadState =
+  | { status: 'loaded'; ticketId: TicketId; detail: TicketDetail }
+  | { status: 'failed'; ticketId: TicketId; message: string };
+
 export function RootWorkspace({
   store,
   workspaceKind,
@@ -48,15 +52,16 @@ export function RootWorkspace({
   onClaimTicket,
 }: RootWorkspaceProps) {
   const [selectedTicketId, setSelectedTicketId] = useState<TicketId | null>(null);
-  const [selectedDetail, setSelectedDetail] = useState<TicketDetail | null>(null);
+  const [detailState, setDetailState] = useState<DetailLoadState | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const selectedTicket = tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
   const selectedUpdatedAt = selectedTicket?.updatedAt ?? null;
-  const activeDetail =
-    selectedTicket !== null && selectedDetail?.ticket.id === selectedTicket.id
-      ? selectedDetail
-      : null;
-  const detailLoading = selectedTicket !== null && activeDetail === null;
+  const matchingState =
+    selectedTicket !== null && detailState?.ticketId === selectedTicket.id ? detailState : null;
+  const activeDetail = matchingState?.status === 'loaded' ? matchingState.detail : null;
+  const detailError = matchingState?.status === 'failed' ? matchingState.message : null;
+  const detailLoading = selectedTicket !== null && matchingState === null;
 
   useEffect(() => {
     if (selectedTicketId === null) {
@@ -68,15 +73,25 @@ export function RootWorkspace({
       const result = await store.loadTicketDetail(selectedTicketId);
       if (!isCurrent()) return;
       if (result.status === 'loaded') {
-        setSelectedDetail(result.detail);
+        setDetailState({ status: 'loaded', ticketId: selectedTicketId, detail: result.detail });
+      } else if (result.status === 'not-found') {
+        setDetailState({
+          status: 'failed',
+          ticketId: selectedTicketId,
+          message: 'This thread could not be found in browser storage.',
+        });
       } else {
-        setSelectedDetail(null);
+        setDetailState({
+          status: 'failed',
+          ticketId: selectedTicketId,
+          message: `Hive couldn’t read this thread because browser storage reported ${result.failure.errorType}.`,
+        });
       }
     })();
     return () => {
       effect.abort();
     };
-  }, [store, selectedTicketId, selectedUpdatedAt]);
+  }, [store, selectedTicketId, selectedUpdatedAt, retryNonce]);
 
   return (
     <div className="workspace-grid">
@@ -100,9 +115,14 @@ export function RootWorkspace({
         selectedTicketId={selectedTicket?.id ?? null}
         selectedDetail={activeDetail}
         detailLoading={detailLoading}
+        detailError={detailError}
         activeActor={activeActor}
         claiming={claiming}
         onSelectThread={setSelectedTicketId}
+        onRetryDetail={() => {
+          setDetailState(null);
+          setRetryNonce((current) => current + 1);
+        }}
         onOpenTicket={onOpenTicket}
         onCreateRequest={onCreateRequest}
         onAppendMessage={onAppendMessage}

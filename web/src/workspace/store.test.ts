@@ -177,6 +177,15 @@ describe('root tickets, claims, messages and idempotency', () => {
       message: first.message,
     });
 
+    const editedConflict = await store.createRootRequest({
+      body: 'Edited request text.',
+      operationId: firstOp,
+    });
+    expect(editedConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
     const second = await store.createRootRequest({
       body: 'Draft the Q3 roadmap.',
       operationId: newOperationId(),
@@ -193,9 +202,10 @@ describe('root tickets, claims, messages and idempotency', () => {
 
     const diagnostics = await diagnosticsOf(store);
     const correlated = diagnostics.events.filter((event) => event.operationId === firstOp);
-    expect(correlated.map((event) => [event.level, event.outcome])).toEqual([
-      ['info', 'created'],
-      ['warn', 'replayed'],
+    expect(correlated.map((event) => [event.level, event.outcome, event.reason])).toEqual([
+      ['info', 'created', undefined],
+      ['warn', 'replayed', 'duplicate-operation'],
+      ['warn', 'rejected', 'operation-id-conflict'],
     ]);
     expect(JSON.stringify(diagnostics)).not.toContain('Draft the Q3 roadmap.');
   });
@@ -249,6 +259,21 @@ describe('root tickets, claims, messages and idempotency', () => {
     expect(claimReplay.status).toBe('replayed');
     if (claimReplay.status !== 'replayed') return;
     expect(claimReplay.ticket.key).toBe('AR-1');
+
+    const claimReplaySameTarget = await left.claimRootTicket({
+      operationId: winningOp,
+      ticketId: first.ticket.id,
+    });
+    expect(claimReplaySameTarget.status).toBe('replayed');
+
+    const claimReplayDifferentTarget = await left.claimRootTicket({
+      operationId: winningOp,
+      ticketId: second.ticket.id,
+    });
+    expect(claimReplayDifferentTarget).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
 
     const diagnostics = await diagnosticsOf(left);
     const occupied = diagnostics.events.find((event) => event.reason === 'active-slot-occupied');
@@ -316,6 +341,28 @@ describe('root tickets, claims, messages and idempotency', () => {
       message: reply.message,
     });
 
+    const editedBodyConflict = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: { kind: 'owner' },
+      body: 'Start with APAC instead.',
+      operationId: replyOp,
+    });
+    expect(editedBodyConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
+    const switchedActorConflict = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: rootActor,
+      body: 'Start with EU.',
+      operationId: replyOp,
+    });
+    expect(switchedActorConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
     const distinctSameWords = await store.appendTicketMessage({
       ticketId: created.ticket.id,
       actor: { kind: 'owner' },
@@ -342,7 +389,7 @@ describe('root tickets, claims, messages and idempotency', () => {
 
     const diagnostics = await diagnosticsOf(store);
     const replayEvents = diagnostics.events.filter((event) => event.operationId === replyOp);
-    expect(replayEvents).toHaveLength(2);
+    expect(replayEvents).toHaveLength(4);
     expect(replayEvents[0]).toMatchObject({
       level: 'info',
       event: 'ticket.message.append',
@@ -361,6 +408,20 @@ describe('root tickets, claims, messages and idempotency', () => {
       messageId: reply.message.id,
       messageSequence: 3,
       state: 'in-progress',
+    });
+    expect(replayEvents[2]).toMatchObject({
+      level: 'warn',
+      event: 'ticket.message.append',
+      outcome: 'rejected',
+      reason: 'operation-id-conflict',
+      ticketId: created.ticket.id,
+    });
+    expect(replayEvents[3]).toMatchObject({
+      level: 'warn',
+      event: 'ticket.message.append',
+      outcome: 'rejected',
+      reason: 'operation-id-conflict',
+      ticketId: created.ticket.id,
     });
     expect(JSON.stringify(diagnostics)).not.toContain('Start with EU.');
     expect(JSON.stringify(diagnostics)).not.toContain('Which region launches first?');
@@ -401,14 +462,17 @@ describe('root tickets, claims, messages and idempotency', () => {
     });
     if (setup.status !== 'created') throw new Error('sample setup failed');
 
-    await sample.createRootRequest({
+    const seededFirst = await sample.createRootRequest({
       body: 'Prepare the autumn release launch checklist.',
       operationId: OperationIdSchema.parse('sample-ns-1-create'),
     });
+    expect(seededFirst.status).toBe('created');
+    if (seededFirst.status !== 'created') return;
 
     const seeded = await ensureSampleTickets(sample, setup.workspace);
     expect(seeded.status).toBe('ready');
     if (seeded.status !== 'ready') return;
+    expect(seeded.tickets[0]?.id).toBe(seededFirst.ticket.id);
     expect(seeded.tickets.map((ticket) => [ticket.key, ticket.state.status])).toEqual([
       ['NS-1', 'in-progress'],
       ['NS-2', 'todo'],
