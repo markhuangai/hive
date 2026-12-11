@@ -305,27 +305,6 @@ main {
   color: var(--muted);
 }
 
-.workspace-ids {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 2rem;
-  margin: 3rem 0 0;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-
-.workspace-ids dt {
-  font-weight: 600;
-}
-
-.workspace-ids dd {
-  margin: 0;
-  font-family: var(--font-mono);
-  overflow-wrap: anywhere;
-}
-
 .unavailable {
   max-width: 36rem;
 }

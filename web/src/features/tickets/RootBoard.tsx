@@ -45,21 +45,6 @@ export function RootBoard({ workspace, notice }: RootBoardProps) {
           </section>
         ))}
       </div>
-
-      <dl className="workspace-ids">
-        <div>
-          <dt>Company ID</dt>
-          <dd data-testid="company-id">{company.id}</dd>
-        </div>
-        <div>
-          <dt>Root manager ID</dt>
-          <dd data-testid="root-agent-id">{rootAgent.id}</dd>
-        </div>
-        <div>
-          <dt>Board ID</dt>
-          <dd data-testid="board-id">{board.id}</dd>
-        </div>
-      </dl>
     </section>
   );
 }

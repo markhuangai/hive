@@ -15,6 +15,8 @@ interface DiagnosticEvent {
   workspaceKind: string;
   outcome: string;
   companyId?: string;
+  rootAgentId?: string;
+  boardId?: string;
   reason?: string;
 }
 
@@ -37,18 +39,6 @@ async function fillSetup(page: Page, company: string, rootManager: string): Prom
   await page.getByLabel('Root manager name').fill(rootManager);
 }
 
-async function readIds(page: Page): Promise<WorkspaceIds> {
-  const ids = {
-    companyId: await page.getByTestId('company-id').innerText(),
-    rootAgentId: await page.getByTestId('root-agent-id').innerText(),
-    boardId: await page.getByTestId('board-id').innerText(),
-  };
-  expect(ids.companyId).not.toBe('');
-  expect(ids.rootAgentId).not.toBe('');
-  expect(ids.boardId).not.toBe('');
-  return ids;
-}
-
 async function expectRootBoard(
   page: Page,
   company: string,
@@ -59,6 +49,22 @@ async function expectRootBoard(
   await expect(page.getByRole('heading', { name: `${rootManager}’s board` })).toBeVisible();
   await expect(page.getByTestId('ticket-prefix')).toHaveText(prefix);
   await expect(page.getByText('No tickets yet')).toBeVisible();
+  await expect(page.getByText(/(company|agent|board)-[0-9a-f]{8}-/)).toHaveCount(0);
+}
+
+/** IDs are internal, so tests read them from the workspace's diagnostics export instead of the screen. */
+async function readIds(page: Page): Promise<WorkspaceIds> {
+  const { events } = await exportDiagnostics(page);
+  const latest = events.findLast((event) => event.companyId !== undefined);
+  const ids = {
+    companyId: latest?.companyId ?? '',
+    rootAgentId: latest?.rootAgentId ?? '',
+    boardId: latest?.boardId ?? '',
+  };
+  expect(ids.companyId).toMatch(/^company-/);
+  expect(ids.rootAgentId).toMatch(/^agent-/);
+  expect(ids.boardId).toMatch(/^board-/);
+  return ids;
 }
 
 async function countRecords(page: Page, database: string): Promise<Record<string, number>> {
@@ -196,8 +202,11 @@ test('two tabs submitting setup together create exactly one company and root boa
     otherTab.getByRole('button', { name: 'Create company' }).click(),
   ]);
 
-  await expect(page.getByTestId('company-id')).toBeVisible();
-  await expect(otherTab.getByTestId('company-id')).toBeVisible();
+  const companyHeading = page.getByRole('heading', { level: 1 });
+  await expect(companyHeading).toHaveText(/^(Acme Robotics|Beacon Labs)$/);
+  await expect(otherTab.getByRole('heading', { level: 1 })).toHaveText(
+    await companyHeading.innerText(),
+  );
   const first = await readIds(page);
   expect(await readIds(otherTab)).toEqual(first);
   expect(await countRecords(page, 'hive-owner')).toEqual({
