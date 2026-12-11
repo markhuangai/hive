@@ -28,10 +28,11 @@ npm run test:e2e
 ## Find your way around
 
 - `src/routing.ts` parses and formats workspace-scoped board and ticket URLs.
+- `src/theme.ts` persists the Light (`Framed Sheet`) and Dark (`Obsidian Control Room`) workspace theme preference.
 - `src/workspace/` opens and upgrades workspace databases, runs ticket and setup transactions, seeds the sample, and records diagnostics.
 - `src/features/organization/` holds the company and the setup form.
 - `src/features/agents/` holds agent profiles.
-- `src/features/tickets/` holds boards, ticket prefixes, multi-thread root chat, the actor switcher, and the ticket detail view.
+- `src/features/tickets/` holds the five-column board, Jira-style compact right drawer, full-page ticket detail view, multi-thread root chat, ticket prefixes, and the actor switcher.
 - `e2e/` holds the Playwright acceptance tests.
 
 ## Diagnostics

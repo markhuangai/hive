@@ -11,7 +11,8 @@ export function ActorSwitcher({ rootAgent, activeActor, onChange }: ActorSwitche
   return (
     <fieldset className="actor-switcher">
       <legend>Acting as</legend>
-      <div className="actor-options">
+      <div className="actor-options" data-actor={activeActor.kind}>
+        <span className="actor-thumb" aria-hidden="true" />
         <label className={activeActor.kind === 'owner' ? 'actor-option active' : 'actor-option'}>
           <input
             type="radio"

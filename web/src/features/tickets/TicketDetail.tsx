@@ -36,14 +36,13 @@ const TABS: readonly { id: DetailTab; label: string }[] = [
   { id: 'history', label: 'History' },
 ];
 
-interface TicketDetailProps {
+interface TicketDetailBaseProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
   claiming: boolean;
-  onBackToBoard: (ticketKey: TicketKey) => void;
   onClaimTicket: (ticketId: TicketId) => void;
   onAppendMessage: (
     ticketId: TicketId,
@@ -51,6 +50,17 @@ interface TicketDetailProps {
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
 }
+
+type TicketDetailProps =
+  | (TicketDetailBaseProps & {
+      variant: 'page';
+      onBackToBoard: (ticketKey: TicketKey) => void;
+    })
+  | (TicketDetailBaseProps & {
+      variant: 'drawer';
+      onOpenFullPage: (ticketKey: TicketKey) => void;
+      onCloseDrawer: (ticketKey: TicketKey) => void;
+    });
 
 function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
@@ -108,33 +118,46 @@ function describeActivity(
   }
 }
 
-export function TicketDetail({
-  workspaceKind,
-  workspace,
-  detail,
-  activeActor,
-  actionError,
-  claiming,
-  onBackToBoard,
-  onClaimTicket,
-  onAppendMessage,
-}: TicketDetailProps) {
+export function TicketDetail(props: TicketDetailProps) {
+  const {
+    variant,
+    workspaceKind,
+    workspace,
+    detail,
+    activeActor,
+    actionError,
+    claiming,
+    onClaimTicket,
+    onAppendMessage,
+  } = props;
   const { ticket, messages, activities } = detail;
   const { rootAgent } = workspace;
   const draftScope = `ticket:${ticket.key}`;
   const boardHref = formatRoute({ kind: 'board', workspace: workspaceKind });
+  const ticketHref = formatRoute({
+    kind: 'ticket',
+    workspace: workspaceKind,
+    ticketKey: ticket.key,
+  });
 
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const drawerKeyLinkRef = useRef<HTMLAnchorElement>(null);
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
 
-  const [activeTab, setActiveTab] = useState<DetailTab>('overview');
+  const [activeTab, setActiveTab] = useState<DetailTab>(
+    variant === 'drawer' ? 'conversation' : 'overview',
+  );
   const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(workspaceKind, draftScope));
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
   useEffect(() => {
-    headingRef.current?.focus();
-  }, [ticket.key]);
+    if (variant === 'drawer') {
+      drawerKeyLinkRef.current?.focus();
+    } else {
+      headingRef.current?.focus();
+    }
+  }, [ticket.key, variant]);
 
   function updateDraftBody(body: string) {
     const next: ComposerDraft = { body, operationId: draft.operationId };
@@ -186,147 +209,98 @@ export function TicketDetail({
   }
 
   const actorLabel = formatActorName(activeActor, rootAgent);
+  const statusChipClass = ticket.state.status === 'in-progress' ? 'chip chip-live' : 'chip';
+  const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
 
-  return (
-    <section className="ticket-detail" aria-labelledby="ticket-detail-heading">
-      <div className="ticket-detail-nav">
-        <a
-          className="back-link"
-          href={boardHref}
-          onClick={(event) => {
-            if (isPlainLeftClick(event)) {
-              event.preventDefault();
-              onBackToBoard(ticket.key);
-            }
-          }}
-        >
-          <span aria-hidden="true">← </span>Back to {rootAgent.name}’s board
-        </a>
-      </div>
+  const tabBar = (
+    <div className="detail-tabs" role="tablist" aria-label="Ticket views">
+      {TABS.map((tab, index) => {
+        const selected = activeTab === tab.id;
+        return (
+          <button
+            key={tab.id}
+            ref={(node) => {
+              tabRefs.current[tab.id] = node;
+            }}
+            type="button"
+            role="tab"
+            id={`${idPrefix}-tab-${tab.id}`}
+            aria-selected={selected}
+            aria-controls={`${idPrefix}-panel-${tab.id}`}
+            tabIndex={selected ? 0 : -1}
+            className={selected ? 'detail-tab active' : 'detail-tab'}
+            onClick={() => {
+              setActiveTab(tab.id);
+            }}
+            onKeyDown={(event) => {
+              handleTabKeyDown(event, index);
+            }}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </div>
+  );
 
-      <header className="ticket-header" data-testid="ticket-header">
-        <div className="ticket-header-top">
-          <div>
-            <h1 id="ticket-detail-heading" ref={headingRef} tabIndex={-1} data-testid="ticket-id">
-              {ticket.key}
-            </h1>
-            <p className="ticket-opening-title">{ticket.openingMessage}</p>
-          </div>
-          {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
-            <button
-              type="button"
-              className="primary"
-              disabled={claiming}
-              onClick={() => {
-                onClaimTicket(ticket.id);
-              }}
-            >
-              Claim {ticket.key}
-            </button>
-          )}
-        </div>
-
-        <dl className="ticket-meta-grid">
-          <div>
-            <dt>Kind</dt>
-            <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
-          </div>
-          <div>
-            <dt>State</dt>
-            <dd data-testid="ticket-state">{formatTicketStatus(ticket.state.status)}</dd>
-          </div>
-          <div>
-            <dt>Requester</dt>
-            <dd data-testid="ticket-requester">{formatActorName(ticket.requester, rootAgent)}</dd>
-          </div>
-          <div>
-            <dt>Assignee</dt>
-            <dd data-testid="ticket-assignee">{rootAgent.name}</dd>
-          </div>
-          <div>
-            <dt>Current board</dt>
-            <dd data-testid="ticket-board">{rootAgent.name}’s board</dd>
-          </div>
-          <div>
-            <dt>Next actor</dt>
-            <dd data-testid="ticket-next-actor">{formatActorName(ticket.nextActor, rootAgent)}</dd>
-          </div>
-        </dl>
-      </header>
-
-      {actionError && (
-        <div className="failure" role="alert">
-          {actionError}
-        </div>
-      )}
-
-      <div className="detail-tabs" role="tablist" aria-label="Ticket views">
-        {TABS.map((tab, index) => {
-          const selected = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(node) => {
-                tabRefs.current[tab.id] = node;
-              }}
-              type="button"
-              role="tab"
-              id={`tab-${tab.id}`}
-              aria-selected={selected}
-              aria-controls={`panel-${tab.id}`}
-              tabIndex={selected ? 0 : -1}
-              className={selected ? 'detail-tab active' : 'detail-tab'}
-              onClick={() => {
-                setActiveTab(tab.id);
-              }}
-              onKeyDown={(event) => {
-                handleTabKeyDown(event, index);
-              }}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
-
+  const tabContent = (
+    <>
       {activeTab === 'overview' && (
         <div
-          id="panel-overview"
+          id={`${idPrefix}-panel-overview`}
           role="tabpanel"
-          aria-labelledby="tab-overview"
-          className="detail-panel"
+          aria-labelledby={`${idPrefix}-tab-overview`}
+          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel detail-overview-grid'}
         >
-          <h2>Original request</h2>
-          <p className="overview-body">{ticket.openingMessage}</p>
-          <dl className="overview-facts">
-            <div>
-              <dt>Opened</dt>
-              <dd>
-                <time dateTime={ticket.createdAt}>{formatDateTime(ticket.createdAt)}</time>
-              </dd>
-            </div>
-            <div>
-              <dt>Last updated</dt>
-              <dd>
-                <time dateTime={ticket.updatedAt}>{formatDateTime(ticket.updatedAt)}</time>
-              </dd>
-            </div>
-            <div>
-              <dt>Messages</dt>
-              <dd>{messages.length}</dd>
-            </div>
-          </dl>
+          <div className="overview-main">
+            <h2>Original request</h2>
+            <p className="overview-body">{ticket.openingMessage}</p>
+            <dl className="overview-facts">
+              <div>
+                <dt>Opened</dt>
+                <dd>
+                  <time dateTime={ticket.createdAt}>{formatDateTime(ticket.createdAt)}</time>
+                </dd>
+              </div>
+              <div>
+                <dt>Last updated</dt>
+                <dd>
+                  <time dateTime={ticket.updatedAt}>{formatDateTime(ticket.updatedAt)}</time>
+                </dd>
+              </div>
+              <div>
+                <dt>Messages</dt>
+                <dd>{messages.length}</dd>
+              </div>
+            </dl>
+          </div>
+          {variant === 'page' && (
+            <aside className="overview-side" aria-label="Activity summary">
+              <h3>Activity &amp; route</h3>
+              <p className="route-address">
+                Address <code>{ticketHref}</code>
+              </p>
+              <ol className="history-list compact">
+                {activities.map((activity) => (
+                  <li key={activity.id} className="history-item">
+                    <span>{describeActivity(activity, ticket.key, workspace)}</span>
+                    <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
+                  </li>
+                ))}
+              </ol>
+            </aside>
+          )}
         </div>
       )}
 
       {activeTab === 'conversation' && (
         <div
-          id="panel-conversation"
+          id={`${idPrefix}-panel-conversation`}
           role="tabpanel"
-          aria-labelledby="tab-conversation"
-          className="detail-panel"
+          aria-labelledby={`${idPrefix}-tab-conversation`}
+          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
         >
-          <h2>Conversation</h2>
+          {variant === 'page' && <h2>Conversation</h2>}
           <ol className="message-list">
             {messages.map((message) => (
               <li
@@ -353,12 +327,12 @@ export function TicketDetail({
             }}
           >
             <div className="field">
-              <label htmlFor={`detail-reply-${ticket.key}`}>
+              <label htmlFor={`${idPrefix}-reply-${ticket.key}`}>
                 {activeActor.kind === 'agent' ? `Follow-up as ${rootAgent.name}` : 'Reply as Owner'}
               </label>
               <textarea
-                id={`detail-reply-${ticket.key}`}
-                rows={3}
+                id={`${idPrefix}-reply-${ticket.key}`}
+                rows={variant === 'drawer' ? 2 : 3}
                 disabled={sending}
                 value={draft.body}
                 placeholder={
@@ -378,7 +352,7 @@ export function TicketDetail({
             )}
             <div className="composer-actions">
               <span className="composer-actor">Sending as {actorLabel}</span>
-              <button className="primary" type="submit" disabled={sending}>
+              <button className="btn btn-primary" type="submit" disabled={sending}>
                 {sending ? 'Sending…' : 'Send reply'}
               </button>
             </div>
@@ -388,12 +362,12 @@ export function TicketDetail({
 
       {activeTab === 'history' && (
         <div
-          id="panel-history"
+          id={`${idPrefix}-panel-history`}
           role="tabpanel"
-          aria-labelledby="tab-history"
-          className="detail-panel"
+          aria-labelledby={`${idPrefix}-tab-history`}
+          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
         >
-          <h2>History</h2>
+          {variant === 'page' && <h2>History</h2>}
           <ol className="history-list">
             {activities.map((activity) => (
               <li key={activity.id} className="history-item">
@@ -404,6 +378,199 @@ export function TicketDetail({
           </ol>
         </div>
       )}
+    </>
+  );
+
+  if (variant === 'drawer') {
+    const { onOpenFullPage, onCloseDrawer } = props;
+    return (
+      <section className="ticket-drawer" aria-label={`Ticket ${ticket.key}`}>
+        <header className="ticket-drawer-header" data-testid="ticket-header">
+          <div className="drawer-bar">
+            <div className="drawer-bar-left">
+              <a
+                ref={drawerKeyLinkRef}
+                className="ticket-key-link"
+                href={ticketHref}
+                data-testid="ticket-id"
+                onClick={(event) => {
+                  if (isPlainLeftClick(event)) {
+                    event.preventDefault();
+                    onOpenFullPage(ticket.key);
+                  }
+                }}
+              >
+                {ticket.key}
+              </a>
+              <span className={statusChipClass} data-testid="ticket-state">
+                {formatTicketStatus(ticket.state.status)}
+              </span>
+            </div>
+            <div className="drawer-bar-right">
+              <a
+                className="btn btn-sm"
+                href={ticketHref}
+                onClick={(event) => {
+                  if (isPlainLeftClick(event)) {
+                    event.preventDefault();
+                    onOpenFullPage(ticket.key);
+                  }
+                }}
+              >
+                Full page ↗
+              </a>
+              <button
+                type="button"
+                className="btn btn-sm btn-icon"
+                aria-label="Close ticket drawer"
+                onClick={() => {
+                  onCloseDrawer(ticket.key);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div className="drawer-title-block">
+            <div className="drawer-title-row">
+              <h2 className="drawer-title">{ticket.openingMessage}</h2>
+              {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={claiming}
+                  onClick={() => {
+                    onClaimTicket(ticket.id);
+                  }}
+                >
+                  Claim {ticket.key}
+                </button>
+              )}
+            </div>
+
+            <dl className="compact-meta">
+              <div className="meta-cell">
+                <dt>Kind</dt>
+                <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
+              </div>
+              <div className="meta-cell">
+                <dt>Requester</dt>
+                <dd data-testid="ticket-requester">
+                  {formatActorName(ticket.requester, rootAgent)}
+                </dd>
+              </div>
+              <div className="meta-cell">
+                <dt>Assignee</dt>
+                <dd data-testid="ticket-assignee">{rootAgent.name}</dd>
+              </div>
+              <div className="meta-cell">
+                <dt>Current board</dt>
+                <dd data-testid="ticket-board">{rootAgent.name}’s board</dd>
+              </div>
+              <div className="meta-cell meta-cell-span">
+                <dt>Next actor</dt>
+                <dd data-testid="ticket-next-actor">
+                  {formatActorName(ticket.nextActor, rootAgent)}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </header>
+
+        {actionError && (
+          <div className="failure drawer-alert" role="alert">
+            {actionError}
+          </div>
+        )}
+
+        {tabBar}
+
+        <div className="drawer-scroll">{tabContent}</div>
+      </section>
+    );
+  }
+
+  const { onBackToBoard } = props;
+
+  return (
+    <section className="ticket-detail" aria-labelledby="ticket-detail-heading">
+      <div className="ticket-detail-nav">
+        <a
+          className="back-link"
+          href={boardHref}
+          onClick={(event) => {
+            if (isPlainLeftClick(event)) {
+              event.preventDefault();
+              onBackToBoard(ticket.key);
+            }
+          }}
+        >
+          <span aria-hidden="true">← </span>Back to {rootAgent.name}’s board
+        </a>
+        <div className="header-actions">
+          <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
+          {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={claiming}
+              onClick={() => {
+                onClaimTicket(ticket.id);
+              }}
+            >
+              Claim {ticket.key}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <header className="ticket-header" data-testid="ticket-header">
+        <div className="ticket-header-top">
+          <div>
+            <h1 id="ticket-detail-heading" ref={headingRef} tabIndex={-1} data-testid="ticket-id">
+              {ticket.key}
+            </h1>
+            <p className="ticket-opening-title">{ticket.openingMessage}</p>
+          </div>
+        </div>
+
+        <dl className="ticket-meta-grid">
+          <div className="meta-cell">
+            <dt>Kind</dt>
+            <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
+          </div>
+          <div className="meta-cell">
+            <dt>State</dt>
+            <dd data-testid="ticket-state">{formatTicketStatus(ticket.state.status)}</dd>
+          </div>
+          <div className="meta-cell">
+            <dt>Requester</dt>
+            <dd data-testid="ticket-requester">{formatActorName(ticket.requester, rootAgent)}</dd>
+          </div>
+          <div className="meta-cell">
+            <dt>Assignee</dt>
+            <dd data-testid="ticket-assignee">{rootAgent.name}</dd>
+          </div>
+          <div className="meta-cell">
+            <dt>Current board</dt>
+            <dd data-testid="ticket-board">{rootAgent.name}’s board</dd>
+          </div>
+          <div className="meta-cell">
+            <dt>Next actor</dt>
+            <dd data-testid="ticket-next-actor">{formatActorName(ticket.nextActor, rootAgent)}</dd>
+          </div>
+        </dl>
+      </header>
+
+      {actionError && (
+        <div className="failure" role="alert">
+          {actionError}
+        </div>
+      )}
+
+      {tabBar}
+      {tabContent}
     </section>
   );
 }

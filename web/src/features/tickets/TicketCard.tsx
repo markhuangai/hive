@@ -8,7 +8,6 @@ import {
   type Actor,
   type Ticket,
   type TicketId,
-  type TicketKey,
 } from './ticket';
 
 interface TicketCardProps {
@@ -17,7 +16,8 @@ interface TicketCardProps {
   rootAgent: Agent;
   activeActor: Actor;
   claiming: boolean;
-  onOpenTicket: (ticketKey: TicketKey) => void;
+  selected: boolean;
+  onSelectTicket: (ticketId: TicketId) => void;
   onClaimTicket: (ticketId: TicketId) => void;
 }
 
@@ -31,38 +31,46 @@ export function TicketCard({
   rootAgent,
   activeActor,
   claiming,
-  onOpenTicket,
+  selected,
+  onSelectTicket,
   onClaimTicket,
 }: TicketCardProps) {
   const href = formatRoute({ kind: 'ticket', workspace: workspaceKind, ticketKey: ticket.key });
+  const isInProgress = ticket.state.status === 'in-progress';
 
   return (
-    <article className="ticket-card">
+    <article className={selected ? 'ticket-card is-selected' : 'ticket-card'}>
       <a
         className="ticket-card-link"
         href={href}
         data-ticket-card-id={ticket.key}
+        aria-expanded={selected}
         onClick={(event) => {
           if (isPlainLeftClick(event)) {
             event.preventDefault();
-            onOpenTicket(ticket.key);
+            onSelectTicket(ticket.id);
           }
         }}
       >
         <div className="ticket-card-top">
           <span className="ticket-key">{ticket.key}</span>
-          <span className="ticket-badge">{formatTicketKind(ticket.kind)}</span>
+          <span className={isInProgress ? 'chip chip-live' : 'chip'}>
+            {formatTicketKind(ticket.kind)}
+          </span>
         </div>
         <p className="ticket-card-summary">{ticket.openingMessage}</p>
         <div className="ticket-card-meta">
-          <span>From {formatActorName(ticket.requester, rootAgent)}</span>
           <span>Next: {formatActorName(ticket.nextActor, rootAgent)}</span>
+          <span className="ticket-card-msgs">
+            {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
+          </span>
         </div>
       </a>
       {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
         <div className="ticket-card-actions">
           <button
             type="button"
+            className="btn btn-sm"
             disabled={claiming}
             onClick={() => {
               onClaimTicket(ticket.id);

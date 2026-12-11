@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type SubmitEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type SubmitEvent } from 'react';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, CreateTicketResult, Workspace } from '../../workspace/store';
@@ -32,6 +32,7 @@ interface RootChatPanelProps {
   claiming: boolean;
   onSelectThread: (ticketId: TicketId | null) => void;
   onRetryDetail: () => void;
+  onCloseDrawer: () => void;
   onOpenTicket: (ticketKey: TicketKey) => void;
   onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
   onAppendMessage: (
@@ -112,12 +113,14 @@ export function RootChatPanel({
   claiming,
   onSelectThread,
   onRetryDetail,
+  onCloseDrawer,
   onOpenTicket,
   onCreateRequest,
   onAppendMessage,
   onClaimTicket,
 }: RootChatPanelProps) {
   const { rootAgent } = workspace;
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const selectedTicket = tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
   const draftScope = selectedTicket ? `ticket:${selectedTicket.key}` : 'new';
   const composerKey = `${workspaceKind}:${draftScope}`;
@@ -132,6 +135,10 @@ export function RootChatPanel({
     error: null,
   }));
   const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    headingRef.current?.focus();
+  }, []);
 
   const activeDraft =
     composerState.key === composerKey ? composerState.draft : loadDraft(workspaceKind, draftScope);
@@ -202,140 +209,166 @@ export function RootChatPanel({
 
   return (
     <section className="chat-panel" aria-labelledby="root-chat-title">
-      <div className="chat-panel-head">
-        <h2 id="root-chat-title">Talk to {rootAgent.name}</h2>
-        <button
-          type="button"
-          className={selectedTicket === null ? 'primary' : undefined}
-          onClick={() => {
-            onSelectThread(null);
-          }}
-        >
-          New request
-        </button>
+      <div className="drawer-bar">
+        <div className="drawer-bar-left">
+          <h2 id="root-chat-title" ref={headingRef} tabIndex={-1} className="drawer-bar-title">
+            Talk to {rootAgent.name}
+          </h2>
+        </div>
+        <div className="drawer-bar-right">
+          <button
+            type="button"
+            className={selectedTicket === null ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+            onClick={() => {
+              onSelectThread(null);
+            }}
+          >
+            New request
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-icon"
+            aria-label="Close chat drawer"
+            onClick={onCloseDrawer}
+          >
+            ✕
+          </button>
+        </div>
       </div>
 
-      {tickets.length > 0 && (
-        <ul className="thread-list" aria-label={`Threads with ${rootAgent.name}`}>
-          {tickets.map((ticket) => {
-            const isSelected = selectedTicket?.id === ticket.id;
-            const href = formatRoute({
-              kind: 'ticket',
-              workspace: workspaceKind,
-              ticketKey: ticket.key,
-            });
-            return (
-              <li key={ticket.id} className={isSelected ? 'thread-item selected' : 'thread-item'}>
-                <button
-                  type="button"
-                  className="thread-select"
-                  aria-current={isSelected ? 'true' : undefined}
-                  onClick={() => {
-                    onSelectThread(ticket.id);
-                  }}
-                >
-                  <span className="thread-item-head">
-                    <span className="ticket-key">{ticket.key}</span>
-                    <span className="ticket-status-pill">
-                      {formatTicketStatus(ticket.state.status)}
+      <div className="drawer-scroll">
+        {tickets.length > 0 && (
+          <ul className="thread-list" aria-label={`Threads with ${rootAgent.name}`}>
+            {tickets.map((ticket) => {
+              const isSelected = selectedTicket?.id === ticket.id;
+              const href = formatRoute({
+                kind: 'ticket',
+                workspace: workspaceKind,
+                ticketKey: ticket.key,
+              });
+              return (
+                <li key={ticket.id} className={isSelected ? 'thread-item selected' : 'thread-item'}>
+                  <button
+                    type="button"
+                    className="thread-select"
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => {
+                      onSelectThread(ticket.id);
+                    }}
+                  >
+                    <span className="thread-item-head">
+                      <span className="ticket-key">{ticket.key}</span>
+                      <span
+                        className={
+                          ticket.state.status === 'in-progress' ? 'chip chip-live' : 'chip'
+                        }
+                      >
+                        {formatTicketStatus(ticket.state.status)}
+                      </span>
                     </span>
-                  </span>
-                  <span className="thread-item-preview">{ticket.openingMessage}</span>
-                </button>
-                <a
-                  className="thread-open-link"
-                  href={href}
-                  onClick={(event) => {
-                    if (isPlainLeftClick(event)) {
-                      event.preventDefault();
-                      onOpenTicket(ticket.key);
-                    }
-                  }}
-                >
-                  Open {ticket.key}
-                </a>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                    <span className="thread-item-preview">{ticket.openingMessage}</span>
+                  </button>
+                  <a
+                    className="thread-open-link"
+                    href={href}
+                    onClick={(event) => {
+                      if (isPlainLeftClick(event)) {
+                        event.preventDefault();
+                        onOpenTicket(ticket.key);
+                      }
+                    }}
+                  >
+                    Open {ticket.key}
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        )}
 
-      {selectedTicket === null ? (
-        <div className="chat-body">
-          {activeActor.kind === 'owner' ? (
-            <form
-              className="composer"
-              onSubmit={(event) => {
-                void handleNewRequestSubmit(event);
-              }}
-            >
-              <div className="field">
-                <label htmlFor="root-new-request">Message to {rootAgent.name}</label>
-                <textarea
-                  id="root-new-request"
-                  rows={3}
-                  disabled={sending}
-                  value={activeDraft.body}
-                  placeholder={`Ask ${rootAgent.name} to take on a piece of work…`}
-                  onChange={(event) => {
-                    updateDraftBody(event.target.value);
-                  }}
-                />
-              </div>
-              {composerError && (
-                <div className="failure" role="alert">
-                  {composerError}
-                </div>
-              )}
-              <div className="composer-actions">
-                <span className="composer-actor">Sending as {actorLabel}</span>
-                <button className="primary" type="submit" disabled={sending}>
-                  {sending ? 'Sending…' : 'Send request'}
-                </button>
-              </div>
-            </form>
-          ) : (
-            <p className="muted-note">
-              Switch <strong>Acting as</strong> to <strong>Owner</strong> to start a new request
-              thread, or select an existing thread above.
-            </p>
-          )}
-        </div>
-      ) : (
-        <div className="chat-body">
-          <div className="thread-active-bar">
-            <div>
-              <span className="ticket-key">{selectedTicket.key}</span>{' '}
-              <span className="ticket-status-pill">
-                {formatTicketStatus(selectedTicket.state.status)}
-              </span>
-            </div>
-            {activeActor.kind === 'agent' && selectedTicket.state.status === 'todo' && (
-              <button
-                type="button"
-                disabled={claiming}
-                onClick={() => {
-                  onClaimTicket(selectedTicket.id);
+        {selectedTicket === null ? (
+          <div className="chat-body">
+            {activeActor.kind === 'owner' ? (
+              <form
+                className="composer"
+                onSubmit={(event) => {
+                  void handleNewRequestSubmit(event);
                 }}
               >
-                Claim {selectedTicket.key}
-              </button>
+                <div className="field">
+                  <label htmlFor="root-new-request">Message to {rootAgent.name}</label>
+                  <textarea
+                    id="root-new-request"
+                    rows={3}
+                    disabled={sending}
+                    value={activeDraft.body}
+                    placeholder={`Ask ${rootAgent.name} to take on a piece of work…`}
+                    onChange={(event) => {
+                      updateDraftBody(event.target.value);
+                    }}
+                  />
+                </div>
+                {composerError && (
+                  <div className="failure" role="alert">
+                    {composerError}
+                  </div>
+                )}
+                <div className="composer-actions">
+                  <span className="composer-actor">Sending as {actorLabel}</span>
+                  <button className="btn btn-primary" type="submit" disabled={sending}>
+                    {sending ? 'Sending…' : 'Send request'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <p className="muted-note">
+                Switch <strong>Acting as</strong> to <strong>Owner</strong> to start a new request
+                thread, or select an existing thread above.
+              </p>
             )}
           </div>
-
-          {detailError !== null ? (
-            <div className="failure" role="alert">
-              <p>{detailError}</p>
-              <button type="button" onClick={onRetryDetail}>
-                Retry loading thread
-              </button>
+        ) : (
+          <div className="chat-body">
+            <div className="thread-active-bar">
+              <div className="drawer-bar-left">
+                <span className="ticket-key">{selectedTicket.key}</span>
+                <span
+                  className={
+                    selectedTicket.state.status === 'in-progress' ? 'chip chip-live' : 'chip'
+                  }
+                >
+                  {formatTicketStatus(selectedTicket.state.status)}
+                </span>
+              </div>
+              {activeActor.kind === 'agent' && selectedTicket.state.status === 'todo' && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={claiming}
+                  onClick={() => {
+                    onClaimTicket(selectedTicket.id);
+                  }}
+                >
+                  Claim {selectedTicket.key}
+                </button>
+              )}
             </div>
-          ) : detailLoading && !selectedDetail ? (
-            <p className="loading">Loading thread…</p>
-          ) : (
-            <ol className="message-list">
-              {(selectedDetail?.ticket.id === selectedTicket.id ? selectedDetail.messages : []).map(
-                (message) => (
+
+            {detailError !== null ? (
+              <div className="failure" role="alert">
+                <p>{detailError}</p>
+                <button type="button" className="btn btn-sm" onClick={onRetryDetail}>
+                  Retry loading thread
+                </button>
+              </div>
+            ) : detailLoading && !selectedDetail ? (
+              <p className="loading">Loading thread…</p>
+            ) : (
+              <ol className="message-list">
+                {(selectedDetail?.ticket.id === selectedTicket.id
+                  ? selectedDetail.messages
+                  : []
+                ).map((message) => (
                   <li
                     key={message.id}
                     className={
@@ -352,50 +385,52 @@ export function RootChatPanel({
                     </div>
                     <p className="message-body">{message.body}</p>
                   </li>
-                ),
-              )}
-            </ol>
-          )}
-
-          <form
-            className="composer"
-            onSubmit={(event) => {
-              void handleReplySubmit(event);
-            }}
-          >
-            <div className="field">
-              <label htmlFor={`chat-reply-${selectedTicket.key}`}>
-                {activeActor.kind === 'agent' ? `Follow-up as ${rootAgent.name}` : 'Reply as Owner'}
-              </label>
-              <textarea
-                id={`chat-reply-${selectedTicket.key}`}
-                rows={3}
-                disabled={sending}
-                value={activeDraft.body}
-                placeholder={
-                  activeActor.kind === 'agent'
-                    ? `Ask the owner a follow-up on ${selectedTicket.key}…`
-                    : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
-                }
-                onChange={(event) => {
-                  updateDraftBody(event.target.value);
-                }}
-              />
-            </div>
-            {composerError && (
-              <div className="failure" role="alert">
-                {composerError}
-              </div>
+                ))}
+              </ol>
             )}
-            <div className="composer-actions">
-              <span className="composer-actor">Sending as {actorLabel}</span>
-              <button className="primary" type="submit" disabled={sending}>
-                {sending ? 'Sending…' : 'Send reply'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+
+            <form
+              className="composer"
+              onSubmit={(event) => {
+                void handleReplySubmit(event);
+              }}
+            >
+              <div className="field">
+                <label htmlFor={`chat-reply-${selectedTicket.key}`}>
+                  {activeActor.kind === 'agent'
+                    ? `Follow-up as ${rootAgent.name}`
+                    : 'Reply as Owner'}
+                </label>
+                <textarea
+                  id={`chat-reply-${selectedTicket.key}`}
+                  rows={3}
+                  disabled={sending}
+                  value={activeDraft.body}
+                  placeholder={
+                    activeActor.kind === 'agent'
+                      ? `Ask the owner a follow-up on ${selectedTicket.key}…`
+                      : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
+                  }
+                  onChange={(event) => {
+                    updateDraftBody(event.target.value);
+                  }}
+                />
+              </div>
+              {composerError && (
+                <div className="failure" role="alert">
+                  {composerError}
+                </div>
+              )}
+              <div className="composer-actions">
+                <span className="composer-actor">Sending as {actorLabel}</span>
+                <button className="btn btn-primary" type="submit" disabled={sending}>
+                  {sending ? 'Sending…' : 'Send reply'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

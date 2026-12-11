@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 interface DiagnosticEvent {
   sequence: number;
@@ -34,6 +34,15 @@ async function setUpCompany(page: Page, company: string, rootManager: string): P
   await expect(page.getByRole('heading', { level: 1, name: company })).toBeVisible();
 }
 
+async function openRootChat(page: Page, rootManager: string): Promise<Locator> {
+  const chat = page.getByRole('region', { name: `Talk to ${rootManager}` });
+  if (!(await chat.isVisible())) {
+    await page.getByRole('button', { name: `Talk to ${rootManager}` }).click();
+  }
+  await expect(chat).toBeVisible();
+  return chat;
+}
+
 async function expectDetailHeader(
   page: Page,
   expected: {
@@ -63,15 +72,21 @@ async function exportDiagnostics(page: Page): Promise<DiagnosticExport> {
   return JSON.parse(await readFile(await download.path(), 'utf8')) as DiagnosticExport;
 }
 
-test('a root request opens the same ticket detail by keyboard from the board card and owner chat', async ({
+test('a 5-column board opens a compact right drawer, expands to full-page detail by ticket key or chat link, and persists theme preference', async ({
   page,
 }) => {
   await setUpCompany(page, 'Acme Robotics', 'Rowan');
 
-  const chat = page.getByRole('region', { name: 'Talk to Rowan' });
-  await expect(chat).toBeVisible();
+  for (const column of ['To Do', 'In Progress', 'Waiting', 'In Review', 'Done']) {
+    await expect(page.getByRole('region', { name: column })).toBeVisible();
+  }
+
+  const chat = await openRootChat(page, 'Rowan');
   await chat.getByLabel('Message to Rowan').fill('Draft the Q3 product roadmap.');
   await chat.getByRole('button', { name: 'Send request' }).click();
+  await expect(page.locator('[data-ticket-card-id="AR-1"]')).toBeVisible();
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
+  await expect(chat).not.toBeVisible();
 
   const expectedHeader = {
     key: 'AR-1',
@@ -83,9 +98,22 @@ test('a root request opens the same ticket detail by keyboard from the board car
     nextActor: 'Rowan',
   };
 
+  // Keyboard-activating the board card opens the compact Jira-style right drawer first.
   const boardCard = page.locator('[data-ticket-card-id="AR-1"]');
-  await expect(boardCard).toBeVisible();
   await boardCard.focus();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/$/);
+  await expectDetailHeader(page, expectedHeader);
+
+  // Escape closes the compact drawer and restores focus to the originating card.
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('ticket-header')).toHaveCount(0);
+  await expect(boardCard).toBeFocused();
+
+  // Re-opening the compact drawer focuses the clickable ticket key link; pressing Enter opens full page.
+  await page.keyboard.press('Enter');
+  const drawerKeyLink = page.getByTestId('ticket-header').getByRole('link', { name: 'AR-1' });
+  await expect(drawerKeyLink).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/\/owner\/tickets\/AR-1$/);
   await expectDetailHeader(page, expectedHeader);
@@ -94,7 +122,19 @@ test('a root request opens the same ticket detail by keyboard from the board car
   await expect(page).toHaveURL(/\/$/);
   await expect(boardCard).toBeFocused();
 
-  const chatTicketLink = chat.getByRole('link', { name: 'Open AR-1' });
+  // Full page link inside the compact drawer navigates to the same full-page ticket route.
+  await boardCard.click();
+  await page.getByRole('link', { name: /Full page/ }).click();
+  await expect(page).toHaveURL(/\/owner\/tickets\/AR-1$/);
+  await expectDetailHeader(page, expectedHeader);
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(boardCard).toBeFocused();
+
+  // Opening the ticket from Talk to Rowan opens the exact same full-page ticket detail.
+  const reopenedChat = await openRootChat(page, 'Rowan');
+  const chatTicketLink = reopenedChat.getByRole('link', { name: 'Open AR-1' });
   await expect(chatTicketLink).toBeVisible();
   await chatTicketLink.focus();
   await page.keyboard.press('Enter');
@@ -104,6 +144,13 @@ test('a root request opens the same ticket detail by keyboard from the board car
   await page.goBack();
   await expect(page).toHaveURL(/\/$/);
   await expect(boardCard).toBeFocused();
+
+  // Switching to Dark mode updates the theme and persists across reload.
+  await page.getByRole('button', { name: 'Dark mode' }).click();
+  await expect(page.locator('.app')).toHaveAttribute('data-theme', 'dark');
+  await page.reload();
+  await expect(page.locator('.app')).toHaveAttribute('data-theme', 'dark');
+  await expect(page.getByRole('button', { name: 'Light mode' })).toBeVisible();
 });
 
 test('Rowan claims, asks a follow-up, owner replies, reload preserves tabs, and phone return restores focus', async ({
@@ -111,7 +158,7 @@ test('Rowan claims, asks a follow-up, owner replies, reload preserves tabs, and 
 }) => {
   await setUpCompany(page, 'Acme Robotics', 'Rowan');
 
-  const chat = page.getByRole('region', { name: 'Talk to Rowan' });
+  const chat = await openRootChat(page, 'Rowan');
   await chat.getByLabel('Message to Rowan').fill('Audit the deployment checklist.');
   await chat.getByRole('button', { name: 'Send request' }).click();
 
@@ -167,14 +214,19 @@ test('Rowan claims, asks a follow-up, owner replies, reload preserves tabs, and 
   await expect(history).toContainText('Rowan claimed AR-1 into In Progress');
 
   await page.setViewportSize({ width: 390, height: 844 });
-  const hasHorizontalOverflow = await page.evaluate(
+  const detailOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth > window.innerWidth,
   );
-  expect(hasHorizontalOverflow).toBe(false);
+  expect(detailOverflow).toBe(false);
 
   await page.getByRole('link', { name: 'Back to Rowan’s board' }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('[data-ticket-card-id="AR-1"]')).toBeFocused();
+
+  const boardOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  );
+  expect(boardOverflow).toBe(false);
 });
 
 test('occupied claim is rejected, identical sends stay distinct, multiple threads coexist, and duplicate send replay is correlated in diagnostics', async ({
@@ -182,7 +234,7 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
   context,
 }) => {
   await setUpCompany(page, 'Acme Robotics', 'Rowan');
-  const chat = page.getByRole('region', { name: 'Talk to Rowan' });
+  const chat = await openRootChat(page, 'Rowan');
 
   await chat.getByLabel('Message to Rowan').fill('Review security headers.');
   await chat.getByRole('button', { name: 'Send request' }).click();
@@ -195,6 +247,7 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
   await expect(threads).toHaveCount(2);
   await expect(threads.nth(0)).toContainText('AR-1');
   await expect(threads.nth(1)).toContainText('AR-2');
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
 
   await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
   await page.getByRole('button', { name: 'Claim oldest ticket' }).click();
@@ -214,9 +267,11 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
     page.getByRole('region', { name: 'To Do' }).locator('[data-ticket-card-id]'),
   ).toHaveCount(1);
 
-  // Two intentional replies with identical words remain distinct messages.
+  // Two intentional replies with identical words remain distinct messages via compact drawer -> full page.
   await page.getByRole('radio', { name: 'Owner' }).check();
   await page.locator('[data-ticket-card-id="AR-1"]').click();
+  await page.getByTestId('ticket-header').getByRole('link', { name: 'AR-1' }).click();
+  await expect(page).toHaveURL(/\/owner\/tickets\/AR-1$/);
   await page.getByRole('tab', { name: 'Conversation' }).click();
 
   await page.getByLabel('Reply as Owner').fill('Confirmed.');
@@ -430,7 +485,7 @@ test('upgrading a v1 browser profile preserves the company and root board while 
   await expect(page.getByRole('heading', { level: 1, name: 'Legacy Corp' })).toBeVisible();
   await expect(page.getByTestId('ticket-prefix')).toHaveText('LC');
 
-  const chat = page.getByRole('region', { name: 'Talk to Rowan' });
+  const chat = await openRootChat(page, 'Rowan');
   await chat.getByLabel('Message to Rowan').fill('Confirm post-upgrade ticket creation.');
   await chat.getByRole('button', { name: 'Send request' }).click();
   await expect(page.locator('[data-ticket-card-id="LC-1"]')).toBeVisible();

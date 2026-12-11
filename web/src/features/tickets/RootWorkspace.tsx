@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type {
   AppendMessageResult,
@@ -8,7 +8,17 @@ import type {
 } from '../../workspace/store';
 import { RootBoard } from './RootBoard';
 import { RootChatPanel } from './RootChatPanel';
-import type { Actor, OperationId, Ticket, TicketDetail, TicketId, TicketKey } from './ticket';
+import { TicketDetail } from './TicketDetail';
+import type {
+  Actor,
+  OperationId,
+  Ticket,
+  TicketDetail as TicketDetailRecord,
+  TicketId,
+  TicketKey,
+} from './ticket';
+
+export type RightDrawerMode = 'closed' | 'chat' | 'ticket';
 
 interface RootWorkspaceProps {
   store: WorkspaceStore;
@@ -19,8 +29,11 @@ interface RootWorkspaceProps {
   notice: string | null;
   actionError: string | null;
   claiming: boolean;
+  initialDrawerMode: 'closed' | 'chat';
+  drawerCommand: { seq: number; mode: 'closed' | 'chat' } | null;
   restoreFocusTicketKey: string | null;
   onFocusRestored: () => void;
+  onDrawerModeChange: (mode: RightDrawerMode) => void;
   onOpenTicket: (ticketKey: TicketKey) => void;
   onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
   onAppendMessage: (
@@ -28,11 +41,13 @@ interface RootWorkspaceProps {
     body: string,
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
-  onClaimTicket: (ticketId?: TicketId) => void;
+  onClaimTicket: (ticketId?: TicketId) => Promise<void>;
 }
 
+type DrawerState = { kind: 'closed' } | { kind: 'chat' } | { kind: 'ticket'; ticketId: TicketId };
+
 type DetailLoadState =
-  | { status: 'loaded'; ticketId: TicketId; detail: TicketDetail }
+  | { status: 'loaded'; ticketId: TicketId; detail: TicketDetailRecord }
   | { status: 'failed'; ticketId: TicketId; message: string };
 
 export function RootWorkspace({
@@ -44,57 +59,153 @@ export function RootWorkspace({
   notice,
   actionError,
   claiming,
+  initialDrawerMode,
+  drawerCommand,
   restoreFocusTicketKey,
   onFocusRestored,
+  onDrawerModeChange,
   onOpenTicket,
   onCreateRequest,
   onAppendMessage,
   onClaimTicket,
 }: RootWorkspaceProps) {
-  const [selectedTicketId, setSelectedTicketId] = useState<TicketId | null>(null);
+  const [drawer, setDrawer] = useState<DrawerState>(() =>
+    initialDrawerMode === 'chat' ? { kind: 'chat' } : { kind: 'closed' },
+  );
+  const [chatTicketId, setChatTicketId] = useState<TicketId | null>(null);
   const [detailState, setDetailState] = useState<DetailLoadState | null>(null);
-  const [retryNonce, setRetryNonce] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [localFocusTicketKey, setLocalFocusTicketKey] = useState<string | null>(null);
 
-  const selectedTicket = tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
-  const selectedUpdatedAt = selectedTicket?.updatedAt ?? null;
-  const matchingState =
-    selectedTicket !== null && detailState?.ticketId === selectedTicket.id ? detailState : null;
-  const activeDetail = matchingState?.status === 'loaded' ? matchingState.detail : null;
-  const detailError = matchingState?.status === 'failed' ? matchingState.message : null;
-  const detailLoading = selectedTicket !== null && matchingState === null;
+  const chatTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastCommandSeqRef = useRef<number>(drawerCommand?.seq ?? 0);
 
   useEffect(() => {
-    if (selectedTicketId === null) {
+    if (drawerCommand === null || drawerCommand.seq === lastCommandSeqRef.current) {
+      return;
+    }
+    lastCommandSeqRef.current = drawerCommand.seq;
+    // Sync external sidebar navigation commands cleanly via microtask callback state transition.
+    const next: DrawerState = drawerCommand.mode === 'chat' ? { kind: 'chat' } : { kind: 'closed' };
+    queueMicrotask(() => {
+      setDrawer(next);
+    });
+  }, [drawerCommand]);
+
+  useEffect(() => {
+    onDrawerModeChange(drawer.kind);
+  }, [drawer.kind, onDrawerModeChange]);
+
+  const activeTicketId: TicketId | null =
+    drawer.kind === 'ticket' ? drawer.ticketId : drawer.kind === 'chat' ? chatTicketId : null;
+  const activeTicket =
+    activeTicketId !== null
+      ? (tickets.find((ticket) => ticket.id === activeTicketId) ?? null)
+      : null;
+  const activeUpdatedAt = activeTicket?.updatedAt ?? null;
+
+  const matchingState =
+    activeTicket !== null && detailState?.ticketId === activeTicket.id ? detailState : null;
+  const activeDetail = matchingState?.status === 'loaded' ? matchingState.detail : null;
+  const detailError = matchingState?.status === 'failed' ? matchingState.message : null;
+  const detailLoading = activeTicket !== null && matchingState === null;
+
+  useEffect(() => {
+    if (activeTicketId === null) {
       return;
     }
     const effect = new AbortController();
     const isCurrent = () => !effect.signal.aborted;
     void (async () => {
-      const result = await store.loadTicketDetail(selectedTicketId);
+      const result = await store.loadTicketDetail(activeTicketId);
       if (!isCurrent()) return;
       if (result.status === 'loaded') {
-        setDetailState({ status: 'loaded', ticketId: selectedTicketId, detail: result.detail });
+        setDetailState({ status: 'loaded', ticketId: activeTicketId, detail: result.detail });
       } else if (result.status === 'not-found') {
         setDetailState({
           status: 'failed',
-          ticketId: selectedTicketId,
-          message: 'This thread could not be found in browser storage.',
+          ticketId: activeTicketId,
+          message: 'This ticket could not be found in browser storage.',
         });
       } else {
         setDetailState({
           status: 'failed',
-          ticketId: selectedTicketId,
-          message: `Hive couldn’t read this thread because browser storage reported ${result.failure.errorType}.`,
+          ticketId: activeTicketId,
+          message: `Hive couldn’t read this ticket because browser storage reported ${result.failure.errorType}.`,
         });
       }
     })();
     return () => {
       effect.abort();
     };
-  }, [store, selectedTicketId, selectedUpdatedAt, retryNonce]);
+  }, [store, activeTicketId, activeUpdatedAt, reloadNonce]);
+
+  const closeTicketDrawer = useCallback((ticketKey: TicketKey) => {
+    setDrawer({ kind: 'closed' });
+    setLocalFocusTicketKey(ticketKey);
+  }, []);
+
+  const closeChatDrawer = useCallback(() => {
+    setDrawer({ kind: 'closed' });
+    queueMicrotask(() => {
+      chatTriggerRef.current?.focus();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (drawer.kind === 'closed') {
+      return;
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') {
+        return;
+      }
+      if (drawer.kind === 'ticket') {
+        const current = tickets.find((item) => item.id === drawer.ticketId);
+        setDrawer({ kind: 'closed' });
+        if (current) {
+          setLocalFocusTicketKey(current.key);
+        }
+      } else if (drawer.kind === 'chat') {
+        closeChatDrawer();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [drawer, tickets, closeChatDrawer]);
+
+  const handleBoardFocusRestored = useCallback(() => {
+    setLocalFocusTicketKey(null);
+    onFocusRestored();
+  }, [onFocusRestored]);
+
+  async function handleDrawerAppendMessage(
+    ticketId: TicketId,
+    body: string,
+    operationId: OperationId,
+  ): Promise<AppendMessageResult> {
+    const result = await onAppendMessage(ticketId, body, operationId);
+    if (result.status === 'appended' || result.status === 'replayed') {
+      setReloadNonce((current) => current + 1);
+    }
+    return result;
+  }
+
+  async function handleDrawerClaimTicket(ticketId?: TicketId): Promise<void> {
+    await onClaimTicket(ticketId);
+    setReloadNonce((current) => current + 1);
+  }
+
+  const effectiveRestoreFocusKey = localFocusTicketKey ?? restoreFocusTicketKey;
+  const drawerTicket =
+    drawer.kind === 'ticket'
+      ? (tickets.find((ticket) => ticket.id === drawer.ticketId) ?? null)
+      : null;
 
   return (
-    <div className="workspace-grid">
+    <div className="workspace-sheet-body">
       <RootBoard
         workspaceKind={workspaceKind}
         workspace={workspace}
@@ -103,33 +214,139 @@ export function RootWorkspace({
         notice={notice}
         actionError={actionError}
         claiming={claiming}
-        restoreFocusTicketKey={restoreFocusTicketKey}
-        onFocusRestored={onFocusRestored}
-        onOpenTicket={onOpenTicket}
-        onClaimTicket={onClaimTicket}
-      />
-      <RootChatPanel
-        workspaceKind={workspaceKind}
-        workspace={workspace}
-        tickets={tickets}
-        selectedTicketId={selectedTicket?.id ?? null}
-        selectedDetail={activeDetail}
-        detailLoading={detailLoading}
-        detailError={detailError}
-        activeActor={activeActor}
-        claiming={claiming}
-        onSelectThread={setSelectedTicketId}
-        onRetryDetail={() => {
-          setDetailState(null);
-          setRetryNonce((current) => current + 1);
+        selectedDrawerTicketId={drawerTicket?.id ?? null}
+        chatOpen={drawer.kind === 'chat'}
+        chatTriggerRef={chatTriggerRef}
+        restoreFocusTicketKey={effectiveRestoreFocusKey}
+        onFocusRestored={handleBoardFocusRestored}
+        onSelectTicketDrawer={(ticketId) => {
+          setDrawer({ kind: 'ticket', ticketId });
         }}
-        onOpenTicket={onOpenTicket}
-        onCreateRequest={onCreateRequest}
-        onAppendMessage={onAppendMessage}
+        onOpenChatDrawer={() => {
+          setDrawer((current) => (current.kind === 'chat' ? { kind: 'closed' } : { kind: 'chat' }));
+        }}
         onClaimTicket={(ticketId) => {
-          onClaimTicket(ticketId);
+          void handleDrawerClaimTicket(ticketId);
         }}
       />
+
+      {drawer.kind !== 'closed' && (
+        <div
+          className="drawer-backdrop"
+          aria-hidden="true"
+          onClick={() => {
+            if (drawerTicket) {
+              closeTicketDrawer(drawerTicket.key);
+            } else {
+              closeChatDrawer();
+            }
+          }}
+        />
+      )}
+
+      <aside
+        className={drawer.kind !== 'closed' ? 'right-drawer is-open' : 'right-drawer'}
+        aria-hidden={drawer.kind === 'closed'}
+      >
+        {drawer.kind === 'chat' && (
+          <RootChatPanel
+            workspaceKind={workspaceKind}
+            workspace={workspace}
+            tickets={tickets}
+            selectedTicketId={activeTicket?.id ?? null}
+            selectedDetail={activeDetail}
+            detailLoading={detailLoading}
+            detailError={detailError}
+            activeActor={activeActor}
+            claiming={claiming}
+            onSelectThread={setChatTicketId}
+            onRetryDetail={() => {
+              setDetailState(null);
+              setReloadNonce((current) => current + 1);
+            }}
+            onCloseDrawer={closeChatDrawer}
+            onOpenTicket={onOpenTicket}
+            onCreateRequest={onCreateRequest}
+            onAppendMessage={handleDrawerAppendMessage}
+            onClaimTicket={(ticketId) => {
+              void handleDrawerClaimTicket(ticketId);
+            }}
+          />
+        )}
+
+        {drawer.kind === 'ticket' && drawerTicket !== null && (
+          <>
+            {detailError !== null ? (
+              <section className="ticket-drawer-state" role="alert">
+                <div className="drawer-bar">
+                  <span className="ticket-key">{drawerTicket.key}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon"
+                    aria-label="Close ticket drawer"
+                    onClick={() => {
+                      closeTicketDrawer(drawerTicket.key);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="drawer-scroll">
+                  <div className="failure">
+                    <p>{detailError}</p>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setDetailState(null);
+                        setReloadNonce((current) => current + 1);
+                      }}
+                    >
+                      Retry loading ticket
+                    </button>
+                  </div>
+                </div>
+              </section>
+            ) : detailLoading || !activeDetail || activeDetail.ticket.id !== drawerTicket.id ? (
+              <section className="ticket-drawer-state" aria-label={`Loading ${drawerTicket.key}`}>
+                <div className="drawer-bar">
+                  <span className="ticket-key">{drawerTicket.key}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon"
+                    aria-label="Close ticket drawer"
+                    onClick={() => {
+                      closeTicketDrawer(drawerTicket.key);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="drawer-scroll">
+                  <p className="loading">Loading {drawerTicket.key}…</p>
+                </div>
+              </section>
+            ) : (
+              <TicketDetail
+                key={`${workspaceKind}:drawer:${activeDetail.ticket.key}`}
+                variant="drawer"
+                workspaceKind={workspaceKind}
+                workspace={workspace}
+                detail={activeDetail}
+                activeActor={activeActor}
+                actionError={actionError}
+                claiming={claiming}
+                onOpenFullPage={onOpenTicket}
+                onCloseDrawer={closeTicketDrawer}
+                onClaimTicket={(ticketId) => {
+                  void handleDrawerClaimTicket(ticketId);
+                }}
+                onAppendMessage={handleDrawerAppendMessage}
+              />
+            )}
+          </>
+        )}
+      </aside>
     </div>
   );
 }

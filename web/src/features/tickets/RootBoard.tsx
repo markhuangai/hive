@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { Workspace } from '../../workspace/store';
-import type { Actor, Ticket, TicketId, TicketKey } from './ticket';
+import type { Actor, Ticket, TicketId } from './ticket';
 import { TicketCard } from './TicketCard';
 
 interface RootBoardProps {
@@ -12,10 +12,27 @@ interface RootBoardProps {
   notice: string | null;
   actionError: string | null;
   claiming: boolean;
+  selectedDrawerTicketId: TicketId | null;
+  chatOpen: boolean;
+  chatTriggerRef: RefObject<HTMLButtonElement | null>;
   restoreFocusTicketKey: string | null;
   onFocusRestored: () => void;
-  onOpenTicket: (ticketKey: TicketKey) => void;
+  onSelectTicketDrawer: (ticketId: TicketId) => void;
+  onOpenChatDrawer: () => void;
   onClaimTicket: (ticketId?: TicketId) => void;
+}
+
+function getInitials(name: string): string {
+  const parts = name
+    .trim()
+    .split(/\s+/)
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    return 'H';
+  }
+  const first = parts[0]?.[0] ?? '';
+  const last = parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? '') : '';
+  return `${first}${last}`.toUpperCase();
 }
 
 export function RootBoard({
@@ -26,9 +43,13 @@ export function RootBoard({
   notice,
   actionError,
   claiming,
+  selectedDrawerTicketId,
+  chatOpen,
+  chatTriggerRef,
   restoreFocusTicketKey,
   onFocusRestored,
-  onOpenTicket,
+  onSelectTicketDrawer,
+  onOpenChatDrawer,
   onClaimTicket,
 }: RootBoardProps) {
   const { company, rootAgent, board } = workspace;
@@ -46,44 +67,79 @@ export function RootBoard({
     onFocusRestored();
   }, [restoreFocusTicketKey, onFocusRestored, tickets]);
 
-  const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
   const todo = tickets.filter((ticket) => ticket.state.status === 'todo');
+  const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
 
   const lanes = [
     {
-      title: 'In Progress',
-      caption: `The one ticket ${rootAgent.name} is working on`,
-      items: inProgress,
-    },
-    {
       title: 'To Do',
-      caption: 'Ready to pick up, in order',
+      dotClass: 'status-dot',
       items: todo,
     },
     {
+      title: 'In Progress',
+      dotClass: inProgress.length > 0 ? 'status-dot is-live' : 'status-dot is-live-idle',
+      items: inProgress,
+    },
+    {
       title: 'Waiting',
-      caption: 'Needs an answer or a review',
+      dotClass: 'status-dot is-wait',
+      items: [] as readonly Ticket[],
+    },
+    {
+      title: 'In Review',
+      dotClass: 'status-dot is-review',
+      items: [] as readonly Ticket[],
+    },
+    {
+      title: 'Done',
+      dotClass: 'status-dot is-done',
       items: [] as readonly Ticket[],
     },
   ] as const;
 
   return (
     <section ref={boardRef} className="board" aria-labelledby="board-title">
-      <div className="board-head">
-        <div>
-          <h1>{company.name}</h1>
-          <p className="root-manager">
-            Root manager <strong>{rootAgent.name}</strong>
-          </p>
+      <div className="sheet-header">
+        <div className="sheet-title-group">
+          <span className="avatar" aria-hidden="true">
+            {getInitials(rootAgent.name)}
+          </span>
+          <div className="sheet-headings">
+            <div className="sheet-title-row">
+              <h1 className="sheet-company">{company.name}</h1>
+              <span className="prefix-pill" data-testid="ticket-prefix">
+                {board.prefix}
+              </span>
+            </div>
+            <h2 id="board-title" className="sheet-board-title">
+              {rootAgent.name}’s board
+            </h2>
+          </div>
         </div>
-        <div className="prefix-stamp">
-          <span className="stamp-label">Ticket prefix</span>
-          <span className="stamp-value" data-testid="ticket-prefix">
-            {board.prefix}
-          </span>
-          <span className="stamp-hint">
-            Tickets here are numbered {board.prefix}-1, {board.prefix}-2, and so on.
-          </span>
+
+        <div className="header-actions">
+          {activeActor.kind === 'agent' && todo.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              disabled={claiming}
+              onClick={() => {
+                onClaimTicket();
+              }}
+            >
+              Claim oldest ticket
+            </button>
+          )}
+          <button
+            ref={chatTriggerRef}
+            type="button"
+            className={chatOpen ? 'btn btn-accent-soft' : 'btn btn-primary'}
+            aria-expanded={chatOpen}
+            onClick={onOpenChatDrawer}
+          >
+            Talk to {rootAgent.name}
+          </button>
         </div>
       </div>
 
@@ -94,37 +150,25 @@ export function RootBoard({
         </div>
       )}
 
-      <div className="board-section-head">
-        <h2 id="board-title">{rootAgent.name}’s board</h2>
-        {activeActor.kind === 'agent' && todo.length > 0 && (
-          <button
-            type="button"
-            className="primary"
-            disabled={claiming}
-            onClick={() => {
-              onClaimTicket();
-            }}
-          >
-            Claim oldest ticket
-          </button>
-        )}
-      </div>
-
       {tickets.length === 0 && (
         <p className="empty">No tickets yet. Work assigned to {rootAgent.name} will appear here.</p>
       )}
 
-      <div className="lanes">
+      <div className="kanban-5col">
         {lanes.map((lane) => (
-          <section className="lane" key={lane.title} aria-label={lane.title}>
-            <div className="lane-head">
-              <h3>{lane.title}</h3>
-              <span className="lane-count">{lane.items.length}</span>
+          <section className="kanban-col" key={lane.title} aria-label={lane.title}>
+            <div className="col-head">
+              <h3 className="col-title">
+                <span className={lane.dotClass} aria-hidden="true" />
+                {lane.title}
+              </h3>
+              <span className="col-count">{lane.items.length}</span>
             </div>
-            <p className="lane-caption">{lane.caption}</p>
-            {lane.items.length > 0 && (
-              <div className="lane-cards">
-                {lane.items.map((ticket) => (
+            <div className="col-cards">
+              {lane.items.length === 0 ? (
+                <p className="empty-slot">No tickets</p>
+              ) : (
+                lane.items.map((ticket) => (
                   <TicketCard
                     key={ticket.id}
                     workspaceKind={workspaceKind}
@@ -132,14 +176,15 @@ export function RootBoard({
                     rootAgent={rootAgent}
                     activeActor={activeActor}
                     claiming={claiming}
-                    onOpenTicket={onOpenTicket}
+                    selected={selectedDrawerTicketId === ticket.id}
+                    onSelectTicket={onSelectTicketDrawer}
                     onClaimTicket={(ticketId) => {
                       onClaimTicket(ticketId);
                     }}
                   />
-                ))}
-              </div>
-            )}
+                ))
+              )}
+            </div>
           </section>
         ))}
       </div>
