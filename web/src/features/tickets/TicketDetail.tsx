@@ -14,7 +14,7 @@ import {
   draftStorageKey,
   loadDraft,
   rotateDraftOperationId,
-  saveDraft,
+  saveDraftBody,
   type ComposerDraft,
 } from './drafts';
 import {
@@ -161,9 +161,8 @@ export function TicketDetail(props: TicketDetailProps) {
   }, [ticket.key, variant]);
 
   function updateDraftBody(body: string) {
-    const next: ComposerDraft = { body, operationId: draft.operationId };
+    const next = saveDraftBody(draftKey, draft, body);
     setDraft(next);
-    saveDraft(draftKey, next);
     if (composerError !== null) {
       setComposerError(null);
     }

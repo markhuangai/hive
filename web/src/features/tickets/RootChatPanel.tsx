@@ -7,7 +7,7 @@ import {
   draftStorageKey,
   loadDraft,
   rotateDraftOperationId,
-  saveDraft,
+  saveDraftBody,
   type ComposerDraft,
 } from './drafts';
 import {
@@ -146,9 +146,8 @@ export function RootChatPanel({
   const composerError = composerState.key === composerKey ? composerState.error : null;
 
   function updateDraftBody(body: string) {
-    const next: ComposerDraft = { body, operationId: activeDraft.operationId };
+    const next = saveDraftBody(composerKey, activeDraft, body);
     setComposerState({ key: composerKey, draft: next, error: null });
-    saveDraft(composerKey, next);
   }
 
   async function handleNewRequestSubmit(event: SubmitEvent<HTMLFormElement>) {

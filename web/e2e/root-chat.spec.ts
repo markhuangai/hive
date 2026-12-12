@@ -113,6 +113,76 @@ test('drafts belong to the company and ticket that created them', async ({
   }
 });
 
+async function fillLocalStorage(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    let key = 0;
+    for (const size of [65536, 1024, 16, 1]) {
+      const value = 'x'.repeat(size);
+      try {
+        while (key < 1024) {
+          key += 1;
+          localStorage.setItem(`quota-${String(key)}`, value);
+        }
+        throw new Error('Chromium did not reach its local storage quota');
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) throw error;
+      }
+    }
+  });
+}
+
+test('switching threads preserves unsent drafts when local storage is full', async ({ page }) => {
+  await page.goto('/sample');
+  const chat = await openRootChat(page, 'Mira Chen');
+  const first = chat.getByRole('button', { name: /NS-1 In Progress/ });
+  const second = chat.getByRole('button', { name: /NS-2 To Do/ });
+  const reply = chat.getByLabel('Reply as Owner');
+  await first.click();
+  await reply.fill('Old');
+  await fillLocalStorage(page);
+
+  await reply.fill('First unsent reply');
+  await second.click();
+  await reply.fill('Second unsent reply');
+  await first.click();
+  await expect(reply).toHaveValue('First unsent reply');
+  await chat.getByRole('button', { name: 'Send reply' }).click();
+  await expect(
+    chat.getByRole('listitem').getByText('First unsent reply', { exact: true }),
+  ).toBeVisible();
+  await second.click();
+  await expect(reply).toHaveValue('Second unsent reply');
+  await first.click();
+  await expect(reply).toHaveValue('');
+});
+
+test('sending a memory-only draft preserves a different edit saved by another tab', async ({
+  page,
+  context,
+}) => {
+  await page.goto('/sample');
+  const chat = await openRootChat(page, 'Mira Chen');
+  await chat.getByRole('button', { name: /NS-1 In Progress/ }).click();
+  const reply = chat.getByLabel('Reply as Owner');
+  await reply.fill('Old');
+
+  const other = await context.newPage();
+  await other.goto('/sample/tickets/NS-1');
+  await other.getByRole('tab', { name: 'Conversation' }).click();
+  await expect(other.getByLabel('Reply as Owner')).toHaveValue('Old');
+  await other.getByLabel('Reply as Owner').fill('New');
+  await fillLocalStorage(page);
+  await reply.fill('An edit that exceeds the remaining quota');
+  await chat.getByRole('button', { name: 'Send reply' }).click();
+  await expect(
+    chat.getByText('An edit that exceeds the remaining quota', { exact: true }),
+  ).toBeVisible();
+
+  await other.reload();
+  await other.getByRole('tab', { name: 'Conversation' }).click();
+  await expect(other.getByLabel('Reply as Owner')).toHaveValue('New');
+});
+
 test('a rejected claim is announced only in the thread that attempted it', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/sample');

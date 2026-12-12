@@ -23,76 +23,90 @@ export function draftStorageKey(
   return `hive-draft:${workspace}:${companyId}:${ticketId ?? 'new'}`;
 }
 
-export function loadDraft(key: DraftStorageKey): ComposerDraft {
+// A failed write belongs to this tab. Remember what it replaced so a later send
+// can clear an older saved version without removing a different tab's newer edit.
+const memoryDrafts = new Map<
+  DraftStorageKey,
+  { draft: ComposerDraft | null; previous: ComposerDraft | undefined }
+>();
+
+function parseDraft(raw: string | null): ComposerDraft | null {
+  if (raw === null) return null;
   try {
-    const raw = window.localStorage.getItem(key);
-    if (raw !== null) {
-      const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) {
-        return parsed.data;
-      }
-    }
+    const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
   } catch {
-    // Fall back to an in-memory draft when browser storage is unavailable or corrupted.
+    return null;
   }
+}
+
+function sameDraft(draft: ComposerDraft | null | undefined, submitted: ComposerDraft): boolean {
+  return draft?.operationId === submitted.operationId && draft.body === submitted.body;
+}
+
+function emptyDraft(): ComposerDraft {
   return { body: '', operationId: newOperationId() };
 }
 
-export function saveDraft(key: DraftStorageKey, draft: ComposerDraft): void {
+export function loadDraft(key: DraftStorageKey): ComposerDraft {
+  const pending = memoryDrafts.get(key);
+  if (pending) return pending.draft ?? emptyDraft();
   try {
-    if (draft.body.trim() === '') {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(draft));
-    }
+    return parseDraft(window.localStorage.getItem(key)) ?? emptyDraft();
   } catch {
-    // Ignore storage quota or privacy-mode errors for non-essential draft persistence.
+    return emptyDraft();
   }
+}
+
+function writeDraft(
+  key: DraftStorageKey,
+  draft: ComposerDraft | null,
+  previous: ComposerDraft | undefined,
+  mode: 'edit' | 'if-unchanged',
+): void {
+  const pending = memoryDrafts.get(key);
+  const fallback = { draft, previous: pending ? pending.previous : previous };
+  try {
+    if (mode === 'if-unchanged' && previous) {
+      if (pending && !sameDraft(pending.draft, previous)) return;
+      const stored = parseDraft(window.localStorage.getItem(key));
+      if (stored && !sameDraft(stored, previous) && !sameDraft(pending?.previous, stored)) {
+        if (draft) memoryDrafts.set(key, fallback);
+        else memoryDrafts.delete(key);
+        return;
+      }
+    }
+    if (draft && draft.body.trim() !== '') {
+      window.localStorage.setItem(key, JSON.stringify(draft));
+    } else {
+      window.localStorage.removeItem(key);
+    }
+    memoryDrafts.delete(key);
+  } catch {
+    memoryDrafts.set(key, fallback);
+  }
+}
+
+export function saveDraftBody(
+  key: DraftStorageKey,
+  previous: ComposerDraft,
+  body: string,
+): ComposerDraft {
+  const draft = { body, operationId: previous.operationId };
+  writeDraft(key, draft, previous, 'edit');
+  return draft;
 }
 
 export function rotateDraftOperationId(
   key: DraftStorageKey,
   submitted: ComposerDraft,
 ): ComposerDraft {
-  const next: ComposerDraft = { body: submitted.body, operationId: newOperationId() };
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === null) {
-      saveDraft(key, next);
-    } else {
-      const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
-      if (
-        !parsed.success ||
-        (parsed.data.operationId === submitted.operationId && parsed.data.body === submitted.body)
-      ) {
-        saveDraft(key, next);
-      }
-    }
-  } catch {
-    // Ignore storage errors and still rotate the in-memory operation ID.
-  }
+  const next = { body: submitted.body, operationId: newOperationId() };
+  writeDraft(key, next, submitted, 'if-unchanged');
   return next;
 }
 
 export function clearDraft(key: DraftStorageKey, submitted?: ComposerDraft): ComposerDraft {
-  try {
-    if (submitted === undefined) {
-      window.localStorage.removeItem(key);
-    } else {
-      const raw = window.localStorage.getItem(key);
-      if (raw !== null) {
-        const parsed = StoredDraftSchema.safeParse(JSON.parse(raw));
-        if (
-          parsed.success &&
-          parsed.data.operationId === submitted.operationId &&
-          parsed.data.body === submitted.body
-        ) {
-          window.localStorage.removeItem(key);
-        }
-      }
-    }
-  } catch {
-    // Ignore storage errors and still rotate the in-memory operation ID.
-  }
-  return { body: '', operationId: newOperationId() };
+  writeDraft(key, null, submitted, 'if-unchanged');
+  return emptyDraft();
 }
