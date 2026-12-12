@@ -1,15 +1,50 @@
 import { z } from 'zod';
+import {
+  ActorSchema,
+  MessageIdSchema,
+  TicketIdSchema,
+  TicketKeySchema,
+  type Actor,
+  type MessageId,
+  type TicketId,
+  type TicketKey,
+  type TicketStatus,
+} from '../features/tickets/ticket';
 import { COUNTERS_KEY, SCHEMA_VERSION, type HiveDb, type WorkspaceKind } from './database';
 
 export const DIAGNOSTIC_CAPACITY = 500;
 
 export type DiagnosticLevel = 'info' | 'warn' | 'error';
-export type DiagnosticEventName = 'workspace.setup' | 'workspace.reopen';
-export type StorageOperation = 'open' | 'setup' | 'reopen' | 'export';
+export type DiagnosticEventName =
+  | 'workspace.setup'
+  | 'workspace.reopen'
+  | 'ticket.create'
+  | 'ticket.claim'
+  | 'ticket.message.append'
+  | 'ticket.list'
+  | 'ticket.detail';
+export type StorageOperation =
+  | 'open'
+  | 'setup'
+  | 'reopen'
+  | 'export'
+  | 'ticket-create'
+  | 'ticket-claim'
+  | 'ticket-message-append'
+  | 'ticket-list'
+  | 'ticket-detail';
 export type DiagnosticOutcome =
-  'created' | 'existing' | 'rejected' | 'reopened' | 'setup-required' | 'failed';
+  | 'created'
+  | 'existing'
+  | 'rejected'
+  | 'reopened'
+  | 'setup-required'
+  | 'claimed'
+  | 'appended'
+  | 'replayed'
+  | 'failed';
 
-/** Fields are identifiers and codes only; names typed by the owner never belong here. */
+/** Fields are identifiers and codes only; names or message text typed by users never belong here. */
 export interface DiagnosticEventInput {
   at: string;
   level: DiagnosticLevel;
@@ -22,6 +57,15 @@ export interface DiagnosticEventInput {
   rootAgentId?: string;
   boardId?: string;
   prefix?: string;
+  actor?: Actor;
+  ticketId?: TicketId;
+  ticketKey?: TicketKey;
+  activeTicketId?: TicketId;
+  eligibleTicketId?: TicketId;
+  messageId?: MessageId;
+  messageSequence?: number;
+  activitySequence?: number;
+  state?: TicketStatus;
   reason?: string;
   attemptedOperation?: StorageOperation;
   errorType?: string;
@@ -31,17 +75,56 @@ const DiagnosticEventSchema = z.object({
   sequence: z.number().int().positive(),
   at: z.string(),
   level: z.enum(['info', 'warn', 'error']),
-  event: z.enum(['workspace.setup', 'workspace.reopen']),
+  event: z.enum([
+    'workspace.setup',
+    'workspace.reopen',
+    'ticket.create',
+    'ticket.claim',
+    'ticket.message.append',
+    'ticket.list',
+    'ticket.detail',
+  ]),
   operationId: z.string(),
   workspaceKind: z.enum(['owner', 'sample']),
   schemaVersion: z.number().int(),
-  outcome: z.enum(['created', 'existing', 'rejected', 'reopened', 'setup-required', 'failed']),
+  outcome: z.enum([
+    'created',
+    'existing',
+    'rejected',
+    'reopened',
+    'setup-required',
+    'claimed',
+    'appended',
+    'replayed',
+    'failed',
+  ]),
   companyId: z.string().optional(),
   rootAgentId: z.string().optional(),
   boardId: z.string().optional(),
   prefix: z.string().optional(),
+  actor: ActorSchema.optional(),
+  ticketId: TicketIdSchema.optional(),
+  ticketKey: TicketKeySchema.optional(),
+  activeTicketId: TicketIdSchema.optional(),
+  eligibleTicketId: TicketIdSchema.optional(),
+  messageId: MessageIdSchema.optional(),
+  messageSequence: z.number().int().positive().optional(),
+  activitySequence: z.number().int().positive().optional(),
+  state: z.enum(['todo', 'in-progress']).optional(),
   reason: z.string().optional(),
-  attemptedOperation: z.enum(['open', 'setup', 'reopen', 'export']).optional(),
+  attemptedOperation: z
+    .enum([
+      'open',
+      'setup',
+      'reopen',
+      'export',
+      'ticket-create',
+      'ticket-claim',
+      'ticket-message-append',
+      'ticket-list',
+      'ticket-detail',
+    ])
+    .optional(),
   errorType: z.string().optional(),
 });
 export type DiagnosticEvent = z.infer<typeof DiagnosticEventSchema>;

@@ -1,8 +1,10 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deriveTicketPrefix } from '../features/tickets/board';
-import { openHiveDatabase } from './database';
+import { newOperationId, OperationIdSchema, TicketIdSchema } from '../features/tickets/ticket';
+import { openHiveDatabase, WORKSPACE_KEY } from './database';
 import { createDiagnosticLog, type DiagnosticExport } from './diagnostics';
+import { ensureSampleTickets } from './sample';
 import { openWorkspaceStore, type WorkspaceStore } from './store';
 
 const opened: WorkspaceStore[] = [];
@@ -135,6 +137,443 @@ describe('setUp', () => {
     expect(fallback?.[1]).toContain('"attemptedOperation":"setup"');
     expect(fallback?.[1]).toContain('"errorType":"InvalidStateError"');
     expect(fallback?.[1]).not.toContain('Acme');
+  });
+});
+
+describe('root tickets, claims, messages and idempotency', () => {
+  it('creates numbered Work tickets, keeps distinct identical-text sends separate, and replays same operationId', async () => {
+    const store = await open();
+    const setup = await store.setUp({ companyName: 'Acme Robotics', rootManagerName: 'Rowan' });
+    if (setup.status !== 'created') throw new Error('setup failed');
+
+    const empty = await store.createRootRequest({ body: '   ', operationId: newOperationId() });
+    expect(empty).toEqual({ status: 'rejected', reason: 'message-empty' });
+
+    const firstOp = newOperationId();
+    const first = await store.createRootRequest({
+      body: 'Draft the Q3 roadmap.',
+      operationId: firstOp,
+    });
+    expect(first.status).toBe('created');
+    if (first.status !== 'created') return;
+    expect(first.ticket).toMatchObject({
+      key: 'AR-1',
+      number: 1,
+      kind: 'work',
+      state: { status: 'todo' },
+      requester: { kind: 'owner' },
+      assigneeAgentId: setup.workspace.rootAgent.id,
+      nextActor: { kind: 'agent', agentId: setup.workspace.rootAgent.id },
+      openingMessage: 'Draft the Q3 roadmap.',
+    });
+
+    const replay = await store.createRootRequest({
+      body: 'Draft the Q3 roadmap.',
+      operationId: firstOp,
+    });
+    expect(replay).toEqual({
+      status: 'replayed',
+      ticket: first.ticket,
+      message: first.message,
+    });
+
+    const editedConflict = await store.createRootRequest({
+      body: 'Edited request text.',
+      operationId: firstOp,
+    });
+    expect(editedConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
+    const second = await store.createRootRequest({
+      body: 'Draft the Q3 roadmap.',
+      operationId: newOperationId(),
+    });
+    expect(second.status).toBe('created');
+    if (second.status !== 'created') return;
+    expect(second.ticket.key).toBe('AR-2');
+    expect(second.ticket.id).not.toBe(first.ticket.id);
+
+    const listed = await store.listBoardTickets();
+    expect(listed.status).toBe('loaded');
+    if (listed.status !== 'loaded') return;
+    expect(listed.tickets.map((ticket) => ticket.key)).toEqual(['AR-1', 'AR-2']);
+
+    const diagnostics = await diagnosticsOf(store);
+    const correlated = diagnostics.events.filter((event) => event.operationId === firstOp);
+    expect(correlated.map((event) => [event.level, event.outcome, event.reason])).toEqual([
+      ['info', 'created', undefined],
+      ['warn', 'replayed', 'duplicate-operation'],
+      ['warn', 'rejected', 'operation-id-conflict'],
+    ]);
+    expect(JSON.stringify(diagnostics)).not.toContain('Draft the Q3 roadmap.');
+  });
+
+  it('enforces oldest-eligible FIFO claim, single active slot, concurrent claim serialization, and claim replay', async () => {
+    const [left, right] = await Promise.all([open(), open()]);
+    const setup = await left.setUp({ companyName: 'Acme Robotics', rootManagerName: 'Rowan' });
+    if (setup.status !== 'created') throw new Error('setup failed');
+
+    const first = await left.createRootRequest({
+      body: 'First request',
+      operationId: newOperationId(),
+    });
+    const second = await left.createRootRequest({
+      body: 'Second request',
+      operationId: newOperationId(),
+    });
+    if (first.status !== 'created' || second.status !== 'created') throw new Error('create failed');
+
+    const skipOldest = await left.claimRootTicket({
+      operationId: newOperationId(),
+      ticketId: second.ticket.id,
+    });
+    expect(skipOldest).toEqual({
+      status: 'rejected',
+      reason: 'not-oldest-eligible-ticket',
+      eligibleTicketId: first.ticket.id,
+      eligibleTicketKey: 'AR-1',
+    });
+
+    const raceOpA = newOperationId();
+    const raceOpB = newOperationId();
+    const race = await Promise.all([
+      left.claimRootTicket({ operationId: raceOpA }),
+      right.claimRootTicket({ operationId: raceOpB }),
+    ]);
+    expect(race.map((result) => result.status).sort()).toEqual(['claimed', 'rejected']);
+    const winner = race.find((result) => result.status === 'claimed');
+    const loser = race.find((result) => result.status === 'rejected');
+    expect(winner?.ticket.key).toBe('AR-1');
+    expect(loser).toEqual({
+      status: 'rejected',
+      reason: 'active-slot-occupied',
+      activeTicketId: first.ticket.id,
+      activeTicketKey: 'AR-1',
+    });
+
+    const [firstRace] = race;
+    const winningOp = firstRace.status === 'claimed' ? raceOpA : raceOpB;
+    const claimReplay = await left.claimRootTicket({ operationId: winningOp });
+    expect(claimReplay.status).toBe('replayed');
+    if (claimReplay.status !== 'replayed') return;
+    expect(claimReplay.ticket.key).toBe('AR-1');
+
+    const claimReplaySameTarget = await left.claimRootTicket({
+      operationId: winningOp,
+      ticketId: first.ticket.id,
+    });
+    expect(claimReplaySameTarget.status).toBe('replayed');
+
+    const claimReplayDifferentTarget = await left.claimRootTicket({
+      operationId: winningOp,
+      ticketId: second.ticket.id,
+    });
+    expect(claimReplayDifferentTarget).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
+    const diagnostics = await diagnosticsOf(left);
+    const occupied = diagnostics.events.find((event) => event.reason === 'active-slot-occupied');
+    expect(occupied).toMatchObject({
+      level: 'warn',
+      event: 'ticket.claim',
+      outcome: 'rejected',
+      activeTicketId: first.ticket.id,
+    });
+  });
+
+  it('requires claim before root follow-up, tracks actor turns, keeps identical messages distinct, and deduplicates message replay', async () => {
+    const store = await open();
+    const setup = await store.setUp({ companyName: 'Acme Robotics', rootManagerName: 'Rowan' });
+    if (setup.status !== 'created') throw new Error('setup failed');
+    const rootActor = { kind: 'agent', agentId: setup.workspace.rootAgent.id } as const;
+
+    const created = await store.createRootRequest({
+      body: 'Plan the release.',
+      operationId: newOperationId(),
+    });
+    if (created.status !== 'created') throw new Error('create failed');
+
+    const beforeClaim = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: rootActor,
+      body: 'Which region launches first?',
+      operationId: newOperationId(),
+    });
+    expect(beforeClaim).toEqual({ status: 'rejected', reason: 'ticket-not-in-progress' });
+
+    const claimed = await store.claimRootTicket({ operationId: newOperationId() });
+    expect(claimed.status).toBe('claimed');
+
+    const followUp = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: rootActor,
+      body: 'Which region launches first?',
+      operationId: newOperationId(),
+    });
+    expect(followUp.status).toBe('appended');
+    if (followUp.status !== 'appended') return;
+    expect(followUp.ticket.nextActor).toEqual({ kind: 'owner' });
+
+    const replyOp = newOperationId();
+    const reply = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: { kind: 'owner' },
+      body: 'Start with EU.',
+      operationId: replyOp,
+    });
+    expect(reply.status).toBe('appended');
+    if (reply.status !== 'appended') return;
+    expect(reply.ticket.nextActor).toEqual(rootActor);
+
+    const replay = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: { kind: 'owner' },
+      body: 'Start with EU.',
+      operationId: replyOp,
+    });
+    expect(replay).toEqual({
+      status: 'replayed',
+      ticket: reply.ticket,
+      message: reply.message,
+    });
+
+    const editedBodyConflict = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: { kind: 'owner' },
+      body: 'Start with APAC instead.',
+      operationId: replyOp,
+    });
+    expect(editedBodyConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
+    const switchedActorConflict = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: rootActor,
+      body: 'Start with EU.',
+      operationId: replyOp,
+    });
+    expect(switchedActorConflict).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+
+    const distinctSameWords = await store.appendTicketMessage({
+      ticketId: created.ticket.id,
+      actor: { kind: 'owner' },
+      body: 'Start with EU.',
+      operationId: newOperationId(),
+    });
+    expect(distinctSameWords.status).toBe('appended');
+
+    const detail = await store.loadTicketDetailByKey('AR-1');
+    expect(detail.status).toBe('loaded');
+    if (detail.status !== 'loaded') return;
+    expect(
+      detail.detail.messages.map((message) => [message.sequence, message.actor.kind, message.body]),
+    ).toEqual([
+      [1, 'owner', 'Plan the release.'],
+      [2, 'agent', 'Which region launches first?'],
+      [3, 'owner', 'Start with EU.'],
+      [4, 'owner', 'Start with EU.'],
+    ]);
+    expect(detail.detail.activities.map((activity) => activity.kind)).toEqual([
+      'ticket-created',
+      'ticket-claimed',
+    ]);
+
+    const diagnostics = await diagnosticsOf(store);
+    const replayEvents = diagnostics.events.filter((event) => event.operationId === replyOp);
+    expect(replayEvents).toHaveLength(4);
+    expect(replayEvents[0]).toMatchObject({
+      level: 'info',
+      event: 'ticket.message.append',
+      outcome: 'appended',
+      ticketId: created.ticket.id,
+      messageId: reply.message.id,
+      messageSequence: 3,
+      state: 'in-progress',
+    });
+    expect(replayEvents[1]).toMatchObject({
+      level: 'warn',
+      event: 'ticket.message.append',
+      outcome: 'replayed',
+      reason: 'duplicate-operation',
+      ticketId: created.ticket.id,
+      messageId: reply.message.id,
+      messageSequence: 3,
+      state: 'in-progress',
+    });
+    expect(replayEvents[2]).toMatchObject({
+      level: 'warn',
+      event: 'ticket.message.append',
+      outcome: 'rejected',
+      reason: 'operation-id-conflict',
+      ticketId: created.ticket.id,
+    });
+    expect(replayEvents[3]).toMatchObject({
+      level: 'warn',
+      event: 'ticket.message.append',
+      outcome: 'rejected',
+      reason: 'operation-id-conflict',
+      ticketId: created.ticket.id,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain('Start with EU.');
+    expect(JSON.stringify(diagnostics)).not.toContain('Which region launches first?');
+  });
+
+  it('returns not-found for malformed or missing ticket keys and detects corrupted detail counts', async () => {
+    const store = await open();
+    await store.setUp({ companyName: 'Acme Robotics', rootManagerName: 'Rowan' });
+    const created = await store.createRootRequest({
+      body: 'Check storage validation.',
+      operationId: newOperationId(),
+    });
+    if (created.status !== 'created') throw new Error('create failed');
+
+    expect(await store.loadTicketDetailByKey('not-a-key')).toEqual({ status: 'not-found' });
+    expect(await store.loadTicketDetailByKey('AR-999')).toEqual({ status: 'not-found' });
+    expect(
+      await store.loadTicketDetail(TicketIdSchema.parse(`ticket-${crypto.randomUUID()}`)),
+    ).toEqual({ status: 'not-found' });
+
+    store.close();
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', { ...created.ticket, messageCount: 9 });
+    db.close();
+
+    const reopened = await open();
+    expect(await reopened.loadTicketDetailByKey('AR-1')).toEqual({
+      status: 'failed',
+      failure: { operation: 'ticket-detail', errorType: 'InvalidStoredData' },
+    });
+  });
+
+  it('seeds the sample idempotently and finishes after a mid-seed interruption', async () => {
+    const sample = await open('sample');
+    const setup = await sample.setUp({
+      companyName: 'Northstar Studio',
+      rootManagerName: 'Mira Chen',
+    });
+    if (setup.status !== 'created') throw new Error('sample setup failed');
+
+    const seededFirst = await sample.createRootRequest({
+      body: 'Prepare the autumn release launch checklist.',
+      operationId: OperationIdSchema.parse('sample-ns-1-create'),
+    });
+    expect(seededFirst.status).toBe('created');
+    if (seededFirst.status !== 'created') return;
+
+    const seeded = await ensureSampleTickets(sample, setup.workspace);
+    expect(seeded.status).toBe('ready');
+    if (seeded.status !== 'ready') return;
+    expect(seeded.tickets[0]?.id).toBe(seededFirst.ticket.id);
+    expect(seeded.tickets.map((ticket) => [ticket.key, ticket.state.status])).toEqual([
+      ['NS-1', 'in-progress'],
+      ['NS-2', 'todo'],
+    ]);
+
+    const beforeCount = (await diagnosticsOf(sample)).events.length;
+    const secondRun = await ensureSampleTickets(sample, setup.workspace);
+    expect(secondRun.status).toBe('ready');
+    expect((await diagnosticsOf(sample)).events.length).toBe(beforeCount);
+  });
+
+  it('upgrades a schema v1 browser database in place while preserving existing records and diagnostics', async () => {
+    const companyId = 'company-11111111-1111-4111-8111-111111111111';
+    const rootAgentId = 'agent-22222222-2222-4222-8222-222222222222';
+    const boardId = 'board-33333333-3333-4333-8333-333333333333';
+    const createdAt = '2026-12-10T12:00:00.000Z';
+
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('hive-owner', 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        db.createObjectStore('workspace');
+        db.createObjectStore('companies', { keyPath: 'id' });
+        db.createObjectStore('agents', { keyPath: 'id' });
+        db.createObjectStore('boards', { keyPath: 'id' });
+        db.createObjectStore('prefixes', { keyPath: 'prefix' });
+        db.createObjectStore('diagnostics', { keyPath: 'sequence', autoIncrement: true });
+        db.createObjectStore('diagnosticCounters');
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction(
+          ['workspace', 'companies', 'agents', 'boards', 'prefixes', 'diagnostics'],
+          'readwrite',
+        );
+        tx.objectStore('workspace').add(
+          { companyId, rootAgentId, boardId, setupOperationId: 'op-v1-setup', createdAt },
+          WORKSPACE_KEY,
+        );
+        tx.objectStore('companies').add({ id: companyId, name: 'Legacy Corp', createdAt });
+        tx.objectStore('agents').add({
+          id: rootAgentId,
+          companyId,
+          name: 'Rowan',
+          managerId: null,
+          createdAt,
+        });
+        tx.objectStore('boards').add({
+          id: boardId,
+          companyId,
+          ownerAgentId: rootAgentId,
+          prefix: 'LC',
+          createdAt,
+        });
+        tx.objectStore('prefixes').add({ prefix: 'LC', boardId, issuedAt: createdAt });
+        tx.objectStore('diagnostics').add({
+          at: createdAt,
+          level: 'info',
+          event: 'workspace.setup',
+          operationId: 'op-v1-setup',
+          workspaceKind: 'owner',
+          schemaVersion: 1,
+          outcome: 'created',
+          companyId,
+          rootAgentId,
+          boardId,
+          prefix: 'LC',
+        });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          reject(tx.error ?? new Error('v1 seed failed'));
+        };
+      };
+      request.onerror = () => {
+        reject(request.error ?? new Error('v1 open failed'));
+      };
+    });
+
+    const upgraded = await open('owner');
+    const reopened = await upgraded.reopen();
+    expect(reopened.status).toBe('reopened');
+    if (reopened.status !== 'reopened') return;
+    expect(reopened.workspace.company.id).toBe(companyId);
+    expect(reopened.workspace.rootAgent.id).toBe(rootAgentId);
+    expect(reopened.workspace.board.id).toBe(boardId);
+    expect(reopened.workspace.board.prefix).toBe('LC');
+
+    const created = await upgraded.createRootRequest({
+      body: 'First ticket after upgrade.',
+      operationId: newOperationId(),
+    });
+    expect(created.status).toBe('created');
+    if (created.status !== 'created') return;
+    expect(created.ticket.key).toBe('LC-1');
+
+    const diagnostics = await diagnosticsOf(upgraded);
+    expect(diagnostics.events.some((event) => event.operationId === 'op-v1-setup')).toBe(true);
+    expect(diagnostics.events.some((event) => event.event === 'ticket.create')).toBe(true);
   });
 });
 

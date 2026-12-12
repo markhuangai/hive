@@ -27,12 +27,14 @@ npm run test:e2e
 
 ## Find your way around
 
-- `src/workspace/` opens a workspace database, sets up the company and records diagnostics.
+- `src/routing.ts` parses and formats workspace-scoped board and ticket URLs.
+- `src/theme.ts` persists the Light (`Framed Sheet`) and Dark (`Obsidian Control Room`) workspace theme preference.
+- `src/workspace/` opens and upgrades workspace databases, runs ticket and setup transactions, seeds the sample, and records diagnostics.
 - `src/features/organization/` holds the company and the setup form.
 - `src/features/agents/` holds agent profiles.
-- `src/features/tickets/` holds boards and ticket prefixes.
+- `src/features/tickets/` holds the five-column board, Jira-style compact right drawer, full-page ticket detail view, multi-thread root chat, ticket prefixes, and the actor switcher.
 - `e2e/` holds the Playwright acceptance tests.
 
 ## Diagnostics
 
-**Export diagnostics** downloads the current workspace's recent setup and reopen events as JSON. Hive keeps the latest 500 events per workspace and reports how many older ones were dropped. Events carry IDs and outcome codes, never the names you typed. Each event is also written to the browser console, and a failure to save one is reported there.
+**Export diagnostics** downloads the current workspace's recent setup, reopen, ticket creation, claim, and message events as JSON. Hive keeps the latest 500 events per workspace and reports how many older ones were dropped. Events carry identifiers, actors, sequences, states, outcome codes, and company-derived board prefixes and ticket keys (such as `AR-1`), never raw company or agent names or message text. Each event is also written to the browser console, and a failure to save one is reported there.
