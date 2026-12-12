@@ -20,6 +20,11 @@ import {
   type IssuedPrefix,
 } from '../features/tickets/board';
 import {
+  compareTicketOrder,
+  ClaimInputSchema,
+  DelegationInputSchema,
+  type ClaimInput,
+  type DelegationInput,
   formatTicketKey,
   newActivityId,
   newMessageId,
@@ -44,7 +49,7 @@ import {
 } from '../features/tickets/ticket';
 import {
   SETUP_STORES,
-  TICKET_CLAIM_STORES,
+  TICKET_ACTION_STORES,
   TICKET_CREATE_STORES,
   TICKET_DETAIL_STORES,
   TICKET_LIST_STORES,
@@ -117,10 +122,23 @@ export type CreateTicketResult =
   | { status: 'rejected'; reason: CreateTicketRejectionReason }
   | { status: 'failed'; failure: StorageFailure };
 
-export interface ClaimRootTicketInput {
-  operationId: OperationId;
-  ticketId?: TicketId;
-}
+export type DelegationField = 'title' | 'outcome' | 'recipientId';
+export type DelegationResult =
+  | { status: 'delegated' | 'replayed'; ticket: Ticket; activity: TicketActivity }
+  | { status: 'rejected'; reason: 'missing-fields'; fields: DelegationField[] }
+  | {
+      status: 'rejected';
+      reason:
+        | 'invalid-input'
+        | 'ticket-not-found'
+        | 'operation-id-conflict'
+        | 'stale-ticket'
+        | 'stale-organization'
+        | 'claim-required'
+        | 'not-direct-report'
+        | 'brief-changed';
+    }
+  | { status: 'failed'; failure: StorageFailure };
 
 export type ClaimTicketResult =
   | { status: 'claimed'; ticket: Ticket; activity: TicketActivity }
@@ -140,6 +158,8 @@ export type ClaimTicketResult =
   | {
       status: 'rejected';
       reason:
+        | 'invalid-input'
+        | 'manager-required'
         | 'no-eligible-ticket'
         | 'ticket-not-found'
         | 'workspace-not-set-up'
@@ -170,7 +190,7 @@ export type AppendMessageResult =
   | { status: 'failed'; failure: StorageFailure };
 
 export type ListTicketsResult =
-  | { status: 'loaded'; tickets: Ticket[] }
+  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[] }
   | { status: 'setup-required' }
   | { status: 'failed'; failure: StorageFailure };
 
@@ -191,11 +211,15 @@ export interface WorkspaceStore {
   setUp(input: SetupInput): Promise<SetupResult>;
   reopen(): Promise<ReopenResult>;
   createRootRequest(input: CreateRootRequestInput): Promise<CreateTicketResult>;
-  claimRootTicket(input: ClaimRootTicketInput): Promise<ClaimTicketResult>;
+  claimTicket(input: ClaimInput): Promise<ClaimTicketResult>;
+  delegateTicket(input: DelegationInput): Promise<DelegationResult>;
   appendTicketMessage(input: AppendTicketMessageInput): Promise<AppendMessageResult>;
   loadOrganization(): Promise<OrganizationRead>;
   saveOrganization(input: OrganizationInput): Promise<OrganizationResult>;
-  listBoardTickets(boardId?: BoardId): Promise<ListTicketsResult>;
+  listBoardTickets(
+    boardId?: BoardId,
+    refresh?: { operationId: OperationId; ticketId: TicketId; attempt: number },
+  ): Promise<ListTicketsResult>;
   loadTicketDetail(ticketId: TicketId): Promise<TicketDetailResult>;
   loadTicketDetailByKey(rawKey: string): Promise<TicketDetailResult>;
   exportDiagnostics(): Promise<ExportResult>;
@@ -285,7 +309,11 @@ function workspaceFields(workspace: Workspace) {
 }
 
 async function readOrganization(
-  tx: IDBPTransaction<HiveDatabase, typeof SETUP_STORES, 'readonly' | 'readwrite'>,
+  tx: IDBPTransaction<
+    HiveDatabase,
+    typeof SETUP_STORES | typeof TICKET_ACTION_STORES,
+    'readonly' | 'readwrite'
+  >,
   fields: DiagnosticFields,
 ) {
   const [saved, companies, agents, boards, prefixes] = await Promise.all([
@@ -375,12 +403,349 @@ async function writeOrganization(
   return { status: 'saved' as const, organization: next, committed };
 }
 
+type ActionTransaction = IDBPTransaction<HiveDatabase, typeof TICKET_ACTION_STORES, 'readwrite'>;
+
+async function persistAction(
+  tx: ActionTransaction,
+  ticket: Ticket,
+  activity: TicketActivity,
+  request?: DelegationInput,
+) {
+  const receipt = {
+    operationId: activity.operationId,
+    ticketId: ticket.id,
+    activityId: activity.id,
+    recordedAt: activity.at,
+  };
+  const operation: RecordedOperation = request
+    ? { ...receipt, kind: 'ticket.delegate', request }
+    : { ...receipt, kind: 'ticket.claim' };
+  const writes: Promise<unknown>[] = [];
+  try {
+    writes.push(tx.objectStore('tickets').put(ticket));
+    writes.push(tx.objectStore('ticketActivities').add(activity));
+    writes.push(tx.objectStore('operations').add(operation));
+  } catch (error) {
+    tx.abort();
+    await Promise.allSettled(writes);
+    throw error;
+  }
+  await Promise.all(writes);
+}
+
+function observeTicket(fields: DiagnosticFields, ticket: Ticket) {
+  Object.assign(fields, {
+    companyId: ticket.companyId,
+    ticketId: ticket.id,
+    ticketKey: ticket.key,
+    boardId: ticket.boardId,
+    previousAssigneeId: ticket.assigneeAgentId,
+    previousState: ticket.state.status,
+    observedActivityCount: ticket.activityCount,
+    observedMessageCount: ticket.messageCount,
+  });
+}
+
+async function claimWork(
+  tx: ActionTransaction,
+  input: ClaimInput,
+  fields: DiagnosticFields,
+): Promise<ClaimTicketResult> {
+  const { actor, boardId, operationId, ticketId } = input;
+  const workspace = await loadWorkspace(tx);
+  if (!workspace) return { status: 'rejected', reason: 'workspace-not-set-up' };
+  fields.companyId = workspace.company.id;
+  const saved = await tx.objectStore('boards').get(boardId);
+  const board = saved && parseStored(BoardSchema, saved, 'board');
+  if (
+    actor.kind !== 'agent' ||
+    !board ||
+    board.ownerAgentId !== actor.agentId ||
+    board.companyId !== workspace.company.id
+  )
+    return { status: 'rejected', reason: 'manager-required' };
+  const manager = parseStored(
+    AgentSchema,
+    await tx.objectStore('agents').get(actor.agentId),
+    'manager',
+  );
+  if (manager.kind !== 'manager' || manager.companyId !== board.companyId)
+    return { status: 'rejected', reason: 'manager-required' };
+  const tickets = tx.objectStore('tickets');
+  const previous = await tx.objectStore('operations').get(operationId);
+  if (previous !== undefined) {
+    const receipt = parseStored(RecordedOperationSchema, previous, 'operation');
+    if (
+      receipt.kind !== 'ticket.claim' ||
+      (ticketId !== undefined && ticketId !== receipt.ticketId)
+    )
+      return { status: 'rejected', reason: 'operation-id-conflict' };
+    const activity = parseStored(
+      TicketActivitySchema,
+      await tx.objectStore('ticketActivities').get(receipt.activityId),
+      'activity',
+    );
+    if (activity.kind !== 'ticket-claimed' || !actorsEqual(actor, activity.actor))
+      return { status: 'rejected', reason: 'operation-id-conflict' };
+    const ticket = parseStored(TicketSchema, await tickets.get(receipt.ticketId), 'ticket');
+    observeTicket(fields, ticket);
+    return { status: 'replayed', ticket, activity };
+  }
+  const rawActive = await tickets.index('by-assignee-status').getAll([manager.id, 'in-progress']);
+  const activeTickets = parseStored(z.array(TicketSchema), rawActive, 'active tickets');
+  if (activeTickets.length > 1)
+    throw new InvalidStoredDataError('Multiple active tickets found for manager');
+  const active = activeTickets[0];
+  if (active) {
+    fields.activeTicketId = active.id;
+    return {
+      status: 'rejected',
+      reason: 'active-slot-occupied',
+      activeTicketId: active.id,
+      activeTicketKey: active.key,
+    };
+  }
+  const todo = IDBKeyRange.bound(
+    [boardId, manager.id, 'todo', 1],
+    [boardId, manager.id, 'todo', Number.MAX_SAFE_INTEGER],
+  );
+  const candidates = parseStored(
+    z.array(TicketSchema),
+    await tickets.index('by-board-assignee-status-number').getAll(todo),
+    'eligible tickets',
+  );
+  const raw = candidates.sort(compareTicketOrder)[0];
+  if (ticketId && ticketId !== raw?.id && !(await tickets.getKey(ticketId)))
+    return { status: 'rejected', reason: 'ticket-not-found' };
+  if (!raw) return { status: 'rejected', reason: 'no-eligible-ticket' };
+  const oldest = parseStored(TicketSchema, raw, 'oldest eligible ticket');
+  if (oldest.companyId !== board.companyId) throw new InvalidStoredDataError('Foreign ticket');
+  if (ticketId && ticketId !== oldest.id) {
+    fields.eligibleTicketId = oldest.id;
+    return {
+      status: 'rejected',
+      reason: 'not-oldest-eligible-ticket',
+      eligibleTicketId: oldest.id,
+      eligibleTicketKey: oldest.key,
+    };
+  }
+  observeTicket(fields, oldest);
+  const at = new Date().toISOString();
+  const ticket: Ticket = {
+    ...oldest,
+    state: { status: 'in-progress', claimedAt: at, claimedByAgentId: manager.id },
+    activityCount: oldest.activityCount + 1,
+    updatedAt: at,
+  };
+  const activity: TicketActivity = {
+    id: newActivityId(),
+    ticketId: ticket.id,
+    sequence: ticket.activityCount,
+    at,
+    operationId,
+    kind: 'ticket-claimed',
+    actor,
+    fromStatus: 'todo',
+    toStatus: 'in-progress',
+  };
+  await persistAction(tx, ticket, activity);
+  return { status: 'claimed', ticket, activity };
+}
+
+async function delegateWork(
+  tx: ActionTransaction,
+  input: DelegationInput,
+  fields: DiagnosticFields,
+): Promise<DelegationResult> {
+  const { actor, operationId, ticketId, recipientId, title, outcome, criteria } = input;
+  const { organization } = await readOrganization(tx, fields);
+  const raw = await tx.objectStore('tickets').get(ticketId);
+  if (!raw) return { status: 'rejected', reason: 'ticket-not-found' };
+  const original = parseStored(TicketSchema, raw, 'ticket');
+  if (original.companyId !== organization.companyId)
+    throw new InvalidStoredDataError('Foreign ticket');
+  observeTicket(fields, original);
+  const previous = await tx.objectStore('operations').get(operationId);
+  if (previous !== undefined) {
+    const receipt = parseStored(RecordedOperationSchema, previous, 'operation');
+    // Both requests are normalized by the same strict schema before comparison.
+    if (
+      receipt.kind !== 'ticket.delegate' ||
+      receipt.ticketId !== ticketId ||
+      JSON.stringify(receipt.request) !== JSON.stringify(input)
+    )
+      return { status: 'rejected', reason: 'operation-id-conflict' };
+    const activity = parseStored(
+      TicketActivitySchema,
+      await tx.objectStore('ticketActivities').get(receipt.activityId),
+      'activity',
+    );
+    return { status: 'replayed', ticket: original, activity };
+  }
+  const recipient = organization.agents.find((a) => a.id === recipientId);
+  fields.previousManagerId = recipient?.managerId ?? null;
+  if (organization.orgRevision !== input.expectedRevision)
+    return { status: 'rejected', reason: 'stale-organization' };
+  if (
+    original.boardId !== input.boardId ||
+    original.assigneeAgentId !== input.expectedAssigneeId ||
+    original.activityCount !== input.expectedActivityCount ||
+    original.messageCount !== input.expectedMessageCount
+  )
+    return { status: 'rejected', reason: 'stale-ticket' };
+  const manager = organization.boards.find((b) => b.id === original.boardId)?.ownerAgentId;
+  if (
+    actor.kind !== 'agent' ||
+    actor.agentId !== manager ||
+    manager !== original.assigneeAgentId ||
+    original.state.status !== 'in-progress' ||
+    original.state.claimedByAgentId !== manager
+  )
+    return { status: 'rejected', reason: 'claim-required' };
+  const missing: DelegationField[] = [];
+  if (!title) missing.push('title');
+  if (!outcome) missing.push('outcome');
+  if (!recipientId) missing.push('recipientId');
+  if (missing.length) return { status: 'rejected', reason: 'missing-fields', fields: missing };
+  if (!recipient || recipient.managerId !== manager)
+    return { status: 'rejected', reason: 'not-direct-report' };
+  const board = organization.boards.find(
+    (b) => b.ownerAgentId === (recipient.kind === 'manager' ? recipient.id : manager),
+  );
+  if (!board) throw new InvalidStoredDataError('Missing destination board');
+  const brief = original.brief ?? { title, outcome, ...(criteria ? { criteria } : {}) };
+  if (brief.title !== title || brief.outcome !== outcome || (brief.criteria ?? '') !== criteria)
+    return { status: 'rejected', reason: 'brief-changed' };
+  const at = new Date().toISOString();
+  const ticket: Ticket = {
+    ...original,
+    boardId: board.id,
+    assigneeAgentId: recipient.id,
+    nextActor: { kind: 'agent', agentId: recipient.id },
+    state: { status: 'todo' },
+    activityCount: original.activityCount + 1,
+    updatedAt: at,
+    brief,
+  };
+  const activity: TicketActivity = {
+    id: newActivityId(),
+    ticketId,
+    sequence: ticket.activityCount,
+    at,
+    operationId,
+    kind: 'ticket-delegated',
+    actor,
+    recipientId: recipient.id,
+    fromBoardId: original.boardId,
+    toBoardId: ticket.boardId,
+    fromStatus: 'in-progress',
+    toStatus: 'todo',
+    context:
+      input.context ||
+      recipient.responsibilities ||
+      recipient.role ||
+      'Direct report selected by manager',
+  };
+  await persistAction(tx, ticket, activity, input);
+  return { status: 'delegated', ticket, activity };
+}
+
 function createWorkspaceStore(
   kind: WorkspaceKind,
   db: HiveDb,
   log: DiagnosticLog,
   listeners: Set<() => void>,
 ): WorkspaceStore {
+  async function runTicketAction<
+    I extends ClaimInput | DelegationInput,
+    R extends ClaimTicketResult | DelegationResult,
+  >(
+    event: 'ticket.claim' | 'ticket.delegate',
+    schema: z.ZodType<I>,
+    request: I,
+    apply: (tx: ActionTransaction, input: I, fields: DiagnosticFields) => Promise<R>,
+  ): Promise<
+    | R
+    | { status: 'rejected'; reason: 'invalid-input' }
+    | { status: 'failed'; failure: StorageFailure }
+  > {
+    const started = performance.now();
+    const parsed = schema.safeParse(request);
+    if (!parsed.success) {
+      await log.record({
+        event,
+        operationId: crypto.randomUUID(),
+        attempt: 1,
+        level: 'warn',
+        outcome: 'rejected',
+        reason: 'invalid-input',
+      });
+      return { status: 'rejected', reason: 'invalid-input' };
+    }
+    const input = parsed.data;
+    const fields: DiagnosticFields = {
+      event,
+      operationId: input.operationId,
+      actor: input.actor,
+      expectedBoardId: input.boardId,
+      ...(input.ticketId ? { ticketId: input.ticketId } : {}),
+      attempt: 1,
+      level: 'info',
+      outcome: 'started',
+    };
+    const delegation: ClaimInput | DelegationInput = input;
+    if ('expectedAssigneeId' in delegation) {
+      Object.assign(fields, {
+        expectedAssigneeId: delegation.expectedAssigneeId,
+        expectedRevision: delegation.expectedRevision,
+        expectedActivityCount: delegation.expectedActivityCount,
+        expectedMessageCount: delegation.expectedMessageCount,
+        recipientId: delegation.recipientId ?? undefined,
+        attemptedManagerId: input.actor.kind === 'agent' ? input.actor.agentId : null,
+      });
+    }
+    await log.record(fields);
+    try {
+      const tx = db.transaction(TICKET_ACTION_STORES, 'readwrite');
+      const [action, commit] = await Promise.allSettled([apply(tx, input, fields), tx.done]);
+      if (action.status === 'rejected') throw action.reason;
+      if (commit.status === 'rejected') throw commit.reason;
+      const result = action.value;
+      fields.elapsedMs = performance.now() - started;
+      if (result.status === 'rejected') {
+        const reason =
+          result.reason === 'missing-fields' ? `missing:${result.fields.join(',')}` : result.reason;
+        await log.record({ ...fields, level: 'warn', outcome: 'rejected', reason });
+      } else if (result.status !== 'failed') {
+        const { ticket, activity } = result;
+        await log.record({
+          ...fields,
+          outcome: result.status,
+          activitySequence: activity.sequence,
+          resultingBoardId: ticket.boardId,
+          resultingAssigneeId: ticket.assigneeAgentId,
+          state: ticket.state.status,
+          ...(result.status === 'replayed' ? { level: 'warn', reason: 'duplicate-operation' } : {}),
+        });
+      }
+      return result;
+    } catch (error) {
+      const failure: StorageFailure = {
+        operation: event === 'ticket.claim' ? 'ticket-claim' : 'ticket-delegate',
+        errorType: errorType(error),
+      };
+      await log.record({
+        ...fields,
+        level: 'error',
+        outcome: 'failed',
+        attemptedOperation: failure.operation,
+        errorType: failure.errorType,
+        elapsedMs: performance.now() - started,
+      });
+      return { status: 'failed', failure };
+    }
+  }
+
   async function loadDetailFromTicket(
     lookup: (
       tickets: IDBPObjectStore<HiveDatabase, typeof TICKET_DETAIL_STORES, 'tickets'>,
@@ -542,8 +907,13 @@ function createWorkspaceStore(
       let workspace: Workspace | null;
       try {
         const transaction = db.transaction(SETUP_STORES, 'readonly');
-        workspace = await loadWorkspace(transaction);
-        await transaction.done;
+        const [read, completion] = await Promise.allSettled([
+          loadWorkspace(transaction),
+          transaction.done,
+        ]);
+        if (read.status === 'rejected') throw read.reason;
+        if (completion.status === 'rejected') throw completion.reason;
+        workspace = read.value;
       } catch (error) {
         const failure: StorageFailure = { operation: 'reopen', errorType: errorType(error) };
         await log.record({
@@ -754,217 +1124,11 @@ function createWorkspaceStore(
       }
     },
 
-    async claimRootTicket(input) {
-      try {
-        const transaction = db.transaction(TICKET_CLAIM_STORES, 'readwrite');
-        const rawOperation = await transaction.objectStore('operations').get(input.operationId);
-        if (rawOperation !== undefined) {
-          const existingOp = parseStored(RecordedOperationSchema, rawOperation, 'operation');
-          if (
-            existingOp.kind !== 'ticket.claim' ||
-            (input.ticketId !== undefined && existingOp.ticketId !== input.ticketId)
-          ) {
-            await transaction.done;
-            await log.record({
-              level: 'warn',
-              event: 'ticket.claim',
-              operationId: input.operationId,
-              outcome: 'rejected',
-              reason: 'operation-id-conflict',
-              ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-            });
-            return { status: 'rejected', reason: 'operation-id-conflict' };
-          }
-          const [rawTicket, rawActivity] = await Promise.all([
-            transaction.objectStore('tickets').get(existingOp.ticketId),
-            transaction.objectStore('ticketActivities').get(existingOp.activityId),
-            transaction.done,
-          ]);
-          const ticket = parseStored(TicketSchema, rawTicket, 'ticket');
-          const activity = parseStored(TicketActivitySchema, rawActivity, 'ticket activity');
-          await log.record({
-            level: 'warn',
-            event: 'ticket.claim',
-            operationId: input.operationId,
-            actor: activity.actor,
-            ticketId: ticket.id,
-            ticketKey: ticket.key,
-            activitySequence: activity.sequence,
-            state: ticket.state.status,
-            outcome: 'replayed',
-            reason: 'duplicate-operation',
-          });
-          return { status: 'replayed', ticket, activity };
-        }
-
-        const workspace = await loadWorkspace(transaction);
-        if (!workspace) {
-          await transaction.done;
-          await log.record({
-            level: 'warn',
-            event: 'ticket.claim',
-            operationId: input.operationId,
-            outcome: 'rejected',
-            reason: 'workspace-not-set-up',
-            ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-          });
-          return { status: 'rejected', reason: 'workspace-not-set-up' };
-        }
-
-        const rootActor: AgentActor = { kind: 'agent', agentId: workspace.rootAgent.id };
-        const ticketsStore = transaction.objectStore('tickets');
-        const rawActive = await ticketsStore
-          .index('by-assignee-status')
-          .getAll([workspace.rootAgent.id, 'in-progress']);
-        const activeTickets = parseStored(z.array(TicketSchema), rawActive, 'active tickets');
-        if (activeTickets.length > 1) {
-          throw new InvalidStoredDataError('Multiple active tickets found for root agent');
-        }
-        const active = activeTickets[0];
-        if (active !== undefined) {
-          await transaction.done;
-          await log.record({
-            level: 'warn',
-            event: 'ticket.claim',
-            operationId: input.operationId,
-            actor: rootActor,
-            activeTicketId: active.id,
-            outcome: 'rejected',
-            reason: 'active-slot-occupied',
-            ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-          });
-          return {
-            status: 'rejected',
-            reason: 'active-slot-occupied',
-            activeTicketId: active.id,
-            activeTicketKey: active.key,
-          };
-        }
-
-        const todoRange = IDBKeyRange.bound(
-          [workspace.board.id, workspace.rootAgent.id, 'todo', 1],
-          [workspace.board.id, workspace.rootAgent.id, 'todo', Number.MAX_SAFE_INTEGER],
-        );
-        const oldestCursor = await ticketsStore
-          .index('by-board-assignee-status-number')
-          .openCursor(todoRange);
-        if (!oldestCursor) {
-          const targetExists =
-            input.ticketId !== undefined && (await ticketsStore.get(input.ticketId)) !== undefined;
-          const reason =
-            input.ticketId !== undefined && !targetExists
-              ? 'ticket-not-found'
-              : 'no-eligible-ticket';
-          await transaction.done;
-          await log.record({
-            level: 'warn',
-            event: 'ticket.claim',
-            operationId: input.operationId,
-            actor: rootActor,
-            outcome: 'rejected',
-            reason,
-            ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-          });
-          return { status: 'rejected', reason };
-        }
-
-        const oldest = parseStored(TicketSchema, oldestCursor.value, 'oldest eligible ticket');
-        if (input.ticketId !== undefined && input.ticketId !== oldest.id) {
-          const target = await ticketsStore.get(input.ticketId);
-          await transaction.done;
-          if (!target) {
-            await log.record({
-              level: 'warn',
-              event: 'ticket.claim',
-              operationId: input.operationId,
-              actor: rootActor,
-              ticketId: input.ticketId,
-              outcome: 'rejected',
-              reason: 'ticket-not-found',
-            });
-            return { status: 'rejected', reason: 'ticket-not-found' };
-          }
-          await log.record({
-            level: 'warn',
-            event: 'ticket.claim',
-            operationId: input.operationId,
-            actor: rootActor,
-            ticketId: input.ticketId,
-            eligibleTicketId: oldest.id,
-            outcome: 'rejected',
-            reason: 'not-oldest-eligible-ticket',
-          });
-          return {
-            status: 'rejected',
-            reason: 'not-oldest-eligible-ticket',
-            eligibleTicketId: oldest.id,
-            eligibleTicketKey: oldest.key,
-          };
-        }
-
-        const claimedAt = new Date().toISOString();
-        const nextActivitySequence = oldest.activityCount + 1;
-        const updatedTicket: Ticket = {
-          ...oldest,
-          state: {
-            status: 'in-progress',
-            claimedAt,
-            claimedByAgentId: workspace.rootAgent.id,
-          },
-          activityCount: nextActivitySequence,
-          updatedAt: claimedAt,
-        };
-        const activity: TicketActivity = {
-          id: newActivityId(),
-          ticketId: updatedTicket.id,
-          sequence: nextActivitySequence,
-          at: claimedAt,
-          operationId: input.operationId,
-          kind: 'ticket-claimed',
-          actor: rootActor,
-          fromStatus: 'todo',
-          toStatus: 'in-progress',
-        };
-        const recordedOp: RecordedOperation = {
-          kind: 'ticket.claim',
-          operationId: input.operationId,
-          ticketId: updatedTicket.id,
-          activityId: activity.id,
-          recordedAt: claimedAt,
-        };
-
-        await Promise.all([
-          ticketsStore.put(updatedTicket),
-          transaction.objectStore('ticketActivities').add(activity),
-          transaction.objectStore('operations').add(recordedOp),
-          transaction.done,
-        ]);
-
-        await log.record({
-          level: 'info',
-          event: 'ticket.claim',
-          operationId: input.operationId,
-          actor: rootActor,
-          ticketId: updatedTicket.id,
-          ticketKey: updatedTicket.key,
-          activitySequence: activity.sequence,
-          state: updatedTicket.state.status,
-          outcome: 'claimed',
-        });
-        return { status: 'claimed', ticket: updatedTicket, activity };
-      } catch (error) {
-        const failure: StorageFailure = { operation: 'ticket-claim', errorType: errorType(error) };
-        await log.record({
-          level: 'error',
-          event: 'ticket.claim',
-          operationId: input.operationId,
-          outcome: 'failed',
-          attemptedOperation: failure.operation,
-          errorType: failure.errorType,
-          ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
-        });
-        return { status: 'failed', failure };
-      }
+    claimTicket(input) {
+      return runTicketAction('ticket.claim', ClaimInputSchema, input, claimWork);
+    },
+    delegateTicket(input) {
+      return runTicketAction('ticket.delegate', DelegationInputSchema, input, delegateWork);
     },
 
     async appendTicketMessage(input) {
@@ -1286,54 +1450,85 @@ function createWorkspaceStore(
       }
     },
 
-    async listBoardTickets(boardId) {
-      const operationId = crypto.randomUUID();
+    async listBoardTickets(boardId, refresh) {
+      const started = performance.now();
+      const operationId = refresh?.operationId ?? crypto.randomUUID();
+      const fields: DiagnosticFields = {
+        event: 'ticket.list',
+        operationId,
+        level: 'info',
+        outcome: 'started',
+        ...(boardId ? { boardId } : {}),
+        ...(refresh ? { ticketId: refresh.ticketId, attempt: refresh.attempt } : {}),
+      };
       try {
         const transaction = db.transaction(TICKET_LIST_STORES, 'readonly');
-        const workspace = await loadWorkspace(transaction);
-        if (!workspace) {
-          await transaction.done;
-          return { status: 'setup-required' };
-        }
-        const board =
-          boardId === undefined || boardId === workspace.board.id
-            ? workspace.board
-            : parseStored(
-                BoardSchema,
-                await transaction.objectStore('boards').get(boardId),
-                'team board',
-              );
-        if (board.companyId !== workspace.company.id)
-          throw new InvalidStoredDataError('Foreign board');
-        const range = IDBKeyRange.bound([board.id, 1], [board.id, Number.MAX_SAFE_INTEGER]);
-        const rawTickets = await transaction
-          .objectStore('tickets')
-          .index('by-board-number')
-          .getAll(range);
-        await transaction.done;
-        const tickets = parseStored(z.array(TicketSchema), rawTickets, 'board tickets');
-        const activeCount = tickets.filter(
-          (ticket) =>
-            ticket.assigneeAgentId === workspace.rootAgent.id &&
-            ticket.state.status === 'in-progress',
-        ).length;
-        if (
-          tickets.some(
-            (ticket) => ticket.companyId !== workspace.company.id || ticket.boardId !== board.id,
+        const read = async (): Promise<ListTicketsResult> => {
+          const workspace = await loadWorkspace(transaction);
+          if (!workspace) {
+            await transaction.done;
+            return { status: 'setup-required' };
+          }
+          Object.assign(fields, workspaceFields(workspace));
+          const board =
+            boardId === undefined || boardId === workspace.board.id
+              ? workspace.board
+              : parseStored(
+                  BoardSchema,
+                  await transaction.objectStore('boards').get(boardId),
+                  'team board',
+                );
+          fields.boardId = board.id;
+          if (board.companyId !== workspace.company.id)
+            throw new InvalidStoredDataError('Foreign board');
+          const range = IDBKeyRange.bound([board.id, 1], [board.id, Number.MAX_SAFE_INTEGER]);
+          const ticketsStore = transaction.objectStore('tickets');
+          const prefix = `${workspace.board.prefix}-`;
+          const [rawTickets, rawThreads] = await Promise.all([
+            ticketsStore.index('by-board-number').getAll(range),
+            ticketsStore.index('by-key').getAll(IDBKeyRange.bound(prefix, `${prefix}\uffff`)),
+            transaction.done,
+          ]);
+          const threads = parseStored(z.array(TicketSchema), rawThreads, 'owner threads')
+            .filter((ticket) => ticket.requester.kind === 'owner')
+            .sort((left, right) => left.number - right.number);
+          if (threads.some((ticket) => ticket.companyId !== workspace.company.id))
+            throw new InvalidStoredDataError('Foreign thread');
+          const tickets = parseStored(z.array(TicketSchema), rawTickets, 'board tickets').sort(
+            compareTicketOrder,
+          );
+          const activeCount = tickets.filter(
+            (ticket) =>
+              ticket.assigneeAgentId === board.ownerAgentId &&
+              ticket.state.status === 'in-progress',
+          ).length;
+          if (
+            tickets.some(
+              (ticket) => ticket.companyId !== workspace.company.id || ticket.boardId !== board.id,
+            )
           )
-        )
-          throw new InvalidStoredDataError('Foreign ticket');
-        if (board.id === workspace.board.id && activeCount > 1) {
-          throw new InvalidStoredDataError('Multiple active tickets stored on root board');
-        }
-        return { status: 'loaded', tickets };
+            throw new InvalidStoredDataError('Foreign ticket');
+          if (activeCount > 1) {
+            throw new InvalidStoredDataError('Multiple active tickets stored on manager board');
+          }
+          return { status: 'loaded', tickets, threads };
+        };
+        const [result, completion] = await Promise.allSettled([read(), transaction.done]);
+        if (result.status === 'rejected') throw result.reason;
+        if (completion.status === 'rejected') throw completion.reason;
+        if (refresh)
+          await log.record({
+            ...fields,
+            outcome: result.value.status === 'loaded' ? 'loaded' : 'setup-required',
+            elapsedMs: performance.now() - started,
+          });
+        return result.value;
       } catch (error) {
         const failure: StorageFailure = { operation: 'ticket-list', errorType: errorType(error) };
         await log.record({
+          ...fields,
           level: 'error',
-          event: 'ticket.list',
-          ...(boardId ? { boardId } : {}),
-          operationId,
+          elapsedMs: performance.now() - started,
           outcome: 'failed',
           attemptedOperation: failure.operation,
           errorType: failure.errorType,

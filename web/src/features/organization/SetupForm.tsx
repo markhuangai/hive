@@ -87,6 +87,7 @@ function SetupFieldInput({ name, label, autoComplete, error }: SetupFieldInputPr
         id={inputId}
         name={name}
         type="text"
+        required
         autoComplete={autoComplete}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}

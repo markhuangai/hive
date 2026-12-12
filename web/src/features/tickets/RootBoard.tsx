@@ -1,4 +1,4 @@
-import { getInitials } from '../agents/agent';
+import { getInitials, type Agent } from '../agents/agent';
 import { useEffect, useRef, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { Workspace } from '../../workspace/store';
@@ -11,6 +11,7 @@ interface RootBoardProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
+  agents: readonly Agent[];
   activeActor: Actor;
   notice: string | null;
   actionError: string | null;
@@ -31,6 +32,7 @@ export function RootBoard({
   workspace,
   selection,
   tickets,
+  agents,
   activeActor,
   notice,
   actionError,
@@ -112,9 +114,10 @@ export function RootBoard({
           </div>
         </div>
 
-        {isRoot && (
-          <div className="header-actions">
-            {activeActor.kind === 'agent' && todo.length > 0 && (
+        <div className="header-actions">
+          {activeActor.kind === 'agent' &&
+            activeActor.agentId === manager.id &&
+            todo.some((t) => t.assigneeAgentId === manager.id) && (
               <button
                 type="button"
                 className="btn"
@@ -126,6 +129,7 @@ export function RootBoard({
                 Claim oldest ticket
               </button>
             )}
+          {isRoot && (
             <button
               ref={chatTriggerRef}
               type="button"
@@ -135,8 +139,8 @@ export function RootBoard({
             >
               Talk to {manager.name}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {notice && <p className="notice">{notice}</p>}
@@ -170,7 +174,7 @@ export function RootBoard({
                     workspaceKind={workspaceKind}
                     ticket={ticket}
                     manager={manager}
-                    isRoot={isRoot}
+                    agents={agents}
                     activeActor={activeActor}
                     claiming={claiming}
                     selected={selectedDrawerTicketId === ticket.id}

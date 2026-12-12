@@ -1,3 +1,4 @@
+import { setTicketMessageCount } from './organization-helpers';
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
@@ -175,7 +176,9 @@ test('sending a memory-only draft preserves a different edit saved by another ta
   await reply.fill('An edit that exceeds the remaining quota');
   await chat.getByRole('button', { name: 'Send reply' }).click();
   await expect(
-    chat.getByText('An edit that exceeds the remaining quota', { exact: true }),
+    chat
+      .getByRole('listitem')
+      .getByText('An edit that exceeds the remaining quota', { exact: true }),
   ).toBeVisible();
 
   await other.reload();
@@ -515,8 +518,17 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
     (event) => event.event === 'ticket.message.append' && event.outcome === 'replayed',
   );
   expect(replayed).toBeDefined();
-  const duplicateEvents = diagnostics.events.filter(
+  const operationEvents = diagnostics.events.filter(
     (event) => event.operationId === replayed?.operationId,
+  );
+  expect(operationEvents.map((event) => [event.event, event.outcome])).toEqual([
+    ['ticket.message.append', 'appended'],
+    ['ticket.list', 'loaded'],
+    ['ticket.message.append', 'replayed'],
+    ['ticket.list', 'loaded'],
+  ]);
+  const duplicateEvents = operationEvents.filter(
+    (event) => event.event === 'ticket.message.append',
   );
   expect(duplicateEvents).toHaveLength(2);
   expect(duplicateEvents[0]).toMatchObject({
@@ -691,4 +703,75 @@ test('upgrading a v1 browser profile preserves the company and root board while 
     ticketKey: 'LC-1',
     outcome: 'created',
   });
+});
+
+test('a committed send survives a failed board refresh and Retry only reads', async ({ page }) => {
+  await setUpCompany(page, 'Acme Robotics', 'Rowan');
+  const chat = await openRootChat(page, 'Rowan');
+  for (const body of ['First request', 'Unrelated request']) {
+    await chat.getByRole('button', { name: 'New request' }).click();
+    await chat.getByLabel('Message to Rowan').fill(body);
+    await chat.getByRole('button', { name: 'Send request' }).click();
+    await expect(chat.getByLabel('Reply as Owner')).toBeVisible();
+  }
+  await chat.getByRole('button', { name: /AR-1 To Do/ }).click();
+  await setTicketMessageCount(page, 'AR-2', 0);
+  await chat.getByLabel('Reply as Owner').fill('Persist this message once');
+  await chat.getByRole('button', { name: 'Send reply' }).click();
+  await expect(chat.getByLabel('Reply as Owner')).toHaveValue('');
+  await expect(chat.getByText('Persist this message once', { exact: true })).toBeVisible();
+  const banner = page.getByRole('alert').filter({ hasText: 'couldn’t refresh' });
+  await expect(banner).toBeVisible();
+  const retry = banner.getByRole('button', { name: 'Retry board refresh' });
+  await expect(retry).toBeEnabled();
+  await page.getByRole('link', { name: 'Teams', exact: true }).click();
+  await expect(banner).toHaveCount(0);
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  await openRootChat(page, 'Rowan');
+  await chat.getByRole('button', { name: /AR-1 To Do/ }).click();
+  await expect(banner).toBeVisible();
+  await setTicketMessageCount(page, 'AR-2', 1);
+  await retry.click();
+  await expect(banner).toHaveCount(0);
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
+  await expect(page.getByRole('link', { name: /Preview AR-1/ })).toContainText('2 msgs');
+  await page.reload();
+  await page.getByRole('link', { name: /Preview AR-1/ }).click();
+  await expect(
+    page.getByRole('listitem').getByText('Persist this message once', { exact: true }),
+  ).toHaveCount(1);
+});
+
+test('overlapping read-only retry and a new send keep the latest board and thread', async ({
+  page,
+}) => {
+  await setUpCompany(page, 'Acme Robotics', 'Rowan');
+  const chat = await openRootChat(page, 'Rowan');
+  for (const body of ['First request', 'Other request']) {
+    await chat.getByRole('button', { name: 'New request' }).click();
+    await chat.getByLabel('Message to Rowan').fill(body);
+    await chat.getByRole('button', { name: 'Send request' }).click();
+    await expect(chat.getByLabel('Reply as Owner')).toBeVisible();
+  }
+  await chat.getByRole('button', { name: /AR-1 To Do/ }).click();
+  await setTicketMessageCount(page, 'AR-2', 0);
+  await chat.getByLabel('Reply as Owner').fill('Earlier send');
+  await chat.getByRole('button', { name: 'Send reply' }).click();
+  await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeVisible();
+  await expect(chat.getByLabel('Reply as Owner')).toHaveValue('');
+  await setTicketMessageCount(page, 'AR-2', 1);
+  await chat.getByLabel('Reply as Owner').fill('Latest send');
+  await page.evaluate(() => {
+    const buttons = Array.from(document.querySelectorAll('button'));
+    buttons.find((button) => button.textContent === 'Retry board refresh')?.click();
+    buttons.find((button) => button.textContent === 'Send reply')?.click();
+  });
+  await expect(chat.getByLabel('Reply as Owner')).toHaveValue('');
+  await expect(chat.getByText('Latest send', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await chat.getByRole('button', { name: 'Close chat drawer' }).click();
+  await expect(page.getByRole('link', { name: /Preview AR-1/ })).toContainText('3 msgs');
+  await page.reload();
+  await page.getByRole('link', { name: /Preview AR-1/ }).click();
+  await expect(page.getByRole('listitem').getByText('Latest send', { exact: true })).toHaveCount(1);
 });

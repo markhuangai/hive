@@ -1,3 +1,4 @@
+import type { IDBPTransaction } from 'idb';
 import { AgentIdSchema } from '../features/agents/agent';
 import { z } from 'zod';
 import {
@@ -11,7 +12,13 @@ import {
   type TicketKey,
   type TicketStatus,
 } from '../features/tickets/ticket';
-import { COUNTERS_KEY, SCHEMA_VERSION, type HiveDb, type WorkspaceKind } from './database';
+import {
+  COUNTERS_KEY,
+  SCHEMA_VERSION,
+  type HiveDatabase,
+  type HiveDb,
+  type WorkspaceKind,
+} from './database';
 
 export const DIAGNOSTIC_CAPACITY = 500;
 
@@ -23,6 +30,7 @@ export type DiagnosticEventName =
   | 'workspace.reopen'
   | 'ticket.create'
   | 'ticket.claim'
+  | 'ticket.delegate'
   | 'ticket.message.append'
   | 'ticket.list'
   | 'ticket.detail';
@@ -35,10 +43,12 @@ export type StorageOperation =
   | 'export'
   | 'ticket-create'
   | 'ticket-claim'
+  | 'ticket-delegate'
   | 'ticket-message-append'
   | 'ticket-list'
   | 'ticket-detail';
 export type DiagnosticOutcome =
+  | 'loaded'
   | 'started'
   | 'saved'
   | 'created'
@@ -47,9 +57,25 @@ export type DiagnosticOutcome =
   | 'reopened'
   | 'setup-required'
   | 'claimed'
+  | 'delegated'
   | 'appended'
   | 'replayed'
   | 'failed';
+
+const TransitionFieldsSchema = z.object({
+  expectedBoardId: z.string().optional(),
+  expectedAssigneeId: AgentIdSchema.optional(),
+  previousAssigneeId: AgentIdSchema.optional(),
+  resultingAssigneeId: AgentIdSchema.optional(),
+  recipientId: AgentIdSchema.optional(),
+  resultingBoardId: z.string().optional(),
+  previousState: z.enum(['todo', 'in-progress']).optional(),
+  expectedMessageCount: z.number().int().positive().optional(),
+  observedMessageCount: z.number().int().positive().optional(),
+  expectedActivityCount: z.number().int().positive().optional(),
+  observedActivityCount: z.number().int().positive().optional(),
+});
+type TransitionFields = z.infer<typeof TransitionFieldsSchema>;
 
 const OrganizationFieldsSchema = z.object({
   attempt: z.number().int().positive().optional(),
@@ -73,7 +99,7 @@ const OrganizationFieldsSchema = z.object({
 export type OrganizationFields = z.infer<typeof OrganizationFieldsSchema>;
 
 /** Fields are identifiers and codes only; names or message text typed by users never belong here. */
-export interface DiagnosticEventInput extends OrganizationFields {
+export interface DiagnosticEventInput extends OrganizationFields, TransitionFields {
   at: string;
   level: DiagnosticLevel;
   event: DiagnosticEventName;
@@ -100,6 +126,7 @@ export interface DiagnosticEventInput extends OrganizationFields {
 }
 
 const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
+  ...TransitionFieldsSchema.shape,
   sequence: z.number().int().positive(),
   at: z.string(),
   level: z.enum(['info', 'warn', 'error']),
@@ -110,6 +137,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
     'workspace.reopen',
     'ticket.create',
     'ticket.claim',
+    'ticket.delegate',
     'ticket.message.append',
     'ticket.list',
     'ticket.detail',
@@ -118,6 +146,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
   workspaceKind: z.enum(['owner', 'sample']),
   schemaVersion: z.number().int(),
   outcome: z.enum([
+    'loaded',
     'started',
     'saved',
     'created',
@@ -126,6 +155,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
     'reopened',
     'setup-required',
     'claimed',
+    'delegated',
     'appended',
     'replayed',
     'failed',
@@ -154,6 +184,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
       'export',
       'ticket-create',
       'ticket-claim',
+      'ticket-delegate',
       'ticket-message-append',
       'ticket-list',
       'ticket-detail',
@@ -197,6 +228,18 @@ export function createDiagnosticLog(
 ): DiagnosticLog {
   async function persist(event: DiagnosticEventInput, database: HiveDb): Promise<void> {
     const transaction = database.transaction(['diagnostics', 'diagnosticCounters'], 'readwrite');
+    const [write, completion] = await Promise.allSettled([
+      writeEvent(transaction, event),
+      transaction.done,
+    ]);
+    if (write.status === 'rejected') throw write.reason;
+    if (completion.status === 'rejected') throw completion.reason;
+  }
+
+  async function writeEvent(
+    transaction: IDBPTransaction<HiveDatabase, ['diagnostics', 'diagnosticCounters'], 'readwrite'>,
+    event: DiagnosticEventInput,
+  ) {
     const events = transaction.objectStore('diagnostics');
     const counters = transaction.objectStore('diagnosticCounters');
     await events.add(event);
@@ -210,7 +253,6 @@ export function createDiagnosticLog(
       const current = await counters.get(COUNTERS_KEY);
       await counters.put({ droppedCount: (current?.droppedCount ?? 0) + excess }, COUNTERS_KEY);
     }
-    await transaction.done;
   }
 
   return {

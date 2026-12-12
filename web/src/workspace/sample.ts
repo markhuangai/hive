@@ -11,7 +11,8 @@ const SAMPLE_OP_FIRST_REPLY = OperationIdSchema.parse('sample-ns-1-reply');
 const SAMPLE_OP_SECOND_REQUEST = OperationIdSchema.parse('sample-ns-2-create');
 
 export type SampleSeedResult =
-  { status: 'ready'; tickets: Ticket[] } | { status: 'failed'; failure: StorageFailure };
+  | { status: 'ready'; tickets: Ticket[]; threads: Ticket[] }
+  | { status: 'failed'; failure: StorageFailure };
 
 function sampleProfiles(root: AgentId): OrganizationChange[] {
   const maya = AgentIdSchema.parse('agent-sample-finance');
@@ -102,8 +103,8 @@ export async function ensureSampleTickets(
       failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
     };
   }
-  if (initial.tickets.some((ticket) => ticket.key === 'NS-2')) {
-    return { status: 'ready', tickets: initial.tickets };
+  if (initial.threads.some((ticket) => ticket.key === 'NS-2')) {
+    return { status: 'ready', tickets: initial.tickets, threads: initial.threads };
   }
 
   const first = await store.createRootRequest({
@@ -117,7 +118,9 @@ export async function ensureSampleTickets(
     throw new Error(`Built-in sample request rejected: ${first.reason}`);
   }
 
-  const claimed = await store.claimRootTicket({
+  const claimed = await store.claimTicket({
+    actor: { kind: 'agent', agentId: workspace.rootAgent.id },
+    boardId: workspace.board.id,
     operationId: SAMPLE_OP_FIRST_CLAIM,
     ticketId: first.ticket.id,
   });
@@ -175,5 +178,5 @@ export async function ensureSampleTickets(
       failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
     };
   }
-  return { status: 'ready', tickets: finalList.tickets };
+  return { status: 'ready', tickets: finalList.tickets, threads: finalList.threads };
 }
