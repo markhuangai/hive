@@ -2,32 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { DiagnosticExport } from '../src/workspace/diagnostics';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
-async function startCompany(page: Page) {
-  await page.goto('/');
-  await page.getByLabel('Company name').fill('Atlas Research');
-  await page.getByLabel('Root manager name').fill('Rowan');
-  await page.getByRole('button', { name: 'Create company' }).click();
-  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
-  await page.getByLabel('Message to Rowan').fill('Prepare the annual report.');
-  await page.getByRole('button', { name: 'Send request' }).click();
-  await expect(page.getByRole('link', { name: 'Open AR-1' })).toBeVisible();
-  await page.getByRole('button', { name: 'Close chat drawer' }).click();
-}
-
-const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
-
-async function addProfile(page: Page, name: string, manager: string, team?: string) {
-  await page.getByRole('button', { name: team ? 'New team' : 'Add SME' }).click();
-  if (team) await page.getByLabel('Team name').fill(team);
-  await page.getByLabel('Agent name').fill(name);
-  await page.getByLabel('Direct manager').selectOption({ label: manager });
-  await page.getByLabel('Role instructions').fill(`Handle ${team ?? 'accounting'} requests.`);
-  await page
-    .getByLabel('Responsibilities')
-    .fill(team ?? `Invoices, ${name === 'Ben' ? 'tax' : 'payroll'}`);
-  await page.getByRole('button', { name: team ? 'Create team' : 'Create SME' }).click();
-  await expect(link(page, name)).toBeVisible();
-}
+import { addProfile, link, startCompany } from './organization-helpers';
 
 test('an owner builds nested teams with named managers, boards and overlapping expertise', async ({
   page,
@@ -515,7 +490,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   const log = JSON.parse(text) as DiagnosticExport;
   expect(log).toMatchObject({
     workspaceKind: 'owner',
-    schemaVersion: 3,
+    schemaVersion: 4,
     capacity: 500,
     firstRetainedSequence: 1,
     droppedCount: 0,
@@ -549,7 +524,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
       actor: { kind: 'owner' },
       attempt: 1,
       workspaceKind: 'owner',
-      schemaVersion: 3,
+      schemaVersion: 4,
       companyId: setup?.companyId,
       elapsedMs: expect.any(Number),
     });
@@ -636,5 +611,21 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   ]) {
     expect(text).not.toContain(value);
     expect(JSON.stringify(messages)).not.toContain(value);
+  }
+});
+
+test('whole non-BMP initials survive directory reload in either position', async ({ page }) => {
+  await startCompany(page);
+  await link(page, 'Teams').click();
+  for (const name of ['𐐀na Chen', 'Ana 𐐀hen']) await addProfile(page, name, 'Rowan');
+  await link(page, 'Agents').click();
+  await page.reload();
+  for (const [name, initials] of [
+    ['𐐀na Chen', '𐐀C'],
+    ['Ana 𐐀hen', 'A𐐀'],
+  ] as const) {
+    const row = page.getByRole('row').filter({ has: link(page, name) });
+    await expect(row.locator('.avatar')).toHaveText(initials);
+    await expect(link(page, name)).toHaveAccessibleName(name);
   }
 });

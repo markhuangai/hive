@@ -44,6 +44,34 @@ export const TicketStateSchema = z.discriminatedUnion('status', [
 export type TicketState = z.infer<typeof TicketStateSchema>;
 export type TicketStatus = TicketState['status'];
 
+export const WorkBriefSchema = z.object({
+  title: z.string().trim().min(1),
+  outcome: z.string().trim().min(1),
+  criteria: z.string().trim().min(1).optional(),
+});
+
+export const ClaimInputSchema = z.strictObject({
+  actor: ActorSchema,
+  operationId: OperationIdSchema,
+  boardId: BoardIdSchema,
+  ticketId: TicketIdSchema.optional(),
+});
+export type ClaimInput = z.infer<typeof ClaimInputSchema>;
+
+export const DelegationInputSchema = ClaimInputSchema.extend({
+  ticketId: TicketIdSchema,
+  expectedAssigneeId: AgentIdSchema,
+  expectedRevision: z.number().int().nonnegative(),
+  expectedActivityCount: z.number().int().positive(),
+  expectedMessageCount: z.number().int().positive(),
+  recipientId: AgentIdSchema.nullable(),
+  title: z.string().trim(),
+  outcome: z.string().trim(),
+  criteria: z.string().trim().default(''),
+  context: z.string().trim().default(''),
+});
+export type DelegationInput = z.infer<typeof DelegationInputSchema>;
+
 export const TicketSchema = z.object({
   id: TicketIdSchema,
   key: TicketKeySchema,
@@ -55,6 +83,7 @@ export const TicketSchema = z.object({
   requester: ActorSchema,
   assigneeAgentId: AgentIdSchema,
   nextActor: ActorSchema,
+  brief: WorkBriefSchema.optional(),
   openingMessageId: MessageIdSchema,
   openingMessage: z.string().trim().min(1),
   messageCount: z.number().int().positive(),
@@ -97,6 +126,21 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
     fromStatus: z.literal('todo'),
     toStatus: z.literal('in-progress'),
   }),
+  z.object({
+    id: ActivityIdSchema,
+    ticketId: TicketIdSchema,
+    sequence: z.number().int().positive(),
+    at: z.iso.datetime(),
+    operationId: OperationIdSchema,
+    kind: z.literal('ticket-delegated'),
+    actor: AgentActorSchema,
+    recipientId: AgentIdSchema,
+    fromBoardId: BoardIdSchema,
+    toBoardId: BoardIdSchema,
+    fromStatus: z.literal('in-progress'),
+    toStatus: z.literal('todo'),
+    context: z.string().trim().min(1),
+  }),
 ]);
 export type TicketActivity = z.infer<typeof TicketActivitySchema>;
 
@@ -121,6 +165,14 @@ export const RecordedOperationSchema = z.discriminatedUnion('kind', [
     ticketId: TicketIdSchema,
     activityId: ActivityIdSchema,
     recordedAt: z.iso.datetime(),
+  }),
+  z.object({
+    kind: z.literal('ticket.delegate'),
+    operationId: OperationIdSchema,
+    ticketId: TicketIdSchema,
+    activityId: ActivityIdSchema,
+    recordedAt: z.iso.datetime(),
+    request: DelegationInputSchema,
   }),
   z.object({
     kind: z.literal('ticket.message.append'),
@@ -158,11 +210,25 @@ export function newOperationId(): OperationId {
   return OperationIdSchema.parse(`op-${crypto.randomUUID()}`);
 }
 
-export function formatActorName(actor: Actor, rootAgent: Agent): string {
+export function formatActorName(actor: Actor, agents: readonly Agent[]): string {
   if (actor.kind === 'owner') {
     return 'Owner';
   }
-  return actor.agentId === rootAgent.id ? rootAgent.name : 'Agent';
+  return agents.find((agent) => agent.id === actor.agentId)?.name ?? 'Unknown agent';
+}
+
+export function isAssignedManager(actor: Actor, manager: Agent, ticket: Ticket): boolean {
+  return (
+    actor.kind === 'agent' && actor.agentId === manager.id && ticket.assigneeAgentId === manager.id
+  );
+}
+
+export function compareTicketOrder(left: Ticket, right: Ticket): number {
+  return (
+    left.number - right.number ||
+    left.createdAt.localeCompare(right.createdAt) ||
+    left.key.localeCompare(right.key)
+  );
 }
 
 export function formatTicketStatus(status: TicketStatus): string {

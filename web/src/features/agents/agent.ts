@@ -31,7 +31,7 @@ export function getInitials(name: string): string {
   if (parts.length === 0) {
     return 'H';
   }
-  const first = parts[0]?.[0] ?? '';
-  const last = parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? '') : '';
+  const first = parts[0]?.[Symbol.iterator]().next().value ?? '';
+  const last = parts.length > 1 ? (parts.at(-1)?.[Symbol.iterator]().next().value ?? '') : '';
   return `${first}${last}`.toUpperCase();
 }

@@ -25,7 +25,7 @@ import type {
 } from '../features/tickets/ticket';
 import type { DiagnosticCounters, DiagnosticEventInput } from './diagnostics';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export type WorkspaceKind = 'owner' | 'sample';
 
@@ -103,11 +103,8 @@ export const TICKET_CREATE_STORES = [
   'operations',
 ] as const;
 
-export const TICKET_CLAIM_STORES = [
-  'workspace',
-  'companies',
-  'agents',
-  'boards',
+export const TICKET_ACTION_STORES = [
+  ...SETUP_STORES,
   'tickets',
   'ticketActivities',
   'operations',
@@ -192,18 +189,27 @@ export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Pro
         db.createObjectStore('ticketCounters', { keyPath: 'boardId' });
         const tickets = db.createObjectStore('tickets', { keyPath: 'id' });
         tickets.createIndex('by-key', 'key', { unique: true });
-        tickets.createIndex('by-board-number', ['boardId', 'number'], { unique: true });
         tickets.createIndex('by-assignee-status', ['assigneeAgentId', 'state.status']);
-        tickets.createIndex(
-          'by-board-assignee-status-number',
-          ['boardId', 'assigneeAgentId', 'state.status', 'number'],
-          { unique: true },
-        );
         const messages = db.createObjectStore('ticketMessages', { keyPath: 'id' });
         messages.createIndex('by-ticket-sequence', ['ticketId', 'sequence'], { unique: true });
         const activities = db.createObjectStore('ticketActivities', { keyPath: 'id' });
         activities.createIndex('by-ticket-sequence', ['ticketId', 'sequence'], { unique: true });
         db.createObjectStore('operations', { keyPath: 'operationId' });
+      }
+      if (oldVersion < 4) {
+        const tickets = transaction.objectStore('tickets');
+        // Numbers are unique within the issuing prefix, not the destination board.
+        if (oldVersion >= 2) {
+          tickets.deleteIndex('by-board-number');
+          tickets.deleteIndex('by-board-assignee-status-number');
+        }
+        tickets.createIndex('by-board-number', ['boardId', 'number']);
+        tickets.createIndex('by-board-assignee-status-number', [
+          'boardId',
+          'assigneeAgentId',
+          'state.status',
+          'number',
+        ]);
       }
       if (oldVersion > 0 && oldVersion < 3) {
         // idb does not await the upgrade callback; a rejected validation must abort the upgrade.

@@ -5,6 +5,7 @@ import type { Agent } from '../agents/agent';
 import {
   formatActorName,
   formatTicketKind,
+  isAssignedManager,
   type Actor,
   type Ticket,
   type TicketId,
@@ -15,7 +16,7 @@ interface TicketCardProps {
   workspaceKind: WorkspaceKind;
   ticket: Ticket;
   manager: Agent;
-  isRoot: boolean;
+  agents: readonly Agent[];
   activeActor: Actor;
   claiming: boolean;
   selected: boolean;
@@ -32,7 +33,7 @@ export function TicketCard({
   workspaceKind,
   ticket,
   manager,
-  isRoot,
+  agents,
   activeActor,
   claiming,
   selected,
@@ -78,14 +79,14 @@ export function TicketCard({
         >
           <p className="ticket-card-summary">{ticket.openingMessage}</p>
           <div className="ticket-card-meta">
-            <span>Next: {formatActorName(ticket.nextActor, manager)}</span>
+            <span>Next: {formatActorName(ticket.nextActor, agents)}</span>
             <span className="ticket-card-msgs">
               {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
             </span>
           </div>
         </a>
       </div>
-      {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+      {isAssignedManager(activeActor, manager, ticket) && ticket.state.status === 'todo' && (
         <div className="ticket-card-actions">
           <button
             type="button"

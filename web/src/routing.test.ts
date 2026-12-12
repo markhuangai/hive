@@ -24,6 +24,24 @@ describe('routing', () => {
     expect(parseRoute('/unknown/path')).toEqual({ kind: 'board', workspace: 'owner' });
   });
 
+  it('handles all slashes and a long interior slash run in bounded time', () => {
+    const started = performance.now();
+    expect(parseRoute('/'.repeat(100_000) + 'x///')).toEqual({ kind: 'board', workspace: 'owner' });
+    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(parseRoute('/'.repeat(100_000))).toEqual({ kind: 'board', workspace: 'owner' });
+    expect(parseRoute('/sample////')).toEqual({ kind: 'board', workspace: 'sample' });
+    expect(parseRoute('/owner/tickets/AR-1////')).toEqual({
+      kind: 'ticket',
+      workspace: 'owner',
+      ticketKey: 'AR-1',
+    });
+    expect(parseRoute('/sample/teams/board-7///')).toEqual({
+      kind: 'team',
+      workspace: 'sample',
+      boardId: 'board-7',
+    });
+  }, 20_000);
+
   it('formats routes consistently and round-trips through parseRoute', () => {
     const routes = [
       { kind: 'board', workspace: 'owner' },
