@@ -290,6 +290,7 @@ test('a child ticket opens in the shared drawer and returns to its own board wit
   await page.reload();
   await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
   const card = page.getByRole('link', { name: /Preview FIN-1/ });
+  await expect(card).toBeVisible();
   await expect(page.getByRole('button', { name: /Claim/ })).toHaveCount(0);
   await expect(page.getByRole('link', { name: /Preview AR-1/ })).toHaveCount(0);
   await card.press('Enter');
