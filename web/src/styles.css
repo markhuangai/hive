@@ -138,7 +138,7 @@ button,
 }
 
 button:hover:not(:disabled),
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--raised);
   border-color: var(--muted);
 }
