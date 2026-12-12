@@ -85,6 +85,7 @@ interface BoardRefresh {
   attempt: number;
   failure: StorageFailure;
   loading: boolean;
+  saved: boolean;
 }
 
 interface AppProps {
@@ -214,7 +215,7 @@ function describeClaimError(
     case 'wrong-agent':
       return 'Only the named assignee on this team can claim this ticket.';
     case 'ticket-already-claimed':
-      return 'Another attempt already claimed this ticket. The board has been refreshed.';
+      return 'Another attempt already claimed this ticket.';
     case 'active-slot-occupied':
       if (result.activeCapacity !== undefined)
         return `${rootName} has ${String(result.activeCapacity)} of ${String(result.targetCapacity)} slots occupied. Let active work finish before claiming another ticket.`;
@@ -520,8 +521,11 @@ export function App({ openWorkspace }: AppProps) {
     operationId: OperationId,
     workspaceGen: number,
     routeGen: number,
-    attempt = 1,
-    boardId = ticket.boardId,
+    {
+      attempt = 1,
+      boardId = ticket.boardId,
+      saved = true,
+    }: { attempt?: number; boardId?: BoardId; saved?: boolean } = {},
   ) {
     if (workspaceGenRef.current !== workspaceGen) return;
     const readSequence = ++readSequenceRef.current;
@@ -627,6 +631,7 @@ export function App({ openWorkspace }: AppProps) {
                 attempt,
                 failure,
                 loading: false,
+                saved,
               },
             }
           : current,
@@ -649,8 +654,7 @@ export function App({ openWorkspace }: AppProps) {
       refresh.operationId,
       workspaceGenRef.current,
       routeGenRef.current,
-      refresh.attempt + 1,
-      refresh.boardId,
+      { attempt: refresh.attempt + 1, boardId: refresh.boardId, saved: refresh.saved },
     );
   }
 
@@ -826,7 +830,9 @@ export function App({ openWorkspace }: AppProps) {
     if (
       ticketId !== undefined &&
       result.status === 'rejected' &&
-      result.reason === 'ticket-already-claimed'
+      (result.reason === 'ticket-already-claimed' ||
+        result.reason === 'not-oldest-eligible-ticket' ||
+        result.reason === 'active-slot-occupied')
     ) {
       const latest = await store.loadTicketDetail(ticketId);
       if (
@@ -840,7 +846,7 @@ export function App({ openWorkspace }: AppProps) {
           current?.operationId === operationId
             ? {
                 operationId,
-                error: `Another attempt already claimed this ticket. Hive couldn’t refresh it (${reason}). Reload to read the latest state.`,
+                error: `Hive couldn’t refresh this ticket after the claim was rejected (${reason}). Reload to read the latest state.`,
                 reload: true,
               }
             : current,
@@ -853,6 +859,7 @@ export function App({ openWorkspace }: AppProps) {
         operationId,
         expectedWorkspaceGen,
         expectedRouteGen,
+        { saved: false },
       );
       const currentRoute = activeRouteRef.current;
       if (
@@ -898,15 +905,9 @@ export function App({ openWorkspace }: AppProps) {
         boardReadsRef.current.set(input.boardId, ++readSequenceRef.current);
       await refreshTickets(store, ticket, input.operationId, workspaceGen, routeGen);
       if (input.boardId !== ticket.boardId)
-        await refreshTickets(
-          store,
-          ticket,
-          input.operationId,
-          workspaceGen,
-          routeGen,
-          1,
-          input.boardId,
-        );
+        await refreshTickets(store, ticket, input.operationId, workspaceGen, routeGen, {
+          boardId: input.boardId,
+        });
       if (
         isCurrent() &&
         workspaceGenRef.current === workspaceGen &&
@@ -1308,8 +1309,8 @@ export function App({ openWorkspace }: AppProps) {
             selection?.board.id === boardRefresh.boardId && (
               <div className="failure sheet-banner-error" role="alert">
                 <p>
-                  Saved. Hive couldn’t refresh {selection.manager.name}’s board (
-                  {boardRefresh.failure.errorType}).
+                  {boardRefresh.saved && 'Saved. '}Hive couldn’t refresh {selection.manager.name}’s
+                  board ({boardRefresh.failure.errorType}).
                 </p>
                 <button
                   type="button"
@@ -1363,6 +1364,7 @@ export function App({ openWorkspace }: AppProps) {
                   route={route}
                   actor={activeActor}
                   organization={view.organization}
+                  workRefresh={view.tickets}
                   navigate={navigate}
                   onSaved={(organization) => {
                     setView((current) =>

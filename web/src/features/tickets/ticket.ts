@@ -273,7 +273,7 @@ export function compareTicketOrder(left: Ticket, right: Ticket): number {
   return (
     Date.parse(left.originalReadyAt) - Date.parse(right.originalReadyAt) ||
     left.number - right.number ||
-    left.key.localeCompare(right.key)
+    (left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
   );
 }
 

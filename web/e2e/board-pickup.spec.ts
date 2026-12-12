@@ -6,6 +6,7 @@ import {
   link,
   startCompany,
   holdTickets,
+  holdWorkspaceStore,
   releaseTickets,
   setTicketMessageCount,
 } from './organization-helpers';
@@ -14,6 +15,7 @@ async function financeWork(
   page: Page,
   recipients = ['Ben', 'Ben', 'Bea', 'Ben'],
   mixedPrefix = false,
+  delegateOlder = true,
 ) {
   await startCompany(page);
   await link(page, 'Teams').click();
@@ -43,18 +45,20 @@ async function financeWork(
     await page.getByLabel('Message to Rowan').fill('Older work');
     await page.getByRole('button', { name: 'Send request' }).click();
     await link(page, 'Open AR-2').click();
-    await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
-    await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
-    await page.getByLabel('Work title', { exact: true }).fill('Older work');
-    await page.getByLabel('Desired outcome', { exact: true }).fill('Original result');
-    await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
-    await page.getByRole('button', { name: 'Delegate ticket' }).click();
-    await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
-    await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
-    await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
-    await page.getByRole('radio', { name: /Ben.*Invoices, tax/ }).check();
-    await page.getByRole('button', { name: 'Delegate ticket' }).click();
-    await expect(page.getByTestId('ticket-assignee')).toHaveText('Ben');
+    if (delegateOlder) {
+      await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+      await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
+      await page.getByLabel('Work title', { exact: true }).fill('Older work');
+      await page.getByLabel('Desired outcome', { exact: true }).fill('Original result');
+      await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
+      await page.getByRole('button', { name: 'Delegate ticket' }).click();
+      await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
+      await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+      await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
+      await page.getByRole('radio', { name: /Ben.*Invoices, tax/ }).check();
+      await page.getByRole('button', { name: 'Delegate ticket' }).click();
+      await expect(page.getByTestId('ticket-assignee')).toHaveText('Ben');
+    }
   }
   for (const [index, recipient] of recipients.entries()) {
     await page.goto('/owner/tickets/AR-1');
@@ -575,4 +579,187 @@ test('unresolved ticket routes show unknown capacity for a root-reporting SME', 
   });
   await expect(page.getByRole('heading', { name: 'Ticket not found' })).toBeVisible();
   await expect(page.getByLabel('Active work slot')).toContainText('? / 1');
+});
+
+test('claim rejection refreshes an older assignment before the next pickup', async ({
+  page,
+  context,
+}) => {
+  await financeWork(page, ['Ben'], true, false);
+  await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });
+  const other = await context.newPage();
+  await other.goto('/owner/tickets/AR-2');
+  await other.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await other.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
+  await other.getByLabel('Work title', { exact: true }).fill('Older work');
+  await other.getByLabel('Desired outcome', { exact: true }).fill('Original result');
+  await other.getByRole('radio', { name: /Maya.*Finance/ }).check();
+  await other.getByRole('button', { name: 'Delegate ticket' }).click();
+  await expect(other.getByTestId('ticket-assignee')).toHaveText('Maya');
+  await other.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+  await other.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
+  await other.getByRole('radio', { name: /Ben.*Invoices, tax/ }).check();
+  await other.getByRole('button', { name: 'Delegate ticket' }).click();
+  await expect(other.getByTestId('ticket-assignee')).toHaveText('Ben');
+  await expect(page.getByRole('button', { name: 'Claim AR-2', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Claim oldest ticket', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('AR-2');
+  await expect(
+    page.getByRole('region', { name: 'To Do', exact: true }).locator('.ticket-key-link'),
+  ).toHaveText(['AR-2', 'FIN-1']);
+  await page.getByRole('button', { name: 'Claim oldest ticket', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+    'AR-2',
+  );
+});
+
+test('claim rejection refreshes the persisted capacity after a Scale cut', async ({
+  page,
+  context,
+}) => {
+  await financeWork(page, ['Ben', 'Ben']);
+  await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });
+  await page.getByRole('button', { name: 'Claim FIN-1', exact: true }).click();
+  await expect(page.getByLabel('Active work slot')).toContainText('1 / 2');
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await link(other, 'Agents').click();
+  await link(other, 'Ben').click();
+  await other.getByLabel('Scale', { exact: true }).fill('1');
+  await other.getByRole('button', { name: 'Save changes' }).click();
+  await expect(other.getByRole('status')).toHaveText('Changes saved.');
+  await expect(page.getByLabel('Active work slot')).toContainText('1 / 2');
+  await page.getByRole('button', { name: 'Claim oldest ticket', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('1 of 1');
+  await expect(page.getByLabel('Active work slot')).toContainText('1 / 1');
+});
+
+test('agent profile refreshes when a claim commits during same-tab navigation', async ({
+  page,
+}) => {
+  await financeWork(page, ['Ben']);
+  await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });
+  await holdWorkspaceStore(page, 'diagnostics');
+  let reads = 0;
+  page.on('console', (message) => {
+    if (message.text().startsWith('Hive ticket.list loaded')) reads += 1;
+  });
+  try {
+    await page.getByRole('button', { name: 'Claim FIN-1', exact: true }).click();
+    await link(page, 'Agents').click();
+    await link(page, 'Ben').click();
+    await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
+  } finally {
+    await releaseTickets(page);
+  }
+  await expect(page.getByLabel('Active work slot')).toContainText('1 / 2');
+  await expect(page.getByRole('region', { name: 'Now', exact: true })).toContainText('FIN-1');
+  await expect(page.getByRole('region', { name: 'Next', exact: true })).not.toContainText('FIN-1');
+});
+
+test('a losing claim reports a board-only refresh failure without claiming a save', async ({
+  page,
+  context,
+}) => {
+  await startCompany(page);
+  await link(page, 'Teams').click();
+  await addProfile(page, 'Ben', 'Rowan');
+  await page.goto('/owner/tickets/AR-1');
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await page.getByLabel('Work title', { exact: true }).fill('Review invoices');
+  await page.getByLabel('Desired outcome', { exact: true }).fill('Check totals');
+  await page.getByRole('radio', { name: /Ben.*Invoices/ }).check();
+  await page.getByRole('button', { name: 'Delegate ticket' }).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Ben');
+  await link(page, 'Back to Rowan’s board').click();
+  await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await page.getByLabel('Message to Rowan').fill('Another ticket');
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await link(page, 'Open AR-2').waitFor();
+  await page.getByRole('button', { name: 'Close chat drawer' }).click();
+  await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Atlas Research' });
+  const winner = await context.newPage();
+  await winner.goto('/owner/tickets/AR-1');
+  await winner.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Atlas Research' });
+  await winner.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await expect(winner.getByTestId('ticket-state')).toHaveText('In Progress');
+  await setTicketMessageCount(winner, 'AR-2', 0);
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  const refreshFailure = page.getByRole('alert').filter({ hasText: 'couldn’t refresh' });
+  await expect(refreshFailure).toBeVisible();
+  await expect(refreshFailure).not.toContainText('Saved.');
+  await expect(page.getByRole('alert').filter({ hasText: 'has been refreshed' })).toHaveCount(0);
+  await setTicketMessageCount(winner, 'AR-2', 1);
+  await page.getByRole('button', { name: 'Retry board refresh', exact: true }).click();
+  await expect(refreshFailure).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+    'AR-1',
+  );
+  await link(page, 'AR-1').click();
+  await page.getByRole('tab', { name: 'History' }).click();
+  await expect(
+    page.getByRole('tabpanel').getByRole('listitem').filter({ hasText: 'Ben claimed AR-1' }),
+  ).toHaveCount(1);
+});
+
+test.describe('locale-independent pickup', () => {
+  test.use({ locale: 'da-DK' });
+
+  test('equal ready-time and number ties use the same key order in Danish', async ({ page }) => {
+    await financeWork(page, ['Ben', 'Ben', 'Ben']);
+    await page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('hive-owner');
+        request.onsuccess = () => {
+          resolve(request.result);
+        };
+        request.onerror = () => {
+          reject(request.error ?? Error('Cannot open test database'));
+        };
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('tickets', 'readwrite');
+          tx.oncomplete = () => {
+            resolve();
+          };
+          tx.onabort = () => {
+            reject(tx.error ?? Error('Test transaction aborted'));
+          };
+          const store = tx.objectStore('tickets');
+          for (const [index, key] of ['ZZ-7', 'AA-7', 'BB-2'].entries()) {
+            const request = store.index('by-key').get(`FIN-${String(index + 1)}`);
+            request.onsuccess = () =>
+              store.put({
+                ...request.result,
+                key,
+                number: Number(key.split('-')[1]),
+                originalReadyAt: '2026-12-12T00:00:00.000Z',
+              });
+          }
+        });
+      } finally {
+        db.close();
+      }
+    });
+    await page.reload();
+    await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });
+    await expect(
+      page.getByRole('region', { name: 'To Do', exact: true }).locator('.ticket-key-link'),
+    ).toHaveText(['BB-2', 'AA-7', 'ZZ-7']);
+    for (const key of ['BB-2', 'AA-7']) {
+      await page.getByRole('button', { name: 'Claim oldest ticket', exact: true }).click();
+      await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+        key,
+      );
+    }
+    await link(page, 'Agents').click();
+    await link(page, 'Ben').click();
+    await expect(
+      page.getByRole('region', { name: 'Now', exact: true }).getByRole('link'),
+    ).toHaveText(['BB-2', 'AA-7']);
+    await expect(page.getByRole('region', { name: 'Next', exact: true })).toContainText('ZZ-7');
+  });
 });

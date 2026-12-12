@@ -5,7 +5,7 @@ import type { Agent, AgentId } from '../agents/agent';
 import { AgentWork } from '../agents/AgentWork';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
-import type { Actor } from '../tickets/ticket';
+import type { Actor, Ticket } from '../tickets/ticket';
 import type { Organization } from './reporting';
 import { WorkspaceLink } from './WorkspaceLink';
 
@@ -13,6 +13,7 @@ interface OrganizationViewProps {
   store: WorkspaceStore;
   route: Extract<Route, { kind: 'teams' | 'agents' | 'agent' }>;
   organization: Organization;
+  workRefresh: readonly Ticket[];
   actor: Actor;
   navigate: (route: Route) => void;
   onSaved: (organization: Organization) => void;
@@ -21,6 +22,7 @@ interface OrganizationViewProps {
 export function OrganizationView({
   store,
   organization,
+  workRefresh,
   route,
   actor,
   navigate,
@@ -133,6 +135,7 @@ export function OrganizationView({
           workspace={workspace}
           navigate={navigate}
           revision={organization.orgRevision}
+          refresh={workRefresh}
         />
         {actor.kind === 'owner' ? (
           <AgentForm
