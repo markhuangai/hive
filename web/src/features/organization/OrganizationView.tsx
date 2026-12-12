@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { Route } from '../../routing';
 import type { WorkspaceStore } from '../../workspace/store';
 import type { Agent, AgentId } from '../agents/agent';
@@ -27,6 +27,25 @@ export function OrganizationView({
 }: OrganizationViewProps) {
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [showList, setShowList] = useState(false);
+  const chartRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    let width = chart.clientWidth;
+    const center = () => {
+      chart.scrollLeft = (chart.scrollWidth - chart.clientWidth) / 2;
+    };
+    center();
+    const resize = new ResizeObserver(() => {
+      if (chart.clientWidth === width) return;
+      width = chart.clientWidth;
+      center();
+    });
+    resize.observe(chart);
+    return () => {
+      resize.disconnect();
+    };
+  }, [adding, showList, organization.orgRevision]);
   const { workspace } = route;
   const agents = new Map(organization.agents.map((agent) => [agent.id, agent]));
   const boards = new Map(organization.boards.map((board) => [board.ownerAgentId, board]));
@@ -64,7 +83,12 @@ export function OrganizationView({
     const children = reports.get(agent.id);
     return (
       <li key={agent.id}>
-        <div className="org-person">
+        <div
+          className="org-person"
+          role="group"
+          aria-label={agent.name}
+          data-kind={agent.managerId ? agent.kind : 'root'}
+        >
           <AgentName agent={agent} workspace={workspace} navigate={navigate} />
           <span className="org-kind">
             {agent.kind === 'sme'
@@ -204,7 +228,12 @@ export function OrganizationView({
               {alphabetical.map(line)}
             </ul>
           ) : (
-            <section className="org-chart" aria-label="Organization chart" tabIndex={0}>
+            <section
+              ref={chartRef}
+              className="org-chart"
+              aria-label="Organization chart"
+              tabIndex={0}
+            >
               <ul>{root && line(root)}</ul>
             </section>
           )}

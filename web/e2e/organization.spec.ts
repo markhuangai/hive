@@ -4,6 +4,146 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
 import { addProfile, link, startCompany } from './organization-helpers';
 
+test('Teams lays out a connected top-down tree with a contained narrow-screen canvas', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await startCompany(page);
+  await link(page, 'Teams').click();
+  await addProfile(page, 'Maya', 'Rowan', 'Finance');
+  await addProfile(page, 'Dana', 'Maya', 'Billing');
+  await addProfile(page, 'Ben', 'Maya');
+  await addProfile(page, 'Bea', 'Maya');
+  await addProfile(page, 'Owen', 'Rowan', 'Operations');
+  await addProfile(page, 'Avery', 'Rowan', 'Sales');
+  await addProfile(page, 'Alexandria Montgomery-Worthington', 'Owen');
+  const chart = page.getByRole('region', { name: 'Organization chart' });
+  async function bounds(name: string) {
+    const box = await chart.getByRole('link', { name, exact: true }).locator('..').boundingBox();
+    if (!box) throw new Error(`Missing chart node: ${name}`);
+    return box;
+  }
+  const root = await bounds('Rowan');
+  const siblings = await Promise.all(['Avery', 'Maya', 'Owen'].map(bounds));
+  const maya = siblings[1];
+  if (!maya) throw new Error('Missing Finance manager');
+  for (const sibling of siblings) {
+    expect(sibling.y).toBeCloseTo(maya.y, 0);
+    expect(sibling.y).toBeGreaterThan(root.y + root.height);
+  }
+  const reports = await Promise.all(['Bea', 'Ben', 'Dana'].map(bounds));
+  for (const report of reports) {
+    expect(report.y).toBeCloseTo(reports[0]?.y ?? -1, 0);
+    expect(report.y).toBeGreaterThan(maya.y + maya.height);
+  }
+  expect((await bounds('Alexandria Montgomery-Worthington')).y).toBeCloseTo(reports[0]?.y ?? -1, 0);
+  const children = chart.locator(':scope > ul > li > ul');
+  const branch = await children.boundingBox();
+  if (!branch) throw new Error('Missing root branch');
+  expect(root.x + root.width / 2).toBeCloseTo(branch.x + branch.width / 2, 0);
+  expect(
+    await children.evaluate((element) => getComputedStyle(element, '::before').borderLeftStyle),
+  ).toBe('solid');
+  await page.screenshot({ path: testInfo.outputPath('teams-tree-light.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.screenshot({ path: testInfo.outputPath('teams-tree-dark.png'), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(
+    chart.getByRole('link', { name: 'Rowan', exact: true }).locator('..'),
+  ).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await chart.evaluate((element) => element.scrollWidth)).toBeGreaterThan(
+    await chart.evaluate((element) => element.clientWidth),
+  );
+  await chart.focus();
+  const scroll = await chart.evaluate((element) => element.scrollLeft);
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => chart.evaluate((element) => element.scrollLeft)).toBeGreaterThan(scroll);
+  await page.screenshot({ path: testInfo.outputPath('teams-tree-phone.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Reporting lines', exact: true }).click();
+  await expect(
+    page.getByRole('list', { name: 'Reporting lines' }).getByRole('listitem'),
+  ).toHaveCount(8);
+  await expect(page.getByRole('listitem').filter({ has: link(page, 'Dana') })).toContainText(
+    'Reports to Maya',
+  );
+});
+
+test('manual theme stays selected during idle time, appearance changes and navigation', async ({
+  page,
+}) => {
+  test.setTimeout(45_000);
+  await page.goto('/sample/teams');
+  await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible();
+  for (const theme of ['dark', 'light'] as const) {
+    await page
+      .getByRole('button', { name: theme === 'dark' ? 'Dark mode' : 'Light mode', exact: true })
+      .click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.emulateMedia({ colorScheme: theme === 'dark' ? 'light' : 'dark' });
+    const history = await page.evaluate(async () => {
+      const observed: string[] = [];
+      const observer = new MutationObserver(() => {
+        observed.push(document.documentElement.dataset.theme ?? 'unset');
+      });
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 7000));
+      observer.disconnect();
+      return {
+        observed,
+        saved: localStorage.getItem('hive:theme'),
+        actual: document.documentElement.dataset.theme,
+        background: getComputedStyle(document.querySelector('.sheet') ?? document.body)
+          .backgroundColor,
+      };
+    });
+    expect(history.observed).toEqual([]);
+    expect(history.saved).toBe(theme);
+    expect(history.actual).toBe(theme);
+    expect(history.background).toBe(theme === 'dark' ? 'rgb(18, 18, 21)' : 'rgb(255, 255, 255)');
+    await expect(
+      page.getByRole('button', {
+        name: theme === 'dark' ? 'Light mode' : 'Dark mode',
+        exact: true,
+      }),
+    ).toHaveAttribute('aria-pressed', String(theme === 'dark'));
+    await link(page, 'Agents').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await link(page, 'Teams').click();
+  }
+});
+
+test('theme switching preserves the full left navigation and sidebar width', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto('/sample/teams');
+  const sidebar = page.getByRole('complementary', { name: 'Workspace navigation' });
+  await expect(page.getByRole('heading', { name: 'Teams', exact: true })).toBeVisible();
+  const light = await sidebar.boundingBox();
+  if (!light) throw new Error('Missing workspace navigation');
+  await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const dark = await sidebar.boundingBox();
+  if (!dark) throw new Error('Missing dark workspace navigation');
+  expect(dark.width).toBeCloseTo(light.width, 0);
+  for (const name of ['Board', 'Root chat', 'Teams', 'Agents']) {
+    const label = sidebar.getByText(name, { exact: true });
+    await expect(label).toBeVisible();
+    const box = await label.boundingBox();
+    expect(box?.width).toBeGreaterThan(20);
+  }
+  await expect(sidebar.getByLabel('Active work slot')).toBeVisible();
+  await page.getByRole('button', { name: 'Light mode', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  expect((await sidebar.boundingBox())?.width).toBeCloseTo(light.width, 0);
+});
+
 test('an owner builds nested teams with named managers, boards and overlapping expertise', async ({
   page,
 }) => {
@@ -305,7 +445,9 @@ test('upgrading a v2 profile keeps the original ticket records and next number',
   );
   if (!pending) throw new Error('No pending reply to replay');
   await page.getByRole('button', { name: 'Send reply' }).click();
-  await expect(page.getByText('Include the prior year.')).toBeVisible();
+  await expect(
+    page.getByRole('list').getByText('Include the prior year.', { exact: true }),
+  ).toBeVisible();
   const before = await ticketRecords(page);
   const { state } = await legacyProfile(context);
   state.origins[0]?.localStorage.push(pending);

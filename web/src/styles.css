@@ -388,7 +388,7 @@ button.primary:hover:not(:disabled),
   font-size: 0.78rem;
 }
 
-/* Body grid: Left sidebar + Inset sheet */
+/* Themes share navigation geometry so switching palettes does not move content. */
 .app-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -399,21 +399,12 @@ button.primary:hover:not(:disabled),
   grid-template-columns: 184px minmax(0, 1fr);
 }
 
-.app[data-theme='dark'] .app-body.has-sidebar {
-  grid-template-columns: 52px minmax(0, 1fr);
-}
-
 .sidebar {
   padding: 0.35rem 0.65rem 0.9rem 0.75rem;
   display: flex;
   flex-direction: column;
   gap: 0.9rem;
   background: var(--chrome);
-}
-
-.app[data-theme='dark'] .sidebar {
-  padding: 0.5rem 0.4rem 0.9rem;
-  align-items: center;
 }
 
 .nav-group {
@@ -426,25 +417,6 @@ button.primary:hover:not(:disabled),
   font-weight: 500;
   color: var(--muted);
   padding: 0.25rem 0.55rem 0.15rem;
-}
-
-/* Visually hidden in Dark icon rail while keeping accessible names intact */
-.app[data-theme='dark'] .nav-label,
-.app[data-theme='dark'] .nav-text,
-.app[data-theme='dark'] .nav-count {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-.app[data-theme='dark'] .slot-card {
-  display: none;
 }
 
 .nav-item {
@@ -474,29 +446,6 @@ button.primary:hover:not(:disabled),
   background: var(--active);
   color: var(--ink);
   font-weight: 600;
-}
-
-.app[data-theme='dark'] .nav-item {
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-}
-
-.app[data-theme='dark'] .nav-item.is-active {
-  background: transparent;
-  color: var(--ink);
-}
-
-.app[data-theme='dark'] .nav-item.is-active::before {
-  content: '';
-  position: absolute;
-  left: -6px;
-  top: 6px;
-  bottom: 6px;
-  width: 2px;
-  background: var(--accent);
-  border-radius: 2px;
 }
 
 .nav-count {
@@ -728,7 +677,6 @@ button.primary:hover:not(:disabled),
   font-weight: 600;
 }
 
-.org-chart,
 .directory-wrap {
   overflow: auto;
   padding: 0.35rem;
@@ -741,36 +689,92 @@ button.primary:hover:not(:disabled),
   list-style: none;
 }
 
-.org-chart ul ul {
-  padding-left: 2.8rem;
+.org-chart {
+  --branch-length: 1.75rem;
+  max-width: 100%;
+  overflow: auto;
+  padding: 1.75rem 0.75rem 2rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+}
+
+.org-chart ul {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  position: relative;
+  width: max-content;
+  padding-top: var(--branch-length);
+}
+
+.org-chart > ul {
+  min-width: 100%;
+  padding-top: 0;
 }
 
 .org-chart li {
   position: relative;
-  min-width: 13rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  padding: var(--branch-length) 0.75rem 0;
 }
 
-.org-chart ul ul > li::before {
+.org-chart li::before,
+.org-chart li::after {
   content: '';
   position: absolute;
-  left: -1.6rem;
   top: 0;
-  bottom: 0;
+  right: 50%;
+  width: 50%;
+  height: var(--branch-length);
+  border-top: 1px solid var(--control);
+}
+
+.org-chart li::after {
+  right: auto;
+  left: 50%;
   border-left: 1px solid var(--control);
 }
 
-.org-chart ul ul > li:last-child::before {
-  bottom: auto;
-  height: 2.15rem;
+.org-chart li:first-child::before,
+.org-chart li:last-child::after {
+  border: 0;
 }
 
-.org-chart ul ul > li::after {
+.org-chart li:last-child::before {
+  border-right: 1px solid var(--control);
+  border-top-right-radius: 6px;
+}
+
+.org-chart li:first-child::after {
+  border-top-left-radius: 6px;
+}
+
+.org-chart > ul > li {
+  padding-top: 0;
+}
+
+.org-chart li:only-child::before,
+.org-chart > ul > li::after {
+  display: none;
+}
+
+.org-chart li:only-child::after {
+  border: 0;
+  border-left: 1px solid var(--control);
+  border-radius: 0;
+}
+
+.org-chart ul ul::before {
   content: '';
   position: absolute;
-  left: -1.6rem;
-  top: 2.15rem;
-  width: 1.1rem;
-  border-top: 1px solid var(--control);
+  top: 0;
+  left: 50%;
+  height: var(--branch-length);
+  border-left: 1px solid var(--control);
 }
 
 .org-person {
@@ -808,6 +812,42 @@ button.primary:hover:not(:disabled),
 
 .org-person .org-kind {
   min-width: 7rem;
+}
+
+.org-chart .org-person {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 0.45rem;
+  width: 14rem;
+  min-height: 12rem;
+  padding: 1rem;
+  border: 1px solid var(--control);
+  border-radius: var(--radius-card);
+  background: var(--sheet);
+  text-align: center;
+}
+
+.org-chart .org-person[data-kind='root'] {
+  border-color: var(--accent);
+}
+
+.org-chart .agent-name {
+  justify-content: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.org-chart .org-kind {
+  min-width: 0;
+}
+
+.org-chart .org-board {
+  justify-content: center;
+  flex-wrap: wrap;
+  width: 100%;
+  margin: auto 0 0;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--rule);
 }
 
 .org-responsibilities {
@@ -1912,14 +1952,12 @@ button.primary:hover:not(:disabled),
     padding-inline: 16px;
   }
 
-  .app-body.has-sidebar,
-  .app[data-theme='dark'] .app-body.has-sidebar {
+  .app-body.has-sidebar {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 1fr;
   }
 
-  .sidebar,
-  .app[data-theme='dark'] .sidebar {
+  .sidebar {
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
@@ -1936,26 +1974,6 @@ button.primary:hover:not(:disabled),
 
   .nav-label,
   .slot-card {
-    display: none;
-  }
-
-  .app[data-theme='dark'] .nav-text,
-  .app[data-theme='dark'] .nav-count {
-    position: static;
-    width: auto;
-    height: auto;
-    margin: 0;
-    overflow: visible;
-    clip-path: none;
-  }
-
-  .app[data-theme='dark'] .nav-item {
-    width: auto;
-    height: auto;
-    padding: 0.4rem 0.65rem;
-  }
-
-  .app[data-theme='dark'] .nav-item.is-active::before {
     display: none;
   }
 
@@ -2017,10 +2035,6 @@ button.primary:hover:not(:disabled),
 }
 
 @media (max-width: 40rem) {
-  .org-chart ul ul {
-    padding-left: 1.75rem;
-  }
-
   .org-person {
     gap: 0.4rem 0.7rem;
   }
@@ -2046,8 +2060,7 @@ button.primary:hover:not(:disabled),
     padding-block: 0.5rem;
   }
 
-  .nav-item,
-  .app[data-theme='dark'] .nav-item {
+  .nav-item {
     gap: 0.35rem;
     padding-inline: 0.45rem;
     min-height: 44px;
