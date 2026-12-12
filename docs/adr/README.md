@@ -6,5 +6,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0002 · Track cross-team conversations as linked tickets](0002-conversation-tickets.md)
 - [0003 · Give the assignee’s direct manager final approval](0003-direct-manager-approval.md)
 - [0004 · Develop features test-first and require CI before merge](0004-test-driven-development-and-ci.md)
+- [0005 · Route assistance through managers and retain one ticket through refinement](0005-manager-routed-assistance.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

@@ -13,7 +13,18 @@ const StoredDraftSchema = z.object({
   operationId: OperationIdSchema,
 });
 
-type DraftStorageKey = `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId | 'new'}`;
+type DraftStorageKey =
+  | `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId | 'new'}`
+  | `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId}:child:${string}`;
+
+export function childDraftStorageKey(
+  workspace: WorkspaceKind,
+  companyId: CompanyId,
+  ticketId: TicketId,
+  actorId: string,
+): DraftStorageKey {
+  return `hive-draft:${workspace}:${companyId}:${ticketId}:child:${actorId}`;
+}
 
 export function draftStorageKey(
   workspace: WorkspaceKind,
@@ -62,18 +73,23 @@ function writeDraft(
   key: DraftStorageKey,
   draft: ComposerDraft | null,
   previous: ComposerDraft | undefined,
-  mode: 'edit' | 'if-unchanged',
-): void {
+  mode: 'edit' | 'if-unchanged' | 'replace-if-unchanged',
+): boolean {
   const pending = memoryDrafts.get(key);
   const fallback = { draft, previous: pending ? pending.previous : previous };
   try {
-    if (mode === 'if-unchanged' && previous) {
-      if (pending && !sameDraft(pending.draft, previous)) return;
+    if (mode !== 'edit' && previous) {
+      if (pending && !sameDraft(pending.draft, previous)) return false;
       const stored = parseDraft(window.localStorage.getItem(key));
-      if (stored && !sameDraft(stored, previous) && !sameDraft(pending?.previous, stored)) {
-        if (draft) memoryDrafts.set(key, fallback);
-        else memoryDrafts.delete(key);
-        return;
+      if (
+        (stored && !sameDraft(stored, previous) && !sameDraft(pending?.previous, stored)) ||
+        (mode === 'replace-if-unchanged' && !stored && !pending)
+      ) {
+        if (mode === 'if-unchanged') {
+          if (draft) memoryDrafts.set(key, fallback);
+          else memoryDrafts.delete(key);
+        }
+        return false;
       }
     }
     if (draft && draft.body.trim() !== '') {
@@ -85,6 +101,7 @@ function writeDraft(
   } catch {
     memoryDrafts.set(key, fallback);
   }
+  return true;
 }
 
 export function saveDraftBody(
@@ -104,6 +121,15 @@ export function rotateDraftOperationId(
   const next = { body: submitted.body, operationId: newOperationId() };
   writeDraft(key, next, submitted, 'if-unchanged');
   return next;
+}
+
+export function replaceDraftIfUnchanged(
+  key: DraftStorageKey,
+  previous: ComposerDraft,
+  body: string,
+): ComposerDraft {
+  const next = { body, operationId: newOperationId() };
+  return writeDraft(key, next, previous, 'replace-if-unchanged') ? next : loadDraft(key);
 }
 
 export function clearDraft(key: DraftStorageKey, submitted?: ComposerDraft): ComposerDraft {

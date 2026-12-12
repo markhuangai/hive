@@ -4,6 +4,8 @@ status: accepted
 
 # Track cross-team conversations as linked tickets
 
+The contact policy below is superseded by [manager-routed assistance](0005-manager-routed-assistance.md). SMEs work through their own manager, and sibling managers coordinate cross-team requests. The linked-ticket and approval rules continue to apply.
+
 A working agent or a manager reviewing work decides when to ask a colleague for help. The planned Model Context Protocol (MCP) directory tool lists the agents they can contact across teams, so they can choose a real recipient when a question arises.
 
 Opening a conversation creates a ticket on the recipient’s team board. Replies stay in that thread. If the question arose from another ticket, the two tickets link to each other so the owner can trace the exchange.

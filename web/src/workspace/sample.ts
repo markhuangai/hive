@@ -103,6 +103,7 @@ export async function ensureSampleTickets(
       failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
     };
   }
+  if (initial.threadFailure) return { status: 'failed', failure: initial.threadFailure };
   if (initial.threads.some((ticket) => ticket.key === 'NS-2')) {
     return { status: 'ready', tickets: initial.tickets, threads: initial.threads };
   }
@@ -178,5 +179,6 @@ export async function ensureSampleTickets(
       failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
     };
   }
+  if (finalList.threadFailure) return { status: 'failed', failure: finalList.threadFailure };
   return { status: 'ready', tickets: finalList.tickets, threads: finalList.threads };
 }

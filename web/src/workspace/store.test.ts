@@ -1,4 +1,4 @@
-import { AgentIdSchema, newAgentId } from '../features/agents/agent';
+import { AgentIdSchema, newAgentId, type AgentId } from '../features/agents/agent';
 import { newCompanyId } from '../features/organization/company';
 import { IDBDatabase, IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,8 @@ import {
   newOperationId,
   OperationIdSchema,
   TicketIdSchema,
+  type ChildDeliverableInput,
+  type Ticket,
 } from '../features/tickets/ticket';
 import { openHiveDatabase, WORKSPACE_KEY } from './database';
 import { createDiagnosticLog, type DiagnosticExport } from './diagnostics';
@@ -17,6 +19,101 @@ import { ensureSampleTickets } from './sample';
 import { openWorkspaceStore, type WorkspaceStore } from './store';
 
 const opened: WorkspaceStore[] = [];
+
+async function peerWork() {
+  const store = await open();
+  const setup = await store.setUp({ companyName: 'Atlas Research', rootManagerName: 'Rowan' });
+  if (setup.status !== 'created') throw Error('Setup failed');
+  const loaded = await store.loadOrganization();
+  if (loaded.status !== 'loaded') throw Error('Organization failed');
+  let organization = loaded.organization;
+  async function add(name: string, managerId: AgentId, team?: string) {
+    const agentId = newAgentId();
+    const base = { agentId, name, managerId, role: '', responsibilities: '' };
+    const saved = await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: organization.orgRevision,
+      change: team
+        ? { ...base, kind: 'team', teamName: team, prefix: deriveTicketPrefix(team) }
+        : { ...base, kind: 'sme' },
+    });
+    if (saved.status !== 'saved') throw Error('Profile failed');
+    organization = saved.organization;
+    return agentId;
+  }
+  const root = setup.workspace.rootAgent.id;
+  const sales = await add('Avery', root, 'Sales');
+  const maya = await add('Maya', root, 'Finance');
+  const dana = await add('Dana', maya, 'Billing');
+  const ben = await add('Ben', maya);
+  const created = await store.createRootRequest({
+    body: 'Customer plan',
+    operationId: newOperationId(),
+  });
+  if (created.status !== 'created') throw Error('Create failed');
+  async function claim(ticket: Ticket) {
+    const result = await store.claimTicket({
+      actor: { kind: 'agent', agentId: ticket.assigneeAgentId },
+      ticketId: ticket.id,
+      boardId: ticket.boardId,
+      operationId: newOperationId(),
+    });
+    if (result.status !== 'claimed') throw Error('Claim failed');
+    return result.ticket;
+  }
+  async function delegate(ticket: Ticket, recipientId: typeof root) {
+    const result = await store.delegateTicket({
+      actor: { kind: 'agent', agentId: ticket.assigneeAgentId },
+      ticketId: ticket.id,
+      boardId: ticket.boardId,
+      operationId: newOperationId(),
+      recipientId,
+      expectedRevision: organization.orgRevision,
+      expectedAssigneeId: ticket.assigneeAgentId,
+      expectedActivityCount: ticket.activityCount,
+      expectedMessageCount: ticket.messageCount,
+      title: ticket.brief?.title ?? 'Customer plan',
+      outcome: ticket.brief?.outcome ?? 'Plan the customer work',
+      criteria: ticket.brief?.criteria ?? '',
+      context: '',
+    });
+    if (result.status !== 'delegated') throw Error('Delegate failed');
+    return result.ticket;
+  }
+  const parent = await claim(await delegate(await claim(created.ticket), sales));
+  const finance = organization.boards.find((board) => board.ownerAgentId === maya);
+  const billing = organization.boards.find((board) => board.ownerAgentId === dana);
+  if (!finance || !billing) throw Error('Missing board');
+  const input: ChildDeliverableInput = {
+    actor: { kind: 'agent', agentId: sales },
+    operationId: newOperationId(),
+    boardId: parent.boardId,
+    ticketId: parent.id,
+    receivingBoardId: finance.id,
+    expectedAssigneeId: sales,
+    expectedRevision: organization.orgRevision,
+    expectedActivityCount: parent.activityCount,
+    expectedMessageCount: parent.messageCount,
+    title: ' Forecast ',
+    outcome: ' Annual revenue ',
+    criteria: ' ',
+  };
+  return {
+    store,
+    root,
+    sales,
+    maya,
+    dana,
+    ben,
+    finance,
+    billing,
+    organization,
+    parent,
+    input,
+    claim,
+    delegate,
+  };
+}
 
 async function open(kind: 'owner' | 'sample' = 'owner'): Promise<WorkspaceStore> {
   const result = await openWorkspaceStore(kind);
@@ -47,6 +144,270 @@ afterEach(() => {
     store.close();
   }
   vi.restoreAllMocks();
+});
+
+describe('child deliverables', () => {
+  it.each(['body', 'sequence', 'operation'] as const)(
+    'rejects a replay with a corrupted opening message %s',
+    async (field) => {
+      const { store, input } = await peerWork();
+      const created = await store.createChildDeliverable(input);
+      if (created.status !== 'created') throw Error('Create failed');
+      const db = await openHiveDatabase('owner', () => undefined);
+      await db.put('ticketMessages', {
+        ...created.message,
+        ...(field === 'body'
+          ? { body: 'Altered outcome' }
+          : field === 'sequence'
+            ? { sequence: 2 }
+            : { operationId: newOperationId() }),
+      });
+      db.close();
+      expect(await store.createChildDeliverable(input)).toEqual({
+        status: 'failed',
+        failure: { operation: 'ticket-create', errorType: 'InvalidStoredData' },
+      });
+    },
+  );
+
+  it('rejects a malformed creation kind from both linked details', async () => {
+    const { store, input, parent } = await peerWork();
+    const created = await store.createChildDeliverable(input);
+    if (created.status !== 'created' || input.actor.kind !== 'agent') throw Error('Create failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    const activity = await db.getFromIndex('ticketActivities', 'by-ticket-sequence', [
+      created.ticket.id,
+      1,
+    ]);
+    if (!activity) throw Error('Missing creation activity');
+    await db.put('ticketActivities', {
+      ...activity,
+      kind: 'ticket-claimed',
+      actor: input.actor,
+      fromStatus: 'todo',
+      toStatus: 'in-progress',
+    });
+    db.close();
+    for (const id of [parent.id, created.ticket.id])
+      expect(await store.loadTicketDetail(id)).toEqual({
+        status: 'failed',
+        failure: { operation: 'ticket-detail', errorType: 'InvalidStoredData' },
+      });
+  });
+
+  it('creates and replays one child across connections and preserves its origin after Billing handoff', async () => {
+    const { store, input, parent, maya, dana, finance, billing, claim, delegate } =
+      await peerWork();
+    const before = await store.loadTicketDetail(parent.id);
+    const other = await open();
+    const results = await Promise.all([
+      store.createChildDeliverable(input),
+      other.createChildDeliverable(input),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual(['created', 'replayed']);
+    const child = results[0];
+    if (child.status !== 'created' && child.status !== 'replayed') throw Error('Create failed');
+    expect(child.ticket).toMatchObject({
+      key: 'FIN-1',
+      boardId: finance.id,
+      requester: input.actor,
+      assigneeAgentId: maya,
+      state: { status: 'todo' },
+      brief: { title: 'Forecast', outcome: 'Annual revenue' },
+    });
+    expect(await store.loadTicketDetail(parent.id)).toMatchObject({
+      status: 'loaded',
+      detail: {
+        ticket: parent,
+        children: [
+          {
+            ticket: child.ticket,
+            origin: { parentId: parent.id, receivingBoardId: finance.id, firstManagerId: maya },
+          },
+        ],
+      },
+    });
+    expect(before).toMatchObject({ status: 'loaded', detail: { ticket: parent } });
+    const moved = await delegate(await claim(child.ticket), dana);
+    expect(moved).toMatchObject({
+      id: child.ticket.id,
+      key: 'FIN-1',
+      boardId: billing.id,
+      assigneeAgentId: dana,
+    });
+    expect(await other.createChildDeliverable(input)).toMatchObject({
+      status: 'replayed',
+      ticket: moved,
+    });
+    const reopened = await open();
+    expect(await reopened.loadTicketDetail(moved.id)).toMatchObject({
+      status: 'loaded',
+      detail: {
+        parent,
+        ticket: moved,
+        activities: [
+          expect.objectContaining({
+            kind: 'ticket-created',
+            origin: { parentId: parent.id, receivingBoardId: finance.id, firstManagerId: maya },
+          }),
+          expect.objectContaining({ kind: 'ticket-claimed' }),
+          expect.objectContaining({ kind: 'ticket-delegated' }),
+        ],
+      },
+    });
+    const db = await openHiveDatabase('owner', () => undefined);
+    expect(await db.get('ticketCounters', billing.id)).toBeUndefined();
+    expect(await db.count('tickets')).toBe(2);
+    db.close();
+    expect(
+      await store.createChildDeliverable({ ...input, operationId: newOperationId() }),
+    ).toMatchObject({ status: 'created', ticket: { key: 'FIN-2' } });
+    expect(await store.createChildDeliverable({ ...input, title: 'Changed request' })).toEqual({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+  });
+
+  it('rejects bypassed, missing and stale requests without allocating records', async () => {
+    const { store, input, parent, root, ben, sales, billing } = await peerWork();
+    const db = await openHiveDatabase('owner', () => undefined);
+    const rootBoard = (await db.getAll('boards')).find((board) => board.ownerAgentId === root);
+    if (!rootBoard) throw Error('Root missing');
+    const cases = [
+      [{ actor: { kind: 'agent', agentId: ben } }, 'claim-required'],
+      [{ actor: { kind: 'owner' } }, 'claim-required'],
+      [{ expectedAssigneeId: root }, 'stale-ticket'],
+      [{ expectedActivityCount: 1 }, 'stale-ticket'],
+      [{ expectedMessageCount: 9 }, 'stale-ticket'],
+      [{ expectedRevision: 0 }, 'stale-organization'],
+      [{ receivingBoardId: parent.boardId }, 'not-sibling-team'],
+      [{ receivingBoardId: billing.id }, 'not-sibling-team'],
+      [{ receivingBoardId: rootBoard.id }, 'not-sibling-team'],
+      [{ receivingBoardId: 'board-foreign' }, 'not-sibling-team'],
+      [{ recipientId: ben }, 'invalid-input'],
+    ] as const;
+    for (const [change, reason] of cases) {
+      expect(
+        await store.createChildDeliverable({ ...input, ...change } as ChildDeliverableInput),
+      ).toEqual({ status: 'rejected', reason });
+    }
+    expect(
+      await store.createChildDeliverable({
+        ...input,
+        title: ' ',
+        outcome: '',
+        receivingBoardId: null,
+      }),
+    ).toEqual({
+      status: 'rejected',
+      reason: 'missing-fields',
+      fields: ['title', 'outcome', 'receivingBoardId'],
+    });
+    const maya = (await db.getAll('agents')).find((agent) => agent.name === 'Maya');
+    if (!maya) throw Error('Maya missing');
+    await db.put('agents', { ...maya, managerId: sales });
+    expect(await store.createChildDeliverable(input)).toEqual({
+      status: 'rejected',
+      reason: 'not-sibling-team',
+    });
+    expect(await db.count('tickets')).toBe(1);
+    expect(await db.count('ticketCounters')).toBe(1);
+    db.close();
+  });
+
+  it('rolls back the child, history, receipt and counter on a real key collision', async () => {
+    const { store, input, finance } = await peerWork();
+    expect(await store.createChildDeliverable(input)).toMatchObject({ status: 'created' });
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('ticketCounters', { boardId: finance.id, lastNumber: 0 });
+    const counts = await Promise.all(
+      ['tickets', 'ticketMessages', 'ticketActivities', 'operations'].map((name) =>
+        db.count(name as 'tickets'),
+      ),
+    );
+    const failedInput = { ...input, operationId: newOperationId() };
+    expect(await store.createChildDeliverable(failedInput)).toEqual({
+      status: 'failed',
+      failure: { operation: 'ticket-create', errorType: 'ConstraintError' },
+    });
+    expect(
+      await Promise.all(
+        ['tickets', 'ticketMessages', 'ticketActivities', 'operations'].map((name) =>
+          db.count(name as 'tickets'),
+        ),
+      ),
+    ).toEqual(counts);
+    expect(await db.get('operations', failedInput.operationId)).toBeUndefined();
+    expect(await db.get('ticketCounters', finance.id)).toMatchObject({ lastNumber: 0 });
+    db.close();
+    expect((await diagnosticsOf(store)).events).toContainEqual(
+      expect.objectContaining({
+        event: 'ticket.create',
+        operationId: failedInput.operationId,
+        outcome: 'failed',
+        errorType: 'ConstraintError',
+      }),
+    );
+  });
+
+  it('#39 pairs the current Billing board with BIL while retaining FIN-1 and root-issued AR-1 lookup', async () => {
+    const { store, input, parent, dana, finance, billing, claim, delegate } = await peerWork();
+    const created = await store.createChildDeliverable(input);
+    if (created.status !== 'created') throw Error('Create failed');
+    await delegate(await claim(created.ticket), dana);
+    for (const board of [finance, billing]) {
+      const operationId = newOperationId();
+      expect(
+        await store.listBoardTickets(board.id, {
+          operationId,
+          ticketId: created.ticket.id,
+          attempt: 1,
+        }),
+      ).toMatchObject({
+        status: 'loaded',
+        threads: [expect.objectContaining({ id: parent.id, key: 'AR-1' })],
+      });
+      expect(
+        (await diagnosticsOf(store)).events.find((event) => event.operationId === operationId),
+      ).toMatchObject({ boardId: board.id, prefix: board.prefix });
+    }
+    expect(await store.loadTicketDetailByKey('FIN-1')).toMatchObject({
+      status: 'loaded',
+      detail: { ticket: { boardId: billing.id } },
+    });
+  });
+
+  it('#40 returns valid team tickets with a typed owner-thread failure and keeps invalid board reads strict', async () => {
+    const { store, input, finance, parent } = await peerWork();
+    const created = await store.createChildDeliverable(input);
+    if (created.status !== 'created') throw Error('Create failed');
+    const unrelated = await store.createRootRequest({
+      body: 'Other owner request',
+      operationId: newOperationId(),
+    });
+    if (unrelated.status !== 'created') throw Error('Create failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', { ...unrelated.ticket, messageCount: 0 });
+    expect(await store.listBoardTickets(finance.id)).toMatchObject({
+      status: 'loaded',
+      tickets: [created.ticket],
+      threadFailure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
+    });
+    expect(await store.loadTicketDetail(parent.id)).toMatchObject({ status: 'loaded' });
+    await db.put('tickets', { ...created.ticket, messageCount: 0 });
+    expect(await store.listBoardTickets(finance.id)).toEqual({
+      status: 'failed',
+      failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
+    });
+    const listings = (await diagnosticsOf(store)).events.filter(
+      (event) => event.event === 'ticket.list',
+    );
+    expect(new Set(listings.map((event) => event.level))).toEqual(
+      new Set(['info', 'warn', 'error']),
+    );
+    expect(listings.every((event) => event.attempt === 1)).toBe(true);
+    db.close();
+  });
 });
 
 describe('setUp', () => {
@@ -501,7 +862,9 @@ describe('root tickets, claims, messages and idempotency', () => {
     const beforeCount = (await diagnosticsOf(sample)).events.length;
     const secondRun = await ensureSampleTickets(sample, setup.workspace);
     expect(secondRun.status).toBe('ready');
-    expect((await diagnosticsOf(sample)).events.length).toBe(beforeCount);
+    const events = (await diagnosticsOf(sample)).events;
+    expect(events).toHaveLength(beforeCount + 1);
+    expect(events.at(-1)).toMatchObject({ event: 'ticket.list', outcome: 'loaded', attempt: 1 });
   });
 
   it('reopens moved sample threads without replaying the seed operations', async () => {
@@ -540,7 +903,11 @@ describe('root tickets, claims, messages and idempotency', () => {
     const before = await diagnosticsOf(store);
     const reopened = await ensureSampleTickets(store, workspace);
     expect(reopened).toMatchObject({ status: 'ready', tickets: [] });
-    expect((await diagnosticsOf(store)).events).toEqual(before.events);
+    const events = (await diagnosticsOf(store)).events;
+    expect(events.slice(0, before.events.length)).toEqual(before.events);
+    expect(events.slice(before.events.length)).toEqual([
+      expect.objectContaining({ event: 'ticket.list', outcome: 'loaded', attempt: 1 }),
+    ]);
     expect(await store.listBoardTickets()).toMatchObject({
       threads: [{ key: 'NS-1', messageCount: 3 }, { key: 'NS-2' }],
     });

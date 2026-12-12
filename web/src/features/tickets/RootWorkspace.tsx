@@ -4,6 +4,7 @@ import type {
   AppendMessageResult,
   CreateTicketResult,
   DelegationResult,
+  ChildDeliverableResult,
   Workspace,
   WorkspaceStore,
 } from '../../workspace/store';
@@ -15,6 +16,7 @@ import { TicketDetail } from './TicketDetail';
 import type {
   Actor,
   DelegationInput,
+  ChildDeliverableInput,
   OperationId,
   Ticket,
   TicketDetail as TicketDetailRecord,
@@ -31,8 +33,14 @@ interface RootWorkspaceProps {
   selection: BoardContext;
   tickets: readonly Ticket[];
   threads: readonly Ticket[];
+  threadError: string | null;
   organization: Organization;
-  onDelegate: (input: DelegationInput) => Promise<DelegationResult>;
+  onDelegate: (input: DelegationInput, isCurrent?: () => boolean) => Promise<DelegationResult>;
+  onCreateChild: (
+    input: ChildDeliverableInput,
+    parentKey: TicketKey,
+  ) => Promise<ChildDeliverableResult>;
+  onOpenLinkedTicket: (ticketKey: TicketKey, sourceKey: TicketKey) => void;
   activeActor: Actor;
   notice: string | null;
   actionError: string | null;
@@ -65,8 +73,11 @@ export function RootWorkspace({
   selection,
   tickets,
   threads,
+  threadError,
   organization,
   onDelegate,
+  onCreateChild,
+  onOpenLinkedTicket,
   activeActor,
   notice,
   actionError,
@@ -92,6 +103,14 @@ export function RootWorkspace({
 
   const chatTriggerRef = useRef<HTMLButtonElement | null>(null);
   const lastCommandSeqRef = useRef<number>(drawerCommand?.seq ?? 0);
+  const drawerSessionRef = useRef(0);
+  const changeDrawer = useCallback(
+    (next: DrawerState | ((current: DrawerState) => DrawerState)) => {
+      drawerSessionRef.current += 1;
+      setDrawer(next);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!isRoot || drawerCommand === null || drawerCommand.seq === lastCommandSeqRef.current) {
@@ -101,9 +120,9 @@ export function RootWorkspace({
     // Sync external sidebar navigation commands cleanly via microtask callback state transition.
     const next: DrawerState = drawerCommand.mode === 'chat' ? { kind: 'chat' } : { kind: 'closed' };
     queueMicrotask(() => {
-      setDrawer(next);
+      changeDrawer(next);
     });
-  }, [drawerCommand, isRoot]);
+  }, [drawerCommand, isRoot, changeDrawer]);
 
   const activeTicketId: TicketId | null =
     drawer.kind === 'ticket' ? drawer.ticketId : drawer.kind === 'chat' ? chatTicketId : null;
@@ -118,6 +137,20 @@ export function RootWorkspace({
         ) ?? null)
       : null;
   const activeUpdatedAt = activeTicket?.updatedAt ?? null;
+
+  useEffect(() => {
+    if (drawer.kind !== 'ticket' || activeTicket !== null) return;
+    const session = drawerSessionRef.current;
+    const effect = new AbortController();
+    queueMicrotask(() => {
+      // Reconcile removed cards without canceling the active handoff’s navigation.
+      if (!effect.signal.aborted && drawerSessionRef.current === session)
+        setDrawer({ kind: 'closed' });
+    });
+    return () => {
+      effect.abort();
+    };
+  }, [drawer, activeTicket]);
 
   const matchingState =
     activeTicket !== null && detailState?.ticketId === activeTicket.id ? detailState : null;
@@ -155,17 +188,20 @@ export function RootWorkspace({
     };
   }, [store, activeTicketId, activeUpdatedAt, reloadNonce]);
 
-  const closeTicketDrawer = useCallback((ticketKey: TicketKey) => {
-    setDrawer({ kind: 'closed' });
-    setLocalFocusTicketKey(ticketKey);
-  }, []);
+  const closeTicketDrawer = useCallback(
+    (ticketKey: TicketKey) => {
+      changeDrawer({ kind: 'closed' });
+      setLocalFocusTicketKey(ticketKey);
+    },
+    [changeDrawer],
+  );
 
   const closeChatDrawer = useCallback(() => {
-    setDrawer({ kind: 'closed' });
+    changeDrawer({ kind: 'closed' });
     queueMicrotask(() => {
       chatTriggerRef.current?.focus();
     });
-  }, []);
+  }, [changeDrawer]);
 
   useEffect(() => {
     if (drawer.kind === 'closed') {
@@ -177,7 +213,7 @@ export function RootWorkspace({
       }
       if (drawer.kind === 'ticket') {
         const current = tickets.find((item) => item.id === drawer.ticketId);
-        setDrawer({ kind: 'closed' });
+        changeDrawer({ kind: 'closed' });
         if (current) {
           setLocalFocusTicketKey(current.key);
         }
@@ -189,7 +225,7 @@ export function RootWorkspace({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [drawer, tickets, closeChatDrawer]);
+  }, [drawer, tickets, closeChatDrawer, changeDrawer]);
 
   const handleBoardFocusRestored = useCallback(() => {
     setLocalFocusTicketKey(null);
@@ -239,10 +275,10 @@ export function RootWorkspace({
           onFocusRestored={handleBoardFocusRestored}
           onOpenTicket={onOpenTicket}
           onSelectTicketDrawer={(ticketId) => {
-            setDrawer({ kind: 'ticket', ticketId });
+            changeDrawer({ kind: 'ticket', ticketId });
           }}
           onOpenChatDrawer={() => {
-            setDrawer((current) =>
+            changeDrawer((current) =>
               current.kind === 'chat' ? { kind: 'closed' } : { kind: 'chat' },
             );
           }}
@@ -275,6 +311,7 @@ export function RootWorkspace({
             workspaceKind={workspaceKind}
             workspace={workspace}
             tickets={threads}
+            threadError={threadError}
             selectedTicket={activeDetail?.ticket ?? activeTicket}
             selectedDetail={activeDetail}
             detailLoading={detailLoading}
@@ -352,9 +389,19 @@ export function RootWorkspace({
             ) : (
               <TicketDetail
                 organization={organization}
+                onOpenLinkedTicket={onOpenLinkedTicket}
+                onCreateChild={async (input, parentKey) => {
+                  const result = await onCreateChild(input, parentKey);
+                  if (result.status === 'created' || result.status === 'replayed')
+                    setReloadNonce((current) => current + 1);
+                  return result;
+                }}
                 onDelegate={async (input) => {
-                  const result = await onDelegate(input);
+                  const session = drawerSessionRef.current;
+                  const isCurrent = () => drawerSessionRef.current === session;
+                  const result = await onDelegate(input, isCurrent);
                   if (
+                    isCurrent() &&
                     (result.status === 'delegated' || result.status === 'replayed') &&
                     result.ticket.boardId === selection.board.id
                   )
