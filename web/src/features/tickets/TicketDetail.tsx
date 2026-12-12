@@ -15,6 +15,7 @@ import type {
   Workspace,
   DelegationField,
   DelegationResult,
+  ChildDeliverableResult,
 } from '../../workspace/store';
 import {
   clearDraft,
@@ -30,6 +31,7 @@ import {
   newOperationId,
   isAssignedManager,
   type DelegationInput,
+  type ChildDeliverableInput,
   formatTicketStatus,
   type Actor,
   type OperationId,
@@ -38,6 +40,7 @@ import {
   type TicketId,
   type TicketKey,
 } from './ticket';
+import { ChildDeliverableForm } from './ChildDeliverableForm';
 
 type DetailTab = 'overview' | 'conversation' | 'history';
 
@@ -53,6 +56,8 @@ interface TicketDetailBaseProps {
   selection: BoardContext;
   organization: Organization;
   onDelegate: (input: DelegationInput) => Promise<DelegationResult>;
+  onCreateChild: (input: ChildDeliverableInput) => Promise<ChildDeliverableResult>;
+  onOpenLinkedTicket: (ticketKey: TicketKey, sourceKey: TicketKey) => void;
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
@@ -285,6 +290,7 @@ export function TicketDetail(props: TicketDetailProps) {
     onAppendMessage,
   } = props;
   const { ticket, messages, activities } = detail;
+  const origin = activities[0]?.kind === 'ticket-created' ? activities[0].origin : undefined;
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
   const assigned = isAssignedManager(activeActor, manager, ticket) && ticket.boardId === board.id;
@@ -458,6 +464,98 @@ export function TicketDetail(props: TicketDetailProps) {
                 )}
               </dl>
             )}
+            {(detail.parent || detail.children?.length) && (
+              <section aria-label="Related tickets">
+                {detail.parent && (
+                  <>
+                    <h2>Parent</h2>
+                    <a
+                      href={formatRoute({
+                        kind: 'ticket',
+                        workspace: workspaceKind,
+                        ticketKey: detail.parent.key,
+                      })}
+                      onClick={(event) => {
+                        if (detail.parent && isPlainLeftClick(event)) {
+                          event.preventDefault();
+                          props.onOpenLinkedTicket(detail.parent.key, ticket.key);
+                        }
+                      }}
+                    >
+                      Parent {detail.parent.key}
+                    </a>
+                  </>
+                )}
+                {detail.children && (
+                  <>
+                    <h2>Child tickets</h2>
+                    <ul>
+                      {detail.children.map(({ ticket: child, origin: childOrigin }) => (
+                        <li key={child.id}>
+                          <a
+                            href={formatRoute({
+                              kind: 'ticket',
+                              workspace: workspaceKind,
+                              ticketKey: child.key,
+                            })}
+                            onClick={(event) => {
+                              if (isPlainLeftClick(event)) {
+                                event.preventDefault();
+                                props.onOpenLinkedTicket(child.key, ticket.key);
+                              }
+                            }}
+                          >
+                            Child deliverable {child.key}
+                          </a>
+                          <span>
+                            {' '}
+                            · {child.brief?.title} · First recipient{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: childOrigin.firstManagerId },
+                              organization.agents,
+                            )}{' '}
+                            · Now{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: child.assigneeAgentId },
+                              organization.agents,
+                            )}{' '}
+                            on{' '}
+                            {
+                              organization.boards.find((item) => item.id === child.boardId)
+                                ?.teamName
+                            }
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </section>
+            )}
+            {origin && (
+              <p>
+                First recipient ·{' '}
+                {formatActorName(
+                  { kind: 'agent', agentId: origin.firstManagerId },
+                  organization.agents,
+                )}{' '}
+                ·{' '}
+                {organization.boards.find((item) => item.id === origin.receivingBoardId)?.teamName}
+              </p>
+            )}
+            {assigned &&
+              ticket.state.status === 'in-progress' &&
+              ticket.state.claimedByAgentId === manager.id && (
+                <ChildDeliverableForm
+                  key={`${ticket.id}:${manager.id}`}
+                  workspaceKind={workspaceKind}
+                  workspace={workspace}
+                  organization={organization}
+                  ticket={ticket}
+                  actor={activeActor}
+                  onCreate={props.onCreateChild}
+                />
+              )}
             {assigned &&
               ticket.state.status === 'in-progress' &&
               ticket.state.claimedByAgentId === manager.id && <DelegationForm {...props} />}

@@ -197,8 +197,11 @@ test('setup opens the empty root board and reload or retry keeps the same IDs', 
     ['workspace.reopen', 'setup-required'],
     ['workspace.reopen', 'setup-required'],
     ['workspace.setup', 'created'],
+    ['ticket.list', 'loaded'],
     ['workspace.reopen', 'reopened'],
+    ['ticket.list', 'loaded'],
     ['workspace.setup', 'existing'],
+    ['ticket.list', 'loaded'],
   ]);
 });
 

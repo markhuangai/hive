@@ -1,7 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import type { DiagnosticExport } from '../src/workspace/diagnostics';
-import { addProfile, link, startCompany, setTicketMessageCount } from './organization-helpers';
+import {
+  addProfile,
+  link,
+  startCompany,
+  setTicketMessageCount,
+  setTeamReadFailure,
+  holdTickets,
+  releaseTickets,
+} from './organization-helpers';
 
 async function renewal(page: Page) {
   await startCompany(page, 'Prepare a renewal quote.');
@@ -312,7 +320,9 @@ test('diagnostics reconstruct stale delegation and read-only refresh recovery wi
   });
 });
 
-test('a clean revisit clears the affected team refresh error', async ({ page }) => {
+test('#34 a committed team claim updates the card and slot alongside its failed refresh', async ({
+  page,
+}) => {
   await renewal(page);
   await page.getByRole('radio', { name: 'Owner', exact: true }).check();
   await page.getByRole('button', { name: 'Talk to Rowan' }).click();
@@ -327,7 +337,9 @@ test('a clean revisit clears the affected team refresh error', async ({ page }) 
   await handoff(page).click();
   await link(page, 'Back to Maya’s board').click();
   await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
-  await setTicketMessageCount(page, 'AR-2', 0);
+  await setTeamReadFailure(page, true);
+  const completions: string[] = [];
+  page.on('console', (message) => completions.push(message.text()));
   await preview(page).click();
   await page
     .getByTestId('ticket-header')
@@ -335,11 +347,159 @@ test('a clean revisit clears the affected team refresh error', async ({ page }) 
     .click();
   const banner = page.getByRole('alert').filter({ hasText: 'couldn’t refresh' });
   await expect(banner).toBeVisible();
+  await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
+  await page.getByRole('button', { name: 'Close ticket drawer' }).click();
+  await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+    'AR-1',
+  );
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on AR-1');
+  await holdTickets(page);
+  await page.getByRole('button', { name: 'Retry board refresh' }).click();
+  await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeDisabled();
+  await link(page, 'Agents').click();
+  await link(page, 'Teams').click();
+  await page.getByRole('link', { name: /Finance board/ }).click();
+  await releaseTickets(page);
+  await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await link(page, 'Open AR-1').click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
+  await expect(page.getByLabel('Active work slot')).toContainText('? / 1');
+  await expect(page.getByLabel('Active work slot')).toContainText('Board slot unavailable');
+  const reads = completions.filter((message) => message.startsWith('Hive ticket.list ')).length;
+  await setTeamReadFailure(page, false);
+  await page.getByRole('button', { name: 'Retry board refresh' }).click();
+  await expect(banner).toHaveCount(0);
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on AR-1');
+  expect(completions.filter((message) => message.startsWith('Hive ticket.list '))).toHaveLength(
+    reads + 1,
+  );
+  expect(
+    completions.filter((message) => message.startsWith('Hive ticket.claim claimed')),
+  ).toHaveLength(1);
+  await link(page, 'Back to Maya’s board').click();
   await link(page, 'Agents').click();
   await expect(banner).toHaveCount(0);
-  await setTicketMessageCount(page, 'AR-2', 1);
+  await setTeamReadFailure(page, false);
   await link(page, 'Teams').click();
   await page.getByRole('link', { name: /Finance board/ }).click();
   await expect(preview(page)).toBeVisible();
   await expect(banner).toHaveCount(0);
 });
+
+test('#40 keeps Finance usable and reports an unrelated invalid owner thread in the board and chat', async ({
+  page,
+}) => {
+  await renewal(page);
+  await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await page.getByLabel('Message to Rowan').fill('Unrelated owner request');
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await link(page, 'Open AR-1').click();
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await page.getByLabel('Work title').fill('Forecast');
+  await page.getByLabel('Desired outcome').fill('Prepare a forecast');
+  await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
+  await handoff(page).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
+  await setTicketMessageCount(page, 'AR-2', 0);
+  await link(page, 'Back to Maya’s board').click();
+  await expect(preview(page)).toBeVisible();
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'Root chat couldn’t load' }),
+  ).toBeVisible();
+  await preview(page).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await expect(
+    page
+      .getByRole('region', { name: 'Talk to Rowan' })
+      .getByRole('alert')
+      .filter({ hasText: 'Root chat couldn’t load' }),
+  ).toBeVisible();
+  await setTicketMessageCount(page, 'AR-2', 1);
+  await link(page, 'Teams').click();
+  await page.getByRole('link', { name: /Finance board/ }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Root chat couldn’t load' })).toHaveCount(
+    0,
+  );
+});
+
+test('#38 uses Finance active slot after claiming a ticket on its full page', async ({ page }) => {
+  await renewal(page);
+  await link(page, 'AR-1').click();
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await page.getByLabel('Work title').fill('Renewal');
+  await page.getByLabel('Desired outcome').fill('Quote the renewal');
+  await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
+  await handoff(page).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
+  await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on AR-1');
+  await expect(page.getByLabel('Active work slot')).toContainText('1 / 1');
+});
+
+for (const [recipient, reopened] of [
+  ['Maya', 'AR-2'],
+  ['Rae', 'AR-2'],
+  ['Rae', 'AR-1'],
+] as const) {
+  test(`#37 a pending handoff to ${recipient} preserves a reopened ${reopened} drawer`, async ({
+    page,
+  }) => {
+    await renewal(page);
+    await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+    if (recipient === 'Rae') {
+      await link(page, 'Teams').click();
+      await addProfile(page, 'Rae', 'Rowan');
+      await page.getByRole('button', { name: 'Board', exact: true }).click();
+    }
+    await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+    await page.getByLabel('Message to Rowan').fill('Second ticket');
+    await page.getByRole('button', { name: 'Send request' }).click();
+    await expect(link(page, 'Open AR-2')).toBeVisible();
+    await page.getByRole('button', { name: 'Close chat drawer' }).click();
+    await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+    await preview(page).click();
+    await page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }).click();
+    await page.getByRole('tab', { name: 'Overview' }).click();
+    await page.getByLabel('Work title').fill('Renewal');
+    await page.getByLabel('Desired outcome').fill('Quote the renewal');
+    await page
+      .getByRole('radio', { name: recipient === 'Maya' ? /Maya.*Finance/ : /Rae.*Invoices/ })
+      .check();
+    await holdTickets(page);
+    await handoff(page).click();
+    await expect(handoff(page)).toBeDisabled();
+    await page.getByRole('button', { name: 'Close ticket drawer' }).click();
+    await page.getByRole('link', { name: new RegExp(`Preview ${reopened}`) }).click();
+    await expect(page.getByRole('button', { name: 'Close ticket drawer' })).toBeVisible();
+    const refreshed = page.waitForEvent('console', {
+      predicate: (message) => message.text().startsWith('Hive ticket.list loaded'),
+    });
+    await releaseTickets(page);
+    await refreshed;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve();
+            });
+          }),
+        ),
+    );
+    await expect(page.getByTestId('ticket-header')).toContainText(
+      reopened === 'AR-1' ? 'Prepare a renewal quote.' : 'Second ticket',
+    );
+    await expect(
+      page.getByTestId('ticket-header').getByRole('link', { name: reopened, exact: true }),
+    ).toBeFocused();
+    await expect(page).toHaveURL(/\/$/);
+  });
+}

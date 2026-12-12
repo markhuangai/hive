@@ -13,7 +13,18 @@ const StoredDraftSchema = z.object({
   operationId: OperationIdSchema,
 });
 
-type DraftStorageKey = `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId | 'new'}`;
+type DraftStorageKey =
+  | `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId | 'new'}`
+  | `hive-draft:${WorkspaceKind}:${CompanyId}:${TicketId}:child:${string}`;
+
+export function childDraftStorageKey(
+  workspace: WorkspaceKind,
+  companyId: CompanyId,
+  ticketId: TicketId,
+  actorId: string,
+): DraftStorageKey {
+  return `hive-draft:${workspace}:${companyId}:${ticketId}:child:${actorId}`;
+}
 
 export function draftStorageKey(
   workspace: WorkspaceKind,

@@ -92,10 +92,7 @@ export type HiveDb = IDBPDatabase<HiveDatabase>;
 export const SETUP_STORES = ['workspace', 'companies', 'agents', 'boards', 'prefixes'] as const;
 
 export const TICKET_CREATE_STORES = [
-  'workspace',
-  'companies',
-  'agents',
-  'boards',
+  ...SETUP_STORES,
   'ticketCounters',
   'tickets',
   'ticketMessages',

@@ -37,4 +37,8 @@ npm run test:e2e
 
 ## Diagnostics
 
+A manager holding a Work ticket can use **Child deliverable** in its Overview to request a separate result from a sibling team’s manager. **Parent** and **Child tickets** links retain the relationship after delegation. The issued key stays with the ticket if its current board changes. See the [routing decision](../docs/adr/0005-manager-routed-assistance.md) for the agreed refinement workflow and its implementation stages.
+
+Creation events include the parent, child, receiving board and first manager IDs. Delegation records the current board and assignee separately. A repeated creation operation returns the same child. Refresh events pair the selected board with its own prefix and retain the root issuer prefix for owner-thread lookup. If an unrelated owner thread is invalid, the valid team board remains available with a visible Root chat error. Previously validated conversations remain marked stale until a successful read.
+
 **Export diagnostics** downloads the current workspace's recent setup, reopen, ticket creation, claim, delegation, refresh, and message events as JSON. Hive keeps the latest 500 events per workspace and reports how many older ones were dropped. Events carry identifiers, actors, sequences, states, outcome codes, and company-derived board prefixes and ticket keys (such as `AR-1`), without company-name or agent-name fields or message text. A derived prefix can equal a short company name: `ABC` produces the prefix `ABC`. Each event is also written to the browser console, and a failure to save one is reported there.

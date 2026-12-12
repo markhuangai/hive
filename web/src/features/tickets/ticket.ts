@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AgentIdSchema, type Agent } from '../agents/agent';
 import { CompanyIdSchema } from '../organization/company';
 import { BoardIdSchema, type TicketPrefix } from './board';
+import type { Organization } from '../organization/reporting';
 
 export const TicketIdSchema = z.string().startsWith('ticket-').brand<'TicketId'>();
 export type TicketId = z.infer<typeof TicketIdSchema>;
@@ -72,6 +73,28 @@ export const DelegationInputSchema = ClaimInputSchema.extend({
 });
 export type DelegationInput = z.infer<typeof DelegationInputSchema>;
 
+export const ChildDeliverableInputSchema = DelegationInputSchema.omit({
+  recipientId: true,
+  context: true,
+}).extend({
+  receivingBoardId: BoardIdSchema.nullable(),
+});
+export type ChildDeliverableInput = z.infer<typeof ChildDeliverableInputSchema>;
+
+export function siblingBoards(organization: Organization, senderId: Agent['id']) {
+  const sender = organization.agents.find((agent) => agent.id === senderId);
+  if (sender?.kind !== 'manager' || sender.managerId === null) return [];
+  return organization.boards.filter((board) => {
+    const manager = organization.agents.find((agent) => agent.id === board.ownerAgentId);
+    return (
+      board.companyId === organization.companyId &&
+      manager?.kind === 'manager' &&
+      manager.id !== sender.id &&
+      manager.managerId === sender.managerId
+    );
+  });
+}
+
 export const TicketSchema = z.object({
   id: TicketIdSchema,
   key: TicketKeySchema,
@@ -114,6 +137,13 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
     kind: z.literal('ticket-created'),
     actor: ActorSchema,
     toStatus: z.literal('todo'),
+    origin: z
+      .object({
+        parentId: TicketIdSchema,
+        receivingBoardId: BoardIdSchema,
+        firstManagerId: AgentIdSchema,
+      })
+      .optional(),
   }),
   z.object({
     id: ActivityIdSchema,
@@ -152,6 +182,15 @@ export type TicketCounter = z.infer<typeof TicketCounterSchema>;
 
 export const RecordedOperationSchema = z.discriminatedUnion('kind', [
   z.object({
+    kind: z.literal('ticket.child.create'),
+    operationId: OperationIdSchema,
+    ticketId: TicketIdSchema,
+    messageId: MessageIdSchema,
+    activityId: ActivityIdSchema,
+    recordedAt: z.iso.datetime(),
+    request: ChildDeliverableInputSchema,
+  }),
+  z.object({
     kind: z.literal('ticket.create'),
     operationId: OperationIdSchema,
     ticketId: TicketIdSchema,
@@ -188,6 +227,11 @@ export interface TicketDetail {
   ticket: Ticket;
   messages: TicketMessage[];
   activities: TicketActivity[];
+  parent?: Ticket;
+  children?: {
+    ticket: Ticket;
+    origin: NonNullable<Extract<TicketActivity, { kind: 'ticket-created' }>['origin']>;
+  }[];
 }
 
 export function newTicketId(): TicketId {

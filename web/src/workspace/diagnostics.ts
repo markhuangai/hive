@@ -63,6 +63,11 @@ export type DiagnosticOutcome =
   | 'failed';
 
 const TransitionFieldsSchema = z.object({
+  parentId: TicketIdSchema.optional(),
+  receivingBoardId: z.string().optional(),
+  firstManagerId: AgentIdSchema.optional(),
+  rootPrefix: z.string().optional(),
+  failureScope: z.enum(['board', 'owner-threads']).optional(),
   expectedBoardId: z.string().optional(),
   expectedAssigneeId: AgentIdSchema.optional(),
   previousAssigneeId: AgentIdSchema.optional(),

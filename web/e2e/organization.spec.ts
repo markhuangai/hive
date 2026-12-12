@@ -756,6 +756,33 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   }
 });
 
+test('#41 restores chart centering and resize after an actor change hides the form', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await startCompany(page);
+  await link(page, 'Teams').click();
+  for (const name of ['Ana', 'Ben', 'Cal', 'Dana']) await addProfile(page, name, 'Rowan');
+  await page.getByRole('button', { name: 'Add SME', exact: true }).click();
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  const chart = page.getByRole('region', { name: 'Organization chart' });
+  const offset = () =>
+    chart.evaluate((element) =>
+      Math.abs(element.scrollLeft - (element.scrollWidth - element.clientWidth) / 2),
+    );
+  await expect.poll(offset).toBeLessThanOrEqual(1);
+  await chart.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(offset).toBeGreaterThan(1);
+  await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
+  await expect.poll(offset).toBeGreaterThan(1);
+  await page.setViewportSize({ width: 430, height: 844 });
+  await expect.poll(offset).toBeLessThanOrEqual(1);
+  await page.getByRole('button', { name: 'Reporting lines', exact: true }).click();
+  await expect(page.getByRole('list', { name: 'Reporting lines' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add SME', exact: true })).toHaveCount(0);
+});
+
 test('whole non-BMP initials survive directory reload in either position', async ({ page }) => {
   await startCompany(page);
   await link(page, 'Teams').click();

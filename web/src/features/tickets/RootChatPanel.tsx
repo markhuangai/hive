@@ -26,6 +26,7 @@ interface RootChatPanelProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   tickets: readonly Ticket[];
+  threadError: string | null;
   selectedTicket: Ticket | null;
   selectedDetail: TicketDetail | null;
   detailLoading: boolean;
@@ -108,6 +109,7 @@ export function RootChatPanel({
   workspaceKind,
   workspace,
   tickets,
+  threadError,
   selectedTicket,
   selectedDetail,
   detailLoading,
@@ -241,6 +243,11 @@ export function RootChatPanel({
       </div>
 
       <div className="drawer-scroll">
+        {threadError && (
+          <p className="failure" role="alert">
+            {threadError}
+          </p>
+        )}
         {tickets.length > 0 && (
           <ul className="thread-list" aria-label={`Threads with ${rootAgent.name}`}>
             {tickets.map((boardTicket) => {

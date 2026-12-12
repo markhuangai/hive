@@ -1,6 +1,154 @@
-import { setTicketMessageCount } from './organization-helpers';
+import {
+  holdTickets,
+  releaseTickets,
+  setTicketMessageCount,
+  startCompany,
+  link,
+  addProfile,
+} from './organization-helpers';
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page } from '@playwright/test';
+
+test('#33 keeps a committed root claim after navigating away during its write', async ({
+  page,
+}) => {
+  await startCompany(page);
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await page.getByRole('link', { name: /Preview AR-1/ }).click();
+  await holdTickets(page);
+  await page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }).click();
+  await expect(
+    page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }),
+  ).toBeDisabled();
+  await link(page, 'Agents').click();
+  await releaseTickets(page);
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+    'AR-1',
+  );
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on AR-1');
+});
+
+for (const operation of ['create', 'reply'] as const) {
+  test(`#33 keeps a root ${operation} committed while another route is open`, async ({ page }) => {
+    await startCompany(page);
+    await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+    if (operation === 'create')
+      await page.getByRole('button', { name: 'New request', exact: true }).click();
+    if (operation === 'reply') await page.getByRole('button', { name: /AR-1 To Do/ }).click();
+    await page
+      .getByLabel(operation === 'create' ? 'Message to Rowan' : 'Reply as Owner')
+      .fill('Saved across navigation');
+    await holdTickets(page);
+    await page
+      .getByRole('button', { name: operation === 'create' ? 'Send request' : 'Send reply' })
+      .click();
+    await link(page, 'Agents').click();
+    await releaseTickets(page);
+    await page.getByRole('button', { name: 'Board', exact: true }).click();
+    if (operation === 'create') {
+      await expect(page.getByRole('link', { name: /Preview AR-2/ })).toBeVisible();
+      await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+      await expect(link(page, 'Open AR-2')).toBeVisible();
+      await expect(page.getByRole('list', { name: 'Threads with Rowan' })).toContainText(
+        'Saved across navigation',
+      );
+    } else {
+      await page.getByRole('link', { name: /Preview AR-1/ }).click();
+      await expect(page.getByRole('tabpanel')).toContainText('Saved across navigation');
+    }
+  });
+}
+
+for (const repaired of [true, false]) {
+  test(`#35 retains root failure after Finance success and #36 settles a ${repaired ? 'repaired' : 'failing'} Retry across navigation`, async ({
+    page,
+  }) => {
+    await startCompany(page);
+    await link(page, 'Teams').click();
+    await addProfile(page, 'Maya', 'Rowan', 'Finance');
+    await page.getByRole('button', { name: 'Board', exact: true }).click();
+    await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+    await link(page, 'AR-1').click();
+    await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+    await page.getByLabel('Work title').fill('Forecast');
+    await page.getByLabel('Desired outcome').fill('Prepare a forecast');
+    await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
+    await page.getByRole('button', { name: 'Delegate ticket' }).click();
+    await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
+    await page.getByRole('button', { name: 'Board', exact: true }).click();
+    await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+    await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+    await page.getByLabel('Message to Rowan').fill('Other request');
+    await page.getByRole('button', { name: 'Send request' }).click();
+    await page.getByRole('button', { name: 'New request', exact: true }).click();
+    await page.getByLabel('Message to Rowan').fill('Unrelated owner request');
+    await page.getByRole('button', { name: 'Send request' }).click();
+    await page.getByRole('button', { name: /AR-2 To Do/ }).click();
+    await setTicketMessageCount(page, 'AR-3', 0);
+    await page.getByLabel('Reply as Owner').fill('Saved despite refresh failure');
+    await page.getByRole('button', { name: 'Send reply' }).click();
+    const banner = page.getByRole('alert').filter({ hasText: 'couldn’t refresh' });
+    await expect(banner).toBeVisible();
+    await setTicketMessageCount(page, 'AR-3', 1);
+    await link(page, 'Teams').click();
+    await page.getByRole('link', { name: /Finance board/ }).click();
+    await expect(page.getByRole('heading', { name: 'Maya’s board' })).toBeVisible();
+    await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+    await page.getByRole('link', { name: /Preview AR-1/ }).click();
+    await page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }).click();
+    await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
+    await page.getByRole('button', { name: 'Board', exact: true }).click();
+    await expect(banner).toBeVisible();
+    if (!repaired) await setTicketMessageCount(page, 'AR-3', 0);
+    await holdTickets(page);
+    await page.getByRole('button', { name: 'Retry board refresh' }).click();
+    await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeDisabled();
+    await link(page, 'Agents').click();
+    await releaseTickets(page);
+    await page.getByRole('button', { name: 'Board', exact: true }).click();
+    if (!repaired) {
+      await expect(banner).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeEnabled();
+      await setTicketMessageCount(page, 'AR-3', 1);
+      await page.getByRole('button', { name: 'Retry board refresh' }).click();
+    }
+    await expect(banner).toHaveCount(0);
+  });
+}
+
+test('#33 isolates a held owner write from sample boards, threads and recovery errors', async ({
+  page,
+}) => {
+  await startCompany(page);
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await page.getByRole('link', { name: /Preview AR-1/ }).click();
+  await holdTickets(page);
+  await page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }).click();
+  await expect(
+    page.getByTestId('ticket-header').getByRole('button', { name: 'Claim AR-1' }),
+  ).toBeDisabled();
+  await page.getByRole('button', { name: 'Explore the Northstar Studio sample' }).click();
+  await expect(page.getByRole('link', { name: /Preview NS-1/ })).toBeVisible();
+  await releaseTickets(page);
+  await expect(page.getByRole('link', { name: /AR-1/ })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on NS-1');
+  await page.getByRole('button', { name: 'Talk to Mira Chen' }).click();
+  await expect(link(page, 'Open NS-1')).toBeVisible();
+  await expect(link(page, 'Open NS-2')).toBeVisible();
+  await expect(link(page, 'Open AR-1')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Leave sample' }).click();
+  await expect(page.getByRole('region', { name: 'In Progress', exact: true })).toContainText(
+    'AR-1',
+  );
+  await expect(page.getByRole('link', { name: /NS-/ })).toHaveCount(0);
+  await expect(page.getByLabel('Active work slot')).toContainText('Working on AR-1');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await expect(link(page, 'Open AR-1')).toBeVisible();
+  await expect(link(page, 'Open NS-1')).toHaveCount(0);
+});
 
 interface DiagnosticEvent {
   sequence: number;

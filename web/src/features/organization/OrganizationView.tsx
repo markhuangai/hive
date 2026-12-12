@@ -28,6 +28,7 @@ export function OrganizationView({
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [showList, setShowList] = useState(false);
   const chartRef = useRef<HTMLElement>(null);
+  const chartVisible = !(adding && actor.kind === 'owner') && route.kind !== 'agents' && !showList;
   useLayoutEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
@@ -45,7 +46,7 @@ export function OrganizationView({
     return () => {
       resize.disconnect();
     };
-  }, [adding, showList, organization.orgRevision]);
+  }, [chartVisible, organization.orgRevision]);
   const { workspace } = route;
   const agents = new Map(organization.agents.map((agent) => [agent.id, agent]));
   const boards = new Map(organization.boards.map((board) => [board.ownerAgentId, board]));
