@@ -98,7 +98,12 @@ test('Ben fills two replicas in order while Bea claims only her own work', async
   await link(page, 'Ben').click();
   await expect(page.getByRole('region', { name: 'Now' })).toContainText('FIN-1');
   await expect(page.getByRole('region', { name: 'Now' })).toContainText('FIN-2');
+  await expect(page.getByRole('region', { name: 'Now' })).toContainText('PRIVATE-FINANCE-1');
+  await expect(page.getByRole('region', { name: 'Now' })).toContainText('PRIVATE-FINANCE-2');
   await expect(page.getByRole('region', { name: 'Next', exact: true })).toContainText('FIN-4');
+  await expect(page.getByRole('region', { name: 'Next', exact: true })).toContainText(
+    'PRIVATE-FINANCE-4',
+  );
 });
 
 async function returnToReady(page: Page, keys: string[]) {

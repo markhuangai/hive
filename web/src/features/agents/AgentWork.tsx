@@ -71,37 +71,94 @@ export function AgentWork({
       {ticket.key}
     </WorkspaceLink>
   );
+  const ticketRow = (ticket: NonNullable<AgentWorkSummary['next']>, working: boolean) => (
+    <div className="agent-work-ticket" key={ticket.id}>
+      <svg
+        className={working ? 'agent-work-indicator is-working' : 'agent-work-indicator'}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        aria-hidden="true"
+      >
+        {working ? (
+          <>
+            <circle className="agent-work-orbit" cx="12" cy="12" r="8" />
+            <circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none" />
+          </>
+        ) : (
+          <path d="M5 12h14m-5-5 5 5-5 5" strokeLinecap="round" strokeLinejoin="round" />
+        )}
+      </svg>
+      <div className="agent-work-ticket-copy">
+        <div className="agent-work-ticket-meta">
+          {ticketLink(ticket)}
+          <span>{working ? 'In progress' : 'Queued'}</span>
+        </div>
+        <p className="agent-work-ticket-title">{ticket.brief?.title ?? ticket.openingMessage}</p>
+      </div>
+      <span className="agent-work-open" aria-hidden="true">
+        ↗
+      </span>
+    </div>
+  );
+  const unavailable = current?.error ? 'Work unavailable' : 'Loading work…';
   return (
-    <div className="agent-work">
-      <p role={current?.error ? 'alert' : undefined}>{caption}</p>
-      <section aria-label="Now">
-        <h2>Now</h2>
-        {summary ? (
-          summary.now.length ? (
-            <ul>
-              {summary.now.map((ticket) => (
-                <li key={ticket.id}>{ticketLink(ticket)}</li>
-              ))}
-            </ul>
+    <div className="agent-work" aria-busy={!current}>
+      <p className="agent-work-summary" role={current?.error ? 'alert' : undefined}>
+        {caption}
+      </p>
+      <div className="agent-work-panels">
+        <section className="agent-work-panel agent-work-now" aria-label="Now">
+          <header className="agent-work-heading">
+            <h2>Now</h2>
+            {summary && <span>{summary.active} active</span>}
+          </header>
+          <p className="agent-work-description">Tickets currently in progress</p>
+          {summary ? (
+            summary.now.length ? (
+              <ul className="agent-work-list">
+                {summary.now.map((ticket) => (
+                  <li key={ticket.id}>{ticketRow(ticket, true)}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="agent-work-empty">No active tickets</p>
+            )
           ) : (
-            <p>No active tickets</p>
-          )
-        ) : (
-          <p>Work unavailable</p>
-        )}
-      </section>
-      <section aria-label="Next">
-        <h2>Next</h2>
-        {summary ? (
-          summary.next ? (
-            ticketLink(summary.next)
+            <p className="agent-work-empty">{unavailable}</p>
+          )}
+        </section>
+        <section className="agent-work-panel agent-work-next" aria-label="Next">
+          <header className="agent-work-heading">
+            <h2>Next</h2>
+            <span>Oldest ready</span>
+          </header>
+          <p className="agent-work-description">The next ticket in this agent’s queue</p>
+          {summary ? (
+            summary.next ? (
+              <>
+                {ticketRow(summary.next, false)}
+                <p
+                  className={
+                    summary.draining ? 'agent-work-queue-note is-draining' : 'agent-work-queue-note'
+                  }
+                >
+                  {summary.draining
+                    ? 'Pickup is paused while replicas drain.'
+                    : summary.active >= summary.target
+                      ? 'Ready when a replica becomes free.'
+                      : 'Ready to claim.'}
+                </p>
+              </>
+            ) : (
+              <p className="agent-work-empty">No ready tickets</p>
+            )
           ) : (
-            <p>No ready tickets</p>
-          )
-        ) : (
-          <p>Work unavailable</p>
-        )}
-      </section>
+            <p className="agent-work-empty">{unavailable}</p>
+          )}
+        </section>
+      </div>
     </div>
   );
 }
