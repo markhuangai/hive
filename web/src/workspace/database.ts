@@ -1,6 +1,14 @@
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import {
+  openDB,
+  type DBSchema,
+  type IDBPDatabase,
+  type IDBPTransaction,
+  type StoreNames,
+} from 'idb';
+import { z } from 'zod';
+import { OrganizationSchema, validateOrganization } from '../features/organization/reporting';
 import type { Agent, AgentId } from '../features/agents/agent';
-import type { Company, CompanyId } from '../features/organization/company';
+import { CompanySchema, type Company, type CompanyId } from '../features/organization/company';
 import type { Board, BoardId, IssuedPrefix, TicketPrefix } from '../features/tickets/board';
 import type {
   ActivityId,
@@ -17,7 +25,7 @@ import type {
 } from '../features/tickets/ticket';
 import type { DiagnosticCounters, DiagnosticEventInput } from './diagnostics';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export type WorkspaceKind = 'owner' | 'sample';
 
@@ -26,13 +34,16 @@ export const DATABASE_NAMES: Readonly<Record<WorkspaceKind, string>> = {
   sample: 'hive-sample',
 };
 
-export interface WorkspacePointer {
-  companyId: CompanyId;
-  rootAgentId: AgentId;
-  boardId: BoardId;
-  setupOperationId: string;
-  createdAt: string;
-}
+export const WorkspacePointerSchema = OrganizationSchema.pick({
+  companyId: true,
+  rootAgentId: true,
+  boardId: true,
+  orgRevision: true,
+}).extend({
+  setupOperationId: z.string().min(1),
+  createdAt: z.iso.datetime(),
+});
+export type WorkspacePointer = z.infer<typeof WorkspacePointerSchema>;
 
 export const WORKSPACE_KEY = 'current';
 export const COUNTERS_KEY = 'counters';
@@ -122,9 +133,52 @@ export const TICKET_LIST_STORES = [
 
 export const TICKET_DETAIL_STORES = ['tickets', 'ticketMessages', 'ticketActivities'] as const;
 
+async function upgradeOrganization(
+  tx: IDBPTransaction<HiveDatabase, StoreNames<HiveDatabase>[], 'versionchange'>,
+) {
+  const [saved, companies, agents, boards, prefixes] = await Promise.all([
+    tx.objectStore('workspace').get(WORKSPACE_KEY),
+    tx.objectStore('companies').getAll(),
+    tx.objectStore('agents').getAll(),
+    tx.objectStore('boards').getAll(),
+    tx.objectStore('prefixes').getAll(),
+  ]);
+  if (
+    saved === undefined &&
+    !companies.length &&
+    !agents.length &&
+    !boards.length &&
+    !prefixes.length
+  )
+    return;
+  const pointer = WorkspacePointerSchema.parse({ ...saved, orgRevision: 0 });
+  const company = CompanySchema.parse(companies[0]);
+  const org = OrganizationSchema.parse({
+    ...pointer,
+    agents: agents.map((agent) => ({ ...agent, kind: 'manager', role: '', responsibilities: '' })),
+    boards: boards.map((board) => ({ ...board, teamName: company.name })),
+    prefixes,
+  });
+  if (
+    companies.length !== 1 ||
+    company.id !== pointer.companyId ||
+    agents.length !== 1 ||
+    boards.length !== 1 ||
+    validateOrganization(org)
+  ) {
+    throw new Error('Inconsistent legacy workspace');
+  }
+  await Promise.all([
+    tx.objectStore('workspace').put(pointer, WORKSPACE_KEY),
+    ...org.agents.map((agent) => tx.objectStore('agents').put(agent)),
+    ...org.boards.map((board) => tx.objectStore('boards').put(board)),
+  ]);
+}
+
 export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Promise<HiveDb> {
+  let upgradeFailure: unknown;
   return openDB<HiveDatabase>(DATABASE_NAMES[kind], SCHEMA_VERSION, {
-    upgrade(db, oldVersion) {
+    upgrade(db, oldVersion, _newVersion, transaction) {
       if (oldVersion < 1) {
         db.createObjectStore('workspace');
         db.createObjectStore('companies', { keyPath: 'id' });
@@ -151,6 +205,19 @@ export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Pro
         activities.createIndex('by-ticket-sequence', ['ticketId', 'sequence'], { unique: true });
         db.createObjectStore('operations', { keyPath: 'operationId' });
       }
+      if (oldVersion > 0 && oldVersion < 3) {
+        // idb does not await the upgrade callback; a rejected validation must abort the upgrade.
+        void transaction.done.catch((error: unknown) => {
+          upgradeFailure ??= error;
+        });
+        void upgradeOrganization(transaction).catch((error: unknown) => {
+          upgradeFailure =
+            error instanceof DOMException
+              ? error
+              : new DOMException('Invalid legacy workspace', 'InvalidStoredData');
+          if (!transaction.error) transaction.abort();
+        });
+      }
     },
     // Another tab is deleting or upgrading this database; closing lets it proceed.
     blocking(_currentVersion, _blockedVersion, event) {
@@ -158,5 +225,7 @@ export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Pro
       onClosed();
     },
     terminated: onClosed,
+  }).catch((error: unknown) => {
+    throw upgradeFailure ?? error;
   });
 }

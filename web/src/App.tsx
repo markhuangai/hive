@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OrganizationView } from './features/organization/OrganizationView';
+import { WorkspaceLink } from './features/organization/WorkspaceLink';
+import type { Organization } from './features/organization/reporting';
+import type { BoardContext } from './features/tickets/board';
 import { SetupForm } from './features/organization/SetupForm';
 import { ActorSwitcher } from './features/tickets/ActorSwitcher';
 import { RootWorkspace, type RightDrawerMode } from './features/tickets/RootWorkspace';
@@ -46,6 +50,7 @@ type WorkspaceView =
       kind: 'ready';
       store: WorkspaceStore;
       workspace: Workspace;
+      organization: Organization;
       tickets: Ticket[];
       notice: string | null;
     }
@@ -70,6 +75,8 @@ const OPERATION_LABELS: Readonly<Record<StorageFailure['operation'], string>> = 
   setup: 'saving the company',
   reopen: 'reading the saved company',
   export: 'exporting diagnostics',
+  'org-read': 'reading the organization',
+  'org-save': 'saving the organization',
   'ticket-create': 'saving the request',
   'ticket-claim': 'claiming the ticket',
   'ticket-message-append': 'saving the message',
@@ -126,17 +133,34 @@ async function enterWorkspace(store: WorkspaceStore): Promise<WorkspaceView> {
     }
   }
 
+  return loadWorkspaceView(store, workspace, null);
+}
+
+async function loadWorkspaceView(
+  store: WorkspaceStore,
+  workspace: Workspace,
+  notice: string | null,
+): Promise<WorkspaceView> {
   const ticketsResult = await loadInitialTickets(store, workspace);
   if (ticketsResult.status === 'failed') {
     return { kind: 'unavailable', store, failure: ticketsResult.failure };
   }
+  const result = await store.loadOrganization();
+  if (result.status === 'failed') return { kind: 'unavailable', store, failure: result.failure };
   return {
     kind: 'ready',
     store,
     workspace,
+    organization: result.organization,
     tickets: ticketsResult.tickets,
-    notice: null,
+    notice,
   };
+}
+
+function boardContext(organization: Organization, boardId: string): BoardContext | null {
+  const board = organization.boards.find((item) => item.id === boardId);
+  const manager = organization.agents.find((agent) => agent.id === board?.ownerAgentId);
+  return board && manager ? { board, manager } : null;
 }
 
 function downloadJson(fileName: string, value: unknown): void {
@@ -233,7 +257,7 @@ export function App({ openWorkspace }: AppProps) {
         window.history.replaceState(historyState, '', nextUrl);
       } else {
         if (
-          currentRoute.kind === 'board' &&
+          (currentRoute.kind === 'board' || currentRoute.kind === 'team') &&
           nextRoute.kind === 'ticket' &&
           nextRoute.workspace === currentRoute.workspace
         ) {
@@ -376,7 +400,7 @@ export function App({ openWorkspace }: AppProps) {
   }
 
   function openBoardFromSidebar() {
-    if (route.kind === 'ticket') {
+    if (route.kind !== 'board') {
       navigate({ kind: 'board', workspace: activeKind });
       return;
     }
@@ -385,7 +409,7 @@ export function App({ openWorkspace }: AppProps) {
   }
 
   function openChatFromSidebar() {
-    if (route.kind === 'ticket') {
+    if (route.kind !== 'board') {
       navigate({ kind: 'board', workspace: activeKind }, { openChatOnBoard: true });
       return;
     }
@@ -447,38 +471,15 @@ export function App({ openWorkspace }: AppProps) {
     }
     switch (result.status) {
       case 'created':
-        setView({
-          kind: 'ready',
-          store,
-          workspace: result.workspace,
-          tickets: [],
-          notice: null,
-        });
-        break;
       case 'existing': {
-        const listed = await store.listBoardTickets();
-        if (workspaceGenRef.current !== expectedWorkspaceGen) {
-          return;
-        }
-        if (listed.status === 'failed') {
-          setView({ kind: 'unavailable', store, failure: listed.failure });
-          break;
-        }
-        if (listed.status === 'setup-required') {
-          setView({
-            kind: 'unavailable',
-            store,
-            failure: { operation: 'ticket-list', errorType: 'InvalidStoredData' },
-          });
-          break;
-        }
-        setView({
-          kind: 'ready',
+        const ready = await loadWorkspaceView(
           store,
-          workspace: result.workspace,
-          tickets: listed.tickets,
-          notice: 'A company was already set up in this browser, so Hive opened its board.',
-        });
+          result.workspace,
+          result.status === 'existing'
+            ? 'A company was already set up in this browser, so Hive opened its board.'
+            : null,
+        );
+        if (workspaceGenRef.current === expectedWorkspaceGen) setView(ready);
         break;
       }
       case 'rejected':
@@ -593,6 +594,28 @@ export function App({ openWorkspace }: AppProps) {
     downloadJson(`hive-diagnostics-${store.kind}-${stamp}.json`, result.diagnostics);
   }
 
+  const detailTicket =
+    route.kind === 'ticket' &&
+    ticketView.kind === 'loaded' &&
+    ticketView.workspaceKind === activeKind &&
+    ticketView.key === route.ticketKey
+      ? ticketView.detail.ticket
+      : null;
+  const selection =
+    view.kind === 'ready'
+      ? boardContext(
+          view.organization,
+          route.kind === 'team'
+            ? route.boardId
+            : (detailTicket?.boardId ?? view.workspace.board.id),
+        )
+      : null;
+  const section =
+    route.kind === 'teams' || route.kind === 'team'
+      ? 'Teams'
+      : route.kind === 'agents' || route.kind === 'agent'
+        ? 'Agents'
+        : null;
   const store = view.kind === 'loading' ? null : view.store;
   const busy = view.kind === 'setup' && view.saving;
   const hasSidebar = view.kind === 'ready';
@@ -622,12 +645,12 @@ export function App({ openWorkspace }: AppProps) {
             <span aria-hidden="true">/</span>
             {route.kind === 'ticket' ? (
               <>
-                <span>{view.workspace.rootAgent.name}’s board</span>
+                {detailTicket && selection && <span>{selection.manager.name}’s board</span>}
                 <span aria-hidden="true">/</span>
                 <strong>{route.ticketKey}</strong>
               </>
             ) : (
-              <strong>{view.workspace.rootAgent.name}’s board</strong>
+              <strong>{section ?? `${view.workspace.rootAgent.name}’s board`}</strong>
             )}
           </span>
         )}
@@ -770,6 +793,50 @@ export function App({ openWorkspace }: AppProps) {
                   {view.tickets.length}
                 </span>
               </button>
+              <WorkspaceLink
+                className={section === 'Teams' ? 'nav-item is-active' : 'nav-item'}
+                to={{ kind: 'teams', workspace: activeKind }}
+                current={section === 'Teams'}
+                title="Teams"
+                navigate={navigate}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  aria-hidden="true"
+                >
+                  <rect x="6" y="1.5" width="4" height="4" rx="1" />
+                  <path d="M8 5.5v3M3.5 11V8.5h9V11" />
+                  <rect x="1.5" y="11" width="4" height="3.5" rx="1" />
+                  <rect x="10.5" y="11" width="4" height="3.5" rx="1" />
+                </svg>
+                <span className="nav-text">Teams</span>
+              </WorkspaceLink>
+              <WorkspaceLink
+                className={section === 'Agents' ? 'nav-item is-active' : 'nav-item'}
+                to={{ kind: 'agents', workspace: activeKind }}
+                current={section === 'Agents'}
+                title="Agents"
+                navigate={navigate}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  aria-hidden="true"
+                >
+                  <circle cx="6" cy="5" r="2.7" />
+                  <path d="M1.5 14v-1a4.5 3.5 0 0 1 9 0v1M10 2.5a2.7 2.7 0 0 1 0 5.1M11 9.5a4 3 0 0 1 3.5 3.5v1" />
+                </svg>
+                <span className="nav-text">Agents</span>
+              </WorkspaceLink>
             </nav>
 
             <div className="slot-card" aria-label="Active work slot">
@@ -827,36 +894,62 @@ export function App({ openWorkspace }: AppProps) {
                 }}
               />
             )}
-            {view.kind === 'ready' && route.kind === 'board' && (
-              <RootWorkspace
-                key={activeKind}
-                store={view.store}
-                workspaceKind={activeKind}
-                workspace={view.workspace}
-                tickets={view.tickets}
-                activeActor={activeActor}
-                notice={view.notice}
-                actionError={actionError}
-                claiming={claiming}
-                initialDrawerMode={pendingBoardDrawer}
-                drawerCommand={drawerCommand}
-                restoreFocusTicketKey={restoreFocusTicketKey}
-                onFocusRestored={clearRestoreFocus}
-                onDrawerSelectionChange={handleDrawerSelectionChange}
-                onOpenTicket={(ticketKey: TicketKey) => {
-                  navigate({ kind: 'ticket', workspace: activeKind, ticketKey });
-                }}
-                onCreateRequest={(body, operationId) =>
-                  handleCreateRequest(view.store, body, operationId)
-                }
-                onAppendMessage={(ticketId, body, operationId) =>
-                  handleAppendMessage(view.store, ticketId, body, operationId)
-                }
-                onClaimTicket={(ticketId) =>
-                  handleClaimTicket(view.store, view.workspace.rootAgent.name, ticketId)
-                }
-              />
+            {view.kind === 'ready' &&
+              (route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent') && (
+                <OrganizationView
+                  key={formatRoute(route)}
+                  store={view.store}
+                  route={route}
+                  actor={activeActor}
+                  organization={view.organization}
+                  navigate={navigate}
+                  onSaved={(organization) => {
+                    setView((current) =>
+                      current.kind === 'ready' &&
+                      current.store === view.store &&
+                      current.organization.orgRevision < organization.orgRevision
+                        ? { ...current, organization }
+                        : current,
+                    );
+                  }}
+                />
+              )}
+            {view.kind === 'ready' && !selection && (route.kind === 'team' || detailTicket) && (
+              <p role="alert">Team board not found.</p>
             )}
+            {view.kind === 'ready' &&
+              (route.kind === 'board' || route.kind === 'team') &&
+              selection && (
+                <RootWorkspace
+                  key={selection.board.id}
+                  selection={selection}
+                  store={view.store}
+                  workspaceKind={activeKind}
+                  workspace={view.workspace}
+                  tickets={view.tickets}
+                  activeActor={activeActor}
+                  notice={view.notice}
+                  actionError={actionError}
+                  claiming={claiming}
+                  initialDrawerMode={pendingBoardDrawer}
+                  drawerCommand={drawerCommand}
+                  restoreFocusTicketKey={restoreFocusTicketKey}
+                  onFocusRestored={clearRestoreFocus}
+                  onDrawerSelectionChange={handleDrawerSelectionChange}
+                  onOpenTicket={(ticketKey: TicketKey) => {
+                    navigate({ kind: 'ticket', workspace: activeKind, ticketKey });
+                  }}
+                  onCreateRequest={(body, operationId) =>
+                    handleCreateRequest(view.store, body, operationId)
+                  }
+                  onAppendMessage={(ticketId, body, operationId) =>
+                    handleAppendMessage(view.store, ticketId, body, operationId)
+                  }
+                  onClaimTicket={(ticketId) =>
+                    handleClaimTicket(view.store, view.workspace.rootAgent.name, ticketId)
+                  }
+                />
+              )}
             {view.kind === 'ready' && route.kind === 'ticket' && (
               <>
                 {(ticketView.kind === 'idle' ||
@@ -866,8 +959,10 @@ export function App({ openWorkspace }: AppProps) {
                 )}
                 {ticketView.kind === 'loaded' &&
                   ticketView.workspaceKind === activeKind &&
-                  ticketView.key === route.ticketKey && (
+                  ticketView.key === route.ticketKey &&
+                  selection && (
                     <TicketDetail
+                      selection={selection}
                       key={`${activeKind}:${ticketView.detail.ticket.key}`}
                       variant="page"
                       workspaceKind={activeKind}
@@ -878,7 +973,9 @@ export function App({ openWorkspace }: AppProps) {
                       claiming={claiming}
                       onBackToBoard={(ticketKey) => {
                         navigate(
-                          { kind: 'board', workspace: activeKind },
+                          selection.board.id === view.workspace.board.id
+                            ? { kind: 'board', workspace: activeKind }
+                            : { kind: 'team', workspace: activeKind, boardId: selection.board.id },
                           { restoreFocusTicketKey: ticketKey },
                         );
                       }}

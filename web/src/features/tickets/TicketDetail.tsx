@@ -6,6 +6,7 @@ import {
   type MouseEvent,
   type SubmitEvent,
 } from 'react';
+import type { BoardContext } from './board';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { AppendMessageResult, Workspace } from '../../workspace/store';
@@ -40,6 +41,7 @@ const TABS: readonly { id: DetailTab; label: string }[] = [
 interface TicketDetailBaseProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
+  selection: BoardContext;
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
@@ -108,9 +110,9 @@ function describeAppendError(
 function describeActivity(
   activity: TicketActivity,
   ticketKey: TicketKey,
-  workspace: Workspace,
+  selection: BoardContext,
 ): string {
-  const actor = formatActorName(activity.actor, workspace.rootAgent);
+  const actor = formatActorName(activity.actor, selection.manager);
   switch (activity.kind) {
     case 'ticket-created':
       return `${actor} opened ${ticketKey} in To Do`;
@@ -124,6 +126,7 @@ export function TicketDetail(props: TicketDetailProps) {
     variant,
     workspaceKind,
     workspace,
+    selection,
     detail,
     activeActor,
     actionError,
@@ -132,9 +135,14 @@ export function TicketDetail(props: TicketDetailProps) {
     onAppendMessage,
   } = props;
   const { ticket, messages, activities } = detail;
-  const { rootAgent } = workspace;
+  const { manager, board } = selection;
+  const isRoot = board.id === workspace.board.id;
   const draftKey = draftStorageKey(workspaceKind, workspace.company.id, ticket.id);
-  const boardHref = formatRoute({ kind: 'board', workspace: workspaceKind });
+  const boardHref = formatRoute(
+    isRoot
+      ? { kind: 'board', workspace: workspaceKind }
+      : { kind: 'team', workspace: workspaceKind, boardId: board.id },
+  );
   const ticketHref = formatRoute({
     kind: 'ticket',
     workspace: workspaceKind,
@@ -205,10 +213,10 @@ export function TicketDetail(props: TicketDetailProps) {
     if (result.status === 'rejected' && result.reason === 'operation-id-conflict') {
       setDraft(rotateDraftOperationId(draftKey, submitted));
     }
-    setComposerError(describeAppendError(result, rootAgent.name));
+    setComposerError(describeAppendError(result, manager.name));
   }
 
-  const actorLabel = formatActorName(activeActor, rootAgent);
+  const actorLabel = formatActorName(activeActor, manager);
   const statusChipClass = ticket.state.status === 'in-progress' ? 'chip chip-live' : 'chip';
   const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
 
@@ -283,7 +291,7 @@ export function TicketDetail(props: TicketDetailProps) {
               <ol className="history-list compact">
                 {activities.map((activity) => (
                   <li key={activity.id} className="history-item">
-                    <span>{describeActivity(activity, ticket.key, workspace)}</span>
+                    <span>{describeActivity(activity, ticket.key, selection)}</span>
                     <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
                   </li>
                 ))}
@@ -312,7 +320,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 }
               >
                 <div className="message-meta">
-                  <strong>{formatActorName(message.actor, rootAgent)}</strong>
+                  <strong>{formatActorName(message.actor, manager)}</strong>
                   <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
                 </div>
                 <p className="message-body">{message.body}</p>
@@ -320,43 +328,45 @@ export function TicketDetail(props: TicketDetailProps) {
             ))}
           </ol>
 
-          <form
-            className="composer"
-            onSubmit={(event) => {
-              void handleReplySubmit(event);
-            }}
-          >
-            <div className="field">
-              <label htmlFor={`${idPrefix}-reply-${ticket.key}`}>
-                {activeActor.kind === 'agent' ? `Follow-up as ${rootAgent.name}` : 'Reply as Owner'}
-              </label>
-              <textarea
-                id={`${idPrefix}-reply-${ticket.key}`}
-                rows={variant === 'drawer' ? 2 : 3}
-                disabled={sending}
-                value={draft.body}
-                placeholder={
-                  activeActor.kind === 'agent'
-                    ? `Ask the owner a follow-up on ${ticket.key}…`
-                    : `Reply to ${rootAgent.name} on ${ticket.key}…`
-                }
-                onChange={(event) => {
-                  updateDraftBody(event.target.value);
-                }}
-              />
-            </div>
-            {composerError && (
-              <div className="failure" role="alert">
-                {composerError}
+          {isRoot && (
+            <form
+              className="composer"
+              onSubmit={(event) => {
+                void handleReplySubmit(event);
+              }}
+            >
+              <div className="field">
+                <label htmlFor={`${idPrefix}-reply-${ticket.key}`}>
+                  {activeActor.kind === 'agent' ? `Follow-up as ${manager.name}` : 'Reply as Owner'}
+                </label>
+                <textarea
+                  id={`${idPrefix}-reply-${ticket.key}`}
+                  rows={variant === 'drawer' ? 2 : 3}
+                  disabled={sending}
+                  value={draft.body}
+                  placeholder={
+                    activeActor.kind === 'agent'
+                      ? `Ask the owner a follow-up on ${ticket.key}…`
+                      : `Reply to ${manager.name} on ${ticket.key}…`
+                  }
+                  onChange={(event) => {
+                    updateDraftBody(event.target.value);
+                  }}
+                />
               </div>
-            )}
-            <div className="composer-actions">
-              <span className="composer-actor">Sending as {actorLabel}</span>
-              <button className="btn btn-primary" type="submit" disabled={sending}>
-                {sending ? 'Sending…' : 'Send reply'}
-              </button>
-            </div>
-          </form>
+              {composerError && (
+                <div className="failure" role="alert">
+                  {composerError}
+                </div>
+              )}
+              <div className="composer-actions">
+                <span className="composer-actor">Sending as {actorLabel}</span>
+                <button className="btn btn-primary" type="submit" disabled={sending}>
+                  {sending ? 'Sending…' : 'Send reply'}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       )}
 
@@ -371,7 +381,7 @@ export function TicketDetail(props: TicketDetailProps) {
           <ol className="history-list">
             {activities.map((activity) => (
               <li key={activity.id} className="history-item">
-                <span>{describeActivity(activity, ticket.key, workspace)}</span>
+                <span>{describeActivity(activity, ticket.key, selection)}</span>
                 <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
               </li>
             ))}
@@ -427,7 +437,7 @@ export function TicketDetail(props: TicketDetailProps) {
                   onCloseDrawer(ticket.key);
                 }}
               >
-                ✕
+                ×
               </button>
             </div>
           </div>
@@ -435,7 +445,7 @@ export function TicketDetail(props: TicketDetailProps) {
           <div className="drawer-title-block">
             <div className="drawer-title-row">
               <h2 className="drawer-title">{ticket.openingMessage}</h2>
-              {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+              {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -456,22 +466,20 @@ export function TicketDetail(props: TicketDetailProps) {
               </div>
               <div className="meta-cell">
                 <dt>Requester</dt>
-                <dd data-testid="ticket-requester">
-                  {formatActorName(ticket.requester, rootAgent)}
-                </dd>
+                <dd data-testid="ticket-requester">{formatActorName(ticket.requester, manager)}</dd>
               </div>
               <div className="meta-cell">
                 <dt>Assignee</dt>
-                <dd data-testid="ticket-assignee">{rootAgent.name}</dd>
+                <dd data-testid="ticket-assignee">{manager.name}</dd>
               </div>
               <div className="meta-cell">
                 <dt>Current board</dt>
-                <dd data-testid="ticket-board">{rootAgent.name}’s board</dd>
+                <dd data-testid="ticket-board">{manager.name}’s board</dd>
               </div>
               <div className="meta-cell meta-cell-span">
                 <dt>Next actor</dt>
                 <dd data-testid="ticket-next-actor">
-                  {formatActorName(ticket.nextActor, rootAgent)}
+                  {formatActorName(ticket.nextActor, manager)}
                 </dd>
               </div>
             </dl>
@@ -506,11 +514,11 @@ export function TicketDetail(props: TicketDetailProps) {
             }
           }}
         >
-          <span aria-hidden="true">← </span>Back to {rootAgent.name}’s board
+          <span aria-hidden="true">← </span>Back to {manager.name}’s board
         </a>
         <div className="header-actions">
           <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
-          {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+          {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
             <button
               type="button"
               className="btn btn-primary"
@@ -546,19 +554,19 @@ export function TicketDetail(props: TicketDetailProps) {
           </div>
           <div className="meta-cell">
             <dt>Requester</dt>
-            <dd data-testid="ticket-requester">{formatActorName(ticket.requester, rootAgent)}</dd>
+            <dd data-testid="ticket-requester">{formatActorName(ticket.requester, manager)}</dd>
           </div>
           <div className="meta-cell">
             <dt>Assignee</dt>
-            <dd data-testid="ticket-assignee">{rootAgent.name}</dd>
+            <dd data-testid="ticket-assignee">{manager.name}</dd>
           </div>
           <div className="meta-cell">
             <dt>Current board</dt>
-            <dd data-testid="ticket-board">{rootAgent.name}’s board</dd>
+            <dd data-testid="ticket-board">{manager.name}’s board</dd>
           </div>
           <div className="meta-cell">
             <dt>Next actor</dt>
-            <dd data-testid="ticket-next-actor">{formatActorName(ticket.nextActor, rootAgent)}</dd>
+            <dd data-testid="ticket-next-actor">{formatActorName(ticket.nextActor, manager)}</dd>
           </div>
         </dl>
       </header>

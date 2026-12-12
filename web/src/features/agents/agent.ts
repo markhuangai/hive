@@ -4,15 +4,34 @@ import { CompanyIdSchema } from '../organization/company';
 export const AgentIdSchema = z.string().startsWith('agent-').brand<'AgentId'>();
 export type AgentId = z.infer<typeof AgentIdSchema>;
 
-export const AgentSchema = z.object({
+const ProfileSchema = z.strictObject({
   id: AgentIdSchema,
   companyId: CompanyIdSchema,
   name: z.string().trim().min(1),
-  managerId: AgentIdSchema.nullable(),
+  role: z.string().trim(),
+  responsibilities: z.string().trim(),
   createdAt: z.iso.datetime(),
 });
+export const ScaleSchema = z.number().int().positive();
+export const AgentSchema = z.discriminatedUnion('kind', [
+  ProfileSchema.extend({ kind: z.literal('manager'), managerId: AgentIdSchema.nullable() }),
+  ProfileSchema.extend({ kind: z.literal('sme'), managerId: AgentIdSchema, scale: ScaleSchema }),
+]);
 export type Agent = z.infer<typeof AgentSchema>;
 
 export function newAgentId(): AgentId {
   return AgentIdSchema.parse(`agent-${crypto.randomUUID()}`);
+}
+
+export function getInitials(name: string): string {
+  const parts = name
+    .trim()
+    .split(/\s+/)
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    return 'H';
+  }
+  const first = parts[0]?.[0] ?? '';
+  const last = parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? '') : '';
+  return `${first}${last}`.toUpperCase();
 }

@@ -1,3 +1,6 @@
+import { AgentIdSchema, type AgentId } from '../features/agents/agent';
+import type { OrganizationChange } from '../features/organization/reporting';
+import { deriveTicketPrefix } from '../features/tickets/board';
 import { OperationIdSchema, type Ticket } from '../features/tickets/ticket';
 import type { StorageFailure, Workspace, WorkspaceStore } from './store';
 
@@ -10,11 +13,85 @@ const SAMPLE_OP_SECOND_REQUEST = OperationIdSchema.parse('sample-ns-2-create');
 export type SampleSeedResult =
   { status: 'ready'; tickets: Ticket[] } | { status: 'failed'; failure: StorageFailure };
 
+function sampleProfiles(root: AgentId): OrganizationChange[] {
+  const maya = AgentIdSchema.parse('agent-sample-finance');
+  return [
+    {
+      kind: 'team',
+      agentId: maya,
+      name: 'Maya',
+      managerId: root,
+      teamName: 'Finance',
+      prefix: deriveTicketPrefix('Finance'),
+      role: 'Coordinate financial reporting and payments.',
+      responsibilities: 'Reporting, planning',
+    },
+    {
+      kind: 'team',
+      agentId: AgentIdSchema.parse('agent-sample-billing'),
+      name: 'Dana',
+      managerId: maya,
+      teamName: 'Billing',
+      prefix: deriveTicketPrefix('Billing'),
+      role: 'Manage customer billing and collections.',
+      responsibilities: 'Billing, collections',
+    },
+    {
+      kind: 'sme',
+      agentId: AgentIdSchema.parse('agent-sample-tax'),
+      name: 'Ben',
+      managerId: maya,
+      role: 'Check invoices for tax compliance.',
+      responsibilities: 'Invoices, tax',
+    },
+    {
+      kind: 'sme',
+      agentId: AgentIdSchema.parse('agent-sample-payroll'),
+      name: 'Bea',
+      managerId: maya,
+      role: 'Reconcile invoices and payroll.',
+      responsibilities: 'Invoices, payroll',
+    },
+  ];
+}
+
+async function ensureSampleOrganization(
+  store: WorkspaceStore,
+  root: AgentId,
+): Promise<StorageFailure | null> {
+  const initial = await store.loadOrganization();
+  if (initial.status === 'failed') return initial.failure;
+  let org = initial.organization;
+  for (const change of sampleProfiles(root)) {
+    if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+    const result = await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: org.orgRevision,
+      change,
+    });
+    if (result.status === 'failed') return result.failure;
+    if (result.status === 'saved') {
+      org = result.organization;
+      continue;
+    }
+    if (result.reason === 'stale-revision') {
+      const latest = await store.loadOrganization();
+      if (latest.status === 'failed') return latest.failure;
+      org = latest.organization;
+      if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+    }
+    return { operation: 'org-save', errorType: result.reason };
+  }
+  return null;
+}
+
 /** Seeds the Northstar Studio sample through the same ticket operations used by the UI. */
 export async function ensureSampleTickets(
   store: WorkspaceStore,
   workspace: Workspace,
 ): Promise<SampleSeedResult> {
+  const failure = await ensureSampleOrganization(store, workspace.rootAgent.id);
+  if (failure) return { status: 'failed', failure };
   const initial = await store.listBoardTickets();
   if (initial.status === 'failed') {
     return { status: 'failed', failure: initial.failure };

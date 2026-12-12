@@ -1,12 +1,22 @@
 import type { IDBPObjectStore, IDBPTransaction, StoreNames } from 'idb';
 import { z } from 'zod';
 import { AgentSchema, newAgentId, type Agent } from '../features/agents/agent';
+import {
+  OrganizationInputSchema,
+  OrganizationSchema,
+  applyOrganizationChange,
+  validateOrganization,
+  type Organization,
+  type OrganizationInput,
+  type OrganizationRejection,
+} from '../features/organization/reporting';
 import { CompanySchema, newCompanyId, type Company } from '../features/organization/company';
 import {
   BoardSchema,
   deriveTicketPrefix,
   newBoardId,
   type Board,
+  type BoardId,
   type IssuedPrefix,
 } from '../features/tickets/board';
 import {
@@ -40,6 +50,7 @@ import {
   TICKET_LIST_STORES,
   TICKET_MESSAGE_STORES,
   WORKSPACE_KEY,
+  WorkspacePointerSchema,
   openHiveDatabase,
   type HiveDatabase,
   type HiveDb,
@@ -50,6 +61,8 @@ import {
   createDiagnosticLog,
   errorType,
   type DiagnosticExport,
+  type DiagnosticFields,
+  type OrganizationFields,
   type DiagnosticLog,
   type StorageOperation,
 } from './diagnostics';
@@ -166,6 +179,13 @@ export type TicketDetailResult =
   | { status: 'not-found' }
   | { status: 'failed'; failure: StorageFailure };
 
+export type OrganizationRead =
+  { status: 'loaded'; organization: Organization } | { status: 'failed'; failure: StorageFailure };
+export type OrganizationResult =
+  | { status: 'saved'; organization: Organization }
+  | OrganizationRejection
+  | { status: 'failed'; failure: StorageFailure };
+
 export interface WorkspaceStore {
   readonly kind: WorkspaceKind;
   setUp(input: SetupInput): Promise<SetupResult>;
@@ -173,7 +193,9 @@ export interface WorkspaceStore {
   createRootRequest(input: CreateRootRequestInput): Promise<CreateTicketResult>;
   claimRootTicket(input: ClaimRootTicketInput): Promise<ClaimTicketResult>;
   appendTicketMessage(input: AppendTicketMessageInput): Promise<AppendMessageResult>;
-  listBoardTickets(): Promise<ListTicketsResult>;
+  loadOrganization(): Promise<OrganizationRead>;
+  saveOrganization(input: OrganizationInput): Promise<OrganizationResult>;
+  listBoardTickets(boardId?: BoardId): Promise<ListTicketsResult>;
   loadTicketDetail(ticketId: TicketId): Promise<TicketDetailResult>;
   loadTicketDetailByKey(rawKey: string): Promise<TicketDetailResult>;
   exportDiagnostics(): Promise<ExportResult>;
@@ -198,6 +220,7 @@ const StoredWorkspaceSchema = z
   .refine(
     ({ company, rootAgent, board }) =>
       rootAgent.companyId === company.id &&
+      rootAgent.kind === 'manager' &&
       rootAgent.managerId === null &&
       board.companyId === company.id &&
       board.ownerAgentId === rootAgent.id,
@@ -214,10 +237,9 @@ async function loadWorkspace<
     readonly WorkspaceReadStoreName[],
     Mode
   >;
-  const pointer = await tx.objectStore('workspace').get(WORKSPACE_KEY);
-  if (!pointer) {
-    return null;
-  }
+  const saved = await tx.objectStore('workspace').get(WORKSPACE_KEY);
+  if (saved === undefined) return null;
+  const pointer = parseStored(WorkspacePointerSchema, saved, 'workspace');
   const [company, rootAgent, board] = await Promise.all([
     tx.objectStore('companies').get(pointer.companyId),
     tx.objectStore('agents').get(pointer.rootAgentId),
@@ -260,6 +282,97 @@ function workspaceFields(workspace: Workspace) {
     boardId: workspace.board.id,
     prefix: workspace.board.prefix,
   };
+}
+
+async function readOrganization(
+  tx: IDBPTransaction<HiveDatabase, typeof SETUP_STORES, 'readonly' | 'readwrite'>,
+  fields: DiagnosticFields,
+) {
+  const [saved, companies, agents, boards, prefixes] = await Promise.all([
+    tx.objectStore('workspace').get(WORKSPACE_KEY),
+    tx.objectStore('companies').getAll(),
+    tx.objectStore('agents').getAll(),
+    tx.objectStore('boards').getAll(),
+    tx.objectStore('prefixes').getAll(),
+  ]);
+  const pointer = parseStored(WorkspacePointerSchema, saved, 'workspace');
+  fields.companyId = pointer.companyId;
+  fields.rootAgentId = pointer.rootAgentId;
+  fields.observedRevision = pointer.orgRevision;
+  const company = parseStored(CompanySchema, companies[0], 'company');
+  const organization = parseStored(
+    OrganizationSchema,
+    { ...pointer, agents, boards, prefixes },
+    'organization',
+  );
+  if (
+    companies.length !== 1 ||
+    company.id !== organization.companyId ||
+    validateOrganization(organization)
+  )
+    throw new InvalidStoredDataError('Inconsistent organization');
+  return { pointer, organization };
+}
+
+async function writeOrganization(
+  tx: IDBPTransaction<HiveDatabase, typeof SETUP_STORES, 'readwrite'>,
+  input: OrganizationInput,
+  fields: DiagnosticFields,
+) {
+  const { pointer, organization } = await readOrganization(tx, fields);
+  const { change } = input;
+  const previous = organization.agents.find((agent) => agent.id === change.agentId);
+  const previousBoard = organization.boards.find(
+    (item) =>
+      item.ownerAgentId === (previous?.kind === 'sme' ? previous.managerId : change.agentId),
+  );
+  if (previousBoard) {
+    fields.boardId = previousBoard.id;
+    fields.prefix = previousBoard.prefix;
+  }
+  if (previous) {
+    fields.previousManagerId = previous.managerId;
+    if (previous.kind === 'sme') fields.previousScale = previous.scale;
+  }
+  const result = applyOrganizationChange(organization, input);
+  if (result.status === 'rejected') return result;
+  const { organization: next, agent, team } = result;
+  const board = next.boards.find(
+    (item) => item.ownerAgentId === (agent.kind === 'manager' ? agent.id : agent.managerId),
+  );
+  const changedFields: NonNullable<OrganizationFields['changedFields']> = [];
+  if (previous?.role !== agent.role) changedFields.push('role');
+  if (previous?.responsibilities !== agent.responsibilities) changedFields.push('responsibilities');
+  if (!previous) changedFields.push('name');
+  if (team) changedFields.push('teamName', 'prefix');
+  if (previous?.managerId !== agent.managerId) changedFields.push('managerId');
+  if (agent.kind === 'sme' && fields.previousScale !== agent.scale) changedFields.push('scale');
+  const committed = {
+    changedFields,
+    resultingRevision: next.orgRevision,
+    resultingManagerId: agent.managerId,
+    ...(agent.kind === 'sme' ? { resultingScale: agent.scale } : {}),
+    ...(board ? { boardId: board.id, prefix: board.prefix } : {}),
+  };
+  const writes: Promise<unknown>[] = [];
+  try {
+    const agents = tx.objectStore('agents');
+    writes.push(change.kind === 'profile' ? agents.put(agent) : agents.add(agent));
+    if (team) {
+      writes.push(tx.objectStore('boards').add(team.board));
+      writes.push(tx.objectStore('prefixes').add(team.issued));
+    }
+    writes.push(
+      tx.objectStore('workspace').put({ ...pointer, orgRevision: next.orgRevision }, WORKSPACE_KEY),
+    );
+  } catch (error) {
+    // A synchronous exception while queuing a request does not roll back earlier requests.
+    tx.abort();
+    await Promise.allSettled(writes);
+    throw error;
+  }
+  await Promise.all(writes);
+  return { status: 'saved' as const, organization: next, committed };
 }
 
 function createWorkspaceStore(
@@ -347,6 +460,9 @@ function createWorkspaceStore(
         id: newAgentId(),
         companyId: company.id,
         name: rootManagerName,
+        kind: 'manager',
+        role: '',
+        responsibilities: '',
         managerId: null,
         createdAt,
       };
@@ -354,6 +470,7 @@ function createWorkspaceStore(
         id: newBoardId(),
         companyId: company.id,
         ownerAgentId: rootAgent.id,
+        teamName: company.name,
         prefix: deriveTicketPrefix(companyName),
         createdAt,
       };
@@ -366,6 +483,7 @@ function createWorkspaceStore(
         companyId: company.id,
         rootAgentId: rootAgent.id,
         boardId: board.id,
+        orgRevision: 0,
         setupOperationId: operationId,
         createdAt,
       };
@@ -937,7 +1055,12 @@ function createWorkspaceStore(
         }
 
         const rawTicket = await transaction.objectStore('tickets').get(input.ticketId);
-        if (!rawTicket) {
+        const ticket = rawTicket && parseStored(TicketSchema, rawTicket, 'ticket');
+        if (
+          !ticket ||
+          ticket.boardId !== workspace.board.id ||
+          ticket.companyId !== workspace.company.id
+        ) {
           await transaction.done;
           await log.record({
             level: 'warn',
@@ -950,7 +1073,6 @@ function createWorkspaceStore(
           });
           return { status: 'rejected', reason: 'ticket-not-found' };
         }
-        const ticket = parseStored(TicketSchema, rawTicket, 'ticket');
 
         if (input.actor.kind === 'agent') {
           if (input.actor.agentId !== ticket.assigneeAgentId) {
@@ -1067,7 +1189,104 @@ function createWorkspaceStore(
       }
     },
 
-    async listBoardTickets() {
+    async loadOrganization() {
+      const fields: DiagnosticFields = {
+        event: 'organization.read',
+        operationId: crypto.randomUUID(),
+        attempt: 1,
+        level: 'error',
+        outcome: 'failed',
+      };
+      const started = performance.now();
+      try {
+        const tx = db.transaction(SETUP_STORES, 'readonly');
+        const [{ organization }] = await Promise.all([readOrganization(tx, fields), tx.done]);
+        return { status: 'loaded', organization };
+      } catch (error) {
+        const failure: StorageFailure = { operation: 'org-read', errorType: errorType(error) };
+        await log.record({
+          ...fields,
+          attemptedOperation: failure.operation,
+          errorType: failure.errorType,
+          elapsedMs: performance.now() - started,
+        });
+        return { status: 'failed', failure };
+      }
+    },
+
+    async saveOrganization(input) {
+      const started = performance.now();
+      const fields: DiagnosticFields = {
+        event: 'organization.edit',
+        operationId: crypto.randomUUID(),
+        attempt: 1,
+        level: 'info',
+        outcome: 'started',
+      };
+      const parsed = OrganizationInputSchema.safeParse(input);
+      if (!parsed.success) {
+        await log.record({
+          ...fields,
+          level: 'warn',
+          outcome: 'rejected',
+          reason: 'invalid-input',
+          elapsedMs: performance.now() - started,
+        });
+        return { status: 'rejected', reason: 'invalid-input' };
+      }
+      const { change, actor, expectedRevision } = parsed.data;
+      Object.assign(fields, {
+        actor,
+        expectedRevision,
+        agentId: change.agentId,
+        editKind: change.kind,
+        attemptedManagerId: change.managerId,
+      });
+      if (change.kind === 'profile' && change.scale !== undefined)
+        fields.attemptedScale = change.scale;
+      if (change.kind === 'team') fields.prefix = change.prefix;
+      await log.record(fields);
+      try {
+        const tx = db.transaction(SETUP_STORES, 'readwrite');
+        // Preserve the failing request's cause even when IndexedDB also reports a generic abort.
+        const [write, commit] = await Promise.allSettled([
+          writeOrganization(tx, parsed.data, fields),
+          tx.done,
+        ]);
+        if (write.status === 'rejected') throw write.reason;
+        if (commit.status === 'rejected') throw commit.reason;
+        const result = write.value;
+        fields.elapsedMs = performance.now() - started;
+        if (result.status === 'rejected') {
+          await log.record({
+            ...fields,
+            level: 'warn',
+            outcome: 'rejected',
+            reason: result.reason,
+            path: result.path,
+            resultingRevision: fields.observedRevision,
+            resultingManagerId: fields.previousManagerId,
+            resultingScale: fields.previousScale,
+          });
+          return result;
+        }
+        await log.record({ ...fields, ...result.committed, outcome: 'saved' });
+        return { status: 'saved', organization: result.organization };
+      } catch (error) {
+        const failure: StorageFailure = { operation: 'org-save', errorType: errorType(error) };
+        await log.record({
+          ...fields,
+          level: 'error',
+          outcome: 'failed',
+          attemptedOperation: failure.operation,
+          errorType: failure.errorType,
+          elapsedMs: performance.now() - started,
+        });
+        return { status: 'failed', failure };
+      }
+    },
+
+    async listBoardTickets(boardId) {
       const operationId = crypto.randomUUID();
       try {
         const transaction = db.transaction(TICKET_LIST_STORES, 'readonly');
@@ -1076,10 +1295,17 @@ function createWorkspaceStore(
           await transaction.done;
           return { status: 'setup-required' };
         }
-        const range = IDBKeyRange.bound(
-          [workspace.board.id, 1],
-          [workspace.board.id, Number.MAX_SAFE_INTEGER],
-        );
+        const board =
+          boardId === undefined || boardId === workspace.board.id
+            ? workspace.board
+            : parseStored(
+                BoardSchema,
+                await transaction.objectStore('boards').get(boardId),
+                'team board',
+              );
+        if (board.companyId !== workspace.company.id)
+          throw new InvalidStoredDataError('Foreign board');
+        const range = IDBKeyRange.bound([board.id, 1], [board.id, Number.MAX_SAFE_INTEGER]);
         const rawTickets = await transaction
           .objectStore('tickets')
           .index('by-board-number')
@@ -1091,7 +1317,13 @@ function createWorkspaceStore(
             ticket.assigneeAgentId === workspace.rootAgent.id &&
             ticket.state.status === 'in-progress',
         ).length;
-        if (activeCount > 1) {
+        if (
+          tickets.some(
+            (ticket) => ticket.companyId !== workspace.company.id || ticket.boardId !== board.id,
+          )
+        )
+          throw new InvalidStoredDataError('Foreign ticket');
+        if (board.id === workspace.board.id && activeCount > 1) {
           throw new InvalidStoredDataError('Multiple active tickets stored on root board');
         }
         return { status: 'loaded', tickets };
@@ -1100,6 +1332,7 @@ function createWorkspaceStore(
         await log.record({
           level: 'error',
           event: 'ticket.list',
+          ...(boardId ? { boardId } : {}),
           operationId,
           outcome: 'failed',
           attemptedOperation: failure.operation,
