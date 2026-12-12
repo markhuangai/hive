@@ -13,6 +13,8 @@ import {
 import { CompanySchema, newCompanyId, type Company } from '../features/organization/company';
 import {
   BoardSchema,
+  IssuedPrefixSchema,
+  TicketPrefixSchema,
   deriveTicketPrefix,
   newBoardId,
   type Board,
@@ -544,6 +546,28 @@ async function claimWork(
     const ticket = parseStored(TicketSchema, await tickets.get(receipt.ticketId), 'ticket');
     if (ticket.companyId !== workspace.company.id)
       return { status: 'rejected', reason: 'operation-id-conflict' };
+    const history = parseStored(
+      z.array(TicketActivitySchema),
+      await tx
+        .objectStore('ticketActivities')
+        .index('by-ticket-sequence')
+        .getAll(IDBKeyRange.bound([ticket.id, 1], [ticket.id, activity.sequence])),
+      'claim history',
+    );
+    assertContiguousSequences(history, 'claim history');
+    const creation = history[0];
+    if (creation?.kind !== 'ticket-created' || history.at(-1)?.id !== activity.id)
+      throw new InvalidStoredDataError('Missing claim history');
+    const handoff = history.findLast((entry) => entry.kind === 'ticket-delegated');
+    const originalBoardId =
+      handoff?.toBoardId ??
+      creation.origin?.receivingBoardId ??
+      parseStored(
+        IssuedPrefixSchema,
+        await tx.objectStore('prefixes').get(TicketPrefixSchema.parse(ticket.key.split('-')[0])),
+        'issued prefix',
+      ).boardId;
+    if (boardId !== originalBoardId) return { status: 'rejected', reason: 'operation-id-conflict' };
     observeTicket(fields, ticket);
     fields.executionAttemptId = activity.id;
     fields.agentId = activity.actor.agentId;
@@ -1014,7 +1038,7 @@ function createWorkspaceStore(
       if (commit.status === 'rejected') throw commit.reason;
       const result = action.value;
       fields.elapsedMs = performance.now() - started;
-      if (event === 'ticket.claim') {
+      if (event === 'ticket.claim' && result.status !== 'replayed') {
         const { readyOrder = [], activeAttempts = [] } = fields;
         delete fields.readyOrder;
         delete fields.activeAttempts;

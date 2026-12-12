@@ -772,8 +772,21 @@ test('#41 restores chart centering and resize after an actor change hides the fo
       Math.abs(element.scrollLeft - (element.scrollWidth - element.clientWidth) / 2),
     );
   await expect.poll(offset).toBeLessThanOrEqual(1);
+  const scrolled = chart.evaluate(
+    (element) =>
+      new Promise<void>((resolve) => {
+        element.addEventListener(
+          'scrollend',
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+      }),
+  );
   await chart.focus();
   await page.keyboard.press('ArrowRight');
+  await scrolled;
   await expect.poll(offset).toBeGreaterThan(1);
   await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
   await expect.poll(offset).toBeGreaterThan(1);

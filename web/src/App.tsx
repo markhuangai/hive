@@ -246,8 +246,9 @@ export function App({ openWorkspace }: AppProps) {
   const [claimFeedback, setClaimFeedback] = useState<{
     operationId: OperationId;
     error?: string;
+    reload?: boolean;
   } | null>(null);
-  const actionError = claimFeedback?.error ?? null;
+  const actionError = claimFeedback?.reload ? null : (claimFeedback?.error ?? null);
   const [claiming, setClaiming] = useState(false);
   const [restoreFocusTicketKey, setRestoreFocusTicketKey] = useState<string | null>(null);
   const [boardDrawerMode, setBoardDrawerMode] = useState<RightDrawerMode>('closed');
@@ -828,28 +829,45 @@ export function App({ openWorkspace }: AppProps) {
       result.reason === 'ticket-already-claimed'
     ) {
       const latest = await store.loadTicketDetail(ticketId);
-      if (latest.status === 'loaded') {
-        await refreshTickets(
+      if (
+        workspaceGenRef.current !== expectedWorkspaceGen ||
+        routeGenRef.current !== expectedRouteGen
+      )
+        return;
+      if (latest.status !== 'loaded') {
+        const reason = latest.status === 'failed' ? latest.failure.errorType : 'ticket not found';
+        setClaimFeedback((current) =>
+          current?.operationId === operationId
+            ? {
+                operationId,
+                error: `Another attempt already claimed this ticket. Hive couldn’t refresh it (${reason}). Reload to read the latest state.`,
+                reload: true,
+              }
+            : current,
+        );
+        return;
+      }
+      await refreshTickets(
+        store,
+        latest.detail.ticket,
+        operationId,
+        expectedWorkspaceGen,
+        expectedRouteGen,
+      );
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === expectedWorkspaceGen &&
+        routeGenRef.current === expectedRouteGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === latest.detail.ticket.key
+      )
+        await refreshCurrentTicket(
           store,
-          latest.detail.ticket,
-          operationId,
+          ticketId,
+          latest.detail.ticket.key,
           expectedWorkspaceGen,
           expectedRouteGen,
         );
-        const currentRoute = activeRouteRef.current;
-        if (
-          workspaceGenRef.current === expectedWorkspaceGen &&
-          routeGenRef.current === expectedRouteGen &&
-          currentRoute.kind === 'ticket' &&
-          currentRoute.ticketKey === latest.detail.ticket.key
-        )
-          setTicketView({
-            kind: 'loaded',
-            workspaceKind: store.kind,
-            key: latest.detail.ticket.key,
-            detail: latest.detail,
-          });
-      }
     }
     const actingAgent =
       activeActor.kind === 'agent'
@@ -1307,6 +1325,19 @@ export function App({ openWorkspace }: AppProps) {
             )}
 
           <main className={route.kind === 'ticket' ? 'sheet main-detail' : 'sheet'}>
+            {claimFeedback?.reload && (
+              <div className="failure" role="alert">
+                <p>{claimFeedback.error}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.reload();
+                  }}
+                >
+                  Reload
+                </button>
+              </div>
+            )}
             {threadFailure && view.kind === 'ready' && (
               <p className="failure" role="alert">
                 Root chat couldn’t load owner conversations ({threadFailure.errorType}). Previously

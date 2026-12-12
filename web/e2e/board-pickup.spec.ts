@@ -505,6 +505,31 @@ test('full-page SME claims refresh the losing page and keep manager slots visibl
   );
 });
 
+test('a losing claim reports a failed recovery read and reload only reads the winning claim', async ({
+  page,
+  context,
+}) => {
+  await startCompany(page);
+  await link(page, 'AR-1').click();
+  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  const winner = await context.newPage();
+  await winner.goto('/owner/tickets/AR-1');
+  await winner.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+  await winner.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await expect(winner.getByTestId('ticket-state')).toHaveText('In Progress');
+  await setTicketMessageCount(winner, 'AR-1', 2);
+  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('couldn’t refresh');
+  await expect(page.getByRole('alert')).not.toContainText('has been refreshed');
+  await setTicketMessageCount(winner, 'AR-1', 1);
+  await page.getByRole('button', { name: 'Reload', exact: true }).click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
+  await page.getByRole('tab', { name: 'History' }).click();
+  await expect(
+    page.getByRole('tabpanel').getByRole('listitem').filter({ hasText: 'Rowan claimed AR-1' }),
+  ).toHaveCount(1);
+});
+
 test('an older AR-2 keeps board precedence over the newer Finance prefix', async ({ page }) => {
   await financeWork(page, ['Ben'], true);
   await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });

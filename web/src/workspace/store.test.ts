@@ -1844,6 +1844,16 @@ describe('replica pickup', () => {
       if (created.status !== 'created') throw Error('Child failed');
       tickets.push(await fixture.delegate(await fixture.claim(created.ticket), fixture.ben));
     }
+    const db = await openHiveDatabase('owner', () => undefined);
+    for (const [index, ticket] of tickets.entries()) {
+      const ready = {
+        ...ticket,
+        originalReadyAt: new Date(Date.UTC(2026, 11, 12, 0, 0, index)).toISOString(),
+      };
+      await db.put('tickets', ready);
+      tickets[index] = ready;
+    }
+    db.close();
     const saved = await fixture.store.saveOrganization({
       actor: { kind: 'owner' },
       expectedRevision: fixture.organization.orgRevision,
@@ -2362,6 +2372,38 @@ describe('replica pickup', () => {
       status: 'replayed',
       activity: { id: claimed.activity.id },
     });
+    expect(await f.store.claimTicket({ ...input, boardId: f.finance.id })).toMatchObject({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+  });
+
+  it('rejects a changed replay board for an SME claim and logs no replay eligibility decision', async () => {
+    const { store, input, billing } = await readyWork();
+    const claimed = await store.claimTicket(input);
+    if (claimed.status !== 'claimed') throw Error('Claim failed');
+    expect(await store.claimTicket(input)).toMatchObject({
+      status: 'replayed',
+      activity: { id: claimed.activity.id },
+    });
+    const events = (await diagnosticsOf(store)).events.filter(
+      (event) => event.operationId === input.operationId,
+    );
+    expect(events.filter((event) => event.outcome === 'evaluated')).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({
+      outcome: 'replayed',
+      executionAttemptId: claimed.activity.id,
+      reason: 'duplicate-operation',
+    });
+    expect(await store.claimTicket({ ...input, boardId: billing.id })).toMatchObject({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+    const detail = await store.loadTicketDetail(claimed.ticket.id);
+    if (detail.status !== 'loaded') throw Error('Read failed');
+    expect(
+      detail.detail.activities.filter((activity) => activity.id === claimed.activity.id),
+    ).toHaveLength(1);
   });
 
   it('serializes a Scale cut against a competing claim without evicting either active attempt', async () => {
