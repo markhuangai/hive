@@ -13,6 +13,7 @@ import {
 import {
   formatActorName,
   formatTicketStatus,
+  isAssignedManager,
   type Actor,
   type OperationId,
   type Ticket,
@@ -205,7 +206,10 @@ export function RootChatPanel({
     });
   }
 
-  const actorLabel = formatActorName(activeActor, rootAgent);
+  const actorLabel = formatActorName(activeActor, [rootAgent]);
+  const canReply =
+    selectedTicket?.boardId === workspace.board.id &&
+    (activeActor.kind === 'owner' || activeActor.agentId === rootAgent.id);
 
   return (
     <section className="chat-panel" aria-labelledby="root-chat-title">
@@ -341,18 +345,20 @@ export function RootChatPanel({
                   {formatTicketStatus(selectedTicket.state.status)}
                 </span>
               </div>
-              {activeActor.kind === 'agent' && selectedDetail?.ticket.state.status === 'todo' && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={claiming}
-                  onClick={() => {
-                    onClaimTicket(selectedTicket.id);
-                  }}
-                >
-                  Claim {selectedTicket.key}
-                </button>
-              )}
+              {selectedDetail?.ticket.state.status === 'todo' &&
+                selectedDetail.ticket.boardId === workspace.board.id &&
+                isAssignedManager(activeActor, rootAgent, selectedDetail.ticket) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={claiming}
+                    onClick={() => {
+                      onClaimTicket(selectedTicket.id);
+                    }}
+                  >
+                    Claim {selectedTicket.key}
+                  </button>
+                )}
             </div>
 
             {claimError && (
@@ -384,7 +390,7 @@ export function RootChatPanel({
                     }
                   >
                     <div className="message-meta">
-                      <strong>{formatActorName(message.actor, rootAgent)}</strong>
+                      <strong>{formatActorName(message.actor, [rootAgent])}</strong>
                       <time dateTime={message.createdAt}>
                         {formatMessageTime(message.createdAt)}
                       </time>
@@ -395,45 +401,47 @@ export function RootChatPanel({
               </ol>
             )}
 
-            <form
-              className="composer"
-              onSubmit={(event) => {
-                void handleReplySubmit(event);
-              }}
-            >
-              <div className="field">
-                <label htmlFor={`chat-reply-${selectedTicket.key}`}>
-                  {activeActor.kind === 'agent'
-                    ? `Follow-up as ${rootAgent.name}`
-                    : 'Reply as Owner'}
-                </label>
-                <textarea
-                  id={`chat-reply-${selectedTicket.key}`}
-                  rows={3}
-                  disabled={sending}
-                  value={activeDraft.body}
-                  placeholder={
-                    activeActor.kind === 'agent'
-                      ? `Ask the owner a follow-up on ${selectedTicket.key}…`
-                      : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
-                  }
-                  onChange={(event) => {
-                    updateDraftBody(event.target.value);
-                  }}
-                />
-              </div>
-              {composerError && (
-                <div className="failure" role="alert">
-                  {composerError}
+            {canReply && (
+              <form
+                className="composer"
+                onSubmit={(event) => {
+                  void handleReplySubmit(event);
+                }}
+              >
+                <div className="field">
+                  <label htmlFor={`chat-reply-${selectedTicket.key}`}>
+                    {activeActor.kind === 'agent'
+                      ? `Follow-up as ${rootAgent.name}`
+                      : 'Reply as Owner'}
+                  </label>
+                  <textarea
+                    id={`chat-reply-${selectedTicket.key}`}
+                    rows={3}
+                    disabled={sending}
+                    value={activeDraft.body}
+                    placeholder={
+                      activeActor.kind === 'agent'
+                        ? `Ask the owner a follow-up on ${selectedTicket.key}…`
+                        : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
+                    }
+                    onChange={(event) => {
+                      updateDraftBody(event.target.value);
+                    }}
+                  />
                 </div>
-              )}
-              <div className="composer-actions">
-                <span className="composer-actor">Sending as {actorLabel}</span>
-                <button className="btn btn-primary" type="submit" disabled={sending}>
-                  {sending ? 'Sending…' : 'Send reply'}
-                </button>
-              </div>
-            </form>
+                {composerError && (
+                  <div className="failure" role="alert">
+                    {composerError}
+                  </div>
+                )}
+                <div className="composer-actions">
+                  <span className="composer-actor">Sending as {actorLabel}</span>
+                  <button className="btn btn-primary" type="submit" disabled={sending}>
+                    {sending ? 'Sending…' : 'Send reply'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         )}
       </div>

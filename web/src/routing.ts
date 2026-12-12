@@ -17,7 +17,9 @@ function decodeSegment(segment: string): string {
 }
 
 export function parseRoute(pathname: string): Route {
-  const normalized = pathname.replace(/\/+$/, '') || '/';
+  let end = pathname.length;
+  while (end > 0 && pathname[end - 1] === '/') end -= 1;
+  const normalized = pathname.slice(0, end) || '/';
   if (normalized === '/sample') {
     return { kind: 'board', workspace: 'sample' };
   }

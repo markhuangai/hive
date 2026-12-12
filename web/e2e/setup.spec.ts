@@ -123,6 +123,8 @@ test('a missing company name is identified and setup stays available after reloa
   page,
 }) => {
   await openHive(page);
+  await expect(page.getByLabel('Company name')).toHaveAttribute('required', '');
+  await expect(page.getByLabel('Root manager name')).toHaveAttribute('required', '');
   await fillSetup(page, '', 'Dana Ruiz');
   await page.getByRole('button', { name: 'Create company' }).click();
 
@@ -140,6 +142,8 @@ test('a missing root manager name is identified and setup stays available after 
   page,
 }) => {
   await openHive(page);
+  await expect(page.getByLabel('Company name')).toHaveAttribute('required', '');
+  await expect(page.getByLabel('Root manager name')).toHaveAttribute('required', '');
   await fillSetup(page, 'Acme Robotics', '   ');
   await page.getByRole('button', { name: 'Create company' }).click();
 
@@ -393,4 +397,60 @@ test('storage cleared by another tab is reported on screen and in the console', 
   expect(failure).toContain('"attemptedOperation":"setup"');
   expect(failure).toContain('"errorType":"InvalidStateError"');
   expect(failure).not.toContain('Acme Robotics');
+});
+
+async function setDroppedCount(page: Page, droppedCount: number) {
+  await page.evaluate(async (value) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('hive-owner');
+      open.onsuccess = () => {
+        resolve(open.result);
+      };
+      open.onerror = () => {
+        reject(open.error ?? new Error('Cannot open test database'));
+      };
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('diagnosticCounters', 'readwrite');
+        tx.oncomplete = () => {
+          resolve();
+        };
+        tx.onabort = () => {
+          reject(tx.error ?? new Error('Test transaction aborted'));
+        };
+        tx.objectStore('diagnosticCounters').put({ droppedCount: value }, 'counters');
+      });
+    } finally {
+      db.close();
+    }
+  }, droppedCount);
+}
+
+test('a failed export cannot cross workspaces and a current success clears the alert', async ({
+  page,
+}) => {
+  await openHive(page);
+  await fillSetup(page, 'Atlas Research', 'Rowan');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await setDroppedCount(page, -1);
+  const failed = page.waitForEvent('console', {
+    predicate: (message) => message.text().startsWith('Hive could not export diagnostics'),
+  });
+  await page.evaluate(() => {
+    const buttons = Array.from(document.querySelectorAll('button'));
+    buttons.find((button) => button.textContent === 'Export diagnostics')?.click();
+    buttons.find((button) => button.textContent === 'Explore the Northstar Studio sample')?.click();
+  });
+  await failed;
+  await expect(page.getByRole('heading', { name: 'Mira Chen’s board' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Leave sample' }).click();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await page.getByRole('button', { name: 'Export diagnostics' }).click();
+  await expect(page.getByRole('alert')).toContainText('couldn’t export diagnostics');
+  await setDroppedCount(page, 0);
+  await exportDiagnostics(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });

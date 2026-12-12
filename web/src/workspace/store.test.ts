@@ -1,11 +1,12 @@
 import { AgentIdSchema, newAgentId } from '../features/agents/agent';
 import { newCompanyId } from '../features/organization/company';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBDatabase, IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDB } from 'idb';
 import { deriveTicketPrefix } from '../features/tickets/board';
 import {
   formatTicketKey,
+  newActivityId,
   newOperationId,
   OperationIdSchema,
   TicketIdSchema,
@@ -233,7 +234,12 @@ describe('root tickets, claims, messages and idempotency', () => {
     });
     if (first.status !== 'created' || second.status !== 'created') throw new Error('create failed');
 
-    const skipOldest = await left.claimRootTicket({
+    const manager = {
+      actor: { kind: 'agent' as const, agentId: setup.workspace.rootAgent.id },
+      boardId: setup.workspace.board.id,
+    };
+    const skipOldest = await left.claimTicket({
+      ...manager,
       operationId: newOperationId(),
       ticketId: second.ticket.id,
     });
@@ -247,8 +253,8 @@ describe('root tickets, claims, messages and idempotency', () => {
     const raceOpA = newOperationId();
     const raceOpB = newOperationId();
     const race = await Promise.all([
-      left.claimRootTicket({ operationId: raceOpA }),
-      right.claimRootTicket({ operationId: raceOpB }),
+      left.claimTicket({ ...manager, operationId: raceOpA }),
+      right.claimTicket({ ...manager, operationId: raceOpB }),
     ]);
     expect(race.map((result) => result.status).sort()).toEqual(['claimed', 'rejected']);
     const winner = race.find((result) => result.status === 'claimed');
@@ -263,18 +269,20 @@ describe('root tickets, claims, messages and idempotency', () => {
 
     const [firstRace] = race;
     const winningOp = firstRace.status === 'claimed' ? raceOpA : raceOpB;
-    const claimReplay = await left.claimRootTicket({ operationId: winningOp });
+    const claimReplay = await left.claimTicket({ ...manager, operationId: winningOp });
     expect(claimReplay.status).toBe('replayed');
     if (claimReplay.status !== 'replayed') return;
     expect(claimReplay.ticket.key).toBe('AR-1');
 
-    const claimReplaySameTarget = await left.claimRootTicket({
+    const claimReplaySameTarget = await left.claimTicket({
+      ...manager,
       operationId: winningOp,
       ticketId: first.ticket.id,
     });
     expect(claimReplaySameTarget.status).toBe('replayed');
 
-    const claimReplayDifferentTarget = await left.claimRootTicket({
+    const claimReplayDifferentTarget = await left.claimTicket({
+      ...manager,
       operationId: winningOp,
       ticketId: second.ticket.id,
     });
@@ -313,7 +321,11 @@ describe('root tickets, claims, messages and idempotency', () => {
     });
     expect(beforeClaim).toEqual({ status: 'rejected', reason: 'ticket-not-in-progress' });
 
-    const claimed = await store.claimRootTicket({ operationId: newOperationId() });
+    const claimed = await store.claimTicket({
+      actor: rootActor,
+      boardId: setup.workspace.board.id,
+      operationId: newOperationId(),
+    });
     expect(claimed.status).toBe('claimed');
 
     const followUp = await store.appendTicketMessage({
@@ -492,6 +504,48 @@ describe('root tickets, claims, messages and idempotency', () => {
     expect((await diagnosticsOf(sample)).events.length).toBe(beforeCount);
   });
 
+  it('reopens moved sample threads without replaying the seed operations', async () => {
+    const store = await open('sample');
+    const setup = await store.setUp({
+      companyName: 'Northstar Studio',
+      rootManagerName: 'Mira Chen',
+    });
+    if (setup.status !== 'created') throw new Error('Setup failed');
+    const { workspace } = setup;
+    const seeded = await ensureSampleTickets(store, workspace);
+    if (seeded.status !== 'ready') throw new Error('Sample unavailable');
+    const actor = { kind: 'agent' as const, agentId: workspace.rootAgent.id };
+    for (const ticket of seeded.tickets) {
+      const target = { actor, boardId: ticket.boardId, ticketId: ticket.id };
+      if (ticket.state.status === 'todo')
+        expect(await store.claimTicket({ ...target, operationId: newOperationId() })).toMatchObject(
+          { status: 'claimed' },
+        );
+      expect(
+        await store.delegateTicket({
+          ...target,
+          operationId: newOperationId(),
+          expectedRevision: 4,
+          expectedAssigneeId: actor.agentId,
+          expectedActivityCount: 2,
+          expectedMessageCount: ticket.messageCount,
+          recipientId: AgentIdSchema.parse('agent-sample-finance'),
+          title: 'Launch',
+          outcome: 'Checklist',
+          criteria: '',
+          context: '',
+        }),
+      ).toMatchObject({ status: 'delegated' });
+    }
+    const before = await diagnosticsOf(store);
+    const reopened = await ensureSampleTickets(store, workspace);
+    expect(reopened).toMatchObject({ status: 'ready', tickets: [] });
+    expect((await diagnosticsOf(store)).events).toEqual(before.events);
+    expect(await store.listBoardTickets()).toMatchObject({
+      threads: [{ key: 'NS-1', messageCount: 3 }, { key: 'NS-2' }],
+    });
+  });
+
   it('upgrades a schema v1 browser database in place while preserving existing records and diagnostics', async () => {
     const companyId = 'company-11111111-1111-4111-8111-111111111111';
     const rootAgentId = 'agent-22222222-2222-4222-8222-222222222222';
@@ -619,6 +673,80 @@ describe('workspaces', () => {
 });
 
 describe('diagnostic log', () => {
+  it('observes a real duplicate diagnostic request failure without unhandled aborts', async () => {
+    const legacy = await openDB('hive-owner', 1, {
+      upgrade(db) {
+        for (const name of ['workspace', 'diagnosticCounters']) db.createObjectStore(name);
+        for (const name of ['companies', 'agents', 'boards'])
+          db.createObjectStore(name, { keyPath: 'id' });
+        db.createObjectStore('prefixes', { keyPath: 'prefix' });
+        const events = db.createObjectStore('diagnostics', {
+          keyPath: 'sequence',
+          autoIncrement: true,
+        });
+        events.createIndex('unique-operation', 'operationId', { unique: true });
+      },
+    });
+    legacy.close();
+    const db = await openHiveDatabase('owner', () => undefined);
+    try {
+      const log = createDiagnosticLog('owner', db);
+      const event = {
+        event: 'workspace.reopen' as const,
+        level: 'info' as const,
+        operationId: 'duplicate',
+        outcome: 'setup-required' as const,
+      };
+      await log.record(event);
+      await log.record(event);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(await db.count('diagnostics')).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(
+        'Hive could not record a diagnostic event',
+        expect.stringContaining('"writeErrorType":"ConstraintError"'),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('observes reopen completion when a real pending request aborts', async () => {
+    const store = await open();
+    await store.setUp({ companyName: 'Atlas', rootManagerName: 'Rowan' });
+    const descriptor = Object.getOwnPropertyDescriptor(
+      IDBDatabase.prototype,
+      'transaction',
+    ) as TypedPropertyDescriptor<typeof IDBDatabase.prototype.transaction>;
+    const transaction = descriptor.value;
+    if (!transaction) throw new Error('Missing native transaction method');
+    const intercept = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (
+      this: IDBDatabase,
+      ...args: Parameters<typeof transaction>
+    ) {
+      const tx = transaction.apply(this, args);
+      if (args[1] === 'readonly' && Array.isArray(args[0]) && args[0].includes('workspace'))
+        queueMicrotask(() => {
+          tx.abort();
+        });
+      return tx;
+    });
+    try {
+      expect(await store.reopen()).toEqual({
+        status: 'failed',
+        failure: { operation: 'reopen', errorType: 'AbortError' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect((await diagnosticsOf(store)).events.at(-1)).toMatchObject({
+        event: 'workspace.reopen',
+        level: 'error',
+        outcome: 'failed',
+        errorType: 'AbortError',
+      });
+    } finally {
+      intercept.mockRestore();
+    }
+  });
+
   it('keeps a bounded history and reports the first retained event and dropped count', async () => {
     const db = await openHiveDatabase('owner', () => undefined);
     const log = createDiagnosticLog('owner', db, 3);
@@ -687,6 +815,328 @@ describe('organization', () => {
     const lee = await team('Collections', dana, 2);
     return { store, root, maya, dana, lee };
   }
+
+  async function claimedWork() {
+    const tree = await setupTree();
+    const { store, root, maya } = tree;
+    const created = await store.createRootRequest({
+      body: 'Private renewal request',
+      operationId: newOperationId(),
+    });
+    if (created.status !== 'created') throw new Error('Request failed');
+    const claim = {
+      actor: { kind: 'agent' as const, agentId: root },
+      boardId: created.ticket.boardId,
+      ticketId: created.ticket.id,
+    };
+    const claimed = await store.claimTicket({ ...claim, operationId: newOperationId() });
+    if (claimed.status !== 'claimed') throw new Error('Claim failed');
+    const input = {
+      ...claim,
+      operationId: newOperationId(),
+      expectedAssigneeId: root,
+      expectedRevision: 3,
+      expectedActivityCount: 2,
+      expectedMessageCount: 1,
+      recipientId: maya,
+      title: ' Renewal ',
+      outcome: ' Quote the plan ',
+      criteria: '   ',
+      context: 'Private instructions',
+    };
+    return { ...tree, claim, input, ticket: claimed.ticket };
+  }
+
+  it('delegation rejects stale revisions, wrong actors and indirect reports without changing Work', async () => {
+    const { store, input, maya, dana, ticket } = await claimedWork();
+    const before = await store.loadTicketDetail(ticket.id);
+    const missing = { ...input, title: '  ', outcome: '  ', recipientId: null };
+    expect(await store.delegateTicket(missing)).toEqual({
+      status: 'rejected',
+      reason: 'missing-fields',
+      fields: ['title', 'outcome', 'recipientId'],
+    });
+    expect((await diagnosticsOf(store)).events).toContainEqual(
+      expect.objectContaining({
+        operationId: input.operationId,
+        event: 'ticket.delegate',
+        level: 'warn',
+        reason: 'missing:title,outcome,recipientId',
+      }),
+    );
+    for (const change of [
+      { actor: { kind: 'owner' as const } },
+      { actor: { kind: 'agent' as const, agentId: maya } },
+      { recipientId: dana },
+      { expectedRevision: 2 },
+      { expectedActivityCount: 1 },
+      { expectedAssigneeId: maya },
+      { title: '  ' },
+      { outcome: '' },
+    ]) {
+      expect(await store.delegateTicket({ ...input, ...change })).toMatchObject({
+        status: 'rejected',
+      });
+    }
+    expect(await store.loadTicketDetail(ticket.id)).toEqual(before);
+    expect(
+      await store.appendTicketMessage({
+        ticketId: ticket.id,
+        actor: { kind: 'owner' },
+        body: 'Updated deadline',
+        operationId: newOperationId(),
+      }),
+    ).toMatchObject({ status: 'appended' });
+    expect(await store.delegateTicket(input)).toEqual({
+      status: 'rejected',
+      reason: 'stale-ticket',
+    });
+    const fresh = { ...input, expectedMessageCount: 2 };
+    expect(
+      await store.saveOrganization({
+        actor: { kind: 'owner' },
+        expectedRevision: 3,
+        change: {
+          kind: 'profile',
+          agentId: dana,
+          managerId: maya,
+          role: 'Lead',
+          responsibilities: 'Billing',
+        },
+      }),
+    ).toMatchObject({ status: 'saved' });
+    expect(await store.delegateTicket(fresh)).toEqual({
+      status: 'rejected',
+      reason: 'stale-organization',
+    });
+    const logs = await diagnosticsOf(store);
+    expect(logs.events).toContainEqual(
+      expect.objectContaining({
+        event: 'ticket.delegate',
+        level: 'warn',
+        reason: 'not-direct-report',
+        attemptedManagerId: input.actor.agentId,
+        previousManagerId: maya,
+      }),
+    );
+    expect(logs.events).toContainEqual(
+      expect.objectContaining({
+        reason: 'stale-ticket',
+        expectedMessageCount: 1,
+        observedMessageCount: 2,
+      }),
+    );
+    expect(JSON.stringify(logs)).not.toMatch(/Private|Quote the plan/);
+  });
+
+  it('delegation serializes two connections, releases the slot, and replays only identical handoffs', async () => {
+    const { store, input, ticket, maya, claim, dana } = await claimedWork();
+    const other = await open();
+    const second = await store.createRootRequest({ body: 'Second', operationId: newOperationId() });
+    if (second.status !== 'created') throw new Error('Second failed');
+    const finance = await store.createRootRequest({
+      body: 'Existing Finance ticket',
+      operationId: newOperationId(),
+    });
+    const organization = await store.loadOrganization();
+    if (finance.status !== 'created' || organization.status !== 'loaded')
+      throw new Error('Finance fixture failed');
+    const board = organization.organization.boards.find((board) => board.ownerAgentId === maya);
+    if (!board) throw new Error('Finance board missing');
+    const fixture = await openHiveDatabase('owner', () => undefined);
+    try {
+      const tx = fixture.transaction(['tickets', 'ticketCounters'], 'readwrite');
+      await Promise.all([
+        tx.objectStore('tickets').put({
+          ...finance.ticket,
+          boardId: board.id,
+          assigneeAgentId: maya,
+          nextActor: { kind: 'agent', agentId: maya },
+          number: 1,
+          key: formatTicketKey(board.prefix, 1),
+        }),
+        tx.objectStore('ticketCounters').add({ boardId: board.id, lastNumber: 1 }),
+        tx.done,
+      ]);
+    } finally {
+      fixture.close();
+    }
+    const rival = { ...input, operationId: newOperationId() };
+    const race = await Promise.all([store.delegateTicket(input), other.delegateTicket(rival)]);
+    expect(race.map((r) => r.status).sort()).toEqual(['delegated', 'rejected']);
+    const winning = race[0].status === 'delegated' ? input : rival;
+    const replay = await store.delegateTicket(winning);
+    if (replay.status !== 'replayed') throw new Error('Not replayed');
+    const moved = replay.ticket;
+    const collided = await store.listBoardTickets(moved.boardId);
+    if (collided.status !== 'loaded') throw new Error('Cannot read receiving board');
+    expect(collided.tickets.map((ticket) => ticket.key).sort()).toEqual(
+      [ticket.key, 'FIN-1'].sort(),
+    );
+    expect(moved.boardId).not.toBe(ticket.boardId);
+    expect(moved.brief).toStrictEqual({ title: 'Renewal', outcome: 'Quote the plan' });
+    expect(moved).toMatchObject({
+      id: ticket.id,
+      key: ticket.key,
+      number: ticket.number,
+      requester: ticket.requester,
+      activityCount: 3,
+      assigneeAgentId: maya,
+      nextActor: { kind: 'agent', agentId: maya },
+      state: { status: 'todo' },
+    });
+    for (const change of [
+      { recipientId: dana },
+      { context: 'Changed' },
+      { title: 'Other' },
+      { expectedMessageCount: 2 },
+    ]) {
+      expect(await store.delegateTicket({ ...winning, ...change })).toEqual({
+        status: 'rejected',
+        reason: 'operation-id-conflict',
+      });
+    }
+    expect(
+      await store.claimTicket({ ...claim, operationId: newOperationId(), boardId: moved.boardId }),
+    ).toMatchObject({ status: 'rejected' });
+    expect(
+      await store.claimTicket({
+        ...claim,
+        ticketId: second.ticket.id,
+        operationId: newOperationId(),
+      }),
+    ).toMatchObject({ status: 'claimed' });
+    expect(
+      await store.delegateTicket({
+        ...input,
+        ticketId: second.ticket.id,
+        operationId: newOperationId(),
+      }),
+    ).toMatchObject({ status: 'delegated' });
+    const mayaClaim = {
+      actor: { kind: 'agent' as const, agentId: maya },
+      boardId: moved.boardId,
+      ticketId: moved.id,
+      operationId: newOperationId(),
+    };
+    expect(await store.claimTicket({ ...mayaClaim, ticketId: second.ticket.id })).toMatchObject({
+      status: 'rejected',
+      reason: 'not-oldest-eligible-ticket',
+    });
+    expect(await store.claimTicket(mayaClaim)).toMatchObject({ status: 'claimed' });
+    expect(
+      await store.claimTicket({
+        ...mayaClaim,
+        ticketId: second.ticket.id,
+        operationId: newOperationId(),
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'active-slot-occupied' });
+    expect(await store.claimTicket({ ...claim, operationId: mayaClaim.operationId })).toMatchObject(
+      { status: 'rejected' },
+    );
+    expect(
+      await store.delegateTicket({
+        ...input,
+        ...mayaClaim,
+        operationId: newOperationId(),
+        expectedAssigneeId: maya,
+        expectedActivityCount: 4,
+        recipientId: dana,
+        title: 'Changed',
+      }),
+    ).toMatchObject({ status: 'rejected' });
+    const loaded = await other.loadTicketDetail(ticket.id);
+    if (loaded.status !== 'loaded') throw new Error('Missing ticket');
+    expect(loaded.detail.activities.map((a) => a.kind)).toEqual([
+      'ticket-created',
+      'ticket-claimed',
+      'ticket-delegated',
+      'ticket-claimed',
+    ]);
+    expect(loaded.detail.messages.map((m) => m.body)).toEqual([ticket.openingMessage]);
+  });
+
+  it('delegation rolls back the ticket and receipt when history collides', async () => {
+    const { store, input, ticket } = await claimedWork();
+    const db = await openHiveDatabase('owner', () => undefined);
+    try {
+      const [first] = await db.getAll('ticketActivities');
+      if (!first) throw new Error('Missing activity');
+      await db.add('ticketActivities', { ...first, id: newActivityId(), sequence: 3 });
+      expect(await store.delegateTicket(input)).toEqual({
+        status: 'failed',
+        failure: { operation: 'ticket-delegate', errorType: 'ConstraintError' },
+      });
+      expect(await db.get('tickets', ticket.id)).toEqual(ticket);
+      expect(await db.get('operations', input.operationId)).toBeUndefined();
+      expect((await diagnosticsOf(store)).events.at(-1)).toMatchObject({
+        level: 'error',
+        errorType: 'ConstraintError',
+        ticketId: ticket.id,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('delegation upgrades v3 board indexes without losing counters, keys or equal numbers', async () => {
+    const legacy = await openDB('hive-owner', 3, {
+      upgrade(db) {
+        const tickets = db.createObjectStore('tickets', { keyPath: 'id' });
+        tickets.createIndex('by-key', 'key', { unique: true });
+        tickets.createIndex('by-board-number', ['boardId', 'number'], { unique: true });
+        tickets.createIndex(
+          'by-board-assignee-status-number',
+          ['boardId', 'assigneeAgentId', 'state.status', 'number'],
+          { unique: true },
+        );
+        db.createObjectStore('ticketCounters', { keyPath: 'boardId' });
+      },
+    });
+    const record = {
+      id: 'ticket-a',
+      key: 'AR-1',
+      boardId: 'board-root',
+      assigneeAgentId: 'agent-rowan',
+      state: { status: 'todo' },
+      number: 1,
+    };
+    const finance = {
+      ...record,
+      id: 'ticket-b',
+      key: 'FIN-1',
+      boardId: 'board-finance',
+      assigneeAgentId: 'agent-maya',
+    };
+    await legacy.add('tickets', record);
+    await legacy.add('tickets', finance);
+    await legacy.add('ticketCounters', { boardId: record.boardId, lastNumber: 1 });
+    legacy.close();
+    const db = await openHiveDatabase('owner', () => undefined);
+    try {
+      expect(db.version).toBe(4);
+      const tx = db.transaction('tickets', 'readwrite');
+      expect(tx.store.index('by-key').unique).toBe(true);
+      const saved = await tx.store.get(TicketIdSchema.parse(record.id));
+      const destination = await tx.store.get(TicketIdSchema.parse(finance.id));
+      if (!saved || !destination) throw new Error('Lost ticket');
+      await tx.store.put({
+        ...saved,
+        boardId: destination.boardId,
+        assigneeAgentId: destination.assigneeAgentId,
+      });
+      await tx.done;
+      expect(
+        await db.getAllFromIndex('tickets', 'by-board-number', [destination.boardId, 1]),
+      ).toHaveLength(2);
+      expect(await db.get('ticketCounters', saved.boardId)).toEqual({
+        boardId: saved.boardId,
+        lastNumber: 1,
+      });
+    } finally {
+      db.close();
+    }
+  });
 
   it('rejects an entire multi-level cycle and preserves the moving subtree and board on a valid move', async () => {
     const { store, maya, dana, lee, root } = await setupTree();
@@ -972,11 +1422,22 @@ describe('organization', () => {
     } finally {
       db.close();
     }
-    expect(await store.listBoardTickets()).toEqual({ status: 'loaded', tickets: [] });
-    expect(await store.listBoardTickets(board.id)).toEqual({ status: 'loaded', tickets: [ticket] });
+    expect(await store.listBoardTickets()).toEqual({ status: 'loaded', tickets: [], threads: [] });
+    expect(await store.listBoardTickets(board.id)).toEqual({
+      status: 'loaded',
+      tickets: [ticket],
+      threads: [],
+    });
     const before = await store.loadTicketDetail(ticket.id);
     expect(
-      (await store.claimRootTicket({ ticketId: ticket.id, operationId: newOperationId() })).status,
+      (
+        await store.claimTicket({
+          actor: { kind: 'agent', agentId: snapshot.organization.rootAgentId },
+          boardId: created.ticket.boardId,
+          ticketId: ticket.id,
+          operationId: newOperationId(),
+        })
+      ).status,
     ).toBe('rejected');
     expect(
       (

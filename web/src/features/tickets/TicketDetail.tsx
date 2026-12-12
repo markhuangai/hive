@@ -6,10 +6,16 @@ import {
   type MouseEvent,
   type SubmitEvent,
 } from 'react';
+import type { Organization } from '../organization/reporting';
 import type { BoardContext } from './board';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
-import type { AppendMessageResult, Workspace } from '../../workspace/store';
+import type {
+  AppendMessageResult,
+  Workspace,
+  DelegationField,
+  DelegationResult,
+} from '../../workspace/store';
 import {
   clearDraft,
   draftStorageKey,
@@ -21,6 +27,9 @@ import {
 import {
   formatActorName,
   formatTicketKind,
+  newOperationId,
+  isAssignedManager,
+  type DelegationInput,
   formatTicketStatus,
   type Actor,
   type OperationId,
@@ -42,6 +51,8 @@ interface TicketDetailBaseProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   selection: BoardContext;
+  organization: Organization;
+  onDelegate: (input: DelegationInput) => Promise<DelegationResult>;
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
@@ -110,15 +121,153 @@ function describeAppendError(
 function describeActivity(
   activity: TicketActivity,
   ticketKey: TicketKey,
-  selection: BoardContext,
+  organization: Organization,
 ): string {
-  const actor = formatActorName(activity.actor, selection.manager);
+  const actor = formatActorName(activity.actor, organization.agents);
   switch (activity.kind) {
     case 'ticket-created':
       return `${actor} opened ${ticketKey} in To Do`;
+    case 'ticket-delegated':
+      return `${actor} delegated ${ticketKey} to ${formatActorName({ kind: 'agent', agentId: activity.recipientId }, organization.agents)} — ${activity.context}`;
     case 'ticket-claimed':
       return `${actor} claimed ${ticketKey} into In Progress`;
   }
+}
+
+function DelegationForm({ detail, organization, activeActor, onDelegate }: TicketDetailBaseProps) {
+  const { ticket } = detail;
+  const reports = organization.agents.filter((agent) => agent.managerId === ticket.assigneeAgentId);
+  const form = useRef<HTMLFormElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [missing, setMissing] = useState<DelegationField[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const [first] = missing;
+    if (first) form.current?.querySelector<HTMLInputElement>(`[name="${first}"]`)?.focus();
+  }, [missing]);
+  if (!reports.length) return <p className="muted-note">No direct reports to delegate to.</p>;
+
+  async function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const data = new FormData(event.currentTarget);
+    const text = (name: string) => {
+      const value = data.get(name);
+      return typeof value === 'string' ? value : '';
+    };
+    const recipient = reports.find((agent) => agent.id === data.get('recipientId'));
+    setSaving(true);
+    setError(null);
+    const result = await onDelegate({
+      actor: activeActor,
+      operationId: newOperationId(),
+      ticketId: ticket.id,
+      boardId: ticket.boardId,
+      expectedRevision: organization.orgRevision,
+      expectedAssigneeId: ticket.assigneeAgentId,
+      expectedMessageCount: ticket.messageCount,
+      expectedActivityCount: ticket.activityCount,
+      recipientId: recipient?.id ?? null,
+      title: ticket.brief?.title ?? text('title'),
+      outcome: ticket.brief?.outcome ?? text('outcome'),
+      criteria: ticket.brief?.criteria ?? text('criteria'),
+      context: text('context'),
+    });
+    setSaving(false);
+    if (result.status === 'failed')
+      setError(`Hive couldn’t delegate the ticket (${result.failure.errorType}). Try again.`);
+    if (result.status === 'rejected') {
+      if (result.reason === 'missing-fields') setMissing(result.fields);
+      else
+        setError(
+          result.reason === 'stale-organization'
+            ? 'The reporting line changed. Reload before delegating.'
+            : 'The ticket changed or this handoff is no longer allowed. Reload to see the current assignment.',
+        );
+    }
+  }
+  const field = (name: 'title' | 'outcome', label: string, message: string) => {
+    const invalid = missing.includes(name);
+    return (
+      <div className="field">
+        <label htmlFor={`handoff-${name}`}>{label}</label>
+        <input
+          id={`handoff-${name}`}
+          name={name}
+          required
+          aria-invalid={invalid}
+          aria-describedby={invalid ? `missing-${name}` : undefined}
+        />
+        {invalid && (
+          <p id={`missing-${name}`} className="field-error">
+            {message}
+          </p>
+        )}
+      </div>
+    );
+  };
+  return (
+    <form
+      ref={form}
+      className="composer handoff"
+      noValidate
+      onSubmit={(event) => {
+        void submit(event);
+      }}
+    >
+      <h2>Delegate work</h2>
+      {!ticket.brief && (
+        <>
+          {field('title', 'Work title', 'Enter a work title.')}
+          {field('outcome', 'Desired outcome', 'Describe the desired outcome.')}
+          <div className="field">
+            <label htmlFor="handoff-criteria">Acceptance criteria (optional)</label>
+            <textarea id="handoff-criteria" name="criteria" rows={2} />
+          </div>
+        </>
+      )}
+      <fieldset className="handoff-reports">
+        <legend>Assign to a direct report</legend>
+        {reports.map((report) => (
+          <label key={report.id}>
+            <input
+              type="radio"
+              name="recipientId"
+              required
+              value={report.id}
+              aria-invalid={missing.includes('recipientId')}
+              aria-describedby={missing.includes('recipientId') ? 'missing-recipient' : undefined}
+            />
+            <span>
+              <strong>{report.name}</strong>
+              {report.kind === 'manager' &&
+                organization.boards
+                  .filter((b) => b.ownerAgentId === report.id)
+                  .map((b) => ` · ${b.teamName}`)}
+              <span>{report.responsibilities || 'No responsibilities listed'}</span>
+            </span>
+          </label>
+        ))}
+        {missing.includes('recipientId') && (
+          <p className="field-error" id="missing-recipient">
+            Choose a direct report.
+          </p>
+        )}
+      </fieldset>
+      <div className="field">
+        <label htmlFor="handoff-context">Choice context (optional)</label>
+        <input id="handoff-context" name="context" placeholder="Why this person?" />
+      </div>
+      {error && (
+        <p role="alert" className="failure">
+          {error}
+        </p>
+      )}
+      <button className="btn btn-primary" type="submit" disabled={saving}>
+        Delegate ticket
+      </button>
+    </form>
+  );
 }
 
 export function TicketDetail(props: TicketDetailProps) {
@@ -127,6 +276,7 @@ export function TicketDetail(props: TicketDetailProps) {
     workspaceKind,
     workspace,
     selection,
+    organization,
     detail,
     activeActor,
     actionError,
@@ -137,6 +287,9 @@ export function TicketDetail(props: TicketDetailProps) {
   const { ticket, messages, activities } = detail;
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
+  const assigned = isAssignedManager(activeActor, manager, ticket) && ticket.boardId === board.id;
+  const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
+  const reviewer = organization.agents.find((agent) => agent.id === assignee?.managerId);
   const draftKey = draftStorageKey(workspaceKind, workspace.company.id, ticket.id);
   const boardHref = formatRoute(
     isRoot
@@ -216,7 +369,7 @@ export function TicketDetail(props: TicketDetailProps) {
     setComposerError(describeAppendError(result, manager.name));
   }
 
-  const actorLabel = formatActorName(activeActor, manager);
+  const actorLabel = formatActorName(activeActor, organization.agents);
   const statusChipClass = ticket.state.status === 'in-progress' ? 'chip chip-live' : 'chip';
   const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
 
@@ -280,7 +433,34 @@ export function TicketDetail(props: TicketDetailProps) {
                 <dt>Messages</dt>
                 <dd>{messages.length}</dd>
               </div>
+              {reviewer && (
+                <div>
+                  <dt>Direct reviewer</dt>
+                  <dd>{reviewer.name}</dd>
+                </div>
+              )}
             </dl>
+            {ticket.brief && (
+              <dl className="overview-facts">
+                <div>
+                  <dt>Work title</dt>
+                  <dd>{ticket.brief.title}</dd>
+                </div>
+                <div>
+                  <dt>Desired outcome</dt>
+                  <dd>{ticket.brief.outcome}</dd>
+                </div>
+                {ticket.brief.criteria && (
+                  <div>
+                    <dt>Acceptance criteria</dt>
+                    <dd>{ticket.brief.criteria}</dd>
+                  </div>
+                )}
+              </dl>
+            )}
+            {assigned &&
+              ticket.state.status === 'in-progress' &&
+              ticket.state.claimedByAgentId === manager.id && <DelegationForm {...props} />}
           </div>
           {variant === 'page' && (
             <aside className="overview-side" aria-label="Activity summary">
@@ -291,7 +471,7 @@ export function TicketDetail(props: TicketDetailProps) {
               <ol className="history-list compact">
                 {activities.map((activity) => (
                   <li key={activity.id} className="history-item">
-                    <span>{describeActivity(activity, ticket.key, selection)}</span>
+                    <span>{describeActivity(activity, ticket.key, organization)}</span>
                     <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
                   </li>
                 ))}
@@ -320,7 +500,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 }
               >
                 <div className="message-meta">
-                  <strong>{formatActorName(message.actor, manager)}</strong>
+                  <strong>{formatActorName(message.actor, organization.agents)}</strong>
                   <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
                 </div>
                 <p className="message-body">{message.body}</p>
@@ -328,7 +508,7 @@ export function TicketDetail(props: TicketDetailProps) {
             ))}
           </ol>
 
-          {isRoot && (
+          {isRoot && ticket.boardId === board.id && (activeActor.kind === 'owner' || assigned) && (
             <form
               className="composer"
               onSubmit={(event) => {
@@ -381,7 +561,7 @@ export function TicketDetail(props: TicketDetailProps) {
           <ol className="history-list">
             {activities.map((activity) => (
               <li key={activity.id} className="history-item">
-                <span>{describeActivity(activity, ticket.key, selection)}</span>
+                <span>{describeActivity(activity, ticket.key, organization)}</span>
                 <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
               </li>
             ))}
@@ -445,7 +625,7 @@ export function TicketDetail(props: TicketDetailProps) {
           <div className="drawer-title-block">
             <div className="drawer-title-row">
               <h2 className="drawer-title">{ticket.openingMessage}</h2>
-              {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+              {assigned && ticket.state.status === 'todo' && (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -466,11 +646,13 @@ export function TicketDetail(props: TicketDetailProps) {
               </div>
               <div className="meta-cell">
                 <dt>Requester</dt>
-                <dd data-testid="ticket-requester">{formatActorName(ticket.requester, manager)}</dd>
+                <dd data-testid="ticket-requester">
+                  {formatActorName(ticket.requester, organization.agents)}
+                </dd>
               </div>
               <div className="meta-cell">
                 <dt>Assignee</dt>
-                <dd data-testid="ticket-assignee">{manager.name}</dd>
+                <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
               </div>
               <div className="meta-cell">
                 <dt>Current board</dt>
@@ -479,7 +661,7 @@ export function TicketDetail(props: TicketDetailProps) {
               <div className="meta-cell meta-cell-span">
                 <dt>Next actor</dt>
                 <dd data-testid="ticket-next-actor">
-                  {formatActorName(ticket.nextActor, manager)}
+                  {formatActorName(ticket.nextActor, organization.agents)}
                 </dd>
               </div>
             </dl>
@@ -518,7 +700,7 @@ export function TicketDetail(props: TicketDetailProps) {
         </a>
         <div className="header-actions">
           <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
-          {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+          {assigned && ticket.state.status === 'todo' && (
             <button
               type="button"
               className="btn btn-primary"
@@ -554,11 +736,13 @@ export function TicketDetail(props: TicketDetailProps) {
           </div>
           <div className="meta-cell">
             <dt>Requester</dt>
-            <dd data-testid="ticket-requester">{formatActorName(ticket.requester, manager)}</dd>
+            <dd data-testid="ticket-requester">
+              {formatActorName(ticket.requester, organization.agents)}
+            </dd>
           </div>
           <div className="meta-cell">
             <dt>Assignee</dt>
-            <dd data-testid="ticket-assignee">{manager.name}</dd>
+            <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
           </div>
           <div className="meta-cell">
             <dt>Current board</dt>
@@ -566,7 +750,9 @@ export function TicketDetail(props: TicketDetailProps) {
           </div>
           <div className="meta-cell">
             <dt>Next actor</dt>
-            <dd data-testid="ticket-next-actor">{formatActorName(ticket.nextActor, manager)}</dd>
+            <dd data-testid="ticket-next-actor">
+              {formatActorName(ticket.nextActor, organization.agents)}
+            </dd>
           </div>
         </dl>
       </header>

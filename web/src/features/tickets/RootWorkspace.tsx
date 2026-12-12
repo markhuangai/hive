@@ -3,24 +3,24 @@ import type { WorkspaceKind } from '../../workspace/database';
 import type {
   AppendMessageResult,
   CreateTicketResult,
-  ListTicketsResult,
+  DelegationResult,
   Workspace,
   WorkspaceStore,
 } from '../../workspace/store';
+import type { Organization } from '../organization/reporting';
 import type { BoardContext } from './board';
 import { RootBoard } from './RootBoard';
 import { RootChatPanel } from './RootChatPanel';
 import { TicketDetail } from './TicketDetail';
 import type {
   Actor,
+  DelegationInput,
   OperationId,
   Ticket,
   TicketDetail as TicketDetailRecord,
   TicketId,
   TicketKey,
 } from './ticket';
-
-const EMPTY_TICKETS: readonly Ticket[] = [];
 
 export type RightDrawerMode = 'closed' | 'chat' | 'ticket';
 
@@ -30,6 +30,9 @@ interface RootWorkspaceProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
+  threads: readonly Ticket[];
+  organization: Organization;
+  onDelegate: (input: DelegationInput) => Promise<DelegationResult>;
   activeActor: Actor;
   notice: string | null;
   actionError: string | null;
@@ -60,7 +63,10 @@ export function RootWorkspace({
   workspaceKind,
   workspace,
   selection,
-  tickets: rootTickets,
+  tickets,
+  threads,
+  organization,
+  onDelegate,
   activeActor,
   notice,
   actionError,
@@ -76,22 +82,6 @@ export function RootWorkspace({
   onClaimTicket,
 }: RootWorkspaceProps) {
   const isRoot = selection.board.id === workspace.board.id;
-  const [teamTickets, setTeamTickets] = useState<ListTicketsResult | null>(null);
-  const tickets = isRoot
-    ? rootTickets
-    : teamTickets?.status === 'loaded'
-      ? teamTickets.tickets
-      : EMPTY_TICKETS;
-  useEffect(() => {
-    if (isRoot) return;
-    const effect = new AbortController();
-    void store.listBoardTickets(selection.board.id).then((result) => {
-      if (!effect.signal.aborted) setTeamTickets(result);
-    });
-    return () => {
-      effect.abort();
-    };
-  }, [store, isRoot, selection.board.id]);
   const [drawer, setDrawer] = useState<DrawerState>(() =>
     isRoot && initialDrawerMode === 'chat' ? { kind: 'chat' } : { kind: 'closed' },
   );
@@ -123,7 +113,9 @@ export function RootWorkspace({
 
   const activeTicket =
     activeTicketId !== null
-      ? (tickets.find((ticket) => ticket.id === activeTicketId) ?? null)
+      ? ((drawer.kind === 'chat' ? threads : tickets).find(
+          (ticket) => ticket.id === activeTicketId,
+        ) ?? null)
       : null;
   const activeUpdatedAt = activeTicket?.updatedAt ?? null;
 
@@ -221,16 +213,6 @@ export function RootWorkspace({
     setReloadNonce((current) => current + 1);
   }
 
-  if (!isRoot && teamTickets?.status !== 'loaded') {
-    if (!teamTickets) return <p className="loading">Opening team board…</p>;
-    return (
-      <p className="failure" role="alert">
-        Hive couldn’t load this board (
-        {teamTickets.status === 'failed' ? teamTickets.failure.errorType : 'workspace unavailable'}
-        ). Reload to try again.
-      </p>
-    );
-  }
   const effectiveRestoreFocusKey = localFocusTicketKey ?? restoreFocusTicketKey;
   const drawerTicket =
     drawer.kind === 'ticket'
@@ -241,6 +223,7 @@ export function RootWorkspace({
     <div className="workspace-sheet-body">
       <div className="board-layer" inert={drawer.kind !== 'closed'}>
         <RootBoard
+          agents={organization.agents}
           selection={selection}
           workspaceKind={workspaceKind}
           workspace={workspace}
@@ -291,7 +274,7 @@ export function RootWorkspace({
           <RootChatPanel
             workspaceKind={workspaceKind}
             workspace={workspace}
-            tickets={tickets}
+            tickets={threads}
             selectedTicket={activeDetail?.ticket ?? activeTicket}
             selectedDetail={activeDetail}
             detailLoading={detailLoading}
@@ -368,6 +351,16 @@ export function RootWorkspace({
               </section>
             ) : (
               <TicketDetail
+                organization={organization}
+                onDelegate={async (input) => {
+                  const result = await onDelegate(input);
+                  if (
+                    (result.status === 'delegated' || result.status === 'replayed') &&
+                    result.ticket.boardId === selection.board.id
+                  )
+                    closeTicketDrawer(result.ticket.key);
+                  return result;
+                }}
                 selection={selection}
                 key={`${workspaceKind}:drawer:${activeDetail.ticket.key}`}
                 variant="drawer"
