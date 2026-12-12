@@ -40,6 +40,7 @@ export const TicketStateSchema = z.discriminatedUnion('status', [
     status: z.literal('in-progress'),
     claimedAt: z.iso.datetime(),
     claimedByAgentId: AgentIdSchema,
+    executionAttemptId: ActivityIdSchema,
   }),
 ]);
 export type TicketState = z.infer<typeof TicketStateSchema>;
@@ -111,6 +112,7 @@ export const TicketSchema = z.object({
   openingMessage: z.string().trim().min(1),
   messageCount: z.number().int().positive(),
   activityCount: z.number().int().positive(),
+  originalReadyAt: z.iso.datetime(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 });
@@ -269,8 +271,8 @@ export function isAssignedManager(actor: Actor, manager: Agent, ticket: Ticket):
 
 export function compareTicketOrder(left: Ticket, right: Ticket): number {
   return (
+    Date.parse(left.originalReadyAt) - Date.parse(right.originalReadyAt) ||
     left.number - right.number ||
-    left.createdAt.localeCompare(right.createdAt) ||
     left.key.localeCompare(right.key)
   );
 }
@@ -286,3 +288,36 @@ const TICKET_KIND_LABELS: Readonly<Record<TicketKind, string>> = {
 export function formatTicketKind(kind: TicketKind): string {
   return TICKET_KIND_LABELS[kind];
 }
+
+export function canClaimTicket(
+  actor: Actor,
+  manager: Agent,
+  agents: readonly Agent[],
+  ticket: Ticket,
+): boolean {
+  const agent =
+    actor.kind === 'agent' ? agents.find((item) => item.id === actor.agentId) : undefined;
+  return (
+    agent !== undefined &&
+    agent.id === ticket.assigneeAgentId &&
+    agent.companyId === ticket.companyId &&
+    (agent.id === manager.id || (agent.kind === 'sme' && agent.managerId === manager.id))
+  );
+}
+
+export function summarizeAgentWork(
+  agent: Agent,
+  tickets: readonly Ticket[],
+  boardId: Ticket['boardId'],
+) {
+  const assigned = tickets.filter((ticket) => ticket.assigneeAgentId === agent.id);
+  const now = assigned
+    .filter((ticket) => ticket.state.status === 'in-progress')
+    .toSorted(compareTicketOrder);
+  const ready = assigned
+    .filter((ticket) => ticket.boardId === boardId && ticket.state.status === 'todo')
+    .toSorted(compareTicketOrder);
+  const target = agent.kind === 'sme' ? agent.scale : 1;
+  return { now, next: ready[0] ?? null, active: now.length, target, draining: now.length > target };
+}
+export type AgentWorkSummary = ReturnType<typeof summarizeAgentWork>;

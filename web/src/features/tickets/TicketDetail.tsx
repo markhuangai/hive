@@ -30,6 +30,7 @@ import {
   formatTicketKind,
   newOperationId,
   isAssignedManager,
+  canClaimTicket,
   type DelegationInput,
   type ChildDeliverableInput,
   formatTicketStatus,
@@ -726,18 +727,19 @@ export function TicketDetail(props: TicketDetailProps) {
           <div className="drawer-title-block">
             <div className="drawer-title-row">
               <h2 className="drawer-title">{ticket.openingMessage}</h2>
-              {assigned && ticket.state.status === 'todo' && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={claiming}
-                  onClick={() => {
-                    onClaimTicket(ticket.id);
-                  }}
-                >
-                  Claim {ticket.key}
-                </button>
-              )}
+              {canClaimTicket(activeActor, manager, organization.agents, ticket) &&
+                ticket.state.status === 'todo' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={claiming}
+                    onClick={() => {
+                      onClaimTicket(ticket.id);
+                    }}
+                  >
+                    Claim {ticket.key}
+                  </button>
+                )}
             </div>
 
             <dl className="compact-meta">
@@ -801,18 +803,19 @@ export function TicketDetail(props: TicketDetailProps) {
         </a>
         <div className="header-actions">
           <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
-          {assigned && ticket.state.status === 'todo' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={claiming}
-              onClick={() => {
-                onClaimTicket(ticket.id);
-              }}
-            >
-              Claim {ticket.key}
-            </button>
-          )}
+          {canClaimTicket(activeActor, manager, organization.agents, ticket) &&
+            ticket.state.status === 'todo' && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={claiming}
+                onClick={() => {
+                  onClaimTicket(ticket.id);
+                }}
+              >
+                Claim {ticket.key}
+              </button>
+            )}
         </div>
       </div>
 

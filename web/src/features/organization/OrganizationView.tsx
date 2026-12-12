@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { Route } from '../../routing';
 import type { WorkspaceStore } from '../../workspace/store';
 import type { Agent, AgentId } from '../agents/agent';
+import { AgentWork } from '../agents/AgentWork';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
 import type { Actor } from '../tickets/ticket';
@@ -126,6 +127,13 @@ export function OrganizationView({
           </div>
           {boardLink(agent.kind === 'manager' ? agent.id : agent.managerId)}
         </header>
+        <AgentWork
+          agent={agent}
+          store={store}
+          workspace={workspace}
+          navigate={navigate}
+          revision={organization.orgRevision}
+        />
         {actor.kind === 'owner' ? (
           <AgentForm
             target={agent}

@@ -205,7 +205,7 @@ test('Scale changes capacity, not identity; valid profile changes persist across
   if (!profile) throw new Error('Ben has no profile link');
   await ben.click();
   const scale = page.getByLabel('Scale', { exact: true });
-  await expect(scale).toHaveValue('1');
+  await expect(scale).toHaveValue('2');
   await scale.fill('1.5');
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(scale).toBeFocused();
@@ -365,6 +365,7 @@ test('a child ticket opens in the shared drawer and returns to its own board wit
           nextActor: { kind: 'agent', agentId: board.ownerAgentId },
           openingMessageId: messageId,
           openingMessage: body,
+          originalReadyAt: at,
           createdAt: at,
           updatedAt: at,
           activityCount: 1,
@@ -632,7 +633,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   const log = JSON.parse(text) as DiagnosticExport;
   expect(log).toMatchObject({
     workspaceKind: 'owner',
-    schemaVersion: 4,
+    schemaVersion: 5,
     capacity: 500,
     firstRetainedSequence: 1,
     droppedCount: 0,
@@ -666,7 +667,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
       actor: { kind: 'owner' },
       attempt: 1,
       workspaceKind: 'owner',
-      schemaVersion: 4,
+      schemaVersion: 5,
       companyId: setup?.companyId,
       elapsedMs: expect.any(Number),
     });

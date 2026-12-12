@@ -249,7 +249,7 @@ test('diagnostics reconstruct stale delegation and read-only refresh recovery wi
     if (!transition) throw new Error('Missing transition');
     expect(transition.sequence).toBeGreaterThan(0);
     expect(transition).toMatchObject({
-      schemaVersion: 4,
+      schemaVersion: 5,
       companyId: expect.stringMatching(/^company-/),
       actor: { kind: 'agent' },
       elapsedMs: expect.any(Number),
@@ -287,7 +287,7 @@ test('diagnostics reconstruct stale delegation and read-only refresh recovery wi
   ).toBe(true);
   await page.evaluate(async () => {
     await new Promise<void>((resolve, reject) => {
-      const request = indexedDB.open('hive-owner', 5);
+      const request = indexedDB.open('hive-owner', 6);
       request.onsuccess = () => {
         request.result.close();
         resolve();

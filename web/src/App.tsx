@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentWork } from './features/agents/AgentWork';
 import { OrganizationView } from './features/organization/OrganizationView';
 import { WorkspaceLink } from './features/organization/WorkspaceLink';
 import type { Organization } from './features/organization/reporting';
@@ -9,6 +10,7 @@ import { RootWorkspace, type RightDrawerMode } from './features/tickets/RootWork
 import { TicketDetail } from './features/tickets/TicketDetail';
 import {
   compareTicketOrder,
+  summarizeAgentWork,
   newOperationId,
   type Actor,
   type DelegationInput,
@@ -209,8 +211,13 @@ function describeClaimError(
   switch (result.reason) {
     case 'invalid-input':
     case 'manager-required':
-      return 'Only the assigned manager can claim this ticket.';
+    case 'wrong-agent':
+      return 'Only the named assignee on this team can claim this ticket.';
+    case 'ticket-already-claimed':
+      return 'Another attempt already claimed this ticket. The board has been refreshed.';
     case 'active-slot-occupied':
+      if (result.activeCapacity !== undefined)
+        return `${rootName} has ${String(result.activeCapacity)} of ${String(result.targetCapacity)} slots occupied. Let active work finish before claiming another ticket.`;
       return `${rootName} is already working on ${result.activeTicketKey}. Only one ticket can be In Progress at a time.`;
     case 'not-oldest-eligible-ticket':
       return `${rootName} must claim the oldest eligible ticket (${result.eligibleTicketKey}) first.`;
@@ -542,7 +549,7 @@ export function App({ openWorkspace }: AppProps) {
         return {
           ...current,
           tickets: tickets.sort(compareTicketOrder),
-          threads: threads.sort(compareTicketOrder),
+          threads: threads.sort((left, right) => left.number - right.number),
         };
       });
       setTeams((current) => {
@@ -815,7 +822,42 @@ export function App({ openWorkspace }: AppProps) {
       }
       return;
     }
-    const error = describeClaimError(result, board.manager.name);
+    if (
+      ticketId !== undefined &&
+      result.status === 'rejected' &&
+      result.reason === 'ticket-already-claimed'
+    ) {
+      const latest = await store.loadTicketDetail(ticketId);
+      if (latest.status === 'loaded') {
+        await refreshTickets(
+          store,
+          latest.detail.ticket,
+          operationId,
+          expectedWorkspaceGen,
+          expectedRouteGen,
+        );
+        const currentRoute = activeRouteRef.current;
+        if (
+          workspaceGenRef.current === expectedWorkspaceGen &&
+          routeGenRef.current === expectedRouteGen &&
+          currentRoute.kind === 'ticket' &&
+          currentRoute.ticketKey === latest.detail.ticket.key
+        )
+          setTicketView({
+            kind: 'loaded',
+            workspaceKind: store.kind,
+            key: latest.detail.ticket.key,
+            detail: latest.detail,
+          });
+      }
+    }
+    const actingAgent =
+      activeActor.kind === 'agent'
+        ? view.kind === 'ready'
+          ? view.organization.agents.find((agent) => agent.id === activeActor.agentId)
+          : undefined
+        : undefined;
+    const error = describeClaimError(result, actingAgent?.name ?? board.manager.name);
     setClaimFeedback((current) =>
       current?.operationId === operationId ? { operationId, error } : current,
     );
@@ -940,9 +982,28 @@ export function App({ openWorkspace }: AppProps) {
       : view.kind === 'ready'
         ? view.workspace.rootAgent
         : null;
-  const activeInProgress = boardTickets?.find(
-    (ticket) => ticket.assigneeAgentId === slotManager?.id && ticket.state.status === 'in-progress',
-  );
+  const profileAgent =
+    view.kind === 'ready' && route.kind === 'agent'
+      ? view.organization.agents.find((agent) => agent.id === route.agentId)
+      : undefined;
+  const slotSme =
+    view.kind === 'ready' &&
+    activeActor.kind === 'agent' &&
+    !(route.kind === 'ticket' && detailTicket === null) &&
+    (route.kind === 'team' || route.kind === 'ticket' || route.kind === 'board')
+      ? view.organization.agents.find(
+          (agent) =>
+            agent.kind === 'sme' &&
+            agent.id === activeActor.agentId &&
+            agent.managerId === selection?.manager.id,
+        )
+      : undefined;
+  const workAgent = profileAgent ?? slotSme;
+  const slotSummary =
+    slotManager && boardTickets && selection
+      ? summarizeAgentWork(slotManager, boardTickets, selection.board.id)
+      : null;
+  const activeInProgress = slotSummary?.now[0];
 
   return (
     <div className={hasSidebar ? 'app has-sidebar' : 'app'} data-theme={theme}>
@@ -1160,27 +1221,40 @@ export function App({ openWorkspace }: AppProps) {
               </WorkspaceLink>
             </nav>
 
-            <div className="slot-card" aria-label="Active work slot">
-              <div className="slot-head">
-                <span>Active slot</span>
-                <strong>
-                  {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
-                </strong>
+            {workAgent ? (
+              <AgentWork
+                key={workAgent.id}
+                agent={workAgent}
+                store={view.store}
+                workspace={activeKind}
+                navigate={navigate}
+                compact
+                revision={view.organization.orgRevision}
+                refresh={boardTickets}
+              />
+            ) : (
+              <div className="slot-card agent-slot" aria-label="Active work slot">
+                <div className="slot-head">
+                  <span>Active slot</span>
+                  <strong>
+                    {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
+                  </strong>
+                </div>
+                <div className="slot-track">
+                  <div
+                    className={activeInProgress ? 'slot-fill is-occupied' : 'slot-fill'}
+                    aria-hidden="true"
+                  />
+                </div>
+                <span className="slot-caption">
+                  {activeInProgress
+                    ? `Working on ${activeInProgress.key}`
+                    : slotManager && boardTickets
+                      ? `${slotManager.name} is ready`
+                      : 'Board slot unavailable'}
+                </span>
               </div>
-              <div className="slot-track">
-                <div
-                  className={activeInProgress ? 'slot-fill is-occupied' : 'slot-fill'}
-                  aria-hidden="true"
-                />
-              </div>
-              <span className="slot-caption">
-                {activeInProgress
-                  ? `Working on ${activeInProgress.key}`
-                  : slotManager && boardTickets
-                    ? `${slotManager.name} is ready`
-                    : 'Board slot unavailable'}
-              </span>
-            </div>
+            )}
           </aside>
         )}
 

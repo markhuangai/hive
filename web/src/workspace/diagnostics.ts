@@ -3,6 +3,7 @@ import { AgentIdSchema } from '../features/agents/agent';
 import { z } from 'zod';
 import {
   ActorSchema,
+  ActivityIdSchema,
   MessageIdSchema,
   TicketIdSchema,
   TicketKeySchema,
@@ -48,6 +49,7 @@ export type StorageOperation =
   | 'ticket-list'
   | 'ticket-detail';
 export type DiagnosticOutcome =
+  | 'evaluated'
   | 'loaded'
   | 'started'
   | 'saved'
@@ -63,6 +65,31 @@ export type DiagnosticOutcome =
   | 'failed';
 
 const TransitionFieldsSchema = z.object({
+  executionAttemptId: ActivityIdSchema.optional(),
+  observedExecutionAttemptId: ActivityIdSchema.optional(),
+  originalReadyAt: z.iso.datetime().optional(),
+  activeCapacity: z.number().int().nonnegative().optional(),
+  resultingCapacity: z.number().int().nonnegative().optional(),
+  targetCapacity: z.number().int().positive().optional(),
+  draining: z.boolean().optional(),
+  stage: z
+    .enum(['validate', 'read', 'capacity', 'order', 'write', 'commit', 'open', 'upgrade'])
+    .optional(),
+  decisionPart: z.number().int().nonnegative().optional(),
+  decisionParts: z.number().int().positive().optional(),
+  readyOrder: z
+    .array(
+      z.object({
+        ticketId: TicketIdSchema,
+        key: TicketKeySchema,
+        originalReadyAt: z.iso.datetime(),
+        number: z.number().int().positive(),
+      }),
+    )
+    .optional(),
+  activeAttempts: z
+    .array(z.object({ ticketId: TicketIdSchema, executionAttemptId: ActivityIdSchema }))
+    .optional(),
   parentId: TicketIdSchema.optional(),
   receivingBoardId: z.string().optional(),
   firstManagerId: AgentIdSchema.optional(),
@@ -151,6 +178,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
   workspaceKind: z.enum(['owner', 'sample']),
   schemaVersion: z.number().int(),
   outcome: z.enum([
+    'evaluated',
     'loaded',
     'started',
     'saved',

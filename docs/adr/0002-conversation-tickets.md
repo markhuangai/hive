@@ -10,7 +10,7 @@ A working agent or a manager reviewing work decides when to ask a colleague for 
 
 Opening a conversation creates a ticket on the recipient’s team board. Replies stay in that thread. If the question arose from another ticket, the two tickets link to each other so the owner can trace the exchange.
 
-Each agent works on one ticket at a time. Its team board shows its current ticket, what it will pick up next, and what is waiting. When a requester needs an answer to continue, its ticket stays visible and releases its work slot. The requester can take another ready ticket and resume the original when the approved answer has arrived and it is free.
+Each replica works on one ticket at a time. An SME’s Scale sets its concurrent capacity under [ordered replica pickup](0006-replica-pickup.md). Its team board shows its current ticket, what it will pick up next, and what is waiting. When a requester needs an answer to continue, its ticket stays visible and releases its work slot. The requester can take another ready ticket and resume the original when the approved answer has arrived and it is free.
 
 ```mermaid
 flowchart LR

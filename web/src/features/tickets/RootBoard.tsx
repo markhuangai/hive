@@ -2,7 +2,13 @@ import { getInitials, type Agent } from '../agents/agent';
 import { useEffect, useRef, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { Workspace } from '../../workspace/store';
-import type { Actor, Ticket, TicketId, TicketKey } from './ticket';
+import {
+  summarizeAgentWork,
+  type Actor,
+  type Ticket,
+  type TicketId,
+  type TicketKey,
+} from './ticket';
 import type { BoardContext } from './board';
 import { TicketCard } from './TicketCard';
 
@@ -63,6 +69,15 @@ export function RootBoard({
     onFocusRestored();
   }, [restoreFocusTicketKey, onFocusRestored, tickets]);
 
+  const worker =
+    activeActor.kind === 'agent'
+      ? agents.find(
+          (agent) =>
+            agent.id === activeActor.agentId &&
+            (agent.id === manager.id || (agent.kind === 'sme' && agent.managerId === manager.id)),
+        )
+      : undefined;
+  const next = worker ? summarizeAgentWork(worker, tickets, board.id).next : null;
   const todo = tickets.filter((ticket) => ticket.state.status === 'todo');
   const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
 
@@ -115,20 +130,18 @@ export function RootBoard({
         </div>
 
         <div className="header-actions">
-          {activeActor.kind === 'agent' &&
-            activeActor.agentId === manager.id &&
-            todo.some((t) => t.assigneeAgentId === manager.id) && (
-              <button
-                type="button"
-                className="btn"
-                disabled={claiming}
-                onClick={() => {
-                  onClaimTicket();
-                }}
-              >
-                Claim oldest ticket
-              </button>
-            )}
+          {worker && next && (
+            <button
+              type="button"
+              className="btn"
+              disabled={claiming}
+              onClick={() => {
+                onClaimTicket(next.id);
+              }}
+            >
+              Claim oldest ticket
+            </button>
+          )}
           {isRoot && (
             <button
               ref={chatTriggerRef}

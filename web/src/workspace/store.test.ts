@@ -653,7 +653,9 @@ describe('root tickets, claims, messages and idempotency', () => {
     });
 
     const diagnostics = await diagnosticsOf(left);
-    const occupied = diagnostics.events.find((event) => event.reason === 'active-slot-occupied');
+    const occupied = diagnostics.events.find(
+      (event) => event.reason === 'active-slot-occupied' && event.outcome === 'rejected',
+    );
     expect(occupied).toMatchObject({
       level: 'warn',
       event: 'ticket.claim',
@@ -1461,6 +1463,16 @@ describe('organization', () => {
       },
     });
     const record = {
+      companyId: 'company-legacy',
+      kind: 'work',
+      requester: { kind: 'owner' },
+      nextActor: { kind: 'agent', agentId: 'agent-rowan' },
+      openingMessageId: 'msg-legacy',
+      openingMessage: 'Legacy',
+      messageCount: 1,
+      activityCount: 1,
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
       id: 'ticket-a',
       key: 'AR-1',
       boardId: 'board-root',
@@ -1481,7 +1493,7 @@ describe('organization', () => {
     legacy.close();
     const db = await openHiveDatabase('owner', () => undefined);
     try {
-      expect(db.version).toBe(4);
+      expect(db.version).toBe(5);
       const tx = db.transaction('tickets', 'readwrite');
       expect(tx.store.index('by-key').unique).toBe(true);
       const saved = await tx.store.get(TicketIdSchema.parse(record.id));
@@ -1817,5 +1829,744 @@ describe('organization', () => {
       ).status,
     ).toBe('rejected');
     expect(await store.loadTicketDetail(ticket.id)).toEqual(before);
+  });
+});
+
+describe('replica pickup', () => {
+  async function readyWork(total = 3) {
+    const fixture = await peerWork();
+    const tickets: Ticket[] = [];
+    for (let index = 0; index < total; index += 1) {
+      const created = await fixture.store.createChildDeliverable({
+        ...fixture.input,
+        operationId: newOperationId(),
+      });
+      if (created.status !== 'created') throw Error('Child failed');
+      tickets.push(await fixture.delegate(await fixture.claim(created.ticket), fixture.ben));
+    }
+    const saved = await fixture.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: fixture.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: fixture.ben,
+        managerId: fixture.maya,
+        role: '',
+        responsibilities: '',
+        scale: 2,
+      },
+    });
+    if (saved.status !== 'saved') throw Error('Scale failed');
+    const input = {
+      actor: { kind: 'agent' as const, agentId: fixture.ben },
+      boardId: fixture.finance.id,
+      operationId: newOperationId(),
+    };
+    return { ...fixture, tickets, input, revision: saved.organization.orgRevision };
+  }
+
+  it('claims two distinct SME attempts and keeps occupied work when Scale drains', async () => {
+    const { store, tickets, input, ben, maya, revision } = await readyWork();
+    const other = await open();
+    const results = await Promise.all([
+      store.claimTicket(input),
+      other.claimTicket({ ...input, operationId: newOperationId() }),
+    ]);
+    expect(results.map((result) => result.status)).toEqual(['claimed', 'claimed']);
+    expect(await store.loadAgentWork(ben)).toMatchObject({
+      status: 'loaded',
+      summary: { active: 2, target: 2 },
+    });
+    expect(
+      new Set(results.flatMap((result) => (result.status === 'claimed' ? [result.ticket.id] : [])))
+        .size,
+    ).toBe(2);
+    expect(await store.claimTicket({ ...input, operationId: newOperationId() })).toMatchObject({
+      status: 'rejected',
+      reason: 'active-slot-occupied',
+    });
+    expect(
+      await store.saveOrganization({
+        actor: { kind: 'owner' },
+        expectedRevision: revision,
+        change: {
+          kind: 'profile',
+          agentId: ben,
+          managerId: maya,
+          role: '',
+          responsibilities: '',
+          scale: 1,
+        },
+      }),
+    ).toMatchObject({ status: 'saved' });
+    store.close();
+    const reopened = await open();
+    const list = await reopened.listBoardTickets(input.boardId);
+    if (list.status !== 'loaded') throw Error('Read failed');
+    expect(list.tickets.filter((ticket) => ticket.state.status === 'in-progress')).toHaveLength(2);
+    expect(await reopened.claimTicket({ ...input, operationId: newOperationId() })).toMatchObject({
+      status: 'rejected',
+      reason: 'active-slot-occupied',
+    });
+    expect(await reopened.claimTicket(input)).toMatchObject({
+      status: 'replayed',
+      ticket: { id: tickets[0]?.id },
+    });
+  });
+
+  it('orders mixed prefixes by original readiness and rejects a wrong named assignee', async () => {
+    const { store, tickets, input, root } = await readyWork();
+    const oldest = tickets[0];
+    if (!oldest) throw Error('Missing ticket');
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', {
+      ...oldest,
+      key: formatTicketKey(deriveTicketPrefix('Atlas Research'), 20),
+      number: 20,
+    });
+    db.close();
+    const list = await store.listBoardTickets(input.boardId);
+    if (list.status !== 'loaded') throw Error('Read failed');
+    expect(list.tickets[0]?.id).toBe(oldest.id);
+    expect(
+      await store.claimTicket({
+        ...input,
+        actor: { kind: 'agent', agentId: root },
+        ticketId: oldest.id,
+      }),
+    ).toMatchObject({ status: 'rejected' });
+    expect(await store.claimTicket({ ...input, ticketId: oldest.id })).toMatchObject({
+      status: 'claimed',
+      ticket: { id: oldest.id },
+    });
+  });
+
+  it('reclaims an original-ready return with a fresh attempt and replays the earlier attempt', async () => {
+    const { store, input, tickets } = await readyWork();
+    const first = await store.claimTicket(input);
+    if (first.status !== 'claimed') throw Error('Claim failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', { ...first.ticket, state: { status: 'todo' } });
+    db.close();
+    const reclaimed = await store.claimTicket({ ...input, operationId: newOperationId() });
+    expect(reclaimed).toMatchObject({
+      status: 'claimed',
+      ticket: { id: tickets[0]?.id, originalReadyAt: first.ticket.originalReadyAt },
+    });
+    if (reclaimed.status !== 'claimed') throw Error('Reclaim failed');
+    expect(reclaimed.activity.id).not.toBe(first.activity.id);
+    expect(reclaimed.ticket.state).toMatchObject({ executionAttemptId: reclaimed.activity.id });
+    expect(await store.claimTicket(input)).toMatchObject({
+      status: 'replayed',
+      activity: { id: first.activity.id },
+    });
+    const detail = await store.loadTicketDetail(first.ticket.id);
+    if (detail.status !== 'loaded') throw Error('Detail failed');
+    expect(
+      detail.detail.activities.filter(
+        (activity) =>
+          activity.kind === 'ticket-claimed' && activity.actor.agentId === input.actor.agentId,
+      ),
+    ).toHaveLength(2);
+  });
+
+  async function legacyWorkspace(corrupt: boolean) {
+    const fixture = await readyWork();
+    const claimed = await fixture.store.claimTicket(fixture.input);
+    if (claimed.status !== 'claimed') throw Error('Claim failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    const names = [...db.objectStoreNames];
+    const tx = db.transaction(names, 'readonly');
+    const snapshot = await Promise.all(
+      names.map(async (name) => {
+        const store = tx.objectStore(name);
+        const values = await store.getAll();
+        const keys = await store.getAllKeys();
+        return {
+          name,
+          keyPath: store.keyPath,
+          autoIncrement: store.autoIncrement,
+          indexes: [...store.indexNames].map((indexName) => {
+            const index = store.index(indexName);
+            return {
+              name: indexName,
+              keyPath: index.keyPath,
+              unique: index.unique,
+              multiEntry: index.multiEntry,
+            };
+          }),
+          values: values.map((value, i) => ({
+            value: value as unknown as Record<string, unknown>,
+            key: keys[i],
+          })),
+        };
+      }),
+    );
+    await tx.done;
+    db.close();
+    for (const store of opened) store.close();
+    globalThis.indexedDB = new IDBFactory();
+    const legacy = await openDB('hive-owner', 4, {
+      upgrade(database) {
+        for (const saved of snapshot) {
+          const store = database.createObjectStore(saved.name, {
+            keyPath: saved.keyPath,
+            autoIncrement: saved.autoIncrement,
+          });
+          for (const index of saved.indexes)
+            store.createIndex(index.name, index.keyPath, {
+              unique: index.unique,
+              multiEntry: index.multiEntry,
+            });
+        }
+      },
+    });
+    for (const saved of snapshot)
+      for (const { value, key } of saved.values) {
+        if (saved.name === 'tickets') {
+          delete value.originalReadyAt;
+          const state = value.state as Record<string, unknown>;
+          delete state.executionAttemptId;
+          if (corrupt && value.id === claimed.ticket.id) state.claimedByAgentId = fixture.root;
+        }
+        if (saved.keyPath === null) await legacy.add(saved.name, value, key);
+        else await legacy.add(saved.name, value);
+      }
+    legacy.close();
+    return { ...fixture, claimed };
+  }
+
+  it('upgrades v4 ready times and active attempts without changing history or receipts', async () => {
+    const { claimed, ben } = await legacyWorkspace(false);
+    const store = await open();
+    const detail = await store.loadTicketDetail(claimed.ticket.id);
+    expect(detail).toMatchObject({
+      status: 'loaded',
+      detail: {
+        ticket: {
+          originalReadyAt: claimed.ticket.createdAt,
+          state: { executionAttemptId: claimed.activity.id },
+        },
+      },
+    });
+    expect(await store.loadAgentWork(ben)).toMatchObject({
+      status: 'loaded',
+      summary: { active: 1, target: 2 },
+    });
+  });
+
+  it('aborts an inconsistent v4 claim upgrade and leaves the original database intact', async () => {
+    const { claimed, root } = await legacyWorkspace(true);
+    const result = await openWorkspaceStore('owner');
+    expect(result).toMatchObject({ status: 'failed', failure: { errorType: 'InvalidStoredData' } });
+    const original = await openDB('hive-owner');
+    expect(original.version).toBe(4);
+    const ticket = (await original.get('tickets', claimed.ticket.id)) as {
+      originalReadyAt?: unknown;
+      state: unknown;
+    };
+    expect(ticket.originalReadyAt).toBeUndefined();
+    expect(ticket.state).toEqual({
+      status: 'in-progress',
+      claimedAt: claimed.activity.at,
+      claimedByAgentId: root,
+    });
+    original.close();
+  });
+
+  it('uses stable number and key ties and counts active work after a reporting move', async () => {
+    const { store, input, tickets, ben, dana, revision } = await readyWork();
+    const first = await store.claimTicket(input);
+    if (first.status !== 'claimed') throw Error('Claim failed');
+    const saved = await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: revision,
+      change: {
+        kind: 'profile',
+        agentId: ben,
+        managerId: dana,
+        role: '',
+        responsibilities: '',
+        scale: 1,
+      },
+    });
+    expect(saved.status).toBe('saved');
+    expect(await store.loadAgentWork(ben)).toMatchObject({
+      status: 'loaded',
+      summary: { active: 1, target: 1, next: null },
+    });
+    expect(
+      await store.claimTicket({
+        ...input,
+        operationId: newOperationId(),
+        ticketId: tickets[1]?.id,
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'wrong-agent' });
+  });
+
+  it('breaks equal ready-time ties by number and then key in the board and claim operation', async () => {
+    const { store, input, tickets } = await readyWork();
+    const db = await openHiveDatabase('owner', () => undefined);
+    for (const [index, ticket] of tickets.entries()) {
+      const key = ['ZZ-7', 'AA-7', 'BB-2'][index];
+      if (!key) throw Error('Missing key');
+      await db.put('tickets', {
+        ...ticket,
+        key: formatTicketKey(
+          deriveTicketPrefix(key.split('-')[0] ?? ''),
+          Number(key.split('-')[1]),
+        ),
+        number: Number(key.split('-')[1]),
+        originalReadyAt: '2026-12-12T00:00:00.000Z',
+      });
+    }
+    db.close();
+    const list = await store.listBoardTickets(input.boardId);
+    if (list.status !== 'loaded') throw Error('Read failed');
+    expect(list.tickets.map((ticket) => ticket.key)).toEqual(['BB-2', 'AA-7', 'ZZ-7']);
+    expect(await store.claimTicket(input)).toMatchObject({
+      status: 'claimed',
+      ticket: { key: 'BB-2' },
+    });
+    expect(await store.loadAgentWork(input.actor.agentId)).toMatchObject({
+      status: 'loaded',
+      summary: { next: { key: 'AA-7' } },
+    });
+  });
+
+  it('diagnostics explain a busy scale cut and its capacity rejection without ticket prose', async () => {
+    const { store, input, ben, maya, revision } = await readyWork();
+    await store.claimTicket(input);
+    await store.claimTicket({ ...input, operationId: newOperationId() });
+    await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: revision,
+      change: {
+        kind: 'profile',
+        agentId: ben,
+        managerId: maya,
+        role: '',
+        responsibilities: '',
+        scale: 1,
+      },
+    });
+    await store.claimTicket({ ...input, operationId: newOperationId() });
+    const log = await diagnosticsOf(store);
+    expect(log.events).toContainEqual(
+      expect.objectContaining({
+        event: 'organization.edit',
+        outcome: 'saved',
+        previousScale: 2,
+        resultingScale: 1,
+        activeCapacity: 2,
+        targetCapacity: 1,
+        draining: true,
+      }),
+    );
+    expect(log.events).toContainEqual(
+      expect.objectContaining({
+        event: 'ticket.claim',
+        outcome: 'rejected',
+        reason: 'active-slot-occupied',
+        level: 'warn',
+        activeCapacity: 2,
+        targetCapacity: 1,
+        draining: true,
+      }),
+    );
+    expect(log.events).toContainEqual(
+      expect.objectContaining({
+        event: 'ticket.claim',
+        outcome: 'evaluated',
+        level: 'info',
+        activeCapacity: 2,
+        targetCapacity: 1,
+        decisionParts: 1,
+      }),
+    );
+    const scale = log.events.find(
+      (event) =>
+        event.event === 'organization.edit' &&
+        event.outcome === 'saved' &&
+        event.previousScale === 2 &&
+        event.resultingScale === 1,
+    );
+    expect(scale?.activeAttempts).toHaveLength(2);
+    for (const attempt of scale?.activeAttempts ?? [])
+      expect(attempt.executionAttemptId).toMatch(/^activity-/);
+    expect(JSON.stringify(log)).not.toMatch(/Customer plan|Annual revenue|Ben|Maya/);
+  });
+
+  it('keeps root chat and manager operations unavailable to an active root-reporting SME', async () => {
+    const f = await peerWork();
+    const expert = newAgentId();
+    const saved = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: f.organization.orgRevision,
+      change: {
+        kind: 'sme',
+        agentId: expert,
+        managerId: f.root,
+        name: 'Root expert',
+        role: '',
+        responsibilities: '',
+      },
+    });
+    if (saved.status !== 'saved') throw Error('Profile failed');
+    const created = await f.store.createRootRequest({
+      body: 'Expert work',
+      operationId: newOperationId(),
+    });
+    if (created.status !== 'created') throw Error('Create failed');
+    const active = await f.claim(created.ticket);
+    const action = {
+      actor: { kind: 'agent' as const, agentId: f.root },
+      ticketId: active.id,
+      boardId: active.boardId,
+      operationId: newOperationId(),
+      expectedRevision: saved.organization.orgRevision,
+      expectedAssigneeId: f.root,
+      expectedActivityCount: active.activityCount,
+      expectedMessageCount: active.messageCount,
+      title: 'Expert work',
+      outcome: 'Expert result',
+      criteria: '',
+      context: '',
+      recipientId: expert,
+    };
+    const delegated = await f.store.delegateTicket(action);
+    if (delegated.status !== 'delegated') throw Error('Delegate failed');
+    const held = await f.claim(delegated.ticket);
+    const actor = { kind: 'agent' as const, agentId: expert };
+    expect(
+      await f.store.appendTicketMessage({
+        actor,
+        ticketId: held.id,
+        body: 'Private root reply',
+        operationId: newOperationId(),
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'actor-not-assignee' });
+    const current = {
+      ...action,
+      actor,
+      expectedAssigneeId: expert,
+      expectedActivityCount: held.activityCount,
+      operationId: newOperationId(),
+      recipientId: f.root,
+    };
+    expect(await f.store.delegateTicket(current)).toMatchObject({
+      status: 'rejected',
+      reason: 'claim-required',
+    });
+    const child = {
+      actor,
+      ticketId: held.id,
+      boardId: held.boardId,
+      operationId: newOperationId(),
+      expectedAssigneeId: expert,
+      expectedRevision: saved.organization.orgRevision,
+      expectedActivityCount: held.activityCount,
+      expectedMessageCount: held.messageCount,
+      title: 'Expert work',
+      outcome: 'Result',
+      criteria: '',
+    };
+    expect(
+      await f.store.createChildDeliverable({ ...child, receivingBoardId: f.finance.id }),
+    ).toMatchObject({ status: 'rejected', reason: 'claim-required' });
+    expect(
+      await f.store.saveOrganization({
+        actor,
+        expectedRevision: saved.organization.orgRevision,
+        change: {
+          kind: 'profile',
+          agentId: expert,
+          managerId: f.root,
+          role: '',
+          responsibilities: '',
+          scale: 3,
+        },
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'owner-required' });
+  });
+
+  it('rejects unknown and same-team wrong agents and replays before checking changed membership', async () => {
+    const { store, input, tickets, ben, dana, maya, revision } = await readyWork();
+    const unknown = { kind: 'agent' as const, agentId: AgentIdSchema.parse('agent-unknown') };
+    expect(await store.claimTicket({ ...input, actor: unknown })).toMatchObject({
+      status: 'rejected',
+      reason: 'wrong-agent',
+    });
+    const bea = newAgentId();
+    const saved = await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: revision,
+      change: {
+        kind: 'sme',
+        agentId: bea,
+        managerId: maya,
+        name: 'Bea',
+        role: '',
+        responsibilities: '',
+      },
+    });
+    if (saved.status !== 'saved') throw Error('Create failed');
+    expect(
+      await store.claimTicket({
+        ...input,
+        actor: { kind: 'agent', agentId: bea },
+        ticketId: tickets[0]?.id,
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'wrong-agent' });
+    const first = await store.claimTicket(input);
+    if (first.status !== 'claimed') throw Error('Claim failed');
+    await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: saved.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: ben,
+        managerId: dana,
+        role: '',
+        responsibilities: '',
+        scale: 2,
+      },
+    });
+    expect(await store.claimTicket(input)).toMatchObject({
+      status: 'replayed',
+      activity: { id: first.activity.id },
+    });
+    expect(await store.claimTicket({ ...input, actor: { kind: 'owner' } })).toMatchObject({
+      status: 'rejected',
+      reason: 'operation-id-conflict',
+    });
+  });
+
+  it('replays a manager claim after handing the same ticket to a colleague', async () => {
+    const f = await peerWork();
+    const created = await f.store.createRootRequest({
+      body: 'Later work',
+      operationId: newOperationId(),
+    });
+    if (created.status !== 'created') throw Error('Create failed');
+    const input = {
+      actor: { kind: 'agent' as const, agentId: f.root },
+      boardId: created.ticket.boardId,
+      ticketId: created.ticket.id,
+      operationId: newOperationId(),
+    };
+    const claimed = await f.store.claimTicket(input);
+    if (claimed.status !== 'claimed') throw Error('Claim failed');
+    await f.delegate(claimed.ticket, f.maya);
+    expect(await f.store.claimTicket(input)).toMatchObject({
+      status: 'replayed',
+      activity: { id: claimed.activity.id },
+    });
+  });
+
+  it('serializes a Scale cut against a competing claim without evicting either active attempt', async () => {
+    const { store, input, ben, maya, revision } = await readyWork();
+    await store.claimTicket(input);
+    const other = await open();
+    const [cut, claim] = await Promise.all([
+      store.saveOrganization({
+        actor: { kind: 'owner' },
+        expectedRevision: revision,
+        change: {
+          kind: 'profile',
+          agentId: ben,
+          managerId: maya,
+          role: '',
+          responsibilities: '',
+          scale: 1,
+        },
+      }),
+      other.claimTicket({ ...input, operationId: newOperationId() }),
+    ]);
+    expect(cut.status).toBe('saved');
+    expect(['claimed', 'rejected']).toContain(claim.status);
+    const summary = await other.loadAgentWork(ben);
+    expect(summary).toMatchObject({
+      status: 'loaded',
+      summary: { active: claim.status === 'claimed' ? 2 : 1, target: 1 },
+    });
+    expect(await other.claimTicket({ ...input, operationId: newOperationId() })).toMatchObject({
+      status: 'rejected',
+      reason: 'active-slot-occupied',
+    });
+  });
+
+  it('seeds sample replica capacity once and preserves a later owner edit', async () => {
+    const sample = await open('sample');
+    const setup = await sample.setUp({
+      companyName: 'Northstar Studio',
+      rootManagerName: 'Mira Chen',
+    });
+    if (setup.status !== 'created') throw Error('Setup failed');
+    await ensureSampleTickets(sample, setup.workspace);
+    const org = await sample.loadOrganization();
+    if (org.status !== 'loaded') throw Error('Read failed');
+    const ben = org.organization.agents.find((agent) => agent.name === 'Ben');
+    expect(ben).toMatchObject({ kind: 'sme', scale: 2 });
+    expect(org.organization.agents.find((agent) => agent.name === 'Bea')).toMatchObject({
+      kind: 'sme',
+      scale: 1,
+    });
+    if (ben?.kind !== 'sme') throw Error('Missing Ben');
+    await sample.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: org.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: ben.id,
+        managerId: ben.managerId,
+        role: ben.role,
+        responsibilities: ben.responsibilities,
+        scale: 3,
+      },
+    });
+    await ensureSampleTickets(sample, setup.workspace);
+    expect(await sample.loadAgentWork(ben.id)).toMatchObject({
+      status: 'loaded',
+      summary: { target: 3 },
+    });
+    expect(await (await open('owner')).reopen()).toMatchObject({ status: 'setup-required' });
+  });
+
+  it('returns a typed agent-work read failure from a closed connection', async () => {
+    const { store, ben } = await readyWork();
+    store.close();
+    expect(await store.loadAgentWork(ben)).toMatchObject({
+      status: 'failed',
+      failure: { errorType: 'InvalidStateError' },
+    });
+    expect(await (await open()).loadAgentWork(ben)).toMatchObject({ status: 'loaded' });
+  });
+
+  it('diagnostics explain an out-of-order mixed-prefix claim and real claim rollback', async () => {
+    const { store, input, tickets } = await readyWork();
+    const [first, second] = tickets;
+    if (!first || !second) throw Error('Missing tickets');
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', {
+      ...first,
+      key: formatTicketKey(deriveTicketPrefix('Atlas Research'), 20),
+      number: 20,
+    });
+    const skipped = { ...input, ticketId: second.id };
+    expect(await store.claimTicket(skipped)).toMatchObject({
+      status: 'rejected',
+      reason: 'not-oldest-eligible-ticket',
+    });
+    const decision = (await diagnosticsOf(store)).events.find(
+      (event) => event.operationId === input.operationId && event.outcome === 'evaluated',
+    );
+    expect(decision).toMatchObject({
+      level: 'info',
+      activeCapacity: 0,
+      targetCapacity: 2,
+      ticketId: second.id,
+      eligibleTicketId: first.id,
+      reason: 'not-oldest-eligible-ticket',
+      readyOrder: [
+        { ticketId: first.id, key: 'AR-20', originalReadyAt: first.originalReadyAt, number: 20 },
+        {
+          ticketId: second.id,
+          key: second.key,
+          originalReadyAt: second.originalReadyAt,
+          number: second.number,
+        },
+        expect.any(Object),
+      ],
+    });
+    await db.add('ticketActivities', {
+      id: newActivityId(),
+      ticketId: first.id,
+      sequence: first.activityCount + 1,
+      at: first.createdAt,
+      operationId: newOperationId(),
+      kind: 'ticket-claimed',
+      actor: input.actor,
+      fromStatus: 'todo',
+      toStatus: 'in-progress',
+    });
+    const operation = newOperationId();
+    expect(
+      await store.claimTicket({ ...input, operationId: operation, ticketId: first.id }),
+    ).toMatchObject({ status: 'failed', failure: { errorType: 'ConstraintError' } });
+    expect((await db.get('tickets', first.id))?.state.status).toBe('todo');
+    expect(await db.get('operations', operation)).toBeUndefined();
+    db.close();
+    expect((await diagnosticsOf(store)).events).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        event: 'ticket.claim',
+        operationId: operation,
+        stage: 'write',
+        errorType: 'ConstraintError',
+      }),
+    );
+  });
+
+  it('diagnostics retain bounded and complete capacity parts for a large Scale cut', async () => {
+    const { store, input, ben, maya, revision } = await readyWork(26);
+    const change = {
+      kind: 'profile' as const,
+      agentId: ben,
+      managerId: maya,
+      role: '',
+      responsibilities: '',
+      scale: 26,
+    };
+    await store.saveOrganization({ actor: { kind: 'owner' }, expectedRevision: revision, change });
+    for (let i = 0; i < 26; i += 1)
+      expect((await store.claimTicket({ ...input, operationId: newOperationId() })).status).toBe(
+        'claimed',
+      );
+    await store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: revision + 1,
+      change: { ...change, scale: 1 },
+    });
+    const events = (await diagnosticsOf(store)).events.filter(
+      (event) =>
+        event.event === 'organization.edit' &&
+        event.outcome === 'saved' &&
+        event.resultingScale === 1 &&
+        event.previousScale === 26,
+    );
+    expect(events).toHaveLength(2);
+    expect(events.map((event) => event.decisionPart)).toEqual([0, 1]);
+    expect(
+      events.every(
+        (event) => event.decisionParts === 2 && (event.activeAttempts?.length ?? 0) <= 25,
+      ),
+    ).toBe(true);
+    expect(
+      new Set(
+        events.flatMap(
+          (event) => event.activeAttempts?.map((attempt) => attempt.executionAttemptId) ?? [],
+        ),
+      ).size,
+    ).toBe(26);
+  });
+
+  it('diagnostics identify the failed v4 upgrade stage and preserve its cause', async () => {
+    await legacyWorkspace(true);
+    const result = await openWorkspaceStore('owner');
+    expect(result).toMatchObject({ status: 'failed' });
+    const failure = vi
+      .mocked(console.error)
+      .mock.calls.find(([label]) => label === 'Hive workspace.reopen failed');
+    const log = JSON.parse(String(failure?.[1])) as {
+      stage: string;
+      errorType: string;
+      operationId: string;
+    };
+    expect(log).toMatchObject({
+      stage: 'upgrade',
+      errorType: 'InvalidStoredData',
+    });
+    expect(log.operationId.length).toBeGreaterThan(0);
   });
 });

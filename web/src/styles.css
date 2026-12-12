@@ -277,6 +277,7 @@ button.primary:hover:not(:disabled),
 .actor-switcher {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.45rem;
   margin: 0;
   padding: 0;
@@ -351,9 +352,12 @@ button.primary:hover:not(:disabled),
 .actor-option input {
   position: absolute;
   opacity: 0;
-  width: 1px;
-  height: 1px;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
   margin: 0;
+  cursor: pointer;
 }
 
 .actor-option:has(input:focus-visible) {
@@ -2131,5 +2135,21 @@ button.primary:hover:not(:disabled),
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+.agent-work {
+  display: grid;
+  gap: 1rem;
+  padding-block: 0.5rem;
+}
+.agent-work h2 {
+  font-size: 1rem;
+}
+@media (max-width: 52rem) {
+  .agent-slot {
+    display: grid;
+    margin: 0;
+    min-width: 0;
   }
 }

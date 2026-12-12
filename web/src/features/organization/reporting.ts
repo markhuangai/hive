@@ -38,7 +38,7 @@ export const OrganizationChangeSchema = z.discriminatedUnion('kind', [
     name,
     ...profile,
   }),
-  z.strictObject({ kind: z.literal('sme'), ...profile, name }),
+  z.strictObject({ kind: z.literal('sme'), ...profile, name, scale: ScaleSchema.optional() }),
   z.strictObject({
     kind: z.literal('profile'),
     ...profile,
@@ -196,7 +196,7 @@ export function applyOrganizationChange(
       next.boards = [...org.boards, board];
       next.prefixes = [...org.prefixes, team.issued];
     } else {
-      agent = { ...base, kind: 'sme', scale: 1 };
+      agent = { ...base, kind: 'sme', scale: change.scale ?? 1 };
     }
     next.agents = [...org.agents, agent];
   }
