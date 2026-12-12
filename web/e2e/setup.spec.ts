@@ -62,7 +62,11 @@ async function expectRootBoard(
 /** IDs are internal, so tests read them from the workspace's diagnostics export instead of the screen. */
 async function readIds(page: Page): Promise<WorkspaceIds> {
   const { events } = await exportDiagnostics(page);
-  const latest = events.findLast((event) => event.companyId !== undefined);
+  const latest = events.findLast(
+    (event) =>
+      (event.event === 'workspace.setup' || event.event === 'workspace.reopen') &&
+      event.companyId !== undefined,
+  );
   const ids = {
     companyId: latest?.companyId ?? '',
     rootAgentId: latest?.rootAgentId ?? '',
@@ -289,14 +293,18 @@ test('the sample opened after setup returns to the same real board', async ({ pa
   expect(ownerDiagnostics.workspaceKind).toBe('owner');
   expect(ownerDiagnostics.events.every((event) => event.workspaceKind === 'owner')).toBe(true);
 
-  for (const database of ['hive-owner', 'hive-sample']) {
-    expect(await countRecords(page, database)).toEqual({
-      companies: 1,
-      agents: 1,
-      boards: 1,
-      prefixes: 1,
-    });
-  }
+  expect(await countRecords(page, 'hive-owner')).toEqual({
+    companies: 1,
+    agents: 1,
+    boards: 1,
+    prefixes: 1,
+  });
+  expect(await countRecords(page, 'hive-sample')).toEqual({
+    companies: 1,
+    agents: 5,
+    boards: 3,
+    prefixes: 3,
+  });
 });
 
 test('a reopen failure still lets the owner export diagnostics', async ({ page }) => {

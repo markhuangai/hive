@@ -14,7 +14,8 @@ import {
 interface TicketCardProps {
   workspaceKind: WorkspaceKind;
   ticket: Ticket;
-  rootAgent: Agent;
+  manager: Agent;
+  isRoot: boolean;
   activeActor: Actor;
   claiming: boolean;
   selected: boolean;
@@ -30,7 +31,8 @@ function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
 export function TicketCard({
   workspaceKind,
   ticket,
-  rootAgent,
+  manager,
+  isRoot,
   activeActor,
   claiming,
   selected,
@@ -76,14 +78,14 @@ export function TicketCard({
         >
           <p className="ticket-card-summary">{ticket.openingMessage}</p>
           <div className="ticket-card-meta">
-            <span>Next: {formatActorName(ticket.nextActor, rootAgent)}</span>
+            <span>Next: {formatActorName(ticket.nextActor, manager)}</span>
             <span className="ticket-card-msgs">
               {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
             </span>
           </div>
         </a>
       </div>
-      {activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
+      {isRoot && activeActor.kind === 'agent' && ticket.state.status === 'todo' && (
         <div className="ticket-card-actions">
           <button
             type="button"

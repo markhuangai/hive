@@ -3,9 +3,11 @@ import type { WorkspaceKind } from '../../workspace/database';
 import type {
   AppendMessageResult,
   CreateTicketResult,
+  ListTicketsResult,
   Workspace,
   WorkspaceStore,
 } from '../../workspace/store';
+import type { BoardContext } from './board';
 import { RootBoard } from './RootBoard';
 import { RootChatPanel } from './RootChatPanel';
 import { TicketDetail } from './TicketDetail';
@@ -18,12 +20,15 @@ import type {
   TicketKey,
 } from './ticket';
 
+const EMPTY_TICKETS: readonly Ticket[] = [];
+
 export type RightDrawerMode = 'closed' | 'chat' | 'ticket';
 
 interface RootWorkspaceProps {
   store: WorkspaceStore;
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
+  selection: BoardContext;
   tickets: readonly Ticket[];
   activeActor: Actor;
   notice: string | null;
@@ -54,7 +59,8 @@ export function RootWorkspace({
   store,
   workspaceKind,
   workspace,
-  tickets,
+  selection,
+  tickets: rootTickets,
   activeActor,
   notice,
   actionError,
@@ -69,8 +75,25 @@ export function RootWorkspace({
   onAppendMessage,
   onClaimTicket,
 }: RootWorkspaceProps) {
+  const isRoot = selection.board.id === workspace.board.id;
+  const [teamTickets, setTeamTickets] = useState<ListTicketsResult | null>(null);
+  const tickets = isRoot
+    ? rootTickets
+    : teamTickets?.status === 'loaded'
+      ? teamTickets.tickets
+      : EMPTY_TICKETS;
+  useEffect(() => {
+    if (isRoot) return;
+    const effect = new AbortController();
+    void store.listBoardTickets(selection.board.id).then((result) => {
+      if (!effect.signal.aborted) setTeamTickets(result);
+    });
+    return () => {
+      effect.abort();
+    };
+  }, [store, isRoot, selection.board.id]);
   const [drawer, setDrawer] = useState<DrawerState>(() =>
-    initialDrawerMode === 'chat' ? { kind: 'chat' } : { kind: 'closed' },
+    isRoot && initialDrawerMode === 'chat' ? { kind: 'chat' } : { kind: 'closed' },
   );
   const [chatTicketId, setChatTicketId] = useState<TicketId | null>(null);
   const [detailState, setDetailState] = useState<DetailLoadState | null>(null);
@@ -81,7 +104,7 @@ export function RootWorkspace({
   const lastCommandSeqRef = useRef<number>(drawerCommand?.seq ?? 0);
 
   useEffect(() => {
-    if (drawerCommand === null || drawerCommand.seq === lastCommandSeqRef.current) {
+    if (!isRoot || drawerCommand === null || drawerCommand.seq === lastCommandSeqRef.current) {
       return;
     }
     lastCommandSeqRef.current = drawerCommand.seq;
@@ -90,7 +113,7 @@ export function RootWorkspace({
     queueMicrotask(() => {
       setDrawer(next);
     });
-  }, [drawerCommand]);
+  }, [drawerCommand, isRoot]);
 
   const activeTicketId: TicketId | null =
     drawer.kind === 'ticket' ? drawer.ticketId : drawer.kind === 'chat' ? chatTicketId : null;
@@ -198,6 +221,16 @@ export function RootWorkspace({
     setReloadNonce((current) => current + 1);
   }
 
+  if (!isRoot && teamTickets?.status !== 'loaded') {
+    if (!teamTickets) return <p className="loading">Opening team board…</p>;
+    return (
+      <p className="failure" role="alert">
+        Hive couldn’t load this board (
+        {teamTickets.status === 'failed' ? teamTickets.failure.errorType : 'workspace unavailable'}
+        ). Reload to try again.
+      </p>
+    );
+  }
   const effectiveRestoreFocusKey = localFocusTicketKey ?? restoreFocusTicketKey;
   const drawerTicket =
     drawer.kind === 'ticket'
@@ -208,6 +241,7 @@ export function RootWorkspace({
     <div className="workspace-sheet-body">
       <div className="board-layer" inert={drawer.kind !== 'closed'}>
         <RootBoard
+          selection={selection}
           workspaceKind={workspaceKind}
           workspace={workspace}
           tickets={tickets}
@@ -294,7 +328,7 @@ export function RootWorkspace({
                       closeTicketDrawer(drawerTicket.key);
                     }}
                   >
-                    ✕
+                    ×
                   </button>
                 </div>
                 <div className="drawer-scroll">
@@ -325,7 +359,7 @@ export function RootWorkspace({
                       closeTicketDrawer(drawerTicket.key);
                     }}
                   >
-                    ✕
+                    ×
                   </button>
                 </div>
                 <div className="drawer-scroll">
@@ -334,6 +368,7 @@ export function RootWorkspace({
               </section>
             ) : (
               <TicketDetail
+                selection={selection}
                 key={`${workspaceKind}:drawer:${activeDetail.ticket.key}`}
                 variant="drawer"
                 workspaceKind={workspaceKind}

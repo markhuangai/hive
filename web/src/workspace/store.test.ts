@@ -1,7 +1,15 @@
+import { AgentIdSchema, newAgentId } from '../features/agents/agent';
+import { newCompanyId } from '../features/organization/company';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openDB } from 'idb';
 import { deriveTicketPrefix } from '../features/tickets/board';
-import { newOperationId, OperationIdSchema, TicketIdSchema } from '../features/tickets/ticket';
+import {
+  formatTicketKey,
+  newOperationId,
+  OperationIdSchema,
+  TicketIdSchema,
+} from '../features/tickets/ticket';
 import { openHiveDatabase, WORKSPACE_KEY } from './database';
 import { createDiagnosticLog, type DiagnosticExport } from './diagnostics';
 import { ensureSampleTickets } from './sample';
@@ -646,5 +654,340 @@ describe('deriveTicketPrefix', () => {
     ['日本', 'HQ'],
   ])('derives %s as %s', (name, prefix) => {
     expect(deriveTicketPrefix(name)).toBe(prefix);
+  });
+});
+
+describe('organization', () => {
+  async function setupTree() {
+    const store = await open();
+    const setup = await store.setUp({ companyName: 'Hive', rootManagerName: 'Rowan' });
+    if (setup.status !== 'created') throw new Error('Setup failed');
+    const root = setup.workspace.rootAgent.id;
+    async function team(name: string, managerId: typeof root, expectedRevision: number) {
+      const change = {
+        kind: 'team' as const,
+        agentId: newAgentId(),
+        name,
+        teamName: name,
+        prefix: deriveTicketPrefix(name),
+        managerId,
+        role: 'Manager',
+        responsibilities: 'Reporting',
+      };
+      const saved = await store.saveOrganization({
+        actor: { kind: 'owner' },
+        expectedRevision,
+        change,
+      });
+      if (saved.status !== 'saved') throw new Error('Create team failed');
+      return change.agentId;
+    }
+    const maya = await team('Finance', root, 0);
+    const dana = await team('Billing', maya, 1);
+    const lee = await team('Collections', dana, 2);
+    return { store, root, maya, dana, lee };
+  }
+
+  it('rejects an entire multi-level cycle and preserves the moving subtree and board on a valid move', async () => {
+    const { store, maya, dana, lee, root } = await setupTree();
+    const before = await store.loadOrganization();
+    if (before.status !== 'loaded') throw new Error('Read failed');
+    const change = {
+      kind: 'profile' as const,
+      agentId: maya,
+      managerId: lee,
+      role: 'Lead',
+      responsibilities: 'Invoices',
+    };
+    const input = { actor: { kind: 'owner' as const }, expectedRevision: 3, change };
+    expect(await store.saveOrganization(input)).toMatchObject({
+      status: 'rejected',
+      reason: 'reporting-cycle',
+      path: [maya, lee, dana, maya],
+    });
+    for (const invalid of [
+      { managerId: maya },
+      { managerId: newAgentId() },
+      { agentId: root, managerId: maya },
+      { managerId: null },
+      { scale: 2, managerId: root },
+    ]) {
+      expect(
+        await store.saveOrganization({ ...input, change: { ...change, ...invalid } }),
+      ).toMatchObject({ status: 'rejected' });
+    }
+    expect(await store.loadOrganization()).toEqual(before);
+    const moved = await store.saveOrganization({
+      ...input,
+      change: { ...change, agentId: dana, managerId: root },
+    });
+    if (moved.status !== 'saved') throw new Error('Move failed');
+    expect(moved.organization.boards).toEqual(before.organization.boards);
+    expect(moved.organization.agents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: lee, managerId: dana }),
+        expect.objectContaining({ id: dana, managerId: root }),
+      ]),
+    );
+  });
+
+  it('reserves prefixes atomically, checks ownership, and serializes competing connections', async () => {
+    const { store, root } = await setupTree();
+    const other = await open();
+    const before = await store.loadOrganization();
+    const change = {
+      kind: 'team' as const,
+      agentId: newAgentId(),
+      name: 'Bea',
+      teamName: 'Payments',
+      prefix: deriveTicketPrefix('Hive'),
+      managerId: root,
+      role: 'Lead',
+      responsibilities: 'Invoices',
+    };
+    const input = { actor: { kind: 'owner' as const }, expectedRevision: 3, change };
+    expect(await store.saveOrganization(input)).toMatchObject({
+      status: 'rejected',
+      reason: 'prefix-taken',
+    });
+    expect(
+      await store.saveOrganization({ ...input, actor: { kind: 'agent', agentId: root } }),
+    ).toMatchObject({ status: 'rejected', reason: 'owner-required' });
+    expect(await store.loadOrganization()).toEqual(before);
+    const results = await Promise.all(
+      [store, other].map((connection) =>
+        connection.saveOrganization({
+          ...input,
+          change: { ...change, agentId: newAgentId(), prefix: deriveTicketPrefix('Payments') },
+        }),
+      ),
+    );
+    expect(results).toContainEqual(
+      expect.objectContaining({ status: 'rejected', reason: 'stale-revision' }),
+    );
+    const winner = results.find((result) => result.status === 'saved');
+    expect(winner?.organization.agents).toHaveLength(5);
+    expect(winner?.organization.prefixes).toHaveLength(5);
+    const persisted = await other.loadOrganization();
+    if (!winner || persisted.status !== 'loaded') throw new Error('Missing successful edit');
+    expect(persisted.organization.orgRevision).toBe(4);
+    for (const key of ['agents', 'boards', 'prefixes'] as const) {
+      expect(persisted.organization[key]).toHaveLength(5);
+      for (const record of winner.organization[key])
+        expect(persisted.organization[key]).toContainEqual(record);
+    }
+  });
+
+  it('rejects invalid Scale, SME managers and corrupt foreign records without overwriting them', async () => {
+    const { store, root, maya } = await setupTree();
+    const actor = { kind: 'owner' as const };
+    const agentId = newAgentId();
+    const profile = { agentId, managerId: root, role: 'Analyst', responsibilities: 'Invoices' };
+    expect(
+      await store.saveOrganization({
+        actor,
+        expectedRevision: 3,
+        change: { ...profile, kind: 'sme', name: 'Ben' },
+      }),
+    ).toMatchObject({ status: 'saved' });
+    const before = await store.loadOrganization();
+    for (const scale of [0, -1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        await store.saveOrganization({
+          actor,
+          expectedRevision: 4,
+          change: { ...profile, kind: 'profile', scale },
+        }),
+      ).toMatchObject({ status: 'rejected' });
+    }
+    expect(
+      await store.saveOrganization({
+        actor,
+        expectedRevision: 4,
+        change: { ...profile, kind: 'profile', agentId: maya, managerId: agentId },
+      }),
+    ).toMatchObject({ status: 'rejected', reason: 'invalid-manager' });
+    expect(await store.loadOrganization()).toEqual(before);
+    const db = await openHiveDatabase('owner', () => undefined);
+    try {
+      const agent = await db.get('agents', agentId);
+      if (!agent) throw new Error('Missing agent');
+      await db.put('agents', { ...agent, companyId: newCompanyId() });
+      expect(
+        await store.saveOrganization({
+          actor,
+          expectedRevision: 4,
+          change: { ...profile, kind: 'profile', scale: 2 },
+        }),
+      ).toMatchObject({ status: 'failed', failure: { errorType: 'InvalidStoredData' } });
+      expect((await db.get('workspace', 'current'))?.orgRevision).toBe(4);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('resumes a partial sample tree after NS-2, even across concurrent opens, without changing earlier edits', async () => {
+    const left = await open('sample');
+    const right = await open('sample');
+    const setup = await left.setUp({
+      companyName: 'Northstar Studio',
+      rootManagerName: 'Mira Chen',
+    });
+    if (setup.status !== 'created') throw new Error('Sample setup failed');
+    const { workspace } = setup;
+    for (const body of ['Existing request', 'Other request']) {
+      expect((await left.createRootRequest({ body, operationId: newOperationId() })).status).toBe(
+        'created',
+      );
+    }
+    const tickets = await left.listBoardTickets();
+    const maya = {
+      kind: 'team' as const,
+      agentId: AgentIdSchema.parse('agent-sample-finance'),
+      managerId: workspace.rootAgent.id,
+      teamName: 'Finance',
+      name: 'Maya',
+      prefix: deriveTicketPrefix('Finance'),
+      role: 'Owner edit',
+      responsibilities: 'Edited responsibilities',
+    };
+    expect(
+      (await left.saveOrganization({ actor: { kind: 'owner' }, expectedRevision: 0, change: maya }))
+        .status,
+    ).toBe('saved');
+    const seeded = await Promise.all(
+      [left, right].map((store) => ensureSampleTickets(store, workspace)),
+    );
+    expect(seeded.map((seed) => seed.status)).toEqual(['ready', 'ready']);
+    const result = await left.loadOrganization();
+    if (result.status !== 'loaded') throw new Error('Sample tree missing');
+    expect(result.organization.agents).toHaveLength(5);
+    expect(result.organization.boards).toHaveLength(3);
+    expect(result.organization.prefixes).toHaveLength(3);
+    expect(result.organization.agents.find((agent) => agent.id === maya.agentId)).toMatchObject({
+      role: maya.role,
+      responsibilities: maya.responsibilities,
+    });
+    expect((await ensureSampleTickets(right, workspace)).status).toBe('ready');
+    expect(await right.loadOrganization()).toEqual(result);
+    expect(await right.listBoardTickets()).toEqual(tickets);
+  });
+
+  it('rolls back an agent, board, prefix and revision when a later IndexedDB request fails', async () => {
+    const legacy = await openDB('hive-owner', 1, {
+      upgrade(db) {
+        db.createObjectStore('workspace');
+        db.createObjectStore('companies', { keyPath: 'id' });
+        db.createObjectStore('agents', { keyPath: 'id' });
+        const boards = db.createObjectStore('boards', { keyPath: 'id' });
+        // A real constraint on the second write forces an abort after the agent insert.
+        boards.createIndex('one-board-only', 'companyId', { unique: true });
+        db.createObjectStore('prefixes', { keyPath: 'prefix' });
+        db.createObjectStore('diagnostics', { keyPath: 'sequence', autoIncrement: true });
+        db.createObjectStore('diagnosticCounters');
+      },
+    });
+    legacy.close();
+    const store = await open();
+    const setup = await store.setUp({ companyName: 'Atlas', rootManagerName: 'Rowan' });
+    if (setup.status !== 'created') throw new Error('Setup failed');
+    const before = await store.loadOrganization();
+    const change = {
+      kind: 'team' as const,
+      agentId: newAgentId(),
+      managerId: setup.workspace.rootAgent.id,
+      teamName: 'Finance',
+      name: 'Maya',
+      prefix: deriveTicketPrefix('Finance'),
+      role: 'Lead',
+      responsibilities: 'Reporting',
+    };
+    expect(
+      await store.saveOrganization({ actor: { kind: 'owner' }, expectedRevision: 0, change }),
+    ).toMatchObject({ status: 'failed', failure: { operation: 'org-save' } });
+    expect(await store.loadOrganization()).toEqual(before);
+    const event = (await diagnosticsOf(store)).events.at(-1);
+    expect(event).toMatchObject({
+      event: 'organization.edit',
+      level: 'error',
+      outcome: 'failed',
+      errorType: 'ConstraintError',
+    });
+  });
+
+  it('retains correlated console evidence without profile text if the database closes', async () => {
+    const { store, maya, root } = await setupTree();
+    store.close();
+    const change = {
+      kind: 'profile' as const,
+      agentId: maya,
+      managerId: root,
+      role: 'Private instructions',
+      responsibilities: 'Private notes',
+    };
+    expect(
+      await store.saveOrganization({ actor: { kind: 'owner' }, expectedRevision: 3, change }),
+    ).toEqual({
+      status: 'failed',
+      failure: { operation: 'org-save', errorType: 'InvalidStateError' },
+    });
+    const failure = vi
+      .mocked(console.error)
+      .mock.calls.find(([label]) => label === 'Hive organization.edit failed');
+    const start = vi
+      .mocked(console.info)
+      .mock.calls.findLast(([label]) => label === 'Hive organization.edit started');
+    const event = JSON.parse(String(failure?.[1])) as { operationId: string };
+    expect(event).toMatchObject({
+      level: 'error',
+      attemptedOperation: 'org-save',
+      agentId: maya,
+      errorType: 'InvalidStateError',
+    });
+    expect(start?.[1]).toContain(event.operationId);
+    expect(JSON.stringify([start, failure])).not.toContain('Private');
+  });
+
+  it('does not apply root operations to a ticket on a different board', async () => {
+    const { store, maya } = await setupTree();
+    const created = await store.createRootRequest({
+      body: 'Board fixture',
+      operationId: newOperationId(),
+    });
+    const snapshot = await store.loadOrganization();
+    if (created.status !== 'created' || snapshot.status !== 'loaded')
+      throw new Error('Missing board fixture');
+    const board = snapshot.organization.boards.find((item) => item.ownerAgentId === maya);
+    if (!board) throw new Error('Missing Finance board');
+    const ticket = {
+      ...created.ticket,
+      boardId: board.id,
+      assigneeAgentId: maya,
+      key: formatTicketKey(board.prefix, 1),
+      nextActor: { kind: 'agent' as const, agentId: maya },
+    };
+    const db = await openHiveDatabase('owner', () => undefined);
+    try {
+      await db.put('tickets', ticket);
+    } finally {
+      db.close();
+    }
+    expect(await store.listBoardTickets()).toEqual({ status: 'loaded', tickets: [] });
+    expect(await store.listBoardTickets(board.id)).toEqual({ status: 'loaded', tickets: [ticket] });
+    const before = await store.loadTicketDetail(ticket.id);
+    expect(
+      (await store.claimRootTicket({ ticketId: ticket.id, operationId: newOperationId() })).status,
+    ).toBe('rejected');
+    expect(
+      (
+        await store.appendTicketMessage({
+          ticketId: ticket.id,
+          actor: { kind: 'owner' },
+          body: 'Wrong board',
+          operationId: newOperationId(),
+        })
+      ).status,
+    ).toBe('rejected');
+    expect(await store.loadTicketDetail(ticket.id)).toEqual(before);
   });
 });

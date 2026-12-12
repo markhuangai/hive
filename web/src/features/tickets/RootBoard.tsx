@@ -1,12 +1,15 @@
+import { getInitials } from '../agents/agent';
 import { useEffect, useRef, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type { Workspace } from '../../workspace/store';
 import type { Actor, Ticket, TicketId, TicketKey } from './ticket';
+import type { BoardContext } from './board';
 import { TicketCard } from './TicketCard';
 
 interface RootBoardProps {
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
+  selection: BoardContext;
   tickets: readonly Ticket[];
   activeActor: Actor;
   notice: string | null;
@@ -23,22 +26,10 @@ interface RootBoardProps {
   onClaimTicket: (ticketId?: TicketId) => void;
 }
 
-function getInitials(name: string): string {
-  const parts = name
-    .trim()
-    .split(/\s+/)
-    .filter((part) => part.length > 0);
-  if (parts.length === 0) {
-    return 'H';
-  }
-  const first = parts[0]?.[0] ?? '';
-  const last = parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? '') : '';
-  return `${first}${last}`.toUpperCase();
-}
-
 export function RootBoard({
   workspaceKind,
   workspace,
+  selection,
   tickets,
   activeActor,
   notice,
@@ -54,7 +45,8 @@ export function RootBoard({
   onOpenChatDrawer,
   onClaimTicket,
 }: RootBoardProps) {
-  const { company, rootAgent, board } = workspace;
+  const { board, manager } = selection;
+  const isRoot = board.id === workspace.board.id;
   const boardRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -105,44 +97,46 @@ export function RootBoard({
       <div className="sheet-header">
         <div className="sheet-title-group">
           <span className="avatar" aria-hidden="true">
-            {getInitials(rootAgent.name)}
+            {getInitials(manager.name)}
           </span>
           <div className="sheet-headings">
             <div className="sheet-title-row">
-              <h1 className="sheet-company">{company.name}</h1>
+              <h1 className="sheet-company">{isRoot ? workspace.company.name : board.teamName}</h1>
               <span className="prefix-pill" data-testid="ticket-prefix">
                 {board.prefix}
               </span>
             </div>
             <h2 id="board-title" className="sheet-board-title">
-              {rootAgent.name}’s board
+              {manager.name}’s board
             </h2>
           </div>
         </div>
 
-        <div className="header-actions">
-          {activeActor.kind === 'agent' && todo.length > 0 && (
+        {isRoot && (
+          <div className="header-actions">
+            {activeActor.kind === 'agent' && todo.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                disabled={claiming}
+                onClick={() => {
+                  onClaimTicket();
+                }}
+              >
+                Claim oldest ticket
+              </button>
+            )}
             <button
+              ref={chatTriggerRef}
               type="button"
-              className="btn"
-              disabled={claiming}
-              onClick={() => {
-                onClaimTicket();
-              }}
+              className={chatOpen ? 'btn btn-accent-soft' : 'btn btn-primary'}
+              aria-expanded={chatOpen}
+              onClick={onOpenChatDrawer}
             >
-              Claim oldest ticket
+              Talk to {manager.name}
             </button>
-          )}
-          <button
-            ref={chatTriggerRef}
-            type="button"
-            className={chatOpen ? 'btn btn-accent-soft' : 'btn btn-primary'}
-            aria-expanded={chatOpen}
-            onClick={onOpenChatDrawer}
-          >
-            Talk to {rootAgent.name}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {notice && <p className="notice">{notice}</p>}
@@ -153,7 +147,7 @@ export function RootBoard({
       )}
 
       {tickets.length === 0 && (
-        <p className="empty">No tickets yet. Work assigned to {rootAgent.name} will appear here.</p>
+        <p className="empty">No tickets yet. Work assigned to {manager.name} will appear here.</p>
       )}
 
       <div className="kanban-5col">
@@ -175,7 +169,8 @@ export function RootBoard({
                     key={ticket.id}
                     workspaceKind={workspaceKind}
                     ticket={ticket}
-                    rootAgent={rootAgent}
+                    manager={manager}
+                    isRoot={isRoot}
                     activeActor={activeActor}
                     claiming={claiming}
                     selected={selectedDrawerTicketId === ticket.id}

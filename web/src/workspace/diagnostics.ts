@@ -1,3 +1,4 @@
+import { AgentIdSchema } from '../features/agents/agent';
 import { z } from 'zod';
 import {
   ActorSchema,
@@ -16,6 +17,8 @@ export const DIAGNOSTIC_CAPACITY = 500;
 
 export type DiagnosticLevel = 'info' | 'warn' | 'error';
 export type DiagnosticEventName =
+  | 'organization.read'
+  | 'organization.edit'
   | 'workspace.setup'
   | 'workspace.reopen'
   | 'ticket.create'
@@ -24,6 +27,8 @@ export type DiagnosticEventName =
   | 'ticket.list'
   | 'ticket.detail';
 export type StorageOperation =
+  | 'org-read'
+  | 'org-save'
   | 'open'
   | 'setup'
   | 'reopen'
@@ -34,6 +39,8 @@ export type StorageOperation =
   | 'ticket-list'
   | 'ticket-detail';
 export type DiagnosticOutcome =
+  | 'started'
+  | 'saved'
   | 'created'
   | 'existing'
   | 'rejected'
@@ -44,8 +51,29 @@ export type DiagnosticOutcome =
   | 'replayed'
   | 'failed';
 
+const OrganizationFieldsSchema = z.object({
+  attempt: z.number().int().positive().optional(),
+  elapsedMs: z.number().nonnegative().optional(),
+  editKind: z.enum(['team', 'sme', 'profile']).optional(),
+  agentId: AgentIdSchema.optional(),
+  previousManagerId: AgentIdSchema.nullable().optional(),
+  attemptedManagerId: AgentIdSchema.nullable().optional(),
+  resultingManagerId: AgentIdSchema.nullable().optional(),
+  previousScale: z.number().int().positive().optional(),
+  attemptedScale: z.number().int().positive().optional(),
+  resultingScale: z.number().int().positive().optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  observedRevision: z.number().int().nonnegative().optional(),
+  resultingRevision: z.number().int().nonnegative().optional(),
+  path: z.array(AgentIdSchema).optional(),
+  changedFields: z
+    .array(z.enum(['role', 'responsibilities', 'managerId', 'scale', 'name', 'teamName', 'prefix']))
+    .optional(),
+});
+export type OrganizationFields = z.infer<typeof OrganizationFieldsSchema>;
+
 /** Fields are identifiers and codes only; names or message text typed by users never belong here. */
-export interface DiagnosticEventInput {
+export interface DiagnosticEventInput extends OrganizationFields {
   at: string;
   level: DiagnosticLevel;
   event: DiagnosticEventName;
@@ -71,11 +99,13 @@ export interface DiagnosticEventInput {
   errorType?: string;
 }
 
-const DiagnosticEventSchema = z.object({
+const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
   sequence: z.number().int().positive(),
   at: z.string(),
   level: z.enum(['info', 'warn', 'error']),
   event: z.enum([
+    'organization.read',
+    'organization.edit',
     'workspace.setup',
     'workspace.reopen',
     'ticket.create',
@@ -88,6 +118,8 @@ const DiagnosticEventSchema = z.object({
   workspaceKind: z.enum(['owner', 'sample']),
   schemaVersion: z.number().int(),
   outcome: z.enum([
+    'started',
+    'saved',
     'created',
     'existing',
     'rejected',
@@ -114,6 +146,8 @@ const DiagnosticEventSchema = z.object({
   reason: z.string().optional(),
   attemptedOperation: z
     .enum([
+      'org-read',
+      'org-save',
       'open',
       'setup',
       'reopen',

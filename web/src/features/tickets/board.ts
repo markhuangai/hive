@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentIdSchema } from '../agents/agent';
+import { AgentIdSchema, type Agent } from '../agents/agent';
 import { CompanyIdSchema } from '../organization/company';
 
 export const BoardIdSchema = z.string().startsWith('board-').brand<'BoardId'>();
@@ -15,10 +15,16 @@ export const BoardSchema = z.object({
   id: BoardIdSchema,
   companyId: CompanyIdSchema,
   ownerAgentId: AgentIdSchema,
+  teamName: z.string().trim().min(1),
   prefix: TicketPrefixSchema,
   createdAt: z.iso.datetime(),
 });
 export type Board = z.infer<typeof BoardSchema>;
+
+export interface BoardContext {
+  board: Board;
+  manager: Agent;
+}
 
 export const IssuedPrefixSchema = z.object({
   prefix: TicketPrefixSchema,
