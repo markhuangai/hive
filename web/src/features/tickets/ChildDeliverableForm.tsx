@@ -7,7 +7,7 @@ import {
   childDraftStorageKey,
   clearDraft,
   loadDraft,
-  rotateDraftOperationId,
+  replaceDraftIfUnchanged,
   saveDraftBody,
 } from './drafts';
 import { BoardIdSchema } from './board';
@@ -63,6 +63,8 @@ export function ChildDeliverableForm({
   } catch {
     // Empty or obsolete drafts start with the current form shape.
   }
+  const retrying = fields.submission !== undefined && !saving;
+  const displayed = !saving && fields.submission ? fields.submission : fields;
   const teams = actor.kind === 'agent' ? siblingBoards(organization, actor.agentId) : [];
   if (!teams.length) return null;
 
@@ -76,11 +78,12 @@ export function ChildDeliverableForm({
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
-    const missing = !fields.title.trim()
+    const request = fields.submission ?? fields;
+    const missing = !request.title.trim()
       ? 'title'
-      : !fields.outcome.trim()
+      : !request.outcome.trim()
         ? 'outcome'
-        : !fields.receivingBoardId
+        : !request.receivingBoardId
           ? 'receivingBoardId'
           : null;
     if (missing) {
@@ -125,10 +128,7 @@ export function ChildDeliverableForm({
           criteria: edited.criteria,
           receivingBoardId: edited.receivingBoardId,
         };
-        const next = rotateDraftOperationId(
-          key,
-          saveDraftBody(key, draftRef.current, JSON.stringify(remaining)),
-        );
+        const next = replaceDraftIfUnchanged(key, draftRef.current, JSON.stringify(remaining));
         draftRef.current = next;
         setDraft(next);
       }
@@ -160,7 +160,8 @@ export function ChildDeliverableForm({
         <select
           id="child-team"
           name="receivingBoardId"
-          value={fields.receivingBoardId}
+          value={displayed.receivingBoardId ?? ''}
+          disabled={retrying}
           onChange={(event) => {
             change('receivingBoardId', event.target.value);
           }}
@@ -186,7 +187,8 @@ export function ChildDeliverableForm({
           <input
             id={`child-${name}`}
             name={name}
-            value={fields[name]}
+            value={displayed[name]}
+            readOnly={retrying}
             onChange={(event) => {
               change(name, event.target.value);
             }}
@@ -199,7 +201,7 @@ export function ChildDeliverableForm({
         </p>
       )}
       <button className="btn btn-primary" type="submit" disabled={saving}>
-        Create child deliverable
+        {retrying ? 'Retry original request' : 'Create child deliverable'}
       </button>
       {fields.submission && !saving && (
         <button
@@ -212,10 +214,7 @@ export function ChildDeliverableForm({
               criteria: fields.criteria,
               receivingBoardId: fields.receivingBoardId,
             };
-            const next = rotateDraftOperationId(
-              key,
-              saveDraftBody(key, draftRef.current, JSON.stringify(remaining)),
-            );
+            const next = replaceDraftIfUnchanged(key, draftRef.current, JSON.stringify(remaining));
             draftRef.current = next;
             setDraft(next);
             setError(null);

@@ -5,9 +5,51 @@ import {
   startCompany,
   link,
   addProfile,
+  holdWorkspaceStore,
+  fillLocalStorage,
 } from './organization-helpers';
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page } from '@playwright/test';
+
+test('an aborted newer team read permits the completed root refresh to update owner threads', async ({
+  page,
+  context,
+}) => {
+  await startCompany(page);
+  await link(page, 'Teams').click();
+  await addProfile(page, 'Maya', 'Rowan', 'Finance');
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await other.getByLabel('Message to Rowan').fill('Unseen second request');
+  await other.getByRole('button', { name: 'Send request' }).click();
+  await expect(link(other, 'Open AR-2')).toBeVisible();
+  await setTicketMessageCount(other, 'AR-2', 0);
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await page.getByRole('button', { name: 'New request', exact: true }).click();
+  await page.getByLabel('Message to Rowan').fill('Trigger a root refresh');
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await expect(link(page, 'Open AR-3')).toBeVisible();
+  await page.getByRole('button', { name: 'Close chat drawer' }).click();
+  await expect(page.getByRole('button', { name: 'Retry board refresh' })).toBeEnabled();
+  await setTicketMessageCount(other, 'AR-2', 1);
+  await holdWorkspaceStore(other, 'diagnostics');
+  const listed = page.waitForEvent('console', {
+    predicate: (message) => message.text().startsWith('Hive ticket.list loaded'),
+  });
+  await page.getByRole('button', { name: 'Retry board refresh' }).click();
+  await listed;
+  await link(page, 'Teams').click();
+  await page.getByRole('link', { name: /Finance board/ }).click();
+  await expect(page.getByText('Opening team board…')).toBeVisible();
+  await page.getByRole('button', { name: 'Board', exact: true }).click();
+  await releaseTickets(other);
+  await expect(page.getByRole('link', { name: /Preview AR-2/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await expect(link(page, 'Open AR-2')).toBeVisible();
+  await other.close();
+});
 
 test('#33 keeps a committed root claim after navigating away during its write', async ({
   page,
@@ -261,24 +303,6 @@ test('drafts belong to the company and ticket that created them', async ({
     await fresh.close();
   }
 });
-
-async function fillLocalStorage(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    let key = 0;
-    for (const size of [65536, 1024, 16, 1]) {
-      const value = 'x'.repeat(size);
-      try {
-        while (key < 1024) {
-          key += 1;
-          localStorage.setItem(`quota-${String(key)}`, value);
-        }
-        throw new Error('Chromium did not reach its local storage quota');
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) throw error;
-      }
-    }
-  });
-}
 
 test('switching threads preserves unsent drafts when local storage is full', async ({ page }) => {
   await page.goto('/sample');

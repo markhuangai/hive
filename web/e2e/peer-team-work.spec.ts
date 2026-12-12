@@ -1,6 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
-import { addProfile, link, startCompany, setTicketMessageCount } from './organization-helpers';
+import {
+  addProfile,
+  link,
+  startCompany,
+  setTicketMessageCount,
+  holdTickets,
+  releaseTickets,
+  holdWorkspaceStore,
+  fillLocalStorage,
+} from './organization-helpers';
 import type { RecordedOperation, Ticket } from '../src/features/tickets/ticket';
 import type { DiagnosticExport } from '../src/workspace/diagnostics';
 
@@ -80,6 +89,44 @@ async function restoreChildRequest(page: Page) {
   });
 }
 
+async function setFinanceCounter(page: Page, lastNumber: number) {
+  await page.evaluate(async (lastNumber) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('hive-owner');
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+      request.onerror = () => {
+        reject(request.error ?? new Error('IndexedDB request failed'));
+      };
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(['boards', 'ticketCounters'], 'readwrite');
+        const request = tx.objectStore('boards').getAll();
+        request.onsuccess = () => {
+          const board = (request.result as { id: string; prefix: string }[]).find(
+            (item) => item.prefix === 'FIN',
+          );
+          if (!board) {
+            tx.abort();
+            return;
+          }
+          tx.objectStore('ticketCounters').put({ boardId: board.id, lastNumber });
+        };
+        tx.oncomplete = () => {
+          resolve();
+        };
+        tx.onabort = () => {
+          reject(tx.error ?? Error('No Finance board'));
+        };
+      });
+    } finally {
+      db.close();
+    }
+  }, lastNumber);
+}
+
 async function forecast(page: Page) {
   const form = page.getByRole('form', { name: 'Child deliverable' });
   await expect(form).toBeVisible();
@@ -93,6 +140,86 @@ async function forecast(page: Page) {
   await form.getByRole('button', { name: 'Create child deliverable' }).click();
   await expect(link(page, 'Child deliverable FIN-1')).toBeVisible();
 }
+
+for (const action of ['retry', 'new'] as const) {
+  test(`failed child requests make the ${action} payload explicit`, async ({ page }) => {
+    await salesPlan(page);
+    await forecast(page);
+    await setFinanceCounter(page, 0);
+    const form = page.getByRole('form', { name: 'Child deliverable' });
+    await form.getByLabel('Receiving team').selectOption({ label: 'Finance · FIN · Maya' });
+    await form.getByLabel('Child title').fill('Original forecast');
+    await form.getByLabel('Child desired outcome').fill('Original outcome');
+    await form.getByRole('button', { name: 'Create child deliverable' }).click();
+    await expect(form.getByRole('alert')).toContainText('ConstraintError');
+    await expect(form.getByLabel('Child title')).toHaveJSProperty('readOnly', true);
+    await expect(form.getByLabel('Child title')).toHaveValue('Original forecast');
+    await setFinanceCounter(page, 1);
+    if (action === 'new') {
+      await form.getByRole('button', { name: 'Start a new request' }).click();
+      await expect(form.getByLabel('Child title')).toHaveJSProperty('readOnly', false);
+      await form.getByLabel('Child title').fill('New budget');
+      await form.getByLabel('Child desired outcome').fill('New budget outcome');
+    }
+    await form
+      .getByRole('button', {
+        name: action === 'retry' ? 'Retry original request' : 'Create child deliverable',
+      })
+      .click();
+    await link(page, 'Child deliverable FIN-2').click();
+    await expect(page.getByRole('tabpanel')).toContainText(
+      action === 'retry' ? 'Original forecast' : 'New budget',
+    );
+    await expect(page.getByRole('tabpanel')).toContainText(
+      action === 'retry' ? 'Original outcome' : 'New budget outcome',
+    );
+  });
+}
+
+for (const fullStorage of [false, true]) {
+  test(`a completed child request preserves newer edits from a remounted form with ${fullStorage ? 'full' : 'available'} storage`, async ({
+    page,
+  }) => {
+    await salesPlan(page);
+    const form = page.getByRole('form', { name: 'Child deliverable' });
+    await form.getByLabel('Receiving team').selectOption({ label: 'Finance · FIN · Maya' });
+    await form.getByLabel('Child title').fill('Original forecast');
+    await form.getByLabel('Child desired outcome').fill('Original outcome');
+    if (fullStorage) await fillLocalStorage(page);
+    await holdTickets(page);
+    await form.getByRole('button', { name: 'Create child deliverable' }).click();
+    await form.getByLabel('Child title').fill('First pending edit');
+    await page.getByRole('tab', { name: 'Conversation' }).click();
+    await page.getByRole('tab', { name: 'Overview' }).click();
+    await form.getByRole('button', { name: 'Start a new request' }).click();
+    await form.getByLabel('Child title').fill('Newest draft edit survives the pending submission');
+    await releaseTickets(page);
+    await expect(link(page, 'Child deliverable FIN-1')).toBeVisible();
+    await page.getByRole('tab', { name: 'Conversation' }).click();
+    await page.getByRole('tab', { name: 'Overview' }).click();
+    await expect(form.getByLabel('Child title')).toHaveValue(
+      'Newest draft edit survives the pending submission',
+    );
+  });
+}
+
+test('a child committed from the drawer refreshes the active parent page', async ({ page }) => {
+  await salesPlan(page);
+  await link(page, 'Back to Avery’s board').click();
+  await page.getByRole('link', { name: /Preview AR-1/ }).click();
+  await page.getByRole('tab', { name: 'Overview' }).click();
+  const form = page.getByRole('form', { name: 'Child deliverable' });
+  await form.getByLabel('Receiving team').selectOption({ label: 'Finance · FIN · Maya' });
+  await form.getByLabel('Child title').fill('Forecast');
+  await form.getByLabel('Child desired outcome').fill('Annual revenue');
+  await holdWorkspaceStore(page, 'diagnostics');
+  await form.getByRole('button', { name: 'Create child deliverable' }).click();
+  await page.getByRole('link', { name: 'Full page ↗' }).click();
+  await expect(page.getByTestId('ticket-id')).toHaveText('AR-1');
+  await expect(link(page, 'Child deliverable FIN-1')).toHaveCount(0);
+  await releaseTickets(page);
+  await expect(link(page, 'Child deliverable FIN-1')).toBeVisible();
+});
 
 test('Sales requests one Finance child from the full page and Maya delegates it to Ben', async ({
   page,
@@ -181,7 +308,7 @@ test('drawer creation and a second-tab replay preserve FIN-1 after Maya delegate
   const other = await context.newPage();
   await other.goto('/owner/tickets/AR-1');
   await other.getByLabel('Team manager').selectOption({ label: 'Avery · Sales' });
-  await other.getByRole('button', { name: 'Create child deliverable' }).click();
+  await other.getByRole('button', { name: 'Retry original request' }).click();
   await expect(link(other, 'Child deliverable FIN-1')).toHaveCount(1);
   await expect(link(other, 'Child deliverable FIN-2')).toHaveCount(0);
   await link(other, 'Child deliverable FIN-1').click();
@@ -213,44 +340,10 @@ test('diagnostics trace creation, replay, handoff, rollback and read-only recove
   await restoreChildRequest(page);
   await page.reload();
   await page.getByLabel('Team manager').selectOption({ label: 'Avery · Sales' });
-  await page.getByRole('button', { name: 'Create child deliverable' }).click();
+  await page.getByRole('button', { name: 'Retry original request' }).click();
   await expect(link(page, 'Child deliverable FIN-1')).toHaveCount(1);
   await expect(page.getByLabel('Child title')).toHaveValue('');
-  await page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open('hive-owner');
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-      request.onerror = () => {
-        reject(request.error ?? new Error('IndexedDB request failed'));
-      };
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(['boards', 'ticketCounters'], 'readwrite');
-        const request = tx.objectStore('boards').getAll();
-        request.onsuccess = () => {
-          const board = (request.result as { id: string; prefix: string }[]).find(
-            (item) => item.prefix === 'FIN',
-          );
-          if (!board) {
-            tx.abort();
-            return;
-          }
-          tx.objectStore('ticketCounters').put({ boardId: board.id, lastNumber: 0 });
-        };
-        tx.oncomplete = () => {
-          resolve();
-        };
-        tx.onabort = () => {
-          reject(tx.error ?? Error('No Finance board'));
-        };
-      });
-    } finally {
-      db.close();
-    }
-  });
+  await setFinanceCounter(page, 0);
   const form = page.getByRole('form', { name: 'Child deliverable' });
   await form.getByLabel('Receiving team').selectOption({ label: 'Finance · FIN · Maya' });
   await form.getByLabel('Child title').fill('Private duplicate-key attempt');

@@ -446,6 +446,7 @@ test('#38 uses Finance active slot after claiming a ticket on its full page', as
 
 for (const [recipient, reopened] of [
   ['Maya', 'AR-2'],
+  ['Maya', 'AR-1'],
   ['Rae', 'AR-2'],
   ['Rae', 'AR-1'],
 ] as const) {
@@ -494,12 +495,18 @@ for (const [recipient, reopened] of [
           }),
         ),
     );
-    await expect(page.getByTestId('ticket-header')).toContainText(
-      reopened === 'AR-1' ? 'Prepare a renewal quote.' : 'Second ticket',
-    );
-    await expect(
-      page.getByTestId('ticket-header').getByRole('link', { name: reopened, exact: true }),
-    ).toBeFocused();
+    if (recipient === 'Maya' && reopened === 'AR-1') {
+      await expect(page.locator('.board-layer')).toHaveJSProperty('inert', false);
+      await expect(page.getByRole('button', { name: 'Close ticket drawer' })).toHaveCount(0);
+      await expect(page.getByRole('link', { name: /Preview AR-2/ })).toBeVisible();
+    } else {
+      await expect(page.getByTestId('ticket-header')).toContainText(
+        reopened === 'AR-1' ? 'Prepare a renewal quote.' : 'Second ticket',
+      );
+      await expect(
+        page.getByTestId('ticket-header').getByRole('link', { name: reopened, exact: true }),
+      ).toBeFocused();
+    }
     await expect(page).toHaveURL(/\/$/);
   });
 }

@@ -56,7 +56,10 @@ interface TicketDetailBaseProps {
   selection: BoardContext;
   organization: Organization;
   onDelegate: (input: DelegationInput) => Promise<DelegationResult>;
-  onCreateChild: (input: ChildDeliverableInput) => Promise<ChildDeliverableResult>;
+  onCreateChild: (
+    input: ChildDeliverableInput,
+    parentKey: TicketKey,
+  ) => Promise<ChildDeliverableResult>;
   onOpenLinkedTicket: (ticketKey: TicketKey, sourceKey: TicketKey) => void;
   detail: TicketDetailRecord;
   activeActor: Actor;
@@ -553,7 +556,7 @@ export function TicketDetail(props: TicketDetailProps) {
                   organization={organization}
                   ticket={ticket}
                   actor={activeActor}
-                  onCreate={props.onCreateChild}
+                  onCreate={(input) => props.onCreateChild(input, ticket.key)}
                 />
               )}
             {assigned &&

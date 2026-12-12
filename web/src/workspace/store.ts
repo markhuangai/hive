@@ -259,7 +259,6 @@ class InvalidStoredDataError extends Error {
 }
 
 const ChildOriginReferenceSchema = z.object({
-  kind: z.literal('ticket-created'),
   origin: z.object({ parentId: TicketIdSchema }),
 });
 
@@ -716,6 +715,9 @@ async function createChildWork(
       creation.ticketId !== ticket.id ||
       message.ticketId !== ticket.id ||
       ticket.openingMessageId !== message.id ||
+      message.body !== input.outcome ||
+      message.sequence !== 1 ||
+      message.operationId !== input.operationId ||
       !actorsEqual(ticket.requester, input.actor) ||
       !actorsEqual(creation.actor, input.actor) ||
       !actorsEqual(message.actor, input.actor)
@@ -973,8 +975,10 @@ function createWorkspaceStore(
         assertContiguousSequences(messages, 'ticket messages');
         assertContiguousSequences(activities, 'ticket activities');
         const creation = activities[0];
+        if (creation?.kind !== 'ticket-created')
+          throw new InvalidStoredDataError('Missing creation activity');
         const detail: TicketDetail = { ticket, messages, activities };
-        if (creation?.kind === 'ticket-created' && creation.origin) {
+        if (creation.origin) {
           const parent = parseStored(
             TicketSchema,
             await transaction.objectStore('tickets').get(creation.origin.parentId),

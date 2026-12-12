@@ -14,8 +14,8 @@ export async function startCompany(page: Page, body = 'Prepare the annual report
 
 export const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
 
-export async function holdTickets(page: Page) {
-  await page.evaluate(async () => {
+export async function holdWorkspaceStore(page: Page, storeName: 'tickets' | 'diagnostics') {
+  await page.evaluate(async (storeName) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open('hive-owner');
       request.onsuccess = () => {
@@ -25,7 +25,7 @@ export async function holdTickets(page: Page) {
         reject(request.error ?? new Error('IndexedDB request failed'));
       };
     });
-    const tx = db.transaction('tickets', 'readwrite');
+    const tx = db.transaction(storeName, 'readwrite');
     let held = true;
     const completion = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => {
@@ -44,7 +44,7 @@ export async function holdTickets(page: Page) {
       };
     await new Promise<void>((resolve, reject) => {
       const keepAlive = () => {
-        const request = tx.objectStore('tickets').get('keep-alive');
+        const request = tx.objectStore(storeName).get('keep-alive');
         request.onsuccess = () => {
           resolve();
           if (held) keepAlive();
@@ -55,7 +55,11 @@ export async function holdTickets(page: Page) {
       };
       keepAlive();
     });
-  });
+  }, storeName);
+}
+
+export async function holdTickets(page: Page) {
+  await holdWorkspaceStore(page, 'tickets');
 }
 
 export async function releaseTickets(page: Page) {
@@ -165,4 +169,22 @@ export async function setTicketMessageCount(page: Page, key: string, messageCoun
     },
     { key, messageCount },
   );
+}
+
+export async function fillLocalStorage(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    let key = 0;
+    for (const size of [65536, 1024, 16, 1]) {
+      const value = 'x'.repeat(size);
+      try {
+        while (key < 1024) {
+          key += 1;
+          localStorage.setItem(`quota-${String(key)}`, value);
+        }
+        throw new Error('Chromium did not reach its local storage quota');
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) throw error;
+      }
+    }
+  });
 }

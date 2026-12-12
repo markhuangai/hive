@@ -147,6 +147,54 @@ afterEach(() => {
 });
 
 describe('child deliverables', () => {
+  it.each(['body', 'sequence', 'operation'] as const)(
+    'rejects a replay with a corrupted opening message %s',
+    async (field) => {
+      const { store, input } = await peerWork();
+      const created = await store.createChildDeliverable(input);
+      if (created.status !== 'created') throw Error('Create failed');
+      const db = await openHiveDatabase('owner', () => undefined);
+      await db.put('ticketMessages', {
+        ...created.message,
+        ...(field === 'body'
+          ? { body: 'Altered outcome' }
+          : field === 'sequence'
+            ? { sequence: 2 }
+            : { operationId: newOperationId() }),
+      });
+      db.close();
+      expect(await store.createChildDeliverable(input)).toEqual({
+        status: 'failed',
+        failure: { operation: 'ticket-create', errorType: 'InvalidStoredData' },
+      });
+    },
+  );
+
+  it('rejects a malformed creation kind from both linked details', async () => {
+    const { store, input, parent } = await peerWork();
+    const created = await store.createChildDeliverable(input);
+    if (created.status !== 'created' || input.actor.kind !== 'agent') throw Error('Create failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    const activity = await db.getFromIndex('ticketActivities', 'by-ticket-sequence', [
+      created.ticket.id,
+      1,
+    ]);
+    if (!activity) throw Error('Missing creation activity');
+    await db.put('ticketActivities', {
+      ...activity,
+      kind: 'ticket-claimed',
+      actor: input.actor,
+      fromStatus: 'todo',
+      toStatus: 'in-progress',
+    });
+    db.close();
+    for (const id of [parent.id, created.ticket.id])
+      expect(await store.loadTicketDetail(id)).toEqual({
+        status: 'failed',
+        failure: { operation: 'ticket-detail', errorType: 'InvalidStoredData' },
+      });
+  });
+
   it('creates and replays one child across connections and preserves its origin after Billing handoff', async () => {
     const { store, input, parent, maya, dana, finance, billing, claim, delegate } =
       await peerWork();

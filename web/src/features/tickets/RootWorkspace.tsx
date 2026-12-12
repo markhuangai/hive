@@ -36,7 +36,10 @@ interface RootWorkspaceProps {
   threadError: string | null;
   organization: Organization;
   onDelegate: (input: DelegationInput, isCurrent?: () => boolean) => Promise<DelegationResult>;
-  onCreateChild: (input: ChildDeliverableInput) => Promise<ChildDeliverableResult>;
+  onCreateChild: (
+    input: ChildDeliverableInput,
+    parentKey: TicketKey,
+  ) => Promise<ChildDeliverableResult>;
   onOpenLinkedTicket: (ticketKey: TicketKey, sourceKey: TicketKey) => void;
   activeActor: Actor;
   notice: string | null;
@@ -134,6 +137,20 @@ export function RootWorkspace({
         ) ?? null)
       : null;
   const activeUpdatedAt = activeTicket?.updatedAt ?? null;
+
+  useEffect(() => {
+    if (drawer.kind !== 'ticket' || activeTicket !== null) return;
+    const session = drawerSessionRef.current;
+    const effect = new AbortController();
+    queueMicrotask(() => {
+      // Reconcile removed cards without canceling the active handoff’s navigation.
+      if (!effect.signal.aborted && drawerSessionRef.current === session)
+        setDrawer({ kind: 'closed' });
+    });
+    return () => {
+      effect.abort();
+    };
+  }, [drawer, activeTicket]);
 
   const matchingState =
     activeTicket !== null && detailState?.ticketId === activeTicket.id ? detailState : null;
@@ -373,8 +390,8 @@ export function RootWorkspace({
               <TicketDetail
                 organization={organization}
                 onOpenLinkedTicket={onOpenLinkedTicket}
-                onCreateChild={async (input) => {
-                  const result = await onCreateChild(input);
+                onCreateChild={async (input, parentKey) => {
+                  const result = await onCreateChild(input, parentKey);
                   if (result.status === 'created' || result.status === 'replayed')
                     setReloadNonce((current) => current + 1);
                   return result;

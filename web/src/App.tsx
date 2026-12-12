@@ -407,16 +407,18 @@ export function App({ openWorkspace }: AppProps) {
     const effect = new AbortController();
     const readSequence = ++readSequenceRef.current;
     boardReadsRef.current.set(teamBoardId, readSequence);
-    threadReadRef.current = readSequence;
     void readyStore.listBoardTickets(teamBoardId).then((result) => {
       if (effect.signal.aborted || boardReadsRef.current.get(teamBoardId) !== readSequence) return;
       setTeams((current) => ({ ...current, [teamBoardId]: result }));
       if (result.status === 'loaded') {
-        if (threadReadRef.current === readSequence) {
+        if (threadReadRef.current <= readSequence) {
+          threadReadRef.current = readSequence;
           setThreadFailure(result.threadFailure ?? null);
           if (!result.threadFailure)
             setView((current) =>
-              current.kind === 'ready' && current.store === readyStore
+              current.kind === 'ready' &&
+              current.store === readyStore &&
+              threadReadRef.current === readSequence
                 ? { ...current, threads: result.threads }
                 : current,
             );
@@ -516,7 +518,6 @@ export function App({ openWorkspace }: AppProps) {
     if (workspaceGenRef.current !== workspaceGen) return;
     const readSequence = ++readSequenceRef.current;
     boardReadsRef.current.set(boardId, readSequence);
-    threadReadRef.current = readSequence;
     const sameWorkspace = () => workspaceGenRef.current === workspaceGen;
     const isCurrent = () => sameWorkspace() && boardReadsRef.current.get(boardId) === readSequence;
     if (attempt === 1) {
@@ -578,6 +579,10 @@ export function App({ openWorkspace }: AppProps) {
       return;
     }
     if (listed.status === 'loaded') {
+      if (threadReadRef.current <= readSequence) {
+        threadReadRef.current = readSequence;
+        setThreadFailure(listed.threadFailure ?? null);
+      }
       setView((current) =>
         isCurrent() && current.kind === 'ready' && current.store === store
           ? {
@@ -590,7 +595,6 @@ export function App({ openWorkspace }: AppProps) {
             }
           : current,
       );
-      if (threadReadRef.current === readSequence) setThreadFailure(listed.threadFailure ?? null);
       setTeams((current) => (isCurrent() ? { ...current, [boardId]: listed } : current));
       setBoardRefreshes((current) => {
         if (!isCurrent()) return current;
@@ -863,6 +867,7 @@ export function App({ openWorkspace }: AppProps) {
   async function handleCreateChild(
     store: WorkspaceStore,
     input: ChildDeliverableInput,
+    parentKey: TicketKey,
   ): Promise<ChildDeliverableResult> {
     const workspaceGen = workspaceGenRef.current;
     const routeGen = routeGenRef.current;
@@ -870,13 +875,18 @@ export function App({ openWorkspace }: AppProps) {
     if (result.status === 'created' || result.status === 'replayed') {
       await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
       const currentRoute = activeRouteRef.current;
-      if (currentRoute.kind === 'ticket')
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        currentRoute.workspace === store.kind &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === parentKey
+      )
         await refreshCurrentTicket(
           store,
           input.ticketId,
-          currentRoute.ticketKey,
+          parentKey,
           workspaceGen,
-          routeGen,
+          routeGenRef.current,
         );
     }
     return result;
@@ -1295,7 +1305,9 @@ export function App({ openWorkspace }: AppProps) {
                   }
                   organization={view.organization}
                   onDelegate={(input, isCurrent) => handleDelegate(view.store, input, isCurrent)}
-                  onCreateChild={(input) => handleCreateChild(view.store, input)}
+                  onCreateChild={(input, parentKey) =>
+                    handleCreateChild(view.store, input, parentKey)
+                  }
                   onOpenLinkedTicket={(ticketKey, sourceKey) => {
                     navigate({ kind: 'ticket', workspace: activeKind, ticketKey }, { sourceKey });
                   }}
@@ -1334,7 +1346,9 @@ export function App({ openWorkspace }: AppProps) {
                     <TicketDetail
                       organization={view.organization}
                       onDelegate={(input) => handleDelegate(view.store, input)}
-                      onCreateChild={(input) => handleCreateChild(view.store, input)}
+                      onCreateChild={(input, parentKey) =>
+                        handleCreateChild(view.store, input, parentKey)
+                      }
                       onOpenLinkedTicket={(ticketKey, sourceKey) => {
                         navigate(
                           { kind: 'ticket', workspace: activeKind, ticketKey },
