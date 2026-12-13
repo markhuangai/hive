@@ -16,6 +16,11 @@ FIELDS = {
 }
 
 
+class CaptureHandler(RotatingFileHandler):
+    def handleError(self, record):
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--read", action="store_true")
@@ -34,7 +39,7 @@ def main():
         for sequence in instances.values():
             sequence.sort()
         summary = {
-            "earliestRetainedUtc": events[0]["timestamp"] if events else None,
+            "earliestRetainedUtc": min((event["timestamp"] for event in events), default=None),
             "instances": {
                 key: {
                     "firstSequence": seq[0],
@@ -48,7 +53,7 @@ def main():
             print(json.dumps(event, separators=(",", ":")))
         return
     args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handler = RotatingFileHandler(args.directory / "service.jsonl", maxBytes=1024 * 1024, backupCount=3)
+    handler = CaptureHandler(args.directory / "service.jsonl", maxBytes=1024 * 1024, backupCount=3)
     logger = logging.getLogger("hive.collector")
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)

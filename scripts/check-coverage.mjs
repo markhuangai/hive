@@ -97,6 +97,8 @@ try {
     const directory = await mkdtemp(join(tmpdir(), 'hive-coverage-gate-'));
     const frontendPath = join(directory, 'frontend.json');
     const backendPath = join(directory, 'backend.json');
+    const childEnv = { ...process.env };
+    delete childEnv.GITHUB_STEP_SUMMARY;
     for (const scenario of ['missing-report', 'missing-file', 'empty', 'frontend-low', 'backend-low', 'test-included', 'frontend-malformed', 'backend-malformed', 'frontend-inconsistent', 'backend-inconsistent', 'frontend-test-included', 'backend-duplicate', 'backend-missing-file']) {
       const f = structuredClone(reports.frontend);
       const b = structuredClone(reports.backend);
@@ -133,7 +135,7 @@ try {
       }
       await writeFile(frontendPath, JSON.stringify(f));
       await writeFile(backendPath, JSON.stringify(b));
-      const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--frontend', scenario === 'missing-report' ? join(directory, 'absent.json') : frontendPath, '--backend', backendPath], { encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--frontend', scenario === 'missing-report' ? join(directory, 'absent.json') : frontendPath, '--backend', backendPath], { encoding: 'utf8', env: childEnv });
       if (result.status !== 1) throw new Error(`Coverage gate failed to reject ${scenario}`);
       if (scenario.endsWith('-low') && !result.stderr.includes('below 90%')) throw new Error(`Coverage threshold not exercised for ${scenario}`);
       if (scenario === 'empty' && !result.stderr.includes('empty executable-line counts')) throw new Error('Empty denominator check not exercised');
@@ -143,15 +145,40 @@ try {
     const b = structuredClone(reports.backend);
     const front = Object.keys(f).find((key) => key.endsWith('/live/api.ts'));
     const rust = b.data[0].files.find((file) => file.filename.endsWith('/api.rs'));
-    f.total.lines.total -= f[front].lines.total;
-    f.total.lines.covered -= f[front].lines.covered;
-    f[front].lines = { total: 0, covered: 0 };
-    b.data[0].totals.lines.count -= rust.summary.lines.count;
-    b.data[0].totals.lines.covered -= rust.summary.lines.covered;
-    rust.summary.lines = { count: 0, covered: 0 };
+    f.total.lines.covered = Math.max(Math.ceil(f.total.lines.total * 0.9), f[front].lines.total);
+    f[front].lines.covered = f[front].lines.total;
+    let frontRemaining = f.total.lines.covered - f[front].lines.covered;
+    for (const [path, summary] of Object.entries(f)) {
+      if (path === 'total' || path === front) continue;
+      summary.lines.covered = Math.min(summary.lines.total, frontRemaining);
+      frontRemaining -= summary.lines.covered;
+    }
+    b.data[0].totals.lines.covered = Math.max(Math.ceil(b.data[0].totals.lines.count * 0.9), rust.summary.lines.count);
+    rust.summary.lines.covered = rust.summary.lines.count;
+    let backRemaining = b.data[0].totals.lines.covered - rust.summary.lines.covered;
+    for (const file of b.data[0].files) {
+      if (file === rust) continue;
+      file.summary.lines.covered = Math.min(file.summary.lines.count, backRemaining);
+      backRemaining -= file.summary.lines.covered;
+    }
     await writeFile(frontendPath, JSON.stringify(f));
     await writeFile(backendPath, JSON.stringify(b));
-    const zeroLines = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--frontend', frontendPath, '--backend', backendPath], { encoding: 'utf8' });
+    const nearFloor = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--frontend', frontendPath, '--backend', backendPath], { encoding: 'utf8', env: childEnv });
+    if (nearFloor.status !== 0) throw new Error('Coverage gate rejected consistent reports at the coverage floor');
+    console.log('Accepted near-floor reports with fully covered API files');
+    f.total.lines.total -= f[front].lines.total;
+    f[front].lines = { total: 0, covered: 0 };
+    for (const [path, summary] of Object.entries(f)) {
+      if (path !== 'total') summary.lines.covered = summary.lines.total;
+    }
+    f.total.lines.covered = f.total.lines.total;
+    b.data[0].totals.lines.count -= rust.summary.lines.count;
+    rust.summary.lines = { count: 0, covered: 0 };
+    for (const file of b.data[0].files) file.summary.lines.covered = file.summary.lines.count;
+    b.data[0].totals.lines.covered = b.data[0].totals.lines.count;
+    await writeFile(frontendPath, JSON.stringify(f));
+    await writeFile(backendPath, JSON.stringify(b));
+    const zeroLines = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--frontend', frontendPath, '--backend', backendPath], { encoding: 'utf8', env: childEnv });
     if (zeroLines.status !== 0) throw new Error('Coverage gate rejected valid zero-line production files');
     console.log('Accepted valid zero-line production files');
     console.log(`Gate artifacts ${directory}`);

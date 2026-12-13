@@ -842,6 +842,13 @@ async fn collector_completeness_accepts_out_of_order_real_events() {
         .unwrap();
     assert!(output.status.success());
     let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        report["earliestRetainedUtc"].as_str(),
+        events
+            .iter()
+            .filter_map(|event| event["timestamp"].as_str())
+            .min()
+    );
     let instance = report["instances"]
         .as_object()
         .unwrap()
@@ -859,5 +866,50 @@ async fn collector_completeness_accepts_out_of_order_real_events() {
     assert_eq!(
         actual,
         reordered.iter().map(|v| (*v).clone()).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn collector_rejects_a_failed_rotation_without_accepting_lost_events() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut service = Service::start().await;
+    service.stop();
+    let capture = service.logs();
+    let line = format!("{}\n", capture.lines().next().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("service.jsonl"),
+        line.repeat((1024 * 1024 - 1) / line.len()),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("service.jsonl.2"), &line).unwrap();
+    std::fs::create_dir(directory.path().join("service.jsonl.3")).unwrap();
+    let mut collector = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/collect-logs.py"
+        ))
+        .arg(directory.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    collector
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(line.as_bytes())
+        .unwrap();
+    let result = collector.wait_with_output().unwrap();
+    assert!(
+        !result.status.success(),
+        "failed capture must never be accepted"
+    );
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("IsADirectoryError")
     );
 }
