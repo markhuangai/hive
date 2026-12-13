@@ -10,5 +10,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 
 - [0006 · Claim each named agent’s work in original ready order](0006-replica-pickup.md)
 - [0007 · Unify Work reviews, manager-routed Questions, and same-ticket clarifications](0007-ticket-handoffs.md)
+- [0008 · Establish owner access through one packaged service](0008-owner-access-and-release-checks.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Collect bounded Hive JSON logs and report capture completeness on read."""
+
+import argparse
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import sys
+
+FIELDS = {
+    "timestamp", "level", "target", "event", "outcome", "reason", "operationId",
+    "requestId", "parentOperationId", "sessionPresent", "instanceId", "sequence", "elapsedMs", "transport", "routeFamily",
+    "ownerId", "status", "committed", "attempt", "appVersion", "schemaVersion",
+    "uiBuild", "address", "allowedOrigins", "secureCookie",
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--read", action="store_true")
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    if args.read:
+        events = []
+        for name in ["service.jsonl.3", "service.jsonl.2", "service.jsonl.1", "service.jsonl"]:
+            file = args.directory / name
+            if file.exists():
+                events.extend(json.loads(line) for line in file.read_text().splitlines())
+        instances = {}
+        for event in events:
+            if "sequence" in event:
+                instances.setdefault(event["instanceId"], []).append(event["sequence"])
+        summary = {
+            "earliestRetainedUtc": events[0]["timestamp"] if events else None,
+            "instances": {
+                key: {
+                    "firstSequence": seq[0],
+                    "gaps": [[a, b] for a, b in zip(seq, seq[1:]) if b != a + 1],
+                    "truncated": seq[0] > 1,
+                } for key, seq in instances.items()
+            },
+        }
+        print(json.dumps(summary), file=sys.stderr)
+        for event in events:
+            print(json.dumps(event, separators=(",", ":")))
+        return
+    args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handler = RotatingFileHandler(args.directory / "service.jsonl", maxBytes=1024 * 1024, backupCount=3)
+    logger = logging.getLogger("hive.collector")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    for line in sys.stdin:
+        event = json.loads(line)
+        unknown = set(event) - FIELDS
+        if unknown:
+            raise ValueError(f"Unsupported diagnostic fields {sorted(unknown)}")
+        logger.info(json.dumps(event, separators=(",", ":")))
+    handler.close()
+
+
+if __name__ == "__main__":
+    main()

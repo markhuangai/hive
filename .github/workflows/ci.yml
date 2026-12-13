@@ -61,22 +61,84 @@ jobs:
         working-directory: web
         run: npm run format:check
 
+      - name: Build the isolated prototype and live UI
+        working-directory: web
+        run: |
+          npm run build
+          npm run build:live
+
+      - name: Set up the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install Rust coverage
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Check Rust formatting and lint
+        working-directory: server
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo tree --locked -i libsqlite3-sys
+
+      - name: Build the service for real browser integration
+        working-directory: server
+        run: cargo build --release --locked
+
       - name: Run UI unit tests
         working-directory: web
         run: npm run test:unit
 
-      - name: Build the production UI
+      - name: Run UI integration tests with native Chromium storage
         working-directory: web
-        run: npm run build
+        run: npm run test:integration
+
+      - name: Measure all frontend source
+        working-directory: web
+        run: npm run test:coverage
+
+      - name: Run Rust unit and integration tests
+        working-directory: server
+        run: |
+          cargo test --locked --test owner_access
+          cargo test --locked
+
+      - name: Measure Rust production source including startup and embedding
+        working-directory: server
+        run: cargo llvm-cov --locked --include-build-script --fail-under-lines 90 --json --summary-only --output-path target/coverage.json
+
+      - name: Enforce independent coverage floors and reject incomplete reports
+        run: node scripts/check-coverage.mjs --self-test
+
+      - name: Build the embedding release executable
+        working-directory: server
+        run: cargo build --release --locked
 
       - name: Run Playwright against the production build
         working-directory: web
         run: npm run test:e2e
 
-      - name: Require backend tests with the first Rust implementation
-        run: |
-          files=$(git ls-files -- server/Cargo.toml 'server/*.rs')
-          if [[ -n "$files" ]]; then
-            echo "::error::Replace the backend guard with Rust checks, tests, and a release build."
-            exit 1
-          fi
+      - name: Exercise the executable-only package and UI-only rebuild
+        run: python3 scripts/check-release.py
+
+      - name: Retain coverage summaries
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-summaries
+          retention-days: 7
+          path: |
+            web/coverage/coverage-summary.json
+            server/target/coverage.json
+
+      - name: Retain sanitized live failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-service-failure-logs
+          retention-days: 7
+          path: web/test-results/**/attachments/*.jsonl
