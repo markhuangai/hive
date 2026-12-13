@@ -723,7 +723,10 @@ test('occupied claim is rejected, identical sends stay distinct, multiple thread
   });
 
   const occupiedWarning = diagnostics.events.find(
-    (event) => event.event === 'ticket.claim' && event.reason === 'active-slot-occupied',
+    (event) =>
+      event.event === 'ticket.claim' &&
+      event.reason === 'active-slot-occupied' &&
+      event.outcome === 'rejected',
   );
   expect(occupiedWarning).toMatchObject({
     level: 'warn',

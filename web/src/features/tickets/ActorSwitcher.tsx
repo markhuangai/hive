@@ -16,6 +16,7 @@ export function ActorSwitcher({
   organization,
 }: ActorSwitcherProps) {
   const teams = organization.boards.filter((board) => board.ownerAgentId !== rootAgent.id);
+  const smes = organization.agents.filter((agent) => agent.kind === 'sme');
   const teamActor =
     activeActor.kind === 'agent' && activeActor.agentId !== rootAgent.id
       ? activeActor.agentId
@@ -58,7 +59,7 @@ export function ActorSwitcher({
         <select
           className="manager-select"
           aria-label="Team manager"
-          value={teamActor ?? ''}
+          value={teams.some((board) => board.ownerAgentId === teamActor) ? (teamActor ?? '') : ''}
           onChange={(event) => {
             const board = teams.find((item) => item.ownerAgentId === event.target.value);
             if (board) onChange({ kind: 'agent', agentId: board.ownerAgentId });
@@ -71,6 +72,30 @@ export function ActorSwitcher({
             <option key={board.id} value={board.ownerAgentId}>
               {organization.agents.find((a) => a.id === board.ownerAgentId)?.name} ·{' '}
               {board.teamName}
+            </option>
+          ))}
+        </select>
+      )}
+      {smes.length > 0 && (
+        <select
+          className="manager-select"
+          aria-label="Subject-matter expert"
+          value={smes.some((agent) => agent.id === teamActor) ? (teamActor ?? '') : ''}
+          onChange={(event) => {
+            const agent = smes.find((item) => item.id === event.target.value);
+            if (agent) onChange({ kind: 'agent', agentId: agent.id });
+          }}
+        >
+          <option value="" disabled>
+            Subject-matter expert
+          </option>
+          {smes.map((agent) => (
+            <option key={agent.id} value={agent.id}>
+              {agent.name} ·{' '}
+              {
+                organization.boards.find((board) => board.ownerAgentId === agent.managerId)
+                  ?.teamName
+              }
             </option>
           ))}
         </select>

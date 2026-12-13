@@ -10,6 +10,11 @@ import { OrganizationSchema, validateOrganization } from '../features/organizati
 import type { Agent, AgentId } from '../features/agents/agent';
 import { CompanySchema, type Company, type CompanyId } from '../features/organization/company';
 import type { Board, BoardId, IssuedPrefix, TicketPrefix } from '../features/tickets/board';
+import {
+  TicketSchema,
+  TicketActivitySchema,
+  RecordedOperationSchema,
+} from '../features/tickets/ticket';
 import type {
   ActivityId,
   MessageId,
@@ -25,7 +30,7 @@ import type {
 } from '../features/tickets/ticket';
 import type { DiagnosticCounters, DiagnosticEventInput } from './diagnostics';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export type WorkspaceKind = 'owner' | 'sample';
 
@@ -91,6 +96,8 @@ export type HiveDb = IDBPDatabase<HiveDatabase>;
 
 export const SETUP_STORES = ['workspace', 'companies', 'agents', 'boards', 'prefixes'] as const;
 
+export const ORGANIZATION_EDIT_STORES = [...SETUP_STORES, 'tickets'] as const;
+
 export const TICKET_CREATE_STORES = [
   ...SETUP_STORES,
   'ticketCounters',
@@ -118,6 +125,7 @@ export const TICKET_MESSAGE_STORES = [
 ] as const;
 
 export const TICKET_LIST_STORES = [
+  'prefixes',
   'workspace',
   'companies',
   'agents',
@@ -208,16 +216,64 @@ export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Pro
           'number',
         ]);
       }
-      if (oldVersion > 0 && oldVersion < 3) {
-        // idb does not await the upgrade callback; a rejected validation must abort the upgrade.
+      if (oldVersion > 0 && oldVersion < 5) {
         void transaction.done.catch((error: unknown) => {
           upgradeFailure ??= error;
         });
-        void upgradeOrganization(transaction).catch((error: unknown) => {
-          upgradeFailure =
+        void (async () => {
+          if (oldVersion < 3) await upgradeOrganization(transaction);
+          const tickets = transaction.objectStore('tickets');
+          for (const raw of await tickets.getAll()) {
+            const legacy = z
+              .object({
+                id: z.string(),
+                createdAt: z.iso.datetime(),
+                activityCount: z.number().int().positive(),
+                state: z.object({
+                  status: z.enum(['todo', 'in-progress']),
+                  claimedAt: z.iso.datetime().optional(),
+                  claimedByAgentId: z.string().optional(),
+                }),
+              })
+              .parse(raw);
+            let state: unknown = legacy.state;
+            if (legacy.state.status === 'in-progress') {
+              const activity = TicketActivitySchema.parse(
+                await transaction
+                  .objectStore('ticketActivities')
+                  .index('by-ticket-sequence')
+                  .get([raw.id, legacy.activityCount]),
+              );
+              if (
+                activity.kind !== 'ticket-claimed' ||
+                activity.ticketId !== legacy.id ||
+                activity.actor.agentId !== raw.assigneeAgentId ||
+                activity.actor.agentId !== legacy.state.claimedByAgentId ||
+                activity.at !== legacy.state.claimedAt
+              )
+                throw new Error('Inconsistent legacy claim');
+              const receipt = RecordedOperationSchema.parse(
+                await transaction.objectStore('operations').get(activity.operationId),
+              );
+              if (
+                receipt.kind !== 'ticket.claim' ||
+                receipt.ticketId !== legacy.id ||
+                receipt.activityId !== activity.id ||
+                receipt.recordedAt !== activity.at
+              )
+                throw new Error('Inconsistent legacy claim receipt');
+              state = { ...legacy.state, executionAttemptId: activity.id };
+            }
+            const ticket = TicketSchema.parse({ ...raw, originalReadyAt: legacy.createdAt, state });
+            await tickets.put(ticket);
+          }
+        })().catch((error: unknown) => {
+          upgradeFailure = Object.assign(
             error instanceof DOMException
               ? error
-              : new DOMException('Invalid legacy workspace', 'InvalidStoredData');
+              : new DOMException('Invalid legacy workspace', 'InvalidStoredData'),
+            { stage: 'upgrade' },
+          );
           if (!transaction.error) transaction.abort();
         });
       }

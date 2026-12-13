@@ -2,7 +2,13 @@ import { readFile } from 'node:fs/promises';
 import type { DiagnosticExport } from '../src/workspace/diagnostics';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
-import { addProfile, link, startCompany } from './organization-helpers';
+import {
+  addProfile,
+  holdTickets,
+  link,
+  releaseTickets,
+  startCompany,
+} from './organization-helpers';
 
 test('Teams lays out a connected top-down tree with a contained narrow-screen canvas', async ({
   page,
@@ -205,7 +211,7 @@ test('Scale changes capacity, not identity; valid profile changes persist across
   if (!profile) throw new Error('Ben has no profile link');
   await ben.click();
   const scale = page.getByLabel('Scale', { exact: true });
-  await expect(scale).toHaveValue('1');
+  await expect(scale).toHaveValue('2');
   await scale.fill('1.5');
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(scale).toBeFocused();
@@ -240,6 +246,37 @@ test('Scale changes capacity, not identity; valid profile changes persist across
   await link(page, 'Teams').click();
   await expect(page.getByRole('button', { name: 'New team' })).toHaveCount(0);
 });
+
+for (const theme of ['light', 'dark']) {
+  test(`profile Save keeps its primary fill while saving and after saving in ${theme} mode`, async ({
+    page,
+  }) => {
+    await startCompany(page);
+    await link(page, 'Teams').click();
+    await addProfile(page, 'Ben', 'Rowan');
+    if (theme === 'dark')
+      await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
+    await link(page, 'Ben').click();
+    await page.getByLabel('Scale', { exact: true }).fill('2');
+    const submit = page.locator('.agent-form button[type="submit"]');
+    const primaryFill = await submit.evaluate((button) => getComputedStyle(button).backgroundColor);
+    await holdTickets(page);
+    try {
+      await submit.click();
+      await expect(submit).toBeDisabled();
+      await expect(submit).toHaveText('Saving…');
+      await submit.hover();
+      await expect(submit).toHaveCSS('background-color', primaryFill);
+    } finally {
+      await releaseTickets(page);
+    }
+    await expect(page.getByRole('status')).toHaveText('Changes saved.');
+    await expect(submit).toBeEnabled();
+    await expect(submit).toHaveText('Save changes');
+    await submit.hover();
+    await expect(submit).toHaveCSS('background-color', primaryFill);
+  });
+}
 
 test('a cycle and a stale tab cannot replace the root, the winning tree or an existing conversation', async ({
   page,
@@ -365,6 +402,7 @@ test('a child ticket opens in the shared drawer and returns to its own board wit
           nextActor: { kind: 'agent', agentId: board.ownerAgentId },
           openingMessageId: messageId,
           openingMessage: body,
+          originalReadyAt: at,
           createdAt: at,
           updatedAt: at,
           activityCount: 1,
@@ -632,7 +670,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   const log = JSON.parse(text) as DiagnosticExport;
   expect(log).toMatchObject({
     workspaceKind: 'owner',
-    schemaVersion: 4,
+    schemaVersion: 5,
     capacity: 500,
     firstRetainedSequence: 1,
     droppedCount: 0,
@@ -666,7 +704,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
       actor: { kind: 'owner' },
       attempt: 1,
       workspaceKind: 'owner',
-      schemaVersion: 4,
+      schemaVersion: 5,
       companyId: setup?.companyId,
       elapsedMs: expect.any(Number),
     });
@@ -771,8 +809,21 @@ test('#41 restores chart centering and resize after an actor change hides the fo
       Math.abs(element.scrollLeft - (element.scrollWidth - element.clientWidth) / 2),
     );
   await expect.poll(offset).toBeLessThanOrEqual(1);
+  const scrolled = chart.evaluate(
+    (element) =>
+      new Promise<void>((resolve) => {
+        element.addEventListener(
+          'scrollend',
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+      }),
+  );
   await chart.focus();
   await page.keyboard.press('ArrowRight');
+  await scrolled;
   await expect.poll(offset).toBeGreaterThan(1);
   await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
   await expect.poll(offset).toBeGreaterThan(1);

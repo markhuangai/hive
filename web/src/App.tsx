@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AgentWork } from './features/agents/AgentWork';
 import { OrganizationView } from './features/organization/OrganizationView';
 import { WorkspaceLink } from './features/organization/WorkspaceLink';
 import type { Organization } from './features/organization/reporting';
@@ -9,6 +10,7 @@ import { RootWorkspace, type RightDrawerMode } from './features/tickets/RootWork
 import { TicketDetail } from './features/tickets/TicketDetail';
 import {
   compareTicketOrder,
+  summarizeAgentWork,
   newOperationId,
   type Actor,
   type DelegationInput,
@@ -83,6 +85,7 @@ interface BoardRefresh {
   attempt: number;
   failure: StorageFailure;
   loading: boolean;
+  saved: boolean;
 }
 
 interface AppProps {
@@ -209,8 +212,13 @@ function describeClaimError(
   switch (result.reason) {
     case 'invalid-input':
     case 'manager-required':
-      return 'Only the assigned manager can claim this ticket.';
+    case 'wrong-agent':
+      return 'Only the named assignee on this team can claim this ticket.';
+    case 'ticket-already-claimed':
+      return 'Another attempt already claimed this ticket.';
     case 'active-slot-occupied':
+      if (result.activeCapacity !== undefined)
+        return `${rootName} has ${String(result.activeCapacity)} of ${String(result.targetCapacity)} slots occupied. Let active work finish before claiming another ticket.`;
       return `${rootName} is already working on ${result.activeTicketKey}. Only one ticket can be In Progress at a time.`;
     case 'not-oldest-eligible-ticket':
       return `${rootName} must claim the oldest eligible ticket (${result.eligibleTicketKey}) first.`;
@@ -239,8 +247,9 @@ export function App({ openWorkspace }: AppProps) {
   const [claimFeedback, setClaimFeedback] = useState<{
     operationId: OperationId;
     error?: string;
+    reload?: boolean;
   } | null>(null);
-  const actionError = claimFeedback?.error ?? null;
+  const actionError = claimFeedback?.reload ? null : (claimFeedback?.error ?? null);
   const [claiming, setClaiming] = useState(false);
   const [restoreFocusTicketKey, setRestoreFocusTicketKey] = useState<string | null>(null);
   const [boardDrawerMode, setBoardDrawerMode] = useState<RightDrawerMode>('closed');
@@ -512,8 +521,11 @@ export function App({ openWorkspace }: AppProps) {
     operationId: OperationId,
     workspaceGen: number,
     routeGen: number,
-    attempt = 1,
-    boardId = ticket.boardId,
+    {
+      attempt = 1,
+      boardId = ticket.boardId,
+      saved = true,
+    }: { attempt?: number; boardId?: BoardId; saved?: boolean } = {},
   ) {
     if (workspaceGenRef.current !== workspaceGen) return;
     const readSequence = ++readSequenceRef.current;
@@ -542,7 +554,7 @@ export function App({ openWorkspace }: AppProps) {
         return {
           ...current,
           tickets: tickets.sort(compareTicketOrder),
-          threads: threads.sort(compareTicketOrder),
+          threads: threads.sort((left, right) => left.number - right.number),
         };
       });
       setTeams((current) => {
@@ -619,6 +631,7 @@ export function App({ openWorkspace }: AppProps) {
                 attempt,
                 failure,
                 loading: false,
+                saved,
               },
             }
           : current,
@@ -641,8 +654,7 @@ export function App({ openWorkspace }: AppProps) {
       refresh.operationId,
       workspaceGenRef.current,
       routeGenRef.current,
-      refresh.attempt + 1,
-      refresh.boardId,
+      { attempt: refresh.attempt + 1, boardId: refresh.boardId, saved: refresh.saved },
     );
   }
 
@@ -815,7 +827,62 @@ export function App({ openWorkspace }: AppProps) {
       }
       return;
     }
-    const error = describeClaimError(result, board.manager.name);
+    if (
+      ticketId !== undefined &&
+      result.status === 'rejected' &&
+      (result.reason === 'ticket-already-claimed' ||
+        result.reason === 'not-oldest-eligible-ticket' ||
+        result.reason === 'active-slot-occupied')
+    ) {
+      const latest = await store.loadTicketDetail(ticketId);
+      if (
+        workspaceGenRef.current !== expectedWorkspaceGen ||
+        routeGenRef.current !== expectedRouteGen
+      )
+        return;
+      if (latest.status !== 'loaded') {
+        const reason = latest.status === 'failed' ? latest.failure.errorType : 'ticket not found';
+        setClaimFeedback((current) =>
+          current?.operationId === operationId
+            ? {
+                operationId,
+                error: `Hive couldn’t refresh this ticket after the claim was rejected (${reason}). Reload to read the latest state.`,
+                reload: true,
+              }
+            : current,
+        );
+        return;
+      }
+      await refreshTickets(
+        store,
+        latest.detail.ticket,
+        operationId,
+        expectedWorkspaceGen,
+        expectedRouteGen,
+        { saved: false },
+      );
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === expectedWorkspaceGen &&
+        routeGenRef.current === expectedRouteGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === latest.detail.ticket.key
+      )
+        await refreshCurrentTicket(
+          store,
+          ticketId,
+          latest.detail.ticket.key,
+          expectedWorkspaceGen,
+          expectedRouteGen,
+        );
+    }
+    const actingAgent =
+      activeActor.kind === 'agent'
+        ? view.kind === 'ready'
+          ? view.organization.agents.find((agent) => agent.id === activeActor.agentId)
+          : undefined
+        : undefined;
+    const error = describeClaimError(result, actingAgent?.name ?? board.manager.name);
     setClaimFeedback((current) =>
       current?.operationId === operationId ? { operationId, error } : current,
     );
@@ -838,15 +905,9 @@ export function App({ openWorkspace }: AppProps) {
         boardReadsRef.current.set(input.boardId, ++readSequenceRef.current);
       await refreshTickets(store, ticket, input.operationId, workspaceGen, routeGen);
       if (input.boardId !== ticket.boardId)
-        await refreshTickets(
-          store,
-          ticket,
-          input.operationId,
-          workspaceGen,
-          routeGen,
-          1,
-          input.boardId,
-        );
+        await refreshTickets(store, ticket, input.operationId, workspaceGen, routeGen, {
+          boardId: input.boardId,
+        });
       if (
         isCurrent() &&
         workspaceGenRef.current === workspaceGen &&
@@ -940,9 +1001,28 @@ export function App({ openWorkspace }: AppProps) {
       : view.kind === 'ready'
         ? view.workspace.rootAgent
         : null;
-  const activeInProgress = boardTickets?.find(
-    (ticket) => ticket.assigneeAgentId === slotManager?.id && ticket.state.status === 'in-progress',
-  );
+  const profileAgent =
+    view.kind === 'ready' && route.kind === 'agent'
+      ? view.organization.agents.find((agent) => agent.id === route.agentId)
+      : undefined;
+  const slotSme =
+    view.kind === 'ready' &&
+    activeActor.kind === 'agent' &&
+    !(route.kind === 'ticket' && detailTicket === null) &&
+    (route.kind === 'team' || route.kind === 'ticket' || route.kind === 'board')
+      ? view.organization.agents.find(
+          (agent) =>
+            agent.kind === 'sme' &&
+            agent.id === activeActor.agentId &&
+            agent.managerId === selection?.manager.id,
+        )
+      : undefined;
+  const workAgent = profileAgent ?? slotSme;
+  const slotSummary =
+    slotManager && boardTickets && selection
+      ? summarizeAgentWork(slotManager, boardTickets, selection.board.id)
+      : null;
+  const activeInProgress = slotSummary?.now[0];
 
   return (
     <div className={hasSidebar ? 'app has-sidebar' : 'app'} data-theme={theme}>
@@ -1160,27 +1240,40 @@ export function App({ openWorkspace }: AppProps) {
               </WorkspaceLink>
             </nav>
 
-            <div className="slot-card" aria-label="Active work slot">
-              <div className="slot-head">
-                <span>Active slot</span>
-                <strong>
-                  {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
-                </strong>
+            {workAgent ? (
+              <AgentWork
+                key={workAgent.id}
+                agent={workAgent}
+                store={view.store}
+                workspace={activeKind}
+                navigate={navigate}
+                compact
+                revision={view.organization.orgRevision}
+                refresh={boardTickets}
+              />
+            ) : (
+              <div className="slot-card agent-slot" aria-label="Active work slot">
+                <div className="slot-head">
+                  <span>Active slot</span>
+                  <strong>
+                    {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
+                  </strong>
+                </div>
+                <div className="slot-track">
+                  <div
+                    className={activeInProgress ? 'slot-fill is-occupied' : 'slot-fill'}
+                    aria-hidden="true"
+                  />
+                </div>
+                <span className="slot-caption">
+                  {activeInProgress
+                    ? `Working on ${activeInProgress.key}`
+                    : slotManager && boardTickets
+                      ? `${slotManager.name} is ready`
+                      : 'Board slot unavailable'}
+                </span>
               </div>
-              <div className="slot-track">
-                <div
-                  className={activeInProgress ? 'slot-fill is-occupied' : 'slot-fill'}
-                  aria-hidden="true"
-                />
-              </div>
-              <span className="slot-caption">
-                {activeInProgress
-                  ? `Working on ${activeInProgress.key}`
-                  : slotManager && boardTickets
-                    ? `${slotManager.name} is ready`
-                    : 'Board slot unavailable'}
-              </span>
-            </div>
+            )}
           </aside>
         )}
 
@@ -1216,8 +1309,8 @@ export function App({ openWorkspace }: AppProps) {
             selection?.board.id === boardRefresh.boardId && (
               <div className="failure sheet-banner-error" role="alert">
                 <p>
-                  Saved. Hive couldn’t refresh {selection.manager.name}’s board (
-                  {boardRefresh.failure.errorType}).
+                  {boardRefresh.saved && 'Saved. '}Hive couldn’t refresh {selection.manager.name}’s
+                  board ({boardRefresh.failure.errorType}).
                 </p>
                 <button
                   type="button"
@@ -1233,6 +1326,19 @@ export function App({ openWorkspace }: AppProps) {
             )}
 
           <main className={route.kind === 'ticket' ? 'sheet main-detail' : 'sheet'}>
+            {claimFeedback?.reload && (
+              <div className="failure" role="alert">
+                <p>{claimFeedback.error}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.reload();
+                  }}
+                >
+                  Reload
+                </button>
+              </div>
+            )}
             {threadFailure && view.kind === 'ready' && (
               <p className="failure" role="alert">
                 Root chat couldn’t load owner conversations ({threadFailure.errorType}). Previously
@@ -1258,6 +1364,7 @@ export function App({ openWorkspace }: AppProps) {
                   route={route}
                   actor={activeActor}
                   organization={view.organization}
+                  workRefresh={view.tickets}
                   navigate={navigate}
                   onSaved={(organization) => {
                     setView((current) =>

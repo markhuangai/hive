@@ -8,4 +8,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0004 · Develop features test-first and require CI before merge](0004-test-driven-development-and-ci.md)
 - [0005 · Route assistance through managers and retain one ticket through refinement](0005-manager-routed-assistance.md)
 
+- [0006 · Claim each named agent’s work in original ready order](0006-replica-pickup.md)
+
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

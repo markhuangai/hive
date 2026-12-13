@@ -5,7 +5,7 @@ import type { Agent } from '../agents/agent';
 import {
   formatActorName,
   formatTicketKind,
-  isAssignedManager,
+  canClaimTicket,
   type Actor,
   type Ticket,
   type TicketId,
@@ -86,7 +86,7 @@ export function TicketCard({
           </div>
         </a>
       </div>
-      {isAssignedManager(activeActor, manager, ticket) && ticket.state.status === 'todo' && (
+      {canClaimTicket(activeActor, manager, agents, ticket) && ticket.state.status === 'todo' && (
         <div className="ticket-card-actions">
           <button
             type="button"

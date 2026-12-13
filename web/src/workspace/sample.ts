@@ -41,6 +41,7 @@ function sampleProfiles(root: AgentId): OrganizationChange[] {
       kind: 'sme',
       agentId: AgentIdSchema.parse('agent-sample-tax'),
       name: 'Ben',
+      scale: 2,
       managerId: maya,
       role: 'Check invoices for tax compliance.',
       responsibilities: 'Invoices, tax',
