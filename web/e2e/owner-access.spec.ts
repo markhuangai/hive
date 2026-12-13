@@ -1,3 +1,6 @@
+import { chromium } from '@playwright/test';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
 import { test, expect } from './live/service';
 import type { Page } from '@playwright/test';
 import { z } from 'zod';
@@ -323,6 +326,34 @@ test('a lost committed mint is reconciled without replaying its secret before ex
   await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
 });
 
+test('Reconnect settles an interrupted mint before permitting a delayed original', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  let operation = '';
+  await page.route('**/api/credential', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    operation = route.request().headers()['x-operation-id'] ?? '';
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  expect(operation).not.toBe('');
+  await page.unroute('**/api/credential');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+  await expect(page.getByText('Credential creation was cancelled.')).toBeVisible();
+  await live.stop();
+  await live.start();
+  const delayed = await page.request.post(`${live.url}/api/credential`, {
+    headers: { Origin: live.url, 'x-operation-id': operation },
+    data: { operationId: operation },
+  });
+  expect(delayed.status()).toBe(409);
+  expect(((await delayed.json()) as { code: string }).code).toBe('mint-cancelled');
+});
+
 test('expired and second-browser reused codes cannot replace the owner', async ({
   page,
   browser,
@@ -416,4 +447,171 @@ test('stale tabs cannot display or revoke another tab’s replacement credential
   } finally {
     await peer.close();
   }
+});
+
+test('company setup reuses its operation across a lost request and reload', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  const attempts: string[] = [];
+  await page.route('**/api/company', async (route) => {
+    attempts.push(route.request().headers()['x-operation-id'] ?? '');
+    if (attempts.length === 1) await route.abort('connectionreset');
+    else await route.continue();
+  });
+  for (const retry of [false, true]) {
+    if (retry) await page.reload();
+    await page.getByLabel('Company name').fill('Northstar Studio');
+    await page.getByLabel('Root manager name').fill('Rowan');
+    await page.getByRole('button', { name: 'Create company' }).click();
+    if (!retry) await expect(page.getByRole('alert')).toContainText('could not confirm');
+  }
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toBe(attempts[0]);
+});
+
+test('damaged recovery storage keeps the owner informed and blocks minting', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.evaluate(() => {
+    sessionStorage.setItem('hive.pending-owner-credential-mint', '{');
+  });
+  await page.reload();
+  await expect(page.getByRole('alert')).toContainText('recovery information');
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+});
+
+test('a persistent browser survives restart until sign-out or expiry', async ({ live }) => {
+  const launch = () => chromium.launchPersistentContext(join(live.directory, 'private-profile'));
+  for (const phase of ['enroll', 'reopen', 'sign-in', 'expired']) {
+    const context = await launch();
+    try {
+      const page = await context.newPage();
+      if (phase === 'enroll') {
+        await enrollAndSignIn(page, live);
+        const cookie = (await context.cookies(live.url)).find((item) => item.httpOnly);
+        expect(cookie?.sameSite).toBe('Strict');
+        expect(Math.abs((cookie?.expires ?? 0) - Date.now() / 1000 - 604800)).toBeLessThan(10);
+      } else {
+        await page.goto(live.url);
+        if (phase === 'reopen') {
+          await page.getByRole('button', { name: 'Sign out' }).click();
+          await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
+        } else {
+          const login = page.getByRole('button', { name: 'Sign in', exact: true });
+          await expect(login).toBeEnabled();
+          if (phase === 'sign-in') {
+            await page.getByLabel('Password').fill(password);
+            await login.click();
+            await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+          }
+        }
+      }
+    } finally {
+      await context.close();
+    }
+    if (phase === 'expired') break;
+    await live.stop();
+    if (phase === 'sign-in') {
+      const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'));
+      try {
+        expect(
+          db
+            .prepare('UPDATE tower_sessions SET expiry_date=?')
+            .run(new Date(Date.now() - 10000).toISOString()).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
+    await live.start();
+  }
+});
+
+test('a pending mint survives reload, an empty read, offline recovery and lost settlement', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  const create = page.getByRole('button', { name: 'Create credential' });
+  const reconnect = page.getByRole('button', { name: 'Reconnect' });
+  const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'));
+  let forwarded: Promise<number> | undefined;
+  let operation = '';
+  await page.route('**/api/credential', async (route) => {
+    const request = route.request();
+    if (request.method() !== 'POST') return route.continue();
+    operation = request.headers()['x-operation-id'] ?? '';
+    forwarded = page.request
+      .post(request.url(), {
+        headers: { Origin: live.url, 'x-operation-id': operation },
+        data: { operationId: operation },
+      })
+      .then((response) => response.status());
+    await expect.poll(async () => (await live.logs()).includes(operation)).toBe(true);
+    await route.abort('connectionreset');
+  });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await create.click();
+    await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+    expect(operation).not.toBe('');
+    await page.reload();
+    await expect(page.getByText(/Reconnect confirms a completed/)).toBeVisible();
+    await expect(create).toBeDisabled();
+    expect(db.prepare('SELECT COUNT(*) AS count FROM credentials').get()?.count).toBe(0);
+  } finally {
+    db.exec('ROLLBACK');
+    db.close();
+  }
+  expect(await forwarded).toBe(200);
+  await page.context().setOffline(true);
+  await reconnect.click();
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await page.context().setOffline(false);
+  await page.context().clearCookies();
+  await page.reload();
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const revoke = page.getByRole('button', { name: 'Revoke credential' });
+  await expect(revoke).toBeDisabled();
+  await page.route(
+    '**/api/credential/settle',
+    async (route) => {
+      const result = await route.fetch({ maxRetries: 0 });
+      expect(result.status()).toBe(200);
+      await route.abort('connectionreset');
+    },
+    { times: 1 },
+  );
+  await reconnect.click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  await expect(revoke).toBeDisabled();
+  await reconnect.click();
+  await expect(revoke).toBeEnabled();
+  await expect(
+    page.getByText('Credential creation was confirmed. The secret cannot be shown again.'),
+  ).toBeVisible();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toHaveCount(0);
+});
+
+test('Reconnect reports an interrupted creation revoked by another tab', async ({ page, live }) => {
+  await enrollAndSignIn(page, live);
+  const other = await page.context().newPage();
+  await page.route('**/api/credential', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    expect((await route.fetch()).status()).toBe(200);
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  await other.goto(live.url);
+  await other.getByRole('button', { name: 'Revoke credential' }).click();
+  await expect(other.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByText('The requested credential was already revoked.')).toBeVisible();
 });

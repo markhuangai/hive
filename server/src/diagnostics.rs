@@ -83,6 +83,50 @@ pub struct Event<'a> {
     pub outcome: &'a str,
 }
 
+pub struct OrganizationFields<'a> {
+    pub principal_kind: &'a str,
+    pub principal_id: &'a str,
+    pub company_id: &'a str,
+    pub agent_id: &'a str,
+    pub board_id: &'a str,
+    pub prefix: &'a str,
+    pub previous_manager_id: &'a str,
+    pub resulting_manager_id: &'a str,
+    pub credential_id: &'a str,
+    pub expected_revision: i64,
+    pub observed_revision: i64,
+    pub resulting_revision: i64,
+    pub previous_scale: i64,
+    pub resulting_scale: i64,
+    pub path_part: &'a str,
+    pub decision_part: usize,
+    pub decision_parts: usize,
+}
+
+impl Default for OrganizationFields<'_> {
+    fn default() -> Self {
+        Self {
+            principal_kind: "",
+            principal_id: "",
+            company_id: "",
+            agent_id: "",
+            board_id: "",
+            prefix: "",
+            previous_manager_id: "",
+            resulting_manager_id: "",
+            credential_id: "",
+            expected_revision: -1,
+            observed_revision: -1,
+            resulting_revision: -1,
+            previous_scale: -1,
+            resulting_scale: -1,
+            path_part: "",
+            decision_part: 0,
+            decision_parts: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Operation {
     pub id: String,
@@ -144,6 +188,73 @@ impl Operation {
             tracing::Level::WARN => log!(tracing::Level::WARN),
             tracing::Level::DEBUG => log!(tracing::Level::DEBUG),
             tracing::Level::TRACE => log!(tracing::Level::TRACE),
+            _ => log!(tracing::Level::INFO),
+        }
+    }
+
+    pub fn session_renewal(
+        &self,
+        owner: &str,
+        reason: &str,
+        previous: Option<time::OffsetDateTime>,
+        resulting: Option<time::OffsetDateTime>,
+        matched: u64,
+        committed: bool,
+    ) {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        let previous_expiry = previous.map_or(-1, |value| value.unix_timestamp());
+        let resulting_expiry = resulting.map_or(-1, |value| value.unix_timestamp());
+        macro_rules! log {
+            ($level:expr) => { tracing::event!(target: "hive", $level,
+                event = "session.renewal", outcome = if committed { "completed" } else { "rejected" },
+                reason, operationId = %self.id, requestId = %self.request_id,
+                instanceId = %self.instance_id, parentOperationId = self.parent_id.as_deref().unwrap_or(""),
+                sessionPresent = self.session_present, sequence,
+                elapsedMs = self.started.elapsed().as_millis() as u64, transport = self.transport,
+                routeFamily = %self.route, ownerId = owner, status = 0, committed, attempt = 1,
+                inactivitySeconds = 604800, previousExpiryUnix = previous_expiry,
+                resultingExpiryUnix = resulting_expiry, rowsMatched = matched,
+                appVersion = env!("CARGO_PKG_VERSION"), schemaVersion = crate::db::SCHEMA_VERSION,
+                uiBuild = env!("HIVE_UI_BUILD")) }
+        }
+        if committed {
+            log!(tracing::Level::INFO);
+        } else {
+            log!(tracing::Level::WARN);
+        }
+    }
+
+    pub fn organization_event(
+        &self,
+        level: tracing::Level,
+        event: Event<'_>,
+        reason: &str,
+        owner: &str,
+        committed: bool,
+        fields: &OrganizationFields<'_>,
+    ) {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        macro_rules! log {
+            ($level:expr) => { tracing::event!(target: "hive", $level,
+                event = event.name, outcome = event.outcome, reason,
+                operationId = %self.id, requestId = %self.request_id,
+                parentOperationId = self.parent_id.as_deref().unwrap_or(""),
+                instanceId = %self.instance_id, sessionPresent = self.session_present, sequence,
+                elapsedMs = self.started.elapsed().as_millis() as u64, transport = self.transport,
+                routeFamily = %self.route, ownerId = owner, status = 0, committed, attempt = 1,
+                appVersion = env!("CARGO_PKG_VERSION"), schemaVersion = crate::db::SCHEMA_VERSION,
+                uiBuild = env!("HIVE_UI_BUILD"), principalKind = fields.principal_kind,
+                principalId = fields.principal_id, companyId = fields.company_id, agentId = fields.agent_id,
+                boardId = fields.board_id, prefix = fields.prefix, credentialId = fields.credential_id,
+                previousManagerId = fields.previous_manager_id, resultingManagerId = fields.resulting_manager_id,
+                expectedRevision = fields.expected_revision, observedRevision = fields.observed_revision,
+                resultingRevision = fields.resulting_revision, previousScale = fields.previous_scale,
+                resultingScale = fields.resulting_scale, pathPart = fields.path_part,
+                decisionPart = fields.decision_part, decisionParts = fields.decision_parts) }
+        }
+        match level {
+            tracing::Level::ERROR => log!(tracing::Level::ERROR),
+            tracing::Level::WARN => log!(tracing::Level::WARN),
             _ => log!(tracing::Level::INFO),
         }
     }

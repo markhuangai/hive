@@ -97,6 +97,200 @@ async fn fresh_instance_reports_uninitialized_identity() {
 }
 
 #[tokio::test]
+async fn readiness_uses_each_childs_bound_address_and_preserves_restart_origin() {
+    let (mut first, second) = tokio::join!(Service::start(), Service::start());
+    assert_ne!(first.base, second.base);
+    for service in [&first, &second] {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "pid=", "--ppid", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let directory = service.directory.path().to_string_lossy();
+        let arguments = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+            .map(|bytes| {
+                bytes
+                    .split(|byte| *byte == 0)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| String::from_utf8(value.to_vec()).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .find(|args| args.iter().any(|arg| arg == directory.as_ref()))
+            .expect("fixture service child must exist");
+        let listen = arguments.iter().position(|arg| arg == "--listen").unwrap();
+        assert_eq!(
+            arguments.get(listen + 1).map(String::as_str),
+            Some("127.0.0.1:0")
+        );
+        let listening = service
+            .logs()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["event"] == "listening")
+            .expect("child must report its bound address");
+        assert_eq!(
+            service.base,
+            format!("http://{}", listening["address"].as_str().unwrap())
+        );
+    }
+    let original = first.base.clone();
+    first.restart().await;
+    assert_eq!(first.base, original);
+}
+
+#[tokio::test]
+async fn collector_spawn_failure_reaps_the_service_child() {
+    if std::env::var_os("HIVE_TEST_MISSING_COLLECTOR").is_some() {
+        let result = tokio::spawn(Service::start()).await;
+        assert!(
+            result.is_err(),
+            "a missing collector must fail fixture setup"
+        );
+        let output = std::process::Command::new("/usr/bin/ps")
+            .args(["-o", "pid=", "--ppid", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let mut survivors = Vec::new();
+        for pid in String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+        {
+            let Ok(command) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if command.split(|byte| *byte == 0).next()
+                == Some(env!("CARGO_BIN_EXE_hive").as_bytes())
+            {
+                survivors.push(pid);
+                let _ = std::process::Command::new("/usr/bin/kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "fixture left its service child running"
+        );
+        return;
+    }
+
+    let path = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/usr/bin/kill", path.path().join("kill")).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "collector_spawn_failure_reaps_the_service_child",
+            "--nocapture",
+        ])
+        .env("HIVE_TEST_MISSING_COLLECTOR", "1")
+        .env("PATH", path.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "missing collector must retain the setup error and reap Hive: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn startup_probe(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, &'static str> {
+    use std::io::{Read, Seek};
+    let mut stderr = tempfile::tempfile().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_hive"))
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(path)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            stderr.rewind().unwrap();
+            let mut captured = Vec::new();
+            stderr.read_to_end(&mut captured).unwrap();
+            return Ok(std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: captured,
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return Err("startup-probe-timeout");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn startup_probe_stops_an_unexpected_server() {
+    if let Some(path) = std::env::var_os("HIVE_TEST_STARTUP_PROBE") {
+        assert!(
+            startup_probe(
+                std::path::Path::new(&path),
+                std::time::Duration::from_millis(250)
+            )
+            .is_err()
+        );
+        let children = std::process::Command::new("ps")
+            .args(["-o", "comm=", "--ppid", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8(children.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line.trim() == "hive"),
+            "the timed-out server must be reaped"
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "startup_probe_stops_an_unexpected_server"])
+        .env("HIVE_TEST_STARTUP_PROBE", directory.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(status) = test.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let output = std::process::Command::new("ps")
+                .args(["-o", "pid=", "--ppid", &test.id().to_string()])
+                .output()
+                .unwrap();
+            for pid in String::from_utf8(output.stdout).unwrap().lines() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", pid.trim()])
+                    .status();
+            }
+            let _ = test.kill();
+            let _ = test.wait();
+            panic!("startup probe did not stop the unexpected server within its deadline");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[tokio::test]
 async fn startup_refuses_future_schema_and_an_unwritable_data_location() {
     let mut service = Service::start().await;
     service.stop();
@@ -105,22 +299,13 @@ async fn startup_refuses_future_schema_and_an_unwritable_data_location() {
     let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
     sqlx::query("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(9999,'future',1,x'0000',0)").execute(&pool).await.unwrap();
     pool.close().await;
-    let future = std::process::Command::new(env!("CARGO_BIN_EXE_hive"))
-        .arg("serve")
-        .arg("--data-dir")
-        .arg(service.directory.path())
-        .output()
-        .unwrap();
+    let future =
+        startup_probe(service.directory.path(), std::time::Duration::from_secs(5)).unwrap();
     assert!(!future.status.success());
     let logs = String::from_utf8(future.stderr).unwrap();
     assert!(logs.contains("ERROR") && logs.contains("9999") && !logs.contains("listening"));
     let blocked = tempfile::NamedTempFile::new().unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hive"))
-        .arg("serve")
-        .arg("--data-dir")
-        .arg(blocked.path())
-        .output()
-        .unwrap();
+    let output = startup_probe(blocked.path(), std::time::Duration::from_secs(5)).unwrap();
     assert!(!output.status.success());
     let logs = String::from_utf8(output.stderr).unwrap();
     assert!(logs.contains("ERROR") && !logs.contains("listening"));
@@ -253,6 +438,417 @@ async fn enrollment_rolls_back_the_owner_when_code_consumption_fails() {
     assert!(!logs.contains(&code) && !logs.contains(PASSWORD));
 }
 
+async fn mcp_credential(service: &Service) -> String {
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let operation = uuid::Uuid::new_v4().to_string();
+    let response = service
+        .client
+        .post(service.url("/api/credential"))
+        .header("Origin", &service.base)
+        .header("x-operation-id", &operation)
+        .json(&json!({"operationId":operation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn browser_activity_renews_a_seven_day_session_until_expiry() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let login = service
+        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .await;
+    assert_eq!(login.status(), 200);
+    assert!(
+        login
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=604800")
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let initial: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT expiry_date FROM tower_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(initial > time::OffsetDateTime::now_utc() + time::Duration::days(6));
+    let near = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    sqlx::query("UPDATE tower_sessions SET expiry_date=?")
+        .bind(near)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = service
+        .client
+        .get(service.url("/api/identity"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=604800")
+    );
+    let renewed: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT expiry_date FROM tower_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(renewed > time::OffsetDateTime::now_utc() + time::Duration::days(6));
+    sqlx::query("UPDATE tower_sessions SET expiry_date=?")
+        .bind(time::OffsetDateTime::now_utc() + time::Duration::milliseconds(300))
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        service
+            .client
+            .get(service.url("/api/identity"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    pool.close().await;
+    service.stop();
+}
+
+#[tokio::test]
+async fn renewal_failure_preserves_a_committed_credential_response() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fail_renewal BEFORE UPDATE ON tower_sessions BEGIN SELECT RAISE(ABORT, 'fixture-renewal-failure'); END")
+        .execute(&pool).await.unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let response = service
+        .client
+        .post(service.url("/api/credential"))
+        .header("Origin", &service.base)
+        .header("x-operation-id", &operation)
+        .json(&json!({"operationId":operation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().get("set-cookie").is_none());
+    let credential = response.json::<Value>().await.unwrap();
+    assert!(
+        credential["token"]
+            .as_str()
+            .is_some_and(|value| value.len() == 43)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM credentials WHERE revoked_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    pool.close().await;
+    service.stop();
+    let events: Vec<Value> = service
+        .logs()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| event["operationId"] == operation
+        && event["event"] == "session.renewal"
+        && event["level"] == "WARN"
+        && event["reason"] == "session-renewal-sqlite-1811"));
+    assert!(events.iter().any(|event| event["operationId"] == operation
+        && event["reason"] == "credential-active"
+        && event["committed"] == true));
+}
+
+#[tokio::test]
+async fn settling_an_unseen_mint_cancels_the_delayed_original() {
+    let service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let operation = uuid::Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        let settled = service
+            .post("/api/credential/settle", json!({"operationId":operation}))
+            .await;
+        assert_eq!(settled.status(), 200);
+        let body = settled.json::<Value>().await.unwrap();
+        assert_eq!(body["outcome"], "cancelled");
+        assert!(body["credential"].is_null());
+        assert!(body.get("token").is_none());
+    }
+    let delayed = service
+        .client
+        .post(service.url("/api/credential"))
+        .header("Origin", &service.base)
+        .header("x-operation-id", &operation)
+        .json(&json!({"operationId":operation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delayed.status(), 409);
+    assert_eq!(
+        delayed.json::<Value>().await.unwrap()["code"],
+        "mint-cancelled"
+    );
+    let active = service
+        .client
+        .get(service.url("/api/credential"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(active["credential"].is_null());
+}
+
+#[tokio::test]
+async fn pending_mint_and_early_snapshot_reconcile_only_after_settlement() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let client = service.client.clone();
+    let base = service.base.clone();
+    let mint_operation = operation.clone();
+    let mint = tokio::spawn(async move {
+        client
+            .post(format!("{base}/api/credential"))
+            .header("Origin", &base)
+            .header("x-operation-id", &mint_operation)
+            .json(&json!({"operationId":mint_operation}))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !service.logs().contains(&operation) {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot = service
+        .client
+        .get(service.url("/api/credential"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.status(), 200);
+    assert!(snapshot.json::<Value>().await.unwrap()["credential"].is_null());
+    let client = service.client.clone();
+    let base = service.base.clone();
+    let settlement_operation = operation.clone();
+    let mut settle = tokio::spawn(async move {
+        client
+            .post(format!("{base}/api/credential/settle"))
+            .header("Origin", &base)
+            .header("x-parent-operation-id", &settlement_operation)
+            .json(&json!({"operationId":settlement_operation}))
+            .send()
+            .await
+            .unwrap()
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut settle)
+            .await
+            .is_err()
+    );
+    lock.commit().await.unwrap();
+    let mint = tokio::time::timeout(std::time::Duration::from_secs(5), mint)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), settle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status(), 200);
+    let outcome = settled.json::<Value>().await.unwrap();
+    assert!(outcome.get("token").is_none());
+    match mint.status().as_u16() {
+        200 => {
+            assert_eq!(outcome["outcome"], "committed");
+            assert!(outcome["credential"].is_object());
+        }
+        409 => {
+            assert_eq!(outcome["outcome"], "cancelled");
+            assert!(outcome["credential"].is_null());
+        }
+        status => panic!("unexpected mint status {status}"),
+    }
+    service.restart().await;
+    let retry = service
+        .post("/api/credential/settle", json!({"operationId":operation}))
+        .await;
+    assert_eq!(retry.status(), 200);
+    let retry = retry.json::<Value>().await.unwrap();
+    assert_eq!(retry["outcome"], outcome["outcome"]);
+    assert_eq!(retry["credential"], outcome["credential"]);
+    assert!(retry.get("token").is_none());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn lowercase_bearer_authenticates_a_real_mcp_client() {
+    let service = Service::start().await;
+    let credential = mcp_credential(&service).await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("bearer {credential}").parse().unwrap(),
+    );
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    let transport = StreamableHttpClientTransport::with_client(
+        http,
+        StreamableHttpClientTransportConfig::with_uri(service.url("/mcp")),
+    );
+    let client = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .serve(transport)
+        .await
+        .expect("lowercase scheme must authenticate");
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("identity"))
+            .await
+            .is_ok()
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn identity_rejects_unexpected_arguments_on_a_real_mcp_client() {
+    let service = Service::start().await;
+    let credential = mcp_credential(&service).await;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(service.url("/mcp")).auth_header(credential),
+    );
+    let client = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .serve(transport)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("identity"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("identity").with_arguments(Default::default()))
+            .await
+            .is_ok()
+    );
+    let arguments = json!({"extra":true}).as_object().unwrap().clone();
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("identity").with_arguments(arguments))
+            .await
+            .is_err()
+    );
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     let mut service = Service::start().await;
@@ -350,8 +946,23 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .await
         .expect("real SDK initialization must succeed");
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "identity");
+    let mut names = tools
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "agent_credential_mint",
+            "agent_credential_revoke",
+            "company_setup",
+            "directory",
+            "identity",
+            "organization_edit",
+            "organization_read"
+        ]
+    );
     let result = client
         .call_tool(CallToolRequestParams::new("identity"))
         .await
@@ -401,7 +1012,11 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     let read_outcome = |id: &str| {
         events
             .iter()
-            .find(|event| event["operationId"] == id && event["outcome"] == "completed")
+            .find(|event| {
+                event["operationId"] == id
+                    && event["outcome"] == "completed"
+                    && event["event"] != "session.renewal"
+            })
             .unwrap()
     };
     assert_eq!(read_outcome(&absent_read)["reason"], "credential-absent");
@@ -437,7 +1052,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .unwrap();
     assert_eq!(start["requestId"], rejected["requestId"]);
     assert_eq!(start["instanceId"], rejected["instanceId"]);
-    assert_eq!(rejected["schemaVersion"], 1);
+    assert_eq!(rejected["schemaVersion"], 3);
     assert_eq!(rejected["uiBuild"].as_str().unwrap().len(), 64);
     assert!(rejected["timestamp"].as_str().unwrap().contains('T'));
     assert!(events.iter().any(|event| event["event"] == "identity"
@@ -483,7 +1098,7 @@ async fn real_request_logs_rotate_and_report_the_capture_boundary() {
             .windows(2)
             .all(|window| window[1] == window[0] + 1)
     );
-    let files = std::fs::read_dir(service.directory.path().join("logs"))
+    let files = std::fs::read_dir(service.log_dir())
         .unwrap()
         .map(|v| v.unwrap().metadata().unwrap().len())
         .collect::<Vec<_>>();
@@ -495,7 +1110,7 @@ async fn real_request_logs_rotate_and_report_the_capture_boundary() {
             "/../scripts/collect-logs.py"
         ))
         .arg("--read")
-        .arg(service.directory.path().join("logs"))
+        .arg(service.log_dir())
         .output()
         .unwrap();
     assert!(receipt.status.success());
@@ -836,8 +1451,26 @@ async fn shutdown_closes_an_open_legacy_mcp_stream() {
         .await
         .unwrap();
     assert_eq!(stream.status(), 200);
+    assert_eq!(
+        stream.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next(),
+        Some("text/event-stream")
+    );
+    let read = stream.bytes();
+    tokio::pin!(read);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut read)
+            .await
+            .is_err()
+    );
     service.stop();
-    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut read)
+        .await
+        .expect("stream read must finish after shutdown")
+        .expect("stream must end cleanly");
     assert!(service.logs().contains("\"event\":\"shutdown\""));
 }
 
@@ -944,4 +1577,184 @@ async fn collector_rejects_a_failed_rotation_without_accepting_lost_events() {
             .unwrap()
             .contains("IsADirectoryError")
     );
+}
+
+#[tokio::test]
+async fn session_activity_is_scoped_to_one_authenticated_browser() {
+    let mut service = Service::start().await;
+    let _credential = mcp_credential(&service).await;
+    let other = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        other
+            .post(service.url("/api/sign-in"))
+            .header("Origin", &service.base)
+            .json(&json!({"password":PASSWORD}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let near = time::OffsetDateTime::now_utc() + time::Duration::minutes(2);
+    assert_eq!(
+        sqlx::query("UPDATE tower_sessions SET expiry_date=?")
+            .bind(near)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        2
+    );
+    for request in [
+        service.client.get(service.url("/")),
+        service.client.get(service.url("/assets/missing.js")),
+        service.client.get(service.url("/mcp")),
+        reqwest::Client::new().get(service.url("/api/session")),
+        service.client.post(service.url("/api/company")),
+        service
+            .client
+            .post(service.url("/api/company"))
+            .header("Origin", &service.base)
+            .json(&json!({})),
+    ] {
+        let response = request.send().await.unwrap();
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tower_sessions WHERE expiry_date=?")
+                .bind(near)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+    let saved=service.post("/api/company",json!({"operationId":uuid::Uuid::new_v4(),"companyName":"Northstar Studio","rootManagerName":"Rowan"})).await;
+    assert_eq!(saved.status(), 200);
+    assert!(
+        saved.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=604800")
+    );
+    let deadlines = sqlx::query_scalar::<_, time::OffsetDateTime>(
+        "SELECT expiry_date FROM tower_sessions ORDER BY expiry_date",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(deadlines[0], near);
+    assert!(deadlines[1] > near + time::Duration::days(6));
+    assert_eq!(service.post("/api/sign-out", json!({})).await.status(), 200);
+    assert_eq!(
+        other
+            .get(service.url("/api/identity"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .client
+            .get(service.url("/api/identity"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    pool.close().await;
+    service.stop();
+}
+
+#[tokio::test]
+async fn schema_one_upgrades_with_the_existing_owner_session_and_mcp_credential() {
+    let mut service = Service::start().await;
+    let token = mcp_credential(&service).await;
+    let identity = service
+        .client
+        .get(service.url("/api/identity"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    service.stop();
+    let old = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(old.path().join("hive.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run_to(1, &pool).await.unwrap();
+    tower_sessions_sqlx_store::SqliteStore::new(pool.clone())
+        .migrate()
+        .await
+        .unwrap();
+    sqlx::query("ATTACH DATABASE ? AS source")
+        .bind(
+            service
+                .directory
+                .path()
+                .join("hive.sqlite3")
+                .to_str()
+                .unwrap(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    for statement in [
+        "INSERT INTO owners SELECT * FROM source.owners",
+        "INSERT INTO credentials SELECT * FROM source.credentials",
+        "INSERT INTO tower_sessions SELECT * FROM source.tower_sessions",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let _source = std::mem::replace(&mut service.directory, old);
+    service.restart().await;
+    assert_eq!(
+        service
+            .client
+            .get(service.url("/api/identity"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        identity
+    );
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(service.url("/mcp")).auth_header(token),
+    );
+    let mcp = ClientConfig::default()
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .serve(transport)
+        .await
+        .unwrap();
+    let current = mcp
+        .call_tool(CallToolRequestParams::new("identity"))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(current["ownerId"], identity["ownerId"]);
+    mcp.cancel().await.unwrap();
+    service.stop();
 }

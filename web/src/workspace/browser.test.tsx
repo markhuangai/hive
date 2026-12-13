@@ -7,12 +7,37 @@ import { DATABASE_NAMES, openHiveDatabase, type WorkspaceKind } from './database
 import { newOperationId } from '../features/tickets/ticket';
 
 const stores = new Map<WorkspaceKind, WorkspaceStore>();
+const openings = new Map<WorkspaceKind, ReturnType<typeof openWorkspaceStore>>();
 const originalPath = window.location.pathname;
+
+async function closeTrackedStores() {
+  await Promise.allSettled(openings.values());
+  for (const store of stores.values()) store.close();
+  stores.clear();
+}
+
+async function openTracked(kind: WorkspaceKind, gate?: Promise<void>) {
+  const existing = stores.get(kind);
+  if (existing) return { status: 'opened' as const, store: existing };
+  const pending = openings.get(kind);
+  if (pending) return pending;
+  const opening = (async () => {
+    await gate;
+    const result = await openWorkspaceStore(kind);
+    if (result.status === 'opened') stores.set(kind, result.store);
+    return result;
+  })();
+  openings.set(kind, opening);
+  try {
+    return await opening;
+  } finally {
+    openings.delete(kind);
+  }
+}
 
 afterEach(async () => {
   await cleanup();
-  for (const store of stores.values()) store.close();
-  stores.clear();
+  await closeTrackedStores();
   await Promise.all(
     Object.values(DATABASE_NAMES).map(
       (name) =>
@@ -35,20 +60,60 @@ afterEach(async () => {
 
 async function mount(path = '/') {
   window.history.replaceState({}, '', path);
-  return render(
-    <App
-      openWorkspace={async (kind) => {
-        const existing = stores.get(kind);
-        if (existing) return { status: 'opened', store: existing };
-        const opened = await openWorkspaceStore(kind);
-        if (opened.status === 'opened') stores.set(kind, opened.store);
-        return opened;
-      }}
-    />,
-  );
+  return render(<App openWorkspace={openTracked} />);
 }
 
+test('teardown waits for a delayed native database open and closes its connection', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const opening = openTracked('owner', gate);
+  const closing = closeTrackedStores();
+  release();
+  expect((await opening).status).toBe('opened');
+  await closing;
+  expect(stores.size).toBe(0);
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(DATABASE_NAMES.owner);
+    request.onsuccess = () => {
+      resolve();
+    };
+    request.onerror = () => {
+      reject(request.error ?? Error('delete failed'));
+    };
+    request.onblocked = () => {
+      reject(Error('late open left a database connection'));
+    };
+  });
+});
+
 const link = (name: string) => page.getByRole('link', { name, exact: true });
+
+async function savedRecords(kind: WorkspaceKind) {
+  const db = await openHiveDatabase(kind, () => undefined);
+  try {
+    return {
+      workspace: await db.getAll('workspace'),
+      companies: await db.getAll('companies'),
+      agents: await db.getAll('agents'),
+      boards: await db.getAll('boards'),
+      prefixes: await db.getAll('prefixes'),
+      counters: await db.getAll('ticketCounters'),
+      tickets: await db.getAll('tickets'),
+      messages: await db.getAll('ticketMessages'),
+      activities: await db.getAll('ticketActivities'),
+      operations: await db.getAll('operations'),
+      revisions: await db.getAll('ticketRevisions'),
+      blockers: await db.getAll('ticketBlockers'),
+      assistance: await db.getAll('assistanceRequests'),
+      deliveries: await db.getAll('ticketDeliveries'),
+      clarifications: await db.getAll('ticketClarifications'),
+    };
+  } finally {
+    db.close();
+  }
+}
 
 async function company() {
   await mount();
@@ -122,7 +187,12 @@ test('real organization edits update directory, team tree and named agent work',
   await page.getByLabelText('Scale', { exact: true }).fill('2');
   await page.getByLabelText('Responsibilities').fill('Tax and payroll');
   await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.element(page.getByRole('status')).toHaveTextContent('Changes saved.');
+  const profile = window.location.pathname;
+  await cleanup();
+  await mount(profile);
   await expect.element(page.getByLabelText('Scale', { exact: true })).toHaveValue(2);
+  await expect.element(page.getByLabelText('Responsibilities')).toHaveValue('Tax and payroll');
   await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
   expect(document.documentElement.dataset.theme).toBe('dark');
   await page.getByRole('button', { name: 'Light mode', exact: true }).click();
@@ -392,10 +462,13 @@ for (const action of [
     await expect.element(button).toBeVisible();
     const store = stores.get('sample');
     if (!store) throw new Error('Missing sample store');
+    const before = await savedRecords('sample');
     store.close();
     await button.click();
     await expect.element(page.getByRole('alert')).toBeVisible();
     expect(page.getByRole('alert').element().textContent).toContain('InvalidStateError');
+    expect(document.body.textContent).not.toContain('Changes saved.');
+    expect(await savedRecords('sample')).toEqual(before);
   });
 }
 
@@ -448,6 +521,7 @@ for (const target of ['ticket', 'reviews', 'drawer', 'chat', 'setup', 'export'] 
       .toBeVisible();
     const store = stores.get(target === 'setup' ? 'owner' : 'sample');
     if (!store) throw Error('Missing store');
+    const before = await savedRecords(target === 'setup' ? 'owner' : 'sample');
     store.close();
     if (target === 'setup') {
       await page.getByLabelText('Company name').fill('Unconfirmed Company');
@@ -484,6 +558,10 @@ for (const target of ['ticket', 'reviews', 'drawer', 'chat', 'setup', 'export'] 
     } else await page.getByRole('button', { name: 'Export diagnostics' }).click();
     await expect.element(page.getByRole('alert')).toBeVisible();
     expect(page.getByRole('alert').element().textContent).toContain('InvalidStateError');
+    if (target === 'setup') {
+      expect(document.body.textContent).not.toContain('Unconfirmed Company’s board');
+      expect(await savedRecords('owner')).toEqual(before);
+    }
     if (target === 'drawer') {
       await page.getByRole('button', { name: 'Close ticket drawer' }).click();
       await expect.element(page.getByRole('link', { name: /Preview NS-1/ })).toHaveFocus();
@@ -561,6 +639,30 @@ test('drawer handoffs persist child work, manager-routed Questions and clarifica
   await page.getByLabelText('Clarification direction').fill('Finalize within the approved budget');
   await page.getByRole('button', { name: 'Record direction' }).click();
   await expect.element(page.getByTestId('ticket-state')).toHaveTextContent('Waiting');
+  const persisted = await savedRecords('sample');
+  const origin = persisted.tickets.find((ticket) => ticket.key === 'NS-1');
+  const work = persisted.tickets.find((ticket) => ticket.key === 'SAL-1');
+  const question = persisted.tickets.find((ticket) => ticket.key === 'SAL-2');
+  if (!origin || !work || !question) throw Error('Missing persisted handoff tickets');
+  const request = persisted.assistance.find((item) => item.originTicketId === origin.id);
+  if (!request) throw Error('Missing persisted Question request');
+  const blockers = persisted.blockers.filter(
+    (item) => item.ticketId === origin.id && item.status === 'open',
+  );
+  expect(blockers).toHaveLength(1);
+  expect(blockers[0]).toMatchObject({
+    kind: 'question',
+    assistanceRequestId: request.id,
+    questionTicketId: question.id,
+    questionTicketKey: question.key,
+  });
+  expect(request).toMatchObject({ blockerId: blockers[0]?.id, questionTicketId: question.id });
+  expect(question.id).not.toBe(work.id);
+  expect(
+    persisted.clarifications.find(
+      (item) => item.ticketId === origin.id && item.routeKind === 'escalation',
+    )?.status,
+  ).toBe('resolved');
   await page.getByRole('button', { name: 'Close ticket drawer' }).click();
   await page.getByRole('button', { name: 'Leave sample' }).click();
   await expect.element(page.getByRole('heading', { name: 'Set up your company' })).toBeVisible();

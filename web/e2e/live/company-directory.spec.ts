@@ -1,0 +1,107 @@
+import { test, expect } from './service';
+import { addProfile, link } from '../organization-helpers';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { z } from 'zod';
+
+test('an owner sets up a persistent company in the embedded browser', async ({
+  page,
+  live,
+  browser,
+}) => {
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
+  await page.getByRole('button', { name: 'Enroll owner' }).click();
+  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByLabel('Company name').fill('Northstar Studio', { timeout: 3_000 });
+  await page.getByLabel('Root manager name').fill('Rowan');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.getByRole('heading', { name: 'Northstar Studio', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await expect(page.getByTestId('ticket-prefix')).toHaveText('NS');
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await link(page, 'Teams').click({ timeout: 3_000 });
+  await addProfile(page, 'Avery', 'Rowan', 'Sales');
+  await addProfile(page, 'Maya', 'Rowan', 'Finance');
+  await addProfile(page, 'Dana', 'Maya', 'Billing');
+  await addProfile(page, 'Ben', 'Maya');
+  await addProfile(page, 'Bea', 'Maya');
+  await link(page, 'Agents').click();
+  await link(page, 'Ben').click();
+  await page.getByLabel('Scale', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('status')).toHaveText('Changes saved.');
+  await page.reload();
+  await expect(page.getByLabel('Scale', { exact: true })).toHaveValue('2');
+  await page
+    .getByRole('button', { name: 'Create agent credential', exact: true })
+    .click({ timeout: 3_000 });
+  const credential = await page.getByLabel('Agent MCP credential').inputValue();
+  const transport = new StreamableHTTPClientTransport(new URL(`${live.url}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${credential}` } },
+  });
+  const client = new Client({ name: 'hive-browser-acceptance', version: '1' });
+  await client.connect(transport);
+  const directory = await client.callTool({ name: 'directory' });
+  const colleagues = z
+    .object({ colleagues: z.array(z.object({ name: z.string(), scale: z.number().optional() })) })
+    .parse(directory.structuredContent).colleagues;
+  expect(colleagues.some((agent) => agent.name === 'Bea')).toBe(true);
+  expect(colleagues.some((agent) => agent.name === 'Ben')).toBe(false);
+  expect(JSON.stringify(directory.structuredContent)).not.toContain('Handle Finance requests.');
+  await page.getByRole('button', { name: 'Revoke agent credential', exact: true }).click();
+  await expect(
+    page.getByRole('button', { name: 'Create agent credential', exact: true }),
+  ).toBeEnabled();
+  await expect(client.callTool({ name: 'directory' })).rejects.toThrow();
+  await client.close();
+
+  await page.getByRole('button', { name: 'Create credential', exact: true }).click();
+  const ownerCredential = await page.getByLabel('MCP credential', { exact: true }).inputValue();
+  const owner = new Client({ name: 'hive-owner-acceptance', version: '1' });
+  await owner.connect(
+    new StreamableHTTPClientTransport(new URL(`${live.url}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${ownerCredential}` } },
+    }),
+  );
+  const ownerDirectory = await owner.callTool({ name: 'directory' });
+  const all = z
+    .object({ colleagues: z.array(z.object({ name: z.string(), scale: z.number().optional() })) })
+    .parse(ownerDirectory.structuredContent).colleagues;
+  expect(all.filter((agent) => agent.name === 'Ben')).toEqual([{ name: 'Ben', scale: 2 }]);
+  const edges = z
+    .object({
+      colleagues: z.array(
+        z.object({ name: z.string(), id: z.string(), managerId: z.string().nullable() }),
+      ),
+    })
+    .parse(ownerDirectory.structuredContent).colleagues;
+  for (const [agent, manager] of [
+    ['Dana', 'Maya'],
+    ['Maya', 'Rowan'],
+    ['Ben', 'Maya'],
+    ['Bea', 'Maya'],
+    ['Avery', 'Rowan'],
+  ]) {
+    const parent = edges.find((item) => item.name === manager);
+    expect(parent).toBeDefined();
+    expect(edges.find((item) => item.name === agent)?.managerId).toBe(parent?.id);
+  }
+  await owner.close();
+  await live.stop();
+  await live.start();
+  const fresh = await browser.newPage();
+  try {
+    await fresh.goto(live.url);
+    await fresh.getByLabel('Password').fill('Hive browser acceptance password 42!');
+    await fresh.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await expect(fresh.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+    await link(fresh, 'Agents').click();
+    await link(fresh, 'Ben').click();
+    await expect(fresh.getByLabel('Scale', { exact: true })).toHaveValue('2');
+  } finally {
+    await fresh.close();
+  }
+});

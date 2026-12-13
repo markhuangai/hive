@@ -29,11 +29,11 @@ npm run test:e2e
 
 ## Live owner access and coverage
 
-Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Company setup and ticket journeys currently remain in the prototype. The live UI does not open either prototype database.
+Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Use Teams to add a team and its manager or a specialist. Use Agents to edit reporting lines, responsibilities, private instructions and specialist Scale. The live boards start empty. Ticket journeys remain in the prototype. See [company and access recovery](../docs/adr/0009-company-directory.md). The live UI does not open either prototype database.
 
 `npm run test:unit` runs the existing Node logic tests. `npm run test:integration` runs React with real IndexedDB in headless Chromium. `npm run test:coverage` runs both projects together and includes every production TypeScript and TSX file. The frontend executable-line floor is 90%. The [root coverage check](../scripts/check-coverage.mjs) also requires complete source inventories and an independent 90% backend result.
 
-After building the live UI and `server/target/release/hive`, run `npm run test:e2e -- owner-access.spec.ts` for focused owner-access acceptance. The full E2E command also preserves the prototype journeys. Live tests start the release service in fresh temporary data directories. They disable browser captures to protect enrollment and credential values and validate the bounded JSON service logs. Root `python3 scripts/check-release.py` verifies the executable alone with real browser and MCP clients and proves missing-asset rejection and UI-only incremental rebuilds.
+After building the live UI and `server/target/release/hive`, run `npm run test:e2e -- --project live` for focused owner-access acceptance. The full E2E command also preserves the prototype journeys. Live tests start the release service in fresh temporary data directories. They disable browser captures to protect enrollment and credential values and validate the bounded JSON service logs. Root `python3 scripts/check-release.py` verifies the executable alone with real browser and MCP clients and proves missing-asset rejection and UI-only incremental rebuilds.
 
 ## Find your way around
 

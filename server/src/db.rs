@@ -11,7 +11,7 @@ use sqlx::{
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()

@@ -32,6 +32,7 @@ interface RootBoardProps {
   onSelectTicketDrawer: (ticketId: TicketId) => void;
   onOpenChatDrawer: () => void;
   onClaimTicket: (ticketId?: TicketId) => void;
+  liveEmpty?: boolean;
 }
 
 export function RootBoard({
@@ -54,6 +55,7 @@ export function RootBoard({
   onSelectTicketDrawer,
   onOpenChatDrawer,
   onClaimTicket,
+  liveEmpty = false,
 }: RootBoardProps) {
   const { board, manager } = selection;
   const isRoot = board.id === workspace.board.id;
@@ -162,7 +164,7 @@ export function RootBoard({
               Review {nextReview.key} next
             </button>
           )}
-          {isRoot && (
+          {isRoot && !liveEmpty && (
             <button
               ref={chatTriggerRef}
               type="button"

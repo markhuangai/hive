@@ -6,7 +6,31 @@ use axum::http::request::Parts;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 
 #[derive(Clone)]
-pub struct Identity;
+pub struct Identity {
+    pub pool: sqlx::SqlitePool,
+}
+
+fn tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
+    Tool::new(
+        name,
+        description,
+        schema.as_object().expect("tool schema").clone(),
+    )
+}
+
+fn organization_error(error: crate::organization::Error) -> ErrorData {
+    match error {
+        crate::organization::Error::OwnerRequired => {
+            ErrorData::invalid_request("owner-required", None)
+        }
+        crate::organization::Error::Invalid(code) | crate::organization::Error::Conflict(code) => {
+            ErrorData::invalid_params(code, None)
+        }
+        crate::organization::Error::Cycle(_) => ErrorData::invalid_params("reporting-cycle", None),
+        crate::organization::Error::Internal(code) => ErrorData::internal_error(code, None),
+        crate::organization::Error::Storage(_) => ErrorData::internal_error("storage-failed", None),
+    }
+}
 
 impl ServerHandler for Identity {
     fn get_info(&self) -> ServerConfig {
@@ -19,14 +43,43 @@ impl ServerHandler for Identity {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
-            tools: vec![Tool::new(
-                "identity",
-                "Read the authenticated owner and company initialization state",
-                serde_json::json!({"type":"object","properties":{},"additionalProperties":false})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            )],
+            tools: vec![
+                tool(
+                    "identity",
+                    "Read the authenticated identity and company",
+                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                ),
+                tool(
+                    "company_setup",
+                    "Create the company and root manager",
+                    serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"companyName":{"type":"string"},"rootManagerName":{"type":"string"}},"required":["operationId","companyName","rootManagerName"],"additionalProperties":false}),
+                ),
+                tool(
+                    "organization_read",
+                    "Read the owner organization",
+                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                ),
+                tool(
+                    "organization_edit",
+                    "Add a team or SME or edit a profile",
+                    serde_json::json!({"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"change":{"type":"object"}},"required":["expectedRevision","change"],"additionalProperties":false}),
+                ),
+                tool(
+                    "directory",
+                    "List discoverable colleagues",
+                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                ),
+                tool(
+                    "agent_credential_mint",
+                    "Create a named agent credential",
+                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"}},"required":["agentId","operationId"],"additionalProperties":false}),
+                ),
+                tool(
+                    "agent_credential_revoke",
+                    "Revoke a named agent credential",
+                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"credentialId":{"type":"string","format":"uuid"}},"required":["agentId","credentialId"],"additionalProperties":false}),
+                ),
+            ],
             ..Default::default()
         })
     }
@@ -36,9 +89,6 @@ impl ServerHandler for Identity {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if request.name != "identity" {
-            return Err(ErrorData::invalid_params("Unknown tool", None));
-        }
         let parts = context
             .extensions
             .get::<Parts>()
@@ -47,22 +97,190 @@ impl ServerHandler for Identity {
             .extensions
             .get::<Principal>()
             .ok_or_else(|| ErrorData::invalid_request("Unauthenticated", None))?;
-        if let Some(operation) = parts.extensions.get::<Operation>() {
-            operation.emit(
-                tracing::Level::INFO,
-                Event {
-                    name: "identity",
-                    outcome: "completed",
-                },
-                "company-uninitialized",
-                Some(&principal.0),
-                200,
-                false,
-            )
+        let operation = parts
+            .extensions
+            .get::<Operation>()
+            .ok_or_else(|| ErrorData::internal_error("Operation context missing", None))?;
+        let mut tool_operation = operation.clone();
+        tool_operation.route = match request.name.as_ref() {
+            name @ ("identity"
+            | "company_setup"
+            | "organization_read"
+            | "organization_edit"
+            | "directory"
+            | "agent_credential_mint"
+            | "agent_credential_revoke") => name,
+            _ => "unknown-tool",
         }
-        Ok(
-            CallToolResult::structured(serde_json::json!({"ownerId":principal.0,"company":null}))
-                .into(),
-        )
+        .into();
+        let operation = &tool_operation;
+        let details = crate::organization::fields(principal);
+        let log = |level, outcome, reason: &str| {
+            operation.organization_event(
+                level,
+                Event {
+                    name: "mcp.tool",
+                    outcome,
+                },
+                reason,
+                principal.owner_id(),
+                false,
+                &details,
+            )
+        };
+        log(tracing::Level::INFO, "started", "dispatch");
+        let domain_error = |error: crate::organization::Error| {
+            if let crate::organization::Error::Storage(source) = &error {
+                let code = source
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .and_then(|c| c.parse::<u32>().ok());
+                let reason =
+                    code.map_or_else(|| "storage-connection".into(), |n| format!("sqlite-{n}"));
+                log(tracing::Level::ERROR, "storage-failed", &reason);
+            }
+            organization_error(error)
+        };
+        let result = async {
+            match request.name.as_ref() {
+                "identity" => {
+                    if request
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|arguments| !arguments.is_empty())
+                    {
+                        return Err(ErrorData::invalid_params(
+                            "Identity accepts no arguments",
+                            None,
+                        ));
+                    }
+                    let company = crate::organization::company(&self.pool, principal)
+                        .await
+                        .map_err(domain_error)?;
+                    operation.organization_event(
+                        tracing::Level::INFO,
+                        Event {
+                            name: "identity",
+                            outcome: "completed",
+                        },
+                        if company.is_some() {
+                            "company-ready"
+                        } else {
+                            "company-uninitialized"
+                        },
+                        principal.owner_id(),
+                        false,
+                        &details,
+                    );
+                    let identity = match principal {
+                        Principal::Owner { owner_id } => {
+                            serde_json::json!({"ownerId":owner_id,"company":company})
+                        }
+                        Principal::Agent { agent_id, .. } => {
+                            serde_json::json!({"agentId":agent_id,"company":company})
+                        }
+                    };
+                    Ok(CallToolResult::structured(identity).into())
+                }
+                "company_setup" => {
+                    let input: crate::organization::SetupInput = serde_json::from_value(
+                        serde_json::Value::Object(request.arguments.unwrap_or_default()),
+                    )
+                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                    let mut operation = operation.clone();
+                    operation.id = input.operation_id.to_string();
+                    let snapshot =
+                        crate::organization::setup(&self.pool, principal, input, &operation)
+                            .await
+                            .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(
+                        serde_json::to_value(snapshot)
+                            .map_err(|_| ErrorData::internal_error("serialization-failed", None))?,
+                    )
+                    .into())
+                }
+                "organization_read" => {
+                    if request
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|arguments| !arguments.is_empty())
+                    {
+                        return Err(ErrorData::invalid_params("invalid-input", None));
+                    }
+                    let snapshot = crate::organization::read(&self.pool, principal)
+                        .await
+                        .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(serde_json::json!({"snapshot":snapshot})).into())
+                }
+                "organization_edit" => {
+                    let input: crate::organization::EditInput = serde_json::from_value(
+                        serde_json::Value::Object(request.arguments.unwrap_or_default()),
+                    )
+                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                    let snapshot =
+                        crate::organization::edit(&self.pool, principal, input, operation)
+                            .await
+                            .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(
+                        serde_json::json!({"status":"saved","organization":snapshot.organization}),
+                    )
+                    .into())
+                }
+                "directory" => {
+                    if request
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|arguments| !arguments.is_empty())
+                    {
+                        return Err(ErrorData::invalid_params("invalid-input", None));
+                    }
+                    let directory =
+                        crate::organization::directory(&self.pool, principal, operation)
+                            .await
+                            .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(
+                        serde_json::to_value(directory)
+                            .map_err(|_| ErrorData::internal_error("serialization-failed", None))?,
+                    )
+                    .into())
+                }
+                "agent_credential_mint" => {
+                    let input: crate::organization::AgentCredentialInput = serde_json::from_value(
+                        serde_json::Value::Object(request.arguments.unwrap_or_default()),
+                    )
+                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                    let mut operation = operation.clone();
+                    operation.id = input.operation_id.to_string();
+                    let credential = crate::organization::mint_agent_credential(
+                        &self.pool, principal, input, &operation,
+                    )
+                    .await
+                    .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(credential).into())
+                }
+                "agent_credential_revoke" => {
+                    let input: crate::organization::AgentRevokeInput = serde_json::from_value(
+                        serde_json::Value::Object(request.arguments.unwrap_or_default()),
+                    )
+                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                    crate::organization::revoke_agent_credential(
+                        &self.pool, principal, input, operation,
+                    )
+                    .await
+                    .map_err(domain_error)?;
+                    Ok(CallToolResult::structured(serde_json::json!({"status":"revoked"})).into())
+                }
+                _ => Err(ErrorData::invalid_params("Unknown tool", None)),
+            }
+        }
+        .await;
+        match &result {
+            Ok(_) => log(tracing::Level::INFO, "completed", "tool-completed"),
+            Err(error) if error.code == ErrorCode::INTERNAL_ERROR => {
+                log(tracing::Level::ERROR, "failed", &error.message)
+            }
+            Err(error) => log(tracing::Level::WARN, "rejected", &error.message),
+        }
+        result
     }
 }

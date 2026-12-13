@@ -1,10 +1,10 @@
 use crate::{
     db,
-    diagnostics::{Event, Operation},
+    diagnostics::{Event, Operation, OrganizationFields},
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    extract::{DefaultBodyLimit, Extension, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -26,8 +26,19 @@ pub struct AppState {
     pub passwords: Arc<Semaphore>,
 }
 
-#[derive(Clone)]
-pub struct Principal(pub String);
+#[derive(Clone, Debug)]
+pub enum Principal {
+    Owner { owner_id: String },
+    Agent { owner_id: String, agent_id: String },
+}
+
+impl Principal {
+    pub fn owner_id(&self) -> &str {
+        match self {
+            Self::Owner { owner_id } | Self::Agent { owner_id, .. } => owner_id,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Outcome {
@@ -76,6 +87,27 @@ impl Failure {
     }
 }
 
+impl From<crate::organization::Error> for Failure {
+    fn from(error: crate::organization::Error) -> Self {
+        match error {
+            crate::organization::Error::OwnerRequired => {
+                Self::new(StatusCode::FORBIDDEN, "owner-required")
+            }
+            crate::organization::Error::Invalid(code) => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code)
+            }
+            crate::organization::Error::Conflict(code) => Self::new(StatusCode::CONFLICT, code),
+            crate::organization::Error::Cycle(_) => {
+                Self::new(StatusCode::CONFLICT, "reporting-cycle")
+            }
+            crate::organization::Error::Internal(code) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, code)
+            }
+            crate::organization::Error::Storage(error) => Self::storage(error),
+        }
+    }
+}
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let mut response =
@@ -110,9 +142,124 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sign-in", post(sign_in))
         .route("/api/sign-out", post(sign_out))
         .route("/api/identity", get(identity))
+        .route("/api/company", post(setup_company))
+        .route(
+            "/api/organization",
+            get(organization).post(edit_organization),
+        )
+        .route(
+            "/api/agent-credential",
+            get(read_agent_credential).post(mint_agent_credential),
+        )
+        .route(
+            "/api/agent-credential/revoke",
+            post(revoke_agent_credential),
+        )
         .route("/api/credential", get(credential).post(mint))
+        .route("/api/credential/settle", post(settle_mint))
         .route("/api/credential/revoke", post(revoke))
         .layer(DefaultBodyLimit::max(8192))
+}
+
+pub async fn renew_session(
+    State(state): State<AppState>,
+    Extension(operation): Extension<Operation>,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
+    let excluded = matches!(
+        request.uri().path(),
+        "/api/enroll" | "/api/sign-in" | "/api/sign-out"
+    );
+    let mut response = next.run(request).await;
+    let owner = response
+        .extensions()
+        .get::<Outcome>()
+        .and_then(|outcome| outcome.owner.clone());
+    if excluded || !response.status().is_success() || owner.is_none() || session.id().is_none() {
+        return response;
+    }
+    let owner = owner.unwrap();
+    let id = session.id().unwrap().to_string();
+    match refresh_session(&state.pool, &id).await {
+        Ok((Some(previous), Some(resulting), 1)) => {
+            let secure = state
+                .origins
+                .iter()
+                .any(|origin| origin.starts_with("https://"));
+            let cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
+                .path("/")
+                .http_only(true)
+                .same_site(tower_sessions::cookie::SameSite::Strict)
+                .secure(secure)
+                .max_age(time::Duration::days(7))
+                .build();
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                HeaderValue::from_str(&cookie.to_string()).expect("session cookie header"),
+            );
+            operation.session_renewal(&owner, "renewed", Some(previous), Some(resulting), 1, true);
+        }
+        Ok((previous, resulting, matched)) => {
+            operation.session_renewal(&owner, "session-ended", previous, resulting, matched, false);
+        }
+        Err(reason) => operation.session_renewal(&owner, &reason, None, None, 0, false),
+    }
+    response
+}
+
+async fn refresh_session(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<
+    (
+        Option<time::OffsetDateTime>,
+        Option<time::OffsetDateTime>,
+        u64,
+    ),
+    String,
+> {
+    let mut tx = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        pool.begin_with("BEGIN IMMEDIATE"),
+    )
+    .await
+    .map_err(|_| "session-renewal-busy".to_string())?
+    .map_err(session_renewal_error)?;
+    let now = time::OffsetDateTime::now_utc();
+    let previous: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT expiry_date FROM tower_sessions WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(session_renewal_error)?;
+    let Some(previous) = previous.filter(|expiry| *expiry > now) else {
+        tx.commit().await.map_err(session_renewal_error)?;
+        return Ok((previous, None, 0));
+    };
+    let resulting = previous.max(now + time::Duration::days(7));
+    let matched =
+        sqlx::query("UPDATE tower_sessions SET expiry_date=? WHERE id=? AND expiry_date>?")
+            .bind(resulting)
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(session_renewal_error)?
+            .rows_affected();
+    tx.commit().await.map_err(session_renewal_error)?;
+    Ok((Some(previous), Some(resulting), matched))
+}
+
+fn session_renewal_error(error: sqlx::Error) -> String {
+    error
+        .as_database_error()
+        .and_then(|value| value.code())
+        .map_or_else(
+            || "session-renewal-storage".into(),
+            |code| format!("session-renewal-sqlite-{code}"),
+        )
 }
 
 pub async fn observe(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
@@ -266,7 +413,9 @@ pub async fn authenticate_mcp(
     let bearer = Zeroizing::new(bearer.unwrap_or_default());
     let raw = bearer
         .as_str()
-        .strip_prefix("Bearer ")
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, value)| value)
         .filter(|v| db::valid_secret(v))
         .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
     let row: Option<(String, Option<i64>)> =
@@ -276,9 +425,22 @@ pub async fn authenticate_mcp(
             .await
             .map_err(Failure::storage)?;
     match row {
-        Some((owner, None)) => Ok(Principal(owner)),
+        Some((owner_id, None)) => Ok(Principal::Owner { owner_id }),
         Some(_) => Err(Failure::new(StatusCode::UNAUTHORIZED, "credential-revoked")),
-        None => Err(Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated")),
+        None => {
+            let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+                "SELECT owner_id,agent_id,revoked_at FROM agent_credentials WHERE digest=?",
+            )
+            .bind(db::digest(raw))
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(Failure::storage)?;
+            match row {
+                Some((owner_id, agent_id, None)) => Ok(Principal::Agent { owner_id, agent_id }),
+                Some(_) => Err(Failure::new(StatusCode::UNAUTHORIZED, "credential-revoked")),
+                None => Err(Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated")),
+            }
+        }
     }
 }
 
@@ -326,11 +488,131 @@ async fn session_state(State(state): State<AppState>, session: Session) -> ApiRe
 
 async fn identity(State(state): State<AppState>, session: Session) -> ApiResult {
     let owner = owner(&session, &state).await?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let company = crate::organization::read(&state.pool, &principal)
+        .await?
+        .map(|snapshot| snapshot.company);
     Ok(success(
-        serde_json::json!({"status":"authenticated","ownerId":owner,"company":null}),
+        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company}),
         Some(owner),
         false,
-        "company-uninitialized",
+        if company.is_some() {
+            "company-ready"
+        } else {
+            "company-uninitialized"
+        },
+    ))
+}
+
+async fn setup_company(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(mut operation): Extension<Operation>,
+    Json(input): Json<crate::organization::SetupInput>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    operation.id = input.operation_id.to_string();
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let snapshot = crate::organization::setup(&state.pool, &principal, input, &operation).await?;
+    Ok(success(snapshot, Some(owner), true, "company-ready"))
+}
+
+async fn organization(State(state): State<AppState>, session: Session) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let snapshot = crate::organization::read(&state.pool, &principal).await?;
+    Ok(success(
+        serde_json::json!({"snapshot":snapshot}),
+        Some(owner),
+        false,
+        "organization-read",
+    ))
+}
+
+async fn edit_organization(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(operation): Extension<Operation>,
+    Json(input): Json<crate::organization::EditInput>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let snapshot = crate::organization::edit(&state.pool, &principal, input, &operation).await?;
+    Ok(success(
+        serde_json::json!({"status":"saved","organization":snapshot.organization}),
+        Some(owner),
+        true,
+        "organization-saved",
+    ))
+}
+
+async fn mint_agent_credential(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(mut operation): Extension<Operation>,
+    Json(input): Json<crate::organization::AgentCredentialInput>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    operation.id = input.operation_id.to_string();
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let result =
+        crate::organization::mint_agent_credential(&state.pool, &principal, input, &operation)
+            .await?;
+    Ok(success(result, Some(owner), true, "credential-active"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentCredentialQuery {
+    agent_id: crate::organization::AgentId,
+}
+
+async fn read_agent_credential(
+    State(state): State<AppState>,
+    session: Session,
+    Query(input): Query<AgentCredentialQuery>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let active =
+        crate::organization::agent_credential(&state.pool, &principal, &input.agent_id).await?;
+    Ok(success(
+        serde_json::json!({"credential":active.map(|(id,operation_id)|serde_json::json!({"id":id,"operationId":operation_id}))}),
+        Some(owner),
+        false,
+        "agent-credential-read",
+    ))
+}
+
+async fn revoke_agent_credential(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(operation): Extension<Operation>,
+    Json(input): Json<crate::organization::AgentRevokeInput>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    crate::organization::revoke_agent_credential(&state.pool, &principal, input, &operation)
+        .await?;
+    Ok(success(
+        serde_json::json!({"status":"revoked"}),
+        Some(owner),
+        true,
+        "credential-revoked",
     ))
 }
 
@@ -455,8 +737,14 @@ async fn sign_in(
         .insert("owner", &owner)
         .await
         .map_err(|_| Failure::session(false))?;
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let company = crate::organization::read(&state.pool, &principal)
+        .await?
+        .map(|snapshot| snapshot.company);
     Ok(success(
-        serde_json::json!({"status":"authenticated","ownerId":owner,"company":null}),
+        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company}),
         Some(owner),
         true,
         "signed-in",
@@ -478,6 +766,13 @@ async fn sign_out(State(state): State<AppState>, session: Session) -> ApiResult 
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CredentialInput {
     operation_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettlementInput {
+    operation_id: Uuid,
+    agent_id: Option<crate::organization::AgentId>,
 }
 
 async fn credential(State(state): State<AppState>, session: Session) -> ApiResult {
@@ -509,10 +804,34 @@ async fn mint(
             "operation-mismatch",
         ));
     }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(Failure::storage)?;
+    let cancelled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM credential_mint_cancellations WHERE owner_id=? AND subject_id=? AND operation_id=?)")
+        .bind(&owner).bind(&owner).bind(input.operation_id.to_string())
+        .fetch_one(&mut *tx).await.map_err(Failure::storage)?;
+    if cancelled {
+        return Err(Failure::new(StatusCode::CONFLICT, "mint-cancelled"));
+    }
     let token = db::secret()
         .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "random-failed"))?;
+    let digest = db::digest(&token);
+    let collision: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_credentials WHERE digest=?)")
+            .bind(&digest)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(Failure::storage)?;
+    if collision {
+        return Err(Failure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "credential-collision",
+        ));
+    }
     let id = Uuid::new_v4().to_string();
-    let result=sqlx::query("INSERT INTO credentials(credential_id,operation_id,owner_id,digest,created_at) VALUES(?,?,?,?,?)").bind(&id).bind(input.operation_id.to_string()).bind(&owner).bind(db::digest(&token)).bind(db::now()).execute(&state.pool).await;
+    let result=sqlx::query("INSERT INTO credentials(credential_id,operation_id,owner_id,digest,created_at) VALUES(?,?,?,?,?)").bind(&id).bind(input.operation_id.to_string()).bind(&owner).bind(digest).bind(db::now()).execute(&mut *tx).await;
     if let Err(error) = result {
         if error
             .as_database_error()
@@ -522,11 +841,95 @@ async fn mint(
         }
         return Err(Failure::storage(error));
     }
+    tx.commit().await.map_err(Failure::storage)?;
     Ok(success(
         serde_json::json!({"id":id,"token":token.as_str()}),
         Some(owner),
         true,
         "credential-active",
+    ))
+}
+
+async fn settle_mint(
+    State(state): State<AppState>,
+    session: Session,
+    Extension(mut operation): Extension<Operation>,
+    Json(input): Json<SettlementInput>,
+) -> ApiResult {
+    let owner = owner(&session, &state).await?;
+    let original = input.operation_id.to_string();
+    operation.parent_id = Some(original.clone());
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(Failure::storage)?;
+    let subject = input
+        .agent_id
+        .as_ref()
+        .map_or(owner.as_str(), |agent| agent.0.as_str());
+    let exact: Option<(String, Option<i64>)> = if input.agent_id.is_some() {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents JOIN companies ON companies.id=agents.company_id WHERE agents.id=? AND companies.owner_id=?)")
+            .bind(subject).bind(&owner).fetch_one(&mut *tx).await.map_err(Failure::storage)?;
+        if !exists {
+            return Err(Failure::new(StatusCode::CONFLICT, "invalid-agent"));
+        }
+        sqlx::query_as("SELECT credential_id,revoked_at FROM agent_credentials WHERE owner_id=? AND agent_id=? AND operation_id=?")
+            .bind(&owner).bind(subject).bind(&original).fetch_optional(&mut *tx).await.map_err(Failure::storage)?
+    } else {
+        sqlx::query_as(
+            "SELECT credential_id,revoked_at FROM credentials WHERE owner_id=? AND operation_id=?",
+        )
+        .bind(&owner)
+        .bind(&original)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(Failure::storage)?
+    };
+    let outcome = match &exact {
+        Some((_, None)) => "committed",
+        Some((_, Some(_))) => "revoked",
+        None => {
+            sqlx::query("INSERT OR IGNORE INTO credential_mint_cancellations(owner_id,subject_id,operation_id,created_at) VALUES(?,?,?,?)")
+                .bind(&owner).bind(subject).bind(&original).bind(db::now())
+                .execute(&mut *tx).await.map_err(Failure::storage)?;
+            "cancelled"
+        }
+    };
+    let active: Option<(String, String)> = if input.agent_id.is_some() {
+        sqlx::query_as("SELECT credential_id,operation_id FROM agent_credentials WHERE owner_id=? AND agent_id=? AND revoked_at IS NULL")
+            .bind(&owner).bind(subject).fetch_optional(&mut *tx).await.map_err(Failure::storage)?
+    } else {
+        sqlx::query_as("SELECT credential_id,operation_id FROM credentials WHERE owner_id=? AND revoked_at IS NULL")
+            .bind(&owner).fetch_optional(&mut *tx).await.map_err(Failure::storage)?
+    };
+    tx.commit().await.map_err(Failure::storage)?;
+    operation.organization_event(
+        if outcome == "cancelled" {
+            tracing::Level::WARN
+        } else {
+            tracing::Level::INFO
+        },
+        Event {
+            name: "credential.settle",
+            outcome,
+        },
+        outcome,
+        &owner,
+        true,
+        &OrganizationFields {
+            principal_kind: "owner",
+            principal_id: &owner,
+            agent_id: input.agent_id.as_ref().map_or("", |id| id.0.as_str()),
+            credential_id: exact.as_ref().map_or("", |(id, _)| id.as_str()),
+            ..Default::default()
+        },
+    );
+    Ok(success(
+        serde_json::json!({"outcome":outcome,"credential":active.map(|(id,op)|serde_json::json!({"id":id,"operationId":op}))}),
+        Some(owner),
+        true,
+        outcome,
     ))
 }
 

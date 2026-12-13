@@ -45,8 +45,17 @@ pub fn public_origin(value: &str) -> Result<String, String> {
 pub fn origins(address: SocketAddr, public: &[String]) -> Vec<String> {
     let mut allowed = public.to_vec();
     if address.ip().is_loopback() {
-        allowed.push(format!("http://{address}"));
-        allowed.push(format!("http://localhost:{}", address.port()));
+        for origin in [
+            format!("http://{address}"),
+            format!("http://localhost:{}", address.port()),
+        ] {
+            allowed.push(
+                Url::parse(&origin)
+                    .expect("loopback origin")
+                    .origin()
+                    .ascii_serialization(),
+            );
+        }
     }
     allowed
 }

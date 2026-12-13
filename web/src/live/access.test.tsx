@@ -1,6 +1,7 @@
 import { expect, inject, test } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-react';
+import { readOrganization, readAgentCredential } from './api';
 import { Access } from './Access';
 
 declare module 'vitest' {
@@ -36,6 +37,44 @@ test('React owner access uses real HTTP sessions and credential persistence', as
   await expect.element(page.getByRole('button', { name: 'Create credential' })).toBeVisible();
   await page.getByRole('button', { name: 'Reconnect' }).click();
   await expect.element(page.getByRole('status')).toHaveTextContent('State confirmed by Hive.');
+  await page.getByLabelText('Company name').fill('Northstar Studio');
+  await page.getByLabelText('Root manager name').fill('Rowan');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect.element(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await page.getByRole('link', { name: 'Agents', exact: true }).click();
+  await page.getByRole('link', { name: 'Rowan', exact: true }).click();
+  await page.getByLabelText('Responsibilities').fill('Direct the company');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.element(page.getByText('Changes saved.')).toBeVisible();
+  const snapshot = await readOrganization();
+  const root = snapshot?.organization.agents.find(
+    (agent) => agent.id === snapshot.organization.rootAgentId,
+  );
+  if (!root) throw new Error('Missing root agent');
+  expect(root.responsibilities).toBe('Direct the company');
+  const create = page.getByRole('button', { name: 'Create agent credential', exact: true });
+  await create.click();
+  await expect.element(page.getByLabelText('Agent MCP credential')).toBeVisible();
+  const active = await readAgentCredential(root.id);
+  if (!active) throw new Error('Missing active agent credential');
+  await page.getByRole('link', { name: 'Teams', exact: true }).click();
+  await page.getByRole('link', { name: 'Agents', exact: true }).click();
+  sessionStorage.setItem(
+    'hive.pending-owner-credential-mint',
+    JSON.stringify({ subject: root.id, operationId: active.operationId }),
+  );
+  await page.getByRole('link', { name: 'Rowan', exact: true }).click();
+  const revoke = page.getByRole('button', { name: 'Revoke agent credential' });
+  await expect.element(revoke).toBeDisabled();
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect
+    .element(page.getByText('Credential creation was confirmed. The secret cannot be shown again.'))
+    .toBeVisible();
+  await expect.element(revoke).toBeEnabled();
+  await expect.element(page.getByLabelText('Agent MCP credential')).not.toBeInTheDocument();
+  await revoke.click();
+  await expect.element(create).toBeEnabled();
+  expect(await readAgentCredential(root.id)).toBeNull();
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect.element(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
 });

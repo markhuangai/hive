@@ -19,9 +19,9 @@ Run this command on the host with access to the data directory. Keep its output 
 ./target/release/hive enroll-code --data-dir ./hive-data
 ```
 
-Open the UI, enter that code and a password of 12 to 256 bytes, then sign in. A code expires after ten minutes and can establish only one owner. The database retains the owner across restarts. Company initialization is a subsequent feature. Existing prototype data is never imported automatically.
+Open the UI, enter that code and a password of 12 to 256 bytes, then sign in. A code expires after ten minutes and can establish only one owner. The database retains the owner across restarts. Enter the company and root manager names to create the first board. Existing prototype data is never imported automatically.
 
-Create an MCP credential in the UI and store the secret securely. Configure your MCP client for Streamable HTTP at `http://127.0.0.1:4183/mcp` with that bearer token. The `identity` tool reports the same owner ID and an uninitialized company. Revoking a credential denies the next request, including inside an existing MCP session. The browser session uses a separate cookie.
+Create an MCP credential in the UI and store the secret securely. Configure your MCP client for Streamable HTTP at `http://127.0.0.1:4183/mcp` with that bearer token. Use `identity` to check the caller and company. An owner can instead call `company_setup` with `companyName`, `rootManagerName` and a fresh UUID as `operationId`. Reuse that UUID and the same inputs on retry. Read the current revision with `organization_read` before calling `organization_edit`. Refresh after a stale revision. Use `agent_credential_mint` and `agent_credential_revoke` or the agent profile to manage access. Agents can call `identity` and `directory`. Revoking a credential denies the next request, including inside an existing MCP session. The browser session uses a separate cookie.
 
 ## Remote access and recovery
 
@@ -29,7 +29,9 @@ Put TLS on a reverse proxy. Keep the service listener reachable only by that pro
 
 Stop Hive and back up the complete data directory, including any SQLite WAL files, before an upgrade. Migration failure prevents the listener from starting. A prior binary refuses a newer schema. To roll back a schema upgrade, restore a compatible backup while the service is stopped and use its matching binary. Do not edit migration records to make a binary start.
 
-If a browser loses a write response, it shows an unconfirmed result. Reconnect to read the actual state before another action. A lost credential secret cannot be read again. Revoke that credential before creating a replacement.
+If a browser loses a write response, it shows an unconfirmed result. For interrupted credential creation, keep the tab open. Sign in again if needed. Reconnect confirms a completed request or cancels one that has yet to commit. Retry Reconnect if the response is lost. A list refresh alone cannot settle creation. A lost credential secret cannot be read again. Revoke that credential before creating a replacement.
+
+Browser sign-in survives a restart. After seven days without a successful authenticated browser API request, sign in again. An idle tab and MCP activity do not renew access. Sign out to end this browser session immediately. See [company and access recovery](../docs/adr/0009-company-directory.md).
 
 ## Verify it
 
