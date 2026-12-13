@@ -46,6 +46,7 @@ interface RootWorkspaceProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
+  crossBoardReviews?: readonly Ticket[];
   threads: readonly Ticket[];
   threadError: string | null;
   organization: Organization;
@@ -100,6 +101,7 @@ export function RootWorkspace({
   workspace,
   selection,
   tickets,
+  crossBoardReviews = [],
   threads,
   threadError,
   organization,
@@ -312,6 +314,7 @@ export function RootWorkspace({
           workspaceKind={workspaceKind}
           workspace={workspace}
           tickets={tickets}
+          crossBoardReviews={crossBoardReviews}
           activeActor={activeActor}
           notice={notice}
           actionError={drawer.kind === 'closed' ? actionError : null}

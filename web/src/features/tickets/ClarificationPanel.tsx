@@ -4,6 +4,7 @@ import type { WorkspaceKind } from '../../workspace/database';
 import type { ClarificationActionResult } from '../../workspace/store';
 import type { Organization } from '../organization/reporting';
 import {
+  findUpstreamBriefRespondent,
   formatActorName,
   newOperationId,
   type Actor,
@@ -34,21 +35,6 @@ interface ClarificationPanelProps {
 function sameActor(left: Actor, right: Actor): boolean {
   if (left.kind !== right.kind) return false;
   return left.kind === 'owner' || (right.kind === 'agent' && left.agentId === right.agentId);
-}
-
-function findUpstreamBriefTarget(
-  ticket: Ticket,
-  activities: readonly TicketActivity[],
-  forAgentId: string,
-): Actor | null {
-  const delegated = activities.findLast(
-    (entry) => entry.kind === 'ticket-delegated' && entry.recipientId === forAgentId,
-  );
-  if (delegated && delegated.kind === 'ticket-delegated') return delegated.actor;
-  if (ticket.requester.kind === 'owner' || ticket.requester.agentId !== forAgentId) {
-    return ticket.requester;
-  }
-  return null;
 }
 
 function describeClarificationError(
@@ -211,7 +197,7 @@ export function ClarificationPanel({
               activeActor.agentId === organization.rootAgentId;
             const upstreamBrief =
               isRespondent && clar.routeKind === 'brief' && actorAgent
-                ? findUpstreamBriefTarget(ticket, activities, actorAgent.id)
+                ? findUpstreamBriefRespondent(ticket, activities, actorAgent.id)
                 : null;
             const nextManager =
               isRespondent && clar.routeKind === 'escalation' && actorAgent?.managerId

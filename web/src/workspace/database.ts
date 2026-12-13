@@ -193,6 +193,8 @@ export const TICKET_MESSAGE_STORES = [
   'boards',
   'tickets',
   'ticketMessages',
+  'ticketBlockers',
+  'ticketClarifications',
   'operations',
 ] as const;
 

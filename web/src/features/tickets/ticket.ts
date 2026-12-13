@@ -821,6 +821,32 @@ export function canClaimTicket(
   );
 }
 
+export function findUpstreamBriefRespondent(
+  ticket: Ticket,
+  activities: readonly TicketActivity[],
+  forAgentId: Agent['id'],
+): Actor | null {
+  const delegatedToAgent = activities.findLast(
+    (entry) => entry.kind === 'ticket-delegated' && entry.recipientId === forAgentId,
+  );
+  if (delegatedToAgent && delegatedToAgent.kind === 'ticket-delegated') {
+    return delegatedToAgent.actor;
+  }
+  const creation = activities.find((entry) => entry.kind === 'ticket-created');
+  const dispatchedBy = creation?.origin?.dispatchedByAgentId;
+  if (
+    dispatchedBy !== undefined &&
+    dispatchedBy !== forAgentId &&
+    !(ticket.requester.kind === 'agent' && ticket.requester.agentId === dispatchedBy)
+  ) {
+    return { kind: 'agent', agentId: dispatchedBy };
+  }
+  if (ticket.requester.kind === 'owner' || ticket.requester.agentId !== forAgentId) {
+    return ticket.requester;
+  }
+  return null;
+}
+
 export function summarizeAgentWork(
   agent: Agent,
   tickets: readonly Ticket[],

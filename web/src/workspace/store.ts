@@ -41,6 +41,7 @@ import {
   type ClaimInput,
   type DelegationInput,
   type DispatchAssistanceInput,
+  directReviewerForAgent,
   formatTicketKey,
   newActivityId,
   newMessageId,
@@ -69,6 +70,7 @@ import {
   type TicketId,
   type TicketKey,
   type TicketMessage,
+  type TicketRevision,
 } from '../features/tickets/ticket';
 import {
   SETUP_STORES,
@@ -97,7 +99,6 @@ import {
   StartReviewInputSchema,
   SubmitTicketInputSchema,
   advanceClarificationTx,
-  canReadPrivateQuestionRevisions,
   computeQueuePosition,
   createClarificationTx,
   decideReviewTx,
@@ -106,6 +107,7 @@ import {
   requestQuestionTx,
   rerouteReviewsOnOrgEdit,
   resolveClarificationTx,
+  resolveWaitingNextActor,
   startReviewTx,
   submitRevisionTx,
   syncWaitingParentsForQuestion,
@@ -224,6 +226,7 @@ export type DelegationResult =
         | 'stale-organization'
         | 'claim-required'
         | 'not-direct-report'
+        | 'requester-cannot-answer'
         | 'brief-changed';
     }
   | { status: 'failed'; failure: StorageFailure };
@@ -929,6 +932,12 @@ async function delegateWork(
   if (missing.length) return { status: 'rejected', reason: 'missing-fields', fields: missing };
   if (!recipient || recipient.managerId !== manager)
     return { status: 'rejected', reason: 'not-direct-report' };
+  if (
+    original.kind === 'question' &&
+    original.requester.kind === 'agent' &&
+    recipient.id === original.requester.agentId
+  )
+    return { status: 'rejected', reason: 'requester-cannot-answer' };
   const board = organization.boards.find(
     (b) => b.ownerAgentId === (recipient.kind === 'manager' ? recipient.id : manager),
   );
@@ -1491,23 +1500,31 @@ function createWorkspaceStore(
         ).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
         const allCompanyTickets = parseStrictCompanyTickets(rawAllTickets, organization.companyId);
 
-        const allowPrivate = canReadPrivateQuestionRevisions(actor, ticket, organization);
-        const visibleRevisions = allowPrivate
-          ? allRevisions
-          : allRevisions
-              .filter((rev) => rev.decision?.outcome === 'approved')
-              .map((rev) => {
-                if (!rev.decision) return rev;
-                return {
-                  ...rev,
-                  decision: {
-                    outcome: rev.decision.outcome,
-                    decidedAt: rev.decision.decidedAt,
-                    decidedBy: rev.decision.decidedBy,
-                    ...(rev.decision.deliveryId ? { deliveryId: rev.decision.deliveryId } : {}),
-                  },
-                };
-              });
+        const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
+        const currentReviewer = assignee ? directReviewerForAgent(assignee) : undefined;
+        const isQuestionRequester =
+          ticket.kind === 'question' && actor !== undefined && actorsEqual(actor, ticket.requester);
+        const canSeePrivateRevision = (rev: TicketRevision) => {
+          if (ticket.kind !== 'question') return true;
+          if (!actor || isQuestionRequester) return false;
+          if (actor.kind === 'agent' && actor.agentId === rev.submittedByAgentId) return true;
+          return currentReviewer !== undefined && actorsEqual(actor, currentReviewer);
+        };
+        const visibleRevisions = allRevisions.flatMap((rev) => {
+          if (canSeePrivateRevision(rev)) return [rev];
+          if (rev.decision?.outcome !== 'approved') return [];
+          return [
+            {
+              ...rev,
+              decision: {
+                outcome: rev.decision.outcome,
+                decidedAt: rev.decision.decidedAt,
+                decidedBy: rev.decision.decidedBy,
+                ...(rev.decision.deliveryId ? { deliveryId: rev.decision.deliveryId } : {}),
+              },
+            },
+          ];
+        });
         const latestRev = allRevisions.at(-1);
         let publicReview: PublicReviewSummary | undefined;
         if (latestRev) {
@@ -2183,8 +2200,11 @@ function createWorkspaceStore(
 
         const createdAt = new Date().toISOString();
         const nextSequence = ticket.messageCount + 1;
-        const nextActor: Actor =
-          ticket.state.status === 'waiting'
+        const rootReplyForEscalation =
+          input.actor.kind === 'owner' && ticket.escalationLink !== undefined;
+        const nextActor: Actor = rootReplyForEscalation
+          ? { kind: 'agent', agentId: ticket.assigneeAgentId }
+          : ticket.state.status === 'waiting'
             ? ticket.nextActor
             : input.actor.kind === 'agent'
               ? ticket.requester
@@ -2212,12 +2232,79 @@ function createWorkspaceStore(
           recordedAt: createdAt,
         };
 
-        await Promise.all([
+        const messageWrites: Promise<unknown>[] = [
           transaction.objectStore('tickets').put(updatedTicket),
           transaction.objectStore('ticketMessages').add(message),
           transaction.objectStore('operations').add(recordedOp),
-          transaction.done,
-        ]);
+        ];
+        if (rootReplyForEscalation && ticket.escalationLink) {
+          const [rawClar, rawSource] = await Promise.all([
+            transaction
+              .objectStore('ticketClarifications')
+              .get(ticket.escalationLink.clarificationId),
+            transaction.objectStore('tickets').get(ticket.escalationLink.ticketId),
+          ]);
+          if (rawClar && rawSource) {
+            const clar = parseStored(TicketClarificationSchema, rawClar, 'clarification');
+            const sourceTicket = parseStored(TicketSchema, rawSource, 'source ticket');
+            if (clar.status === 'open') {
+              const rootActor: Actor = { kind: 'agent', agentId: ticket.assigneeAgentId };
+              const updatedClar = {
+                ...clar,
+                currentRespondent: rootActor,
+                updatedAt: createdAt,
+              };
+              messageWrites.push(transaction.objectStore('ticketClarifications').put(updatedClar));
+              if (sourceTicket.state.status === 'waiting') {
+                const [sourceBlockersRaw, allTicketsRaw, allClarsRaw] = await Promise.all([
+                  transaction
+                    .objectStore('ticketBlockers')
+                    .index('by-ticket')
+                    .getAll(sourceTicket.id),
+                  transaction.objectStore('tickets').getAll(),
+                  transaction.objectStore('ticketClarifications').getAll(),
+                ]);
+                const openBlockers = parseStored(
+                  z.array(TicketBlockerSchema),
+                  sourceBlockersRaw,
+                  'source blockers',
+                ).filter((b) => b.status === 'open');
+                const ticketsById = new Map(
+                  parseStored(z.array(TicketSchema), allTicketsRaw, 'tickets').map((t) => [
+                    t.id,
+                    t,
+                  ]),
+                );
+                const clarsById = new Map(
+                  parseStored(
+                    z.array(TicketClarificationSchema),
+                    allClarsRaw,
+                    'clarifications',
+                  ).map((c) => [c.id, c]),
+                );
+                clarsById.set(updatedClar.id, updatedClar);
+                const nextSourceActor = resolveWaitingNextActor(
+                  sourceTicket,
+                  openBlockers,
+                  ticketsById,
+                  clarsById,
+                );
+                if (!actorsEqual(sourceTicket.nextActor, nextSourceActor)) {
+                  const updatedSource: Ticket = {
+                    ...sourceTicket,
+                    nextActor: nextSourceActor,
+                    updatedAt: createdAt,
+                  };
+                  messageWrites.push(transaction.objectStore('tickets').put(updatedSource));
+                  if (updatedSource.kind === 'question') {
+                    await syncWaitingParentsForQuestion(transaction, updatedSource, messageWrites);
+                  }
+                }
+              }
+            }
+          }
+        }
+        await Promise.all([...messageWrites, transaction.done]);
 
         await log.record({
           level: 'info',
@@ -2482,7 +2569,8 @@ function createWorkspaceStore(
               candidate.companyId === workspace.company.id &&
               candidate.boardId !== board.id &&
               candidate.state?.status === 'in-review' &&
-              candidate.state.reviewPhase === 'active' &&
+              (candidate.state.reviewPhase === 'active' ||
+                candidate.state.reviewPhase === 'queued') &&
               candidate.state.reviewer?.kind === 'agent' &&
               candidate.state.reviewer.agentId === board.ownerAgentId
             );
@@ -2490,7 +2578,7 @@ function createWorkspaceStore(
           const activeCrossBoardReviews = parseStored(
             z.array(TicketSchema),
             rawCrossBoardReviews,
-            'active cross-board reviews',
+            'cross-board reviews',
           );
           const activeCount = tickets.filter(
             (ticket) =>

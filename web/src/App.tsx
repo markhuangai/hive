@@ -889,6 +889,17 @@ export function App({ openWorkspace }: AppProps) {
       operationId,
     });
     if (result.status === 'appended' || result.status === 'replayed') {
+      if (result.ticket.escalationLink) {
+        setReviewsRefreshNonce((current) => current + 1);
+        await refreshCrossBoardParents(
+          store,
+          result.ticket,
+          operationId,
+          expectedWorkspaceGen,
+          expectedRouteGen,
+          true,
+        );
+      }
       await refreshTickets(
         store,
         result.ticket,
@@ -1868,6 +1879,7 @@ export function App({ openWorkspace }: AppProps) {
                   workspaceKind={activeKind}
                   workspace={view.workspace}
                   tickets={boardTickets}
+                  crossBoardReviews={crossBoardReviews}
                   threads={view.threads}
                   threadError={
                     threadFailure

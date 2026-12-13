@@ -1,6 +1,6 @@
 import type { IDBPTransaction } from 'idb';
 import { z } from 'zod';
-import { type Agent, type AgentId } from '../features/agents/agent';
+import { type Agent } from '../features/agents/agent';
 import type { Organization } from '../features/organization/reporting';
 import { type Board } from '../features/tickets/board';
 import {
@@ -13,6 +13,7 @@ import {
   directReviewerForAgent,
   DispatchAssistanceInputSchema,
   EvidenceItemSchema,
+  findUpstreamBriefRespondent,
   formatTicketKey,
   isValidEvidenceUrl,
   newActivityId,
@@ -72,6 +73,7 @@ import type {
   TICKET_ACTION_STORES,
   TICKET_HANDOFF_STORES,
   TICKET_LIST_STORES,
+  TICKET_MESSAGE_STORES,
 } from './database';
 import type { DiagnosticFields, StorageOperation } from './diagnostics';
 
@@ -330,6 +332,7 @@ export function canReadPrivateQuestionRevisions(
 ): boolean {
   if (ticket.kind !== 'question') return true;
   if (!actor) return false;
+  if (sameActor(actor, ticket.requester)) return false;
   if (actor.kind === 'agent' && actor.agentId === ticket.assigneeAgentId) return true;
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
   if (!assignee) return false;
@@ -421,7 +424,10 @@ export function resolveWaitingNextActor(
 export async function syncWaitingParentsForQuestion(
   tx: IDBPTransaction<
     HiveDatabase,
-    typeof TICKET_HANDOFF_STORES | typeof ORGANIZATION_EDIT_STORES | typeof TICKET_ACTION_STORES,
+    | typeof TICKET_HANDOFF_STORES
+    | typeof ORGANIZATION_EDIT_STORES
+    | typeof TICKET_ACTION_STORES
+    | typeof TICKET_MESSAGE_STORES,
     'readwrite'
   >,
   questionTicket: Ticket,
@@ -527,15 +533,37 @@ export async function rerouteReviewsOnOrgEdit(
       (ticket.state.status === 'in-review' ||
         (ticket.state.status === 'waiting' && ticket.state.resumeTo === 'in-review')),
   );
+  const affectedTodoQuestions =
+    editedAgent.kind === 'sme'
+      ? allTickets.filter(
+          (ticket) =>
+            ticket.companyId === nextOrg.companyId &&
+            ticket.kind === 'question' &&
+            ticket.state.status === 'todo' &&
+            ticket.assigneeAgentId === editedAgent.id &&
+            ticket.boardId !== newBoard.id,
+        )
+      : [];
   const affectedRequests = allRequests.filter(
     (req) => req.companyId === nextOrg.companyId && req.status === 'pending-dispatch',
   );
-  if (!affectedReviews.length && !affectedRequests.length) return [];
+  if (!affectedReviews.length && !affectedTodoQuestions.length && !affectedRequests.length)
+    return [];
 
   const writes: Promise<unknown>[] = [];
   const reroutedIds: TicketId[] = [];
   const at = new Date().toISOString();
   const parsedOpId = z.string().trim().min(1).parse(operationId) as TicketActivity['operationId'];
+
+  for (const ticket of affectedTodoQuestions) {
+    const movedQuestion: Ticket = {
+      ...ticket,
+      boardId: newBoard.id,
+      updatedAt: at,
+    };
+    ticketsById.set(movedQuestion.id, movedQuestion);
+    writes.push(tx.objectStore('tickets').put(movedQuestion));
+  }
 
   for (const ticket of affectedReviews) {
     const revisionId =
@@ -1801,7 +1829,12 @@ export async function listReviewsTx(
 
   const pendingClarifications = clarifications
     .filter((item) => item.status === 'open' && sameActor(item.currentRespondent, actor))
-    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    .sort(
+      (a, b) =>
+        Date.parse(a.updatedAt) - Date.parse(b.updatedAt) ||
+        Date.parse(a.createdAt) - Date.parse(b.createdAt) ||
+        a.id.localeCompare(b.id),
+    );
 
   return {
     actor,
@@ -2522,23 +2555,6 @@ async function openOwnerEscalationThread(
   writes.push(tx.objectStore('ticketMessages').add(message));
   writes.push(tx.objectStore('ticketActivities').add(activity));
   return ownerThread;
-}
-
-function findUpstreamBriefRespondent(
-  ticket: Ticket,
-  activities: readonly TicketActivity[],
-  forAgentId: AgentId,
-): Actor | null {
-  const delegatedToAgent = activities.findLast(
-    (entry) => entry.kind === 'ticket-delegated' && entry.recipientId === forAgentId,
-  );
-  if (delegatedToAgent && delegatedToAgent.kind === 'ticket-delegated') {
-    return delegatedToAgent.actor;
-  }
-  if (!sameActor(ticket.requester, { kind: 'agent', agentId: forAgentId })) {
-    return ticket.requester;
-  }
-  return null;
 }
 
 export async function createClarificationTx(

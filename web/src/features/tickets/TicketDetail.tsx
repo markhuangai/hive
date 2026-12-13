@@ -197,7 +197,15 @@ function describeActivity(
 
 function DelegationForm({ detail, organization, activeActor, onDelegate }: TicketDetailBaseProps) {
   const { ticket } = detail;
-  const reports = organization.agents.filter((agent) => agent.managerId === ticket.assigneeAgentId);
+  const reports = organization.agents.filter(
+    (agent) =>
+      agent.managerId === ticket.assigneeAgentId &&
+      !(
+        ticket.kind === 'question' &&
+        ticket.requester.kind === 'agent' &&
+        agent.id === ticket.requester.agentId
+      ),
+  );
   const form = useRef<HTMLFormElement>(null);
   const [saving, setSaving] = useState(false);
   const [missing, setMissing] = useState<DelegationField[]>([]);
@@ -243,7 +251,9 @@ function DelegationForm({ detail, organization, activeActor, onDelegate }: Ticke
         setError(
           result.reason === 'stale-organization'
             ? 'The reporting line changed. Reload before delegating.'
-            : 'The ticket changed or this handoff is no longer allowed. Reload to see the current assignment.',
+            : result.reason === 'requester-cannot-answer'
+              ? 'A Question cannot be delegated back to its requester.'
+              : 'The ticket changed or this handoff is no longer allowed. Reload to see the current assignment.',
         );
     }
   }
