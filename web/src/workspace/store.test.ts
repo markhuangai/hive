@@ -3887,12 +3887,22 @@ describe('replica pickup', () => {
       expect(resolvedEsc.clarification.resolution?.decision).not.toContain('STALE-ROOT-DRAFT');
     }
 
-    // 3. M-7: TicketStateSchema rejects waiting with resumeTo='in-review' missing paused revision fields.
+    // 3. M-7 & CR2-13: TicketStateSchema rejects waiting(in-review) without paused revision and active review without claim fields.
     expect(
       TicketSchema.shape.state.safeParse({
         status: 'waiting',
         waitingSince: new Date().toISOString(),
         resumeTo: 'in-review',
+      }).success,
+    ).toBe(false);
+    expect(
+      TicketSchema.shape.state.safeParse({
+        status: 'in-review',
+        revisionId: 'rev-missing-claim',
+        revisionNumber: 1,
+        submittedAt: new Date().toISOString(),
+        reviewer: { kind: 'owner' },
+        reviewPhase: 'active',
       }).success,
     ).toBe(false);
 
@@ -3934,6 +3944,18 @@ describe('replica pickup', () => {
     });
     if (moveAdaToLegal.status !== 'saved') {
       throw Error(`moveAdaToLegal failed: ${JSON.stringify(moveAdaToLegal)}`);
+    }
+    // Verify waiting origin ticket now points at Elena before dispatch.
+    const waitingBeforeDispatch = await f.store.loadTicketDetail(delToAda.id, {
+      kind: 'agent',
+      agentId: adaId,
+    });
+    expect(waitingBeforeDispatch.status).toBe('loaded');
+    if (waitingBeforeDispatch.status === 'loaded') {
+      expect(waitingBeforeDispatch.detail.ticket.nextActor).toEqual({
+        kind: 'agent',
+        agentId: elenaId,
+      });
     }
 
     // Old routing manager Avery can no longer dispatch; new routing manager Elena CAN dispatch!
@@ -4156,9 +4178,10 @@ describe('replica pickup', () => {
     });
     expect(adaReclaimReplay.status).toBe('replayed');
 
-    // 7. CR-7 & M-8: Unrelated corrupt inactive (done) row assigned to manager does not block valid manager pickup or SME loadAgentWork.
+    // 7. CR-7 & M-8: Unrelated corrupt inactive (done) row assigned to manager or SME does not block valid pickup or loadAgentWork.
     const corruptDoneDb = await openDB<HiveDatabase>('hive-owner', 6);
     const badTicketId = TicketIdSchema.parse('ticket-corrupt-done');
+    const badBenTicketId = TicketIdSchema.parse('ticket-corrupt-done-ben');
     await corruptDoneDb.put('tickets', {
       id: badTicketId,
       key: 'FIN-99',
@@ -4175,6 +4198,29 @@ describe('replica pickup', () => {
       assigneeAgentId: f.maya,
       nextActor: { kind: 'owner' },
       openingMessageId: 'msg-corrupt',
+      openingMessage: '',
+      messageCount: 1,
+      activityCount: 1,
+      originalReadyAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as never);
+    await corruptDoneDb.put('tickets', {
+      id: badBenTicketId,
+      key: 'BIL-99',
+      number: 99,
+      boardId: f.billing.id,
+      companyId: org0.organization.companyId,
+      kind: 'work',
+      state: {
+        status: 'done',
+        completedAt: new Date().toISOString(),
+        approvedBy: { kind: 'owner' },
+      },
+      requester: { kind: 'owner' },
+      assigneeAgentId: f.ben,
+      nextActor: { kind: 'owner' },
+      openingMessageId: 'msg-corrupt-ben',
       openingMessage: '',
       messageCount: 1,
       activityCount: 1,
@@ -4204,11 +4250,46 @@ describe('replica pickup', () => {
     const benWork = await f.store.loadAgentWork(f.ben);
     expect(benWork.status).toBe('loaded');
 
-    // Clean up corrupt done row and verify customized sample with pre-existing SAL prefix opens cleanly (M-12).
+    // Clean up corrupt done rows.
     const cleanDb = await openDB<HiveDatabase>('hive-owner', 6);
     await cleanDb.delete('tickets', badTicketId);
+    await cleanDb.delete('tickets', badBenTicketId);
     cleanDb.close();
 
+    // 8. CR2-15 & CR2-16: Moving a manager invalidates a pending sibling Question -> cancels it and unblocks origin cleanly.
+    const pendingBeforeMgrMove = await f.store.requestQuestionAssistance({
+      actor: { kind: 'agent', agentId: adaId },
+      operationId: newOperationId(),
+      originTicketId: delToAda.id,
+      targetAgentId: f.maya,
+      blocking: true,
+      questionPrompt: 'Need finance budget check',
+    });
+    expect(pendingBeforeMgrMove.status).toBe('requested');
+    const orgBeforeMgrMove = await f.store.loadOrganization();
+    if (orgBeforeMgrMove.status !== 'loaded') throw Error('orgBeforeMgrMove failed');
+    const moveMayaUnderElena = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: orgBeforeMgrMove.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: f.maya,
+        managerId: elenaId,
+        role: 'Finance lead',
+        responsibilities: 'Finance',
+      },
+    });
+    expect(moveMayaUnderElena.status).toBe('saved');
+    const originAfterMgrMove = await f.store.loadTicketDetail(delToAda.id, {
+      kind: 'agent',
+      agentId: adaId,
+    });
+    expect(originAfterMgrMove.status).toBe('loaded');
+    if (originAfterMgrMove.status === 'loaded') {
+      expect(originAfterMgrMove.detail.ticket.state.status).toBe('todo');
+    }
+
+    // Verify customized sample with pre-existing SAL prefix opens cleanly and creates built-in Sales with an unused prefix (M-12).
     const sampleStore = await open('sample');
     const sampleCreated = await sampleStore.setUp({
       companyName: 'Northstar Studio',
@@ -4234,5 +4315,14 @@ describe('replica pickup', () => {
     expect(customSal.status).toBe('saved');
     const seeded = await ensureSampleTickets(sampleStore, sampleCreated.workspace);
     expect(seeded.status).toBe('ready');
+    const sOrgAfter = await sampleStore.loadOrganization();
+    expect(sOrgAfter.status).toBe('loaded');
+    if (sOrgAfter.status === 'loaded') {
+      const customBoard = sOrgAfter.organization.boards.find((b) => b.teamName === 'Custom Sales');
+      const builtInSalesBoard = sOrgAfter.organization.boards.find((b) => b.teamName === 'Sales');
+      expect(customBoard?.prefix).toBe('SAL');
+      expect(builtInSalesBoard).toBeDefined();
+      expect(builtInSalesBoard?.prefix).not.toBe('SAL');
+    }
   });
 });

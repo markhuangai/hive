@@ -578,7 +578,7 @@ async function persistAction(
   };
   const operation: RecordedOperation = request
     ? { ...receipt, kind: 'ticket.delegate', request }
-    : { ...receipt, kind: 'ticket.claim' };
+    : { ...receipt, kind: 'ticket.claim', boardId: ticket.boardId };
   const writes: Promise<unknown>[] = [];
   try {
     writes.push(tx.objectStore('tickets').put(ticket));
@@ -661,6 +661,7 @@ async function claimWork(
           entry.toBoardId !== undefined),
     );
     const originalBoardId =
+      receipt.boardId ??
       (boardMove && 'toBoardId' in boardMove ? boardMove.toBoardId : undefined) ??
       creation.origin?.receivingBoardId ??
       parseStored(
@@ -1378,6 +1379,9 @@ function createWorkspaceStore(
       }
       return result;
     } catch (error) {
+      delete fields.deliveryId;
+      delete fields.blockerCountAfter;
+      delete fields.blockerIds;
       const failure: StorageFailure = { operation, errorType: errorType(error) };
       for (const part of splitDecisionFields({
         ...fields,

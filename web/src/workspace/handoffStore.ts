@@ -402,7 +402,11 @@ export function resolveWaitingNextActor(
     (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
   );
   const first = ordered[0];
-  if (!first) return { kind: 'agent', agentId: ticket.assigneeAgentId };
+  if (!first) {
+    return ticket.escalationLink
+      ? { kind: 'owner' }
+      : { kind: 'agent', agentId: ticket.assigneeAgentId };
+  }
   if (first.kind === 'question') {
     if (first.questionTicketId) {
       const question = ticketsById.get(first.questionTicketId);
@@ -524,10 +528,7 @@ export async function rerouteReviewsOnOrgEdit(
         (ticket.state.status === 'waiting' && ticket.state.resumeTo === 'in-review')),
   );
   const affectedRequests = allRequests.filter(
-    (req) =>
-      req.companyId === nextOrg.companyId &&
-      req.status === 'pending-dispatch' &&
-      (req.requesterAgentId === editedAgent.id || req.targetAgentId === editedAgent.id),
+    (req) => req.companyId === nextOrg.companyId && req.status === 'pending-dispatch',
   );
   if (!affectedReviews.length && !affectedRequests.length) return [];
 
@@ -3202,7 +3203,9 @@ export async function resolveClarificationTx(
   let resumedRevision: TicketRevision | undefined;
 
   if (ticket.state.status === 'waiting') {
-    if (remainingOpen.length === 0 && !ticket.escalationLink) {
+    if (remainingOpen.length === 0 && ticket.escalationLink) {
+      nextActor = { kind: 'owner' };
+    } else if (remainingOpen.length === 0) {
       const assignee = organization.agents.find((a) => a.id === ticket.assigneeAgentId);
       if (ticket.state.resumeTo === 'todo') {
         nextState = { status: 'todo' };

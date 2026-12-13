@@ -181,6 +181,29 @@ export const TicketStateSchema = z
         });
       }
     }
+    if (state.status === 'in-review' && state.reviewPhase === 'active') {
+      if (!state.reviewClaimedAt) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['reviewClaimedAt'],
+          message: 'reviewClaimedAt is required for an active review',
+        });
+      }
+      if (!state.reviewClaimedBy) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['reviewClaimedBy'],
+          message: 'reviewClaimedBy is required for an active review',
+        });
+      }
+      if (!state.reviewAttemptId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['reviewAttemptId'],
+          message: 'reviewAttemptId is required for an active review',
+        });
+      }
+    }
   });
 export type TicketState = z.infer<typeof TicketStateSchema>;
 export type TicketStatus = TicketState['status'];
@@ -513,6 +536,7 @@ export const RecordedOperationSchema = z.discriminatedUnion('kind', [
     kind: z.literal('ticket.claim'),
     operationId: OperationIdSchema,
     ticketId: TicketIdSchema,
+    boardId: BoardIdSchema.optional(),
     activityId: ActivityIdSchema,
     recordedAt: z.iso.datetime(),
   }),

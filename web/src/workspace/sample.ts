@@ -15,7 +15,12 @@ const SAMPLE_OP_FIRST_REPLY = OperationIdSchema.parse('sample-ns-1-reply');
 const SAMPLE_OP_SECOND_REQUEST = OperationIdSchema.parse('sample-ns-2-create');
 
 export type SampleSeedResult =
-  | { status: 'ready'; tickets: Ticket[]; threads: Ticket[] }
+  | {
+      status: 'ready';
+      tickets: Ticket[];
+      threads: Ticket[];
+      activeCrossBoardReviews?: Ticket[];
+    }
   | { status: 'failed'; failure: StorageFailure };
 
 function sampleProfiles(root: AgentId): OrganizationChange[] {
@@ -160,7 +165,14 @@ export async function ensureSampleTickets(
   }
   if (initial.threadFailure) return { status: 'failed', failure: initial.threadFailure };
   if (initial.threads.some((ticket) => ticket.key === 'NS-2')) {
-    return { status: 'ready', tickets: initial.tickets, threads: initial.threads };
+    return {
+      status: 'ready',
+      tickets: initial.tickets,
+      threads: initial.threads,
+      ...(initial.activeCrossBoardReviews
+        ? { activeCrossBoardReviews: initial.activeCrossBoardReviews }
+        : {}),
+    };
   }
 
   const first = await store.createRootRequest({
@@ -235,5 +247,12 @@ export async function ensureSampleTickets(
     };
   }
   if (finalList.threadFailure) return { status: 'failed', failure: finalList.threadFailure };
-  return { status: 'ready', tickets: finalList.tickets, threads: finalList.threads };
+  return {
+    status: 'ready',
+    tickets: finalList.tickets,
+    threads: finalList.threads,
+    ...(finalList.activeCrossBoardReviews
+      ? { activeCrossBoardReviews: finalList.activeCrossBoardReviews }
+      : {}),
+  };
 }

@@ -153,7 +153,14 @@ async function loadInitialTickets(
   if (store.kind === 'sample') {
     const seeded = await ensureSampleTickets(store, workspace);
     return seeded.status === 'ready'
-      ? { status: 'loaded', tickets: seeded.tickets, threads: seeded.threads }
+      ? {
+          status: 'loaded',
+          tickets: seeded.tickets,
+          threads: seeded.threads,
+          ...(seeded.activeCrossBoardReviews
+            ? { activeCrossBoardReviews: seeded.activeCrossBoardReviews }
+            : {}),
+        }
       : { status: 'failed', failure: seeded.failure };
   }
   const listed = await store.listBoardTickets();
@@ -669,9 +676,10 @@ export function App({ openWorkspace }: AppProps) {
           ? {
               ...current,
               tickets: boardId === current.workspace.board.id ? listed.tickets : current.tickets,
-              ...(boardId === current.workspace.board.id && listed.activeCrossBoardReviews
-                ? { activeCrossBoardReviews: listed.activeCrossBoardReviews }
-                : {}),
+              activeCrossBoardReviews:
+                boardId === current.workspace.board.id
+                  ? (listed.activeCrossBoardReviews ?? [])
+                  : (current.activeCrossBoardReviews ?? []),
               threads:
                 threadReadRef.current !== readSequence || listed.threadFailure
                   ? current.threads
@@ -778,12 +786,31 @@ export function App({ openWorkspace }: AppProps) {
     operationId: OperationId,
     workspaceGen: number,
     routeGen: number,
+    forceRootRefresh = false,
   ) {
-    if (ticket.kind !== 'question' || workspaceGenRef.current !== workspaceGen) return;
+    if (workspaceGenRef.current !== workspaceGen) return;
+    if (ticket.kind !== 'question' && !forceRootRefresh) return;
+    const currentRoute = activeRouteRef.current;
+    const openTeamBoardId =
+      currentRoute.kind === 'team' && view.kind === 'ready'
+        ? view.organization.boards.find((b) => b.id === currentRoute.boardId)?.id
+        : undefined;
     setTeams((current) => {
-      const kept = current[ticket.boardId];
-      return kept ? { [ticket.boardId]: kept } : {};
+      const next: Record<string, ListTicketsResult> = {};
+      const keptTicket = current[ticket.boardId];
+      if (keptTicket) next[ticket.boardId] = keptTicket;
+      const keptOpen = openTeamBoardId ? current[openTeamBoardId] : undefined;
+      if (openTeamBoardId && keptOpen) {
+        next[openTeamBoardId] = keptOpen;
+      }
+      return next;
     });
+    if (openTeamBoardId && openTeamBoardId !== ticket.boardId) {
+      await refreshTickets(store, ticket, operationId, workspaceGen, routeGen, {
+        boardId: openTeamBoardId,
+        saved: false,
+      });
+    }
     if (
       view.kind === 'ready' &&
       view.store === store &&
@@ -1156,6 +1183,14 @@ export function App({ openWorkspace }: AppProps) {
       if (result.originTicket) {
         await refreshTickets(store, result.originTicket, input.operationId, workspaceGen, routeGen);
       }
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+        true,
+      );
       const currentRoute = activeRouteRef.current;
       if (
         workspaceGenRef.current === workspaceGen &&
