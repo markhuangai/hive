@@ -1,6 +1,6 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { test as base, expect } from '@playwright/test';
@@ -126,10 +126,14 @@ export const test = base.extend<{ live: LiveService }>({
         stopped = true;
       } finally {
         if (!stopped || info.status !== info.expectedStatus) {
-          await info.attach('service-log', {
-            body: await live.logs(),
-            contentType: 'application/jsonl',
-          });
+          for (const file of await readdir(join(live.directory, 'logs'))) {
+            if (/^service\.jsonl(?:\.[1-3])?$/.test(file)) {
+              await info.attach('service-log', {
+                path: join(live.directory, 'logs', file),
+                contentType: 'application/jsonl',
+              });
+            }
+          }
         }
       }
     }

@@ -12,7 +12,7 @@ const MintSchema = z.object({ id: z.uuid(), token: z.string().regex(/^[A-Za-z0-9
 
 export type LiveSession = z.infer<typeof SessionSchema>;
 export type Credential = z.infer<typeof CredentialSchema>['credential'];
-export type MintedCredential = z.infer<typeof MintSchema>;
+export type MintedCredential = z.infer<typeof MintSchema> & { operationId: string };
 
 export class AccessFailure extends Error {
   constructor(
@@ -25,14 +25,14 @@ export class AccessFailure extends Error {
 
 let sequence = 0;
 let unconfirmedOperation: string | undefined;
-export function hasUnconfirmedWrite() {
-  return unconfirmedOperation !== undefined;
+export function unconfirmedWrite() {
+  return unconfirmedOperation;
 }
-export function confirmReconciliation() {
-  unconfirmedOperation = undefined;
+export function confirmReconciliation(expected: string | undefined) {
+  if (unconfirmedOperation === expected) unconfirmedOperation = undefined;
 }
 async function request(path: string, schema: z.ZodType, body?: Record<string, string>) {
-  if (body && hasUnconfirmedWrite()) throw new AccessFailure('reconciliation-required', true);
+  if (body && unconfirmedWrite()) throw new AccessFailure('reconciliation-required', true);
   const operationId = body?.operationId ?? crypto.randomUUID();
   const parentOperationId = unconfirmedOperation;
   const event = (outcome: string, level: 'info' | 'warn', reason = '') => {
@@ -102,16 +102,18 @@ export async function enroll(code: string, password: string): Promise<void> {
     password,
   });
 }
-export async function signIn(password: string): Promise<void> {
-  await request('/api/sign-in', SessionSchema, { password });
+export async function signIn(password: string): Promise<LiveSession> {
+  return SessionSchema.parse(await request('/api/sign-in', SessionSchema, { password }));
 }
 export async function signOut(): Promise<void> {
   await request('/api/sign-out', z.object({ status: z.literal('signed-out') }), {});
 }
 export async function mintCredential(): Promise<MintedCredential> {
-  return MintSchema.parse(
-    await request('/api/credential', MintSchema, { operationId: crypto.randomUUID() }),
-  );
+  const operationId = crypto.randomUUID();
+  return {
+    ...MintSchema.parse(await request('/api/credential', MintSchema, { operationId })),
+    operationId,
+  };
 }
 export async function revokeCredential(credentialId: string): Promise<void> {
   await request('/api/credential/revoke', z.object({ status: z.literal('revoked') }), {

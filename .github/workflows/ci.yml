@@ -144,5 +144,5 @@ jobs:
           name: live-service-failure-logs
           retention-days: 7
           path: |
-            web/test-results/**/attachments/*.jsonl
+            web/test-results/**/attachments/service-log-*
             web/test-results/integration-service/**/service.jsonl*

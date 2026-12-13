@@ -1,11 +1,48 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { basename, dirname, resolve } from 'node:path';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, mkdtemp, writeFile, glob } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('a real browser failure writes sanitized service logs matching the CI artifact pattern', { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), 'hive-browser-artifacts-'));
+  const output = resolve(directory, 'test-results');
+  await writeFile(resolve(directory, 'playwright.config.cjs'), `module.exports=${JSON.stringify({
+    testDir: '.', testMatch: 'artifact.spec.ts', outputDir: output, workers: 1, retries: 0,
+    reporter: 'list', timeout: 10_000, use: { trace: 'off', screenshot: 'off', video: 'off' },
+  })};`);
+  await writeFile(resolve(directory, 'artifact.spec.ts'), `
+    import { test, expect } from ${JSON.stringify(resolve(root, 'web/e2e/live/service.ts'))};
+    test('intentional artifact regression failure', async ({page, live}) => {
+      await page.goto(live.url);
+      await expect(page.getByLabel('Enrollment code')).toBeVisible();
+      throw new Error('Intentional artifact regression failure');
+    });
+  `);
+  const result = spawnSync(process.execPath, [resolve(root, 'web/node_modules/playwright/cli.js'), 'test', '--config', resolve(directory, 'playwright.config.cjs')], {
+    cwd: resolve(root, 'web'), encoding: 'utf8', timeout: 20_000,
+    env: { ...process.env, PLAYWRIGHT_NO_COPY_PROMPT: '1' },
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(result.signal, null);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Error: Intentional artifact regression failure/);
+  const workflow = await readFile(resolve(root, '.github/workflows/ci.yml'), 'utf8');
+  const pattern = '**/attachments/service-log-*';
+  assert.ok(workflow.includes(`web/test-results/${pattern}`));
+  const paths = [];
+  for await (const path of glob(pattern, { cwd: output })) paths.push(resolve(output, path));
+  assert.ok(paths.length > 0, 'the actual failure must leave a file that CI can upload');
+  for (const path of paths) {
+    const events = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    assert.ok(events.length > 0 && events.every((event) => typeof event.event === 'string'));
+    assert.ok(events.every((event) => !('password' in event) && !('token' in event) && !('cookie' in event)));
+  }
+});
 for (const terminated of [false, true]) {
   test(
     `real integration runner ${terminated ? 'rejects a signal-terminated service' : 'shuts down normally'}`,

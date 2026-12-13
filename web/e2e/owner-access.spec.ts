@@ -2,8 +2,130 @@ import { test, expect } from './live/service';
 import type { Page } from '@playwright/test';
 import { z } from 'zod';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import type { LiveService } from './live/service';
 
 const password = 'Hive browser acceptance password 42!';
+
+async function enrollAndSignIn(page: Page, live: LiveService) {
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+}
+
+for (const interrupted of [false, true]) {
+  test(`an earlier read cannot replace ${interrupted ? 'an unconfirmed' : 'a confirmed'} credential write`, async ({
+    page,
+    live,
+  }) => {
+    await enrollAndSignIn(page, live);
+    let markHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      markHeld = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let firstRead = true;
+    const delivery = randomUUID();
+    await page.route('**/api/credential', async (route) => {
+      if (route.request().method() === 'GET' && firstRead) {
+        firstRead = false;
+        const response = await route.fetch();
+        markHeld();
+        await released;
+        await route.fulfill({
+          response,
+          headers: { ...response.headers(), 'x-review-delivery': delivery },
+        });
+      } else if (route.request().method() === 'POST' && interrupted) {
+        const response = await route.fetch({ maxRetries: 0 });
+        expect(response.status()).toBe(200);
+        await route.abort('connectionreset');
+      } else await route.continue();
+    });
+    await page.reload();
+    await held;
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Create credential' }).click();
+    if (interrupted) {
+      await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+      await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+    } else await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+    const delivered = page.waitForResponse(
+      (response) => response.headers()['x-review-delivery'] === delivery,
+    );
+    release();
+    await (await delivered).finished();
+    await page.getByRole('heading', { level: 1 }).evaluate(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        });
+      });
+    });
+    if (interrupted) {
+      await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeDisabled();
+      await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+    } else {
+      await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+    }
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+  });
+}
+
+test('confirmed writes update controls when the following read disconnects', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.route('**/api/session', (route) => route.abort('connectionreset'));
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Revoke credential' }).click();
+  await expect(page.getByRole('status')).toHaveText('Credential revoked.');
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Signed out.');
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toHaveCount(0);
+  await expect(page.getByText('You are signed in.', { exact: false })).toHaveCount(0);
+});
+
+test('a confirmed sign-in does not offer minting before credential state is known', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
+  await page.route('**/api/session', (route) => route.abort('connectionreset'));
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await expect(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+  await page.unroute('**/api/session');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+});
 
 test('a confirmed enrollment remains visible when its state refresh disconnects', async ({
   page,

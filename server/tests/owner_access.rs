@@ -281,6 +281,16 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
             .status(),
         401
     );
+    let absent_read = uuid::Uuid::new_v4().to_string();
+    let absent = service
+        .client
+        .get(service.url("/api/credential"))
+        .header("x-operation-id", &absent_read)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), 200);
+    assert!(absent.json::<Value>().await.unwrap()["credential"].is_null());
     let operation = uuid::Uuid::new_v4().to_string();
     let mint = service
         .client
@@ -349,9 +359,12 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     let content = result.structured_content.unwrap();
     assert_eq!(content["ownerId"], owner);
     assert!(content["company"].is_null());
+    let reconciled_read = uuid::Uuid::new_v4().to_string();
     let status = service
         .client
         .get(service.url("/api/credential"))
+        .header("x-operation-id", &reconciled_read)
+        .header("x-parent-operation-id", &operation)
         .send()
         .await
         .unwrap()
@@ -385,6 +398,21 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    let read_outcome = |id: &str| {
+        events
+            .iter()
+            .find(|event| event["operationId"] == id && event["outcome"] == "completed")
+            .unwrap()
+    };
+    assert_eq!(read_outcome(&absent_read)["reason"], "credential-absent");
+    assert_eq!(
+        read_outcome(&reconciled_read)["reason"],
+        "credential-active"
+    );
+    assert_eq!(
+        read_outcome(&reconciled_read)["parentOperationId"],
+        operation
+    );
     assert!(
         events
             .iter()

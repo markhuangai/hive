@@ -92,11 +92,11 @@ impl IntoResponse for Failure {
 
 type ApiResult = Result<Response, Failure>;
 
-fn success(body: impl Serialize, owner: Option<String>, committed: bool) -> Response {
+fn success(body: impl Serialize, owner: Option<String>, committed: bool, reason: &str) -> Response {
     let mut response = Json(body).into_response();
     response.extensions_mut().insert(Outcome {
         code: "completed",
-        cause: String::new(),
+        cause: reason.into(),
         committed,
         owner,
     });
@@ -307,6 +307,11 @@ async fn session_state(State(state): State<AppState>, session: Session) -> ApiRe
         serde_json::json!({"status":if initialized{"sign-in-required"}else{"enrollment-required"}}),
         None,
         false,
+        if initialized {
+            "sign-in-required"
+        } else {
+            "enrollment-required"
+        },
     ))
 }
 
@@ -316,6 +321,7 @@ async fn identity(State(state): State<AppState>, session: Session) -> ApiResult 
         serde_json::json!({"status":"authenticated","ownerId":owner,"company":null}),
         Some(owner),
         false,
+        "company-uninitialized",
     ))
 }
 
@@ -390,6 +396,7 @@ async fn enroll(State(state): State<AppState>, Json(input): Json<Enrollment>) ->
         serde_json::json!({"ownerId":owner,"status":"enrolled"}),
         Some(owner),
         true,
+        "owner-enrolled",
     ))
 }
 
@@ -437,6 +444,7 @@ async fn sign_in(
         serde_json::json!({"status":"authenticated","ownerId":owner,"company":null}),
         Some(owner),
         true,
+        "signed-in",
     ))
 }
 
@@ -447,6 +455,7 @@ async fn sign_out(State(state): State<AppState>, session: Session) -> ApiResult 
         serde_json::json!({"status":"signed-out"}),
         Some(id),
         true,
+        "signed-out",
     ))
 }
 
@@ -459,10 +468,16 @@ struct CredentialInput {
 async fn credential(State(state): State<AppState>, session: Session) -> ApiResult {
     let owner = owner(&session, &state).await?;
     let active:Option<(String,String)>=sqlx::query_as("SELECT credential_id,operation_id FROM credentials WHERE owner_id=? AND revoked_at IS NULL").bind(&owner).fetch_optional(&state.pool).await.map_err(Failure::storage)?;
+    let reason = if active.is_some() {
+        "credential-active"
+    } else {
+        "credential-absent"
+    };
     Ok(success(
         serde_json::json!({"credential":active.map(|(id,op)|serde_json::json!({"id":id,"operationId":op}))}),
         Some(owner),
         false,
+        reason,
     ))
 }
 
@@ -496,6 +511,7 @@ async fn mint(
         serde_json::json!({"id":id,"token":token.as_str()}),
         Some(owner),
         true,
+        "credential-active",
     ))
 }
 
@@ -525,6 +541,7 @@ async fn revoke(
         serde_json::json!({"status":"revoked"}),
         Some(owner),
         true,
+        "credential-revoked",
     ))
 }
 

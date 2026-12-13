@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
 import {
   AccessFailure,
   confirmReconciliation,
   enroll,
-  hasUnconfirmedWrite,
+  unconfirmedWrite,
   mintCredential,
   readCredential,
   readSession,
@@ -31,22 +31,29 @@ const messages: Readonly<Record<string, string>> = {
 
 export function Access() {
   const [session, setSession] = useState<LiveSession | null>(null);
-  const [credential, setCredential] = useState<Credential>(null);
+  const [credential, setCredential] = useState<Credential | undefined>(undefined);
   const [issued, setIssued] = useState<MintedCredential | null>(null);
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
+  const revision = useRef(0);
 
   const refresh = useCallback(async () => {
-    const next = await readSession();
-    const active = next.status === 'authenticated' ? await readCredential() : null;
-    confirmReconciliation();
-    setSession(next);
-    setCredential(active);
-    setIssued((current) => (current?.id === active?.id ? current : null));
-    return next;
+    const current = ++revision.current;
+    const pending = unconfirmedWrite();
+    try {
+      const next = await readSession();
+      const active = next.status === 'authenticated' ? await readCredential() : null;
+      if (revision.current !== current) return;
+      confirmReconciliation(pending);
+      setSession(next);
+      setCredential(active);
+      setIssued((issued) => (issued?.id === active?.id ? issued : null));
+    } catch (error) {
+      if (revision.current === current) throw error;
+    }
   }, []);
 
   const showFailure = useCallback((error: unknown) => {
@@ -61,21 +68,21 @@ export function Access() {
   }, []);
 
   useEffect(() => {
-    const effect = new AbortController();
     void (async () => {
       try {
         await refresh();
       } catch (error) {
-        if (!effect.signal.aborted) showFailure(error);
+        showFailure(error);
       }
     })();
     return () => {
-      effect.abort();
+      revision.current += 1;
     };
   }, [refresh, showFailure]);
 
   async function act(work: () => Promise<void>, success: string) {
     if (busy) return;
+    revision.current += 1;
     setBusy(true);
     setFailure('');
     setNotice('');
@@ -101,8 +108,14 @@ export function Access() {
     }
     void act(
       async () => {
-        if (session?.status === 'enrollment-required') await enroll(code, password);
-        else await signIn(password);
+        if (session?.status === 'enrollment-required') {
+          await enroll(code, password);
+          setSession({ status: 'sign-in-required' });
+          setCredential(null);
+        } else {
+          setSession(await signIn(password));
+          setCredential(undefined);
+        }
       },
       session?.status === 'enrollment-required'
         ? 'Owner enrolled. Sign in to continue.'
@@ -110,7 +123,7 @@ export function Access() {
     );
   }
 
-  const cannotWrite = busy || hasUnconfirmedWrite();
+  const cannotWrite = busy || Boolean(unconfirmedWrite());
 
   return (
     <main className="app-shell">
@@ -172,7 +185,9 @@ export function Access() {
               Owner <span data-testid="owner-id">{session.ownerId}</span>
             </p>
             <h2>MCP access</h2>
-            {credential ? (
+            {credential === undefined ? (
+              <p>Reconnect to check MCP access.</p>
+            ) : credential ? (
               <>
                 <p>One credential is active.</p>
                 {issued && issued.id === credential.id ? (
@@ -190,7 +205,10 @@ export function Access() {
                   disabled={cannotWrite}
                   onClick={() => {
                     setIssued(null);
-                    void act(() => revokeCredential(credential.id), 'Credential revoked.');
+                    void act(async () => {
+                      await revokeCredential(credential.id);
+                      setCredential(null);
+                    }, 'Credential revoked.');
                   }}
                 >
                   Revoke credential
@@ -201,7 +219,9 @@ export function Access() {
                 disabled={cannotWrite}
                 onClick={() =>
                   void act(async () => {
-                    setIssued(await mintCredential());
+                    const minted = await mintCredential();
+                    setIssued(minted);
+                    setCredential({ id: minted.id, operationId: minted.operationId });
                   }, 'Credential created. Store it securely. It is shown once.')
                 }
               >
@@ -212,7 +232,11 @@ export function Access() {
               disabled={cannotWrite}
               onClick={() => {
                 setIssued(null);
-                void act(signOut, 'Signed out.');
+                void act(async () => {
+                  await signOut();
+                  setSession({ status: 'sign-in-required' });
+                  setCredential(null);
+                }, 'Signed out.');
               }}
             >
               Sign out
