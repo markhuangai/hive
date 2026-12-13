@@ -1,22 +1,14 @@
 import { expect, test, type Page } from '@playwright/test';
-import { addProfile, financeWork, link, startCompany } from './organization-helpers';
-
-async function exportDiagnostics(page: Page) {
-  const [download] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Export diagnostics', exact: true }).click(),
-  ]);
-  const stream = await download.createReadStream();
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of stream) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Uint8Array));
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-    schemaVersion: number;
-    droppedCount: number;
-    events: Record<string, unknown>[];
-  };
-}
+import {
+  addProfile,
+  exportDiagnostics,
+  financeWork,
+  holdTickets,
+  releaseTickets,
+  setTicketMessageCount,
+  link,
+  startCompany,
+} from './organization-helpers';
 
 test('Ben submits a result and two kinds of evidence for Maya to review', async ({ page }) => {
   await financeWork(page, ['Ben']);
@@ -72,7 +64,179 @@ test('Ben submits a result and two kinds of evidence for Maya to review', async 
   await expect(page.getByTestId('ticket-state')).toHaveText('In Review');
 });
 
-test('arrival order enforces earlier assignment -> review -> later assignment, change request precedence, and stale revision rejection', async ({
+for (const view of ['page', 'drawer']) {
+  test(`pending submission stays locked across tabs and permits retry in the ${view}`, async ({
+    page,
+  }) => {
+    await startCompany(page);
+    await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
+    await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Claim AR-1', exact: true })).toHaveCount(0);
+    const overview = page.getByRole('tab', { name: 'Overview' });
+    if (view === 'drawer') {
+      await page.locator('[data-ticket-card-id="AR-1"]').press('Enter');
+      await overview.click();
+    } else await link(page, 'AR-1').click();
+
+    const result = page.getByLabel('Written result');
+    const note = page.getByLabel('Evidence note');
+    const submit = page.getByRole('button', { name: 'Submit for review', exact: true });
+    await result.fill('PRIVATE-ROWAN-RESULT');
+    for (const scenario of ['storage', 'missing', 'success']) {
+      const valid = scenario === 'success';
+      if (scenario === 'storage') await setTicketMessageCount(page, 'AR-1', 0);
+      if (valid) await note.fill('PRIVATE-ROWAN-EVIDENCE');
+      await holdTickets(page);
+      try {
+        await submit.click();
+        await expect(result).toBeDisabled();
+        await page.getByRole('tab', { name: 'Conversation' }).click();
+        await overview.click();
+        await expect(result).toBeDisabled();
+        await expect(result).toHaveValue('PRIVATE-ROWAN-RESULT');
+        await expect(note).toBeDisabled();
+        await expect(note).toHaveValue(valid ? 'PRIVATE-ROWAN-EVIDENCE' : '');
+        await expect(page.getByLabel('Evidence URL')).toBeDisabled();
+        await expect(page.getByLabel('Link label')).toBeDisabled();
+        await expect(page.getByRole('button', { name: 'Submitting…' })).toBeDisabled();
+      } finally {
+        await releaseTickets(page);
+      }
+      if (!valid) {
+        await expect(page.getByRole('alert')).toContainText(
+          scenario === 'storage' ? 'browser storage' : 'evidence',
+        );
+        if (scenario === 'storage') await setTicketMessageCount(page, 'AR-1', 1);
+        await expect(result).toBeEditable();
+        await expect(result).toHaveValue('PRIVATE-ROWAN-RESULT');
+        await expect(note).toBeEditable();
+        await expect(submit).toBeEnabled();
+      }
+    }
+    await expect(page.getByTestId('ticket-state')).toHaveText('In Review');
+    await page.goto('/owner/tickets/AR-1');
+    await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+    await expect(page.getByText(/^Revision \d+$/)).toHaveText(['Revision 1']);
+    await expect(page.getByText('PRIVATE-ROWAN-RESULT', { exact: true })).toBeVisible();
+    await expect(page.getByText('PRIVATE-ROWAN-EVIDENCE', { exact: true })).toBeVisible();
+    const { events } = await exportDiagnostics(page);
+    const retained = events.filter(
+      (row) => row.event === 'ticket.ui' && row.reason === 'submission-pending-retained',
+    );
+    expect(retained).toHaveLength(3);
+    expect(
+      retained.map((row) =>
+        events.find(
+          (event) =>
+            event.event === 'ticket.submit' &&
+            event.operationId === row.operationId &&
+            event.outcome !== 'started',
+        ),
+      ),
+    ).toMatchObject([
+      { level: 'error', outcome: 'failed', attemptedOperation: 'ticket-submit' },
+      { level: 'warn', outcome: 'rejected', reason: 'missing:evidence', evidenceCount: 0 },
+      { level: 'info', outcome: 'submitted', currentRevisionNumber: 1, evidenceNoteCount: 1 },
+    ]);
+    expect(
+      events.filter((row) => row.event === 'ticket.submit' && row.outcome === 'submitted'),
+    ).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain('PRIVATE-ROWAN');
+  });
+}
+
+async function switchWhilePending(
+  page: Page,
+  label: string,
+  event: 'review' | 'question',
+  returnBeforeSettlement = false,
+) {
+  const action = page.getByRole('button', { name: label, exact: true });
+  const rejected = page.waitForEvent('console', (message) =>
+    message.text().startsWith(`Hive ticket.${event} rejected`),
+  );
+  const discarded = page.waitForEvent('console', (message) =>
+    message.text().includes('inbox-feedback-discarded'),
+  );
+  await holdTickets(page);
+  try {
+    await action.click();
+    await expect(action).toBeDisabled();
+    await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+    await expect(page.getByText('Inbox for Owner')).toBeVisible();
+    if (returnBeforeSettlement) {
+      await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+      await expect(page.getByText('Inbox for Maya')).toBeVisible();
+    }
+  } finally {
+    await releaseTickets(page);
+  }
+  await Promise.all([rejected, discarded]);
+  if (!returnBeforeSettlement) {
+    await expect(page.getByText('No queued reviews')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+  } else await expect(action).toBeEnabled();
+  await expect(page.getByText('Inbox for Maya')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  const { events } = await exportDiagnostics(page, 'inbox-switch.json');
+  const dropped = events.findLast(
+    (row) => row.event === 'ticket.ui' && row.reason === 'inbox-feedback-discarded',
+  );
+  if (!dropped?.actor) throw Error('Missing inbox actor');
+  expect(dropped.level).toBe('info');
+  expect(
+    events.find(
+      (row) =>
+        row.event === `ticket.${event}` &&
+        row.operationId === dropped.operationId &&
+        row.outcome === 'rejected',
+    ),
+  ).toMatchObject({
+    level: 'warn',
+    actor: dropped.actor,
+    ...(event === 'review'
+      ? { ticketId: dropped.ticketId, reason: 'not-oldest-eligible-ticket' }
+      : { assistanceRequestId: dropped.assistanceRequestId }),
+  });
+  expect(
+    events.some(
+      (row) =>
+        row.event === 'ticket.list' && row.actor?.kind === 'owner' && row.outcome === 'loaded',
+    ),
+  ).toBe(true);
+}
+
+test('inbox switch drops a late dispatch rejection after another tab dispatches first', async ({
+  page,
+  context,
+}) => {
+  await financeWork(page, ['Ben']);
+  await page.getByLabel('Subject-matter expert').selectOption({ label: 'Ben · Finance' });
+  await page.getByRole('button', { name: 'Claim FIN-1' }).click();
+  await link(page, 'FIN-1').click();
+  await page.getByLabel('Search colleagues').fill('Avery');
+  await page
+    .getByRole('listbox', { name: 'Colleague directory results' })
+    .getByRole('option', { name: /Avery/ })
+    .click();
+  await page.getByLabel('Question for colleague').fill('Check terms');
+  await page.getByRole('button', { name: 'Request Question' }).click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('Waiting');
+  await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+  await link(page, 'Reviews').click();
+  await expect(page.getByRole('button', { name: 'Dispatch Question' })).toBeEnabled();
+  const other = await context.newPage();
+  await other.goto('/owner/reviews');
+  await other.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
+  await other.getByRole('button', { name: 'Dispatch Question' }).click();
+  await expect(other.getByRole('button', { name: 'Dispatch Question' })).toHaveCount(0);
+  await switchWhilePending(page, 'Dispatch Question', 'question');
+  await expect(page.getByText('No queued reviews')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Dispatch Question' })).toHaveCount(0);
+});
+
+test('arrival order, inbox switch during rejection, change request precedence, and stale revision rejection', async ({
   browser,
 }) => {
   const context = await browser.newContext();
@@ -116,8 +280,13 @@ test('arrival order enforces earlier assignment -> review -> later assignment, c
   await expect(page.getByRole('link', { name: 'AR-2 (Assignment)' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'FIN-1 (Review)' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'FIN-2 (Assignment)' })).toBeVisible();
+  await switchWhilePending(page, 'Start review', 'review');
+  await switchWhilePending(page, 'Start review', 'review', true);
   await page.getByRole('button', { name: 'Start review' }).click();
   await expect(page.getByRole('alert')).toContainText('AR-2');
+  await page.getByRole('radio', { name: 'Owner', exact: true }).check();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
 
   // Maya claims and delegates AR-2 to Bea, freeing Maya's slot.
   await page.getByRole('link', { name: 'AR-2 (Assignment)' }).click();

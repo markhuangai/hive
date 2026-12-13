@@ -1267,10 +1267,10 @@ export function App({ openWorkspace }: AppProps) {
   async function handleDispatchAssistance(
     store: WorkspaceStore,
     assistanceRequestId: AssistanceRequestId,
+    operationId = newOperationId(),
   ): Promise<DispatchAssistanceResult> {
     const workspaceGen = workspaceGenRef.current;
     const routeGen = routeGenRef.current;
-    const operationId = newOperationId();
     const result = await store.dispatchAssistanceRequest({
       actor: activeActorRef.current,
       operationId,
@@ -1705,6 +1705,7 @@ export function App({ openWorkspace }: AppProps) {
                 workspace={activeKind}
                 navigate={navigate}
                 compact
+                live={route.kind === 'agent'}
                 revision={view.organization.orgRevision}
                 refresh={boardTickets}
               />
@@ -1817,6 +1818,7 @@ export function App({ openWorkspace }: AppProps) {
             )}
             {view.kind === 'ready' && route.kind === 'reviews' && (
               <ReviewsView
+                key={`${activeKind}:${activeActorKey}`}
                 store={view.store}
                 workspaceKind={activeKind}
                 organization={view.organization}
@@ -1824,8 +1826,8 @@ export function App({ openWorkspace }: AppProps) {
                 refreshNonce={reviewsRefreshNonce}
                 navigate={navigate}
                 onStartReview={(input) => handleStartReview(view.store, input)}
-                onDispatchAssistance={(requestId) =>
-                  handleDispatchAssistance(view.store, requestId)
+                onDispatchAssistance={(requestId, operationId) =>
+                  handleDispatchAssistance(view.store, requestId, operationId)
                 }
               />
             )}
@@ -1930,6 +1932,7 @@ export function App({ openWorkspace }: AppProps) {
                 {!ticketViewMatches && <p className="loading">Opening ticket {route.ticketKey}…</p>}
                 {ticketViewMatches && ticketView.kind === 'loaded' && selection && (
                   <TicketDetail
+                    recordTicketView={view.store.recordTicketView}
                     organization={view.organization}
                     onDelegate={(input) => handleDelegate(view.store, input)}
                     onCreateChild={(input, parentKey) =>

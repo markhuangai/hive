@@ -1,5 +1,6 @@
 import type { IDBPTransaction } from 'idb';
-import { AgentIdSchema } from '../features/agents/agent';
+import type { AgentStatus } from '../features/organization/status';
+import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import { z } from 'zod';
 import {
   ActorSchema,
@@ -10,7 +11,9 @@ import {
   DeliveryIdSchema,
   MessageIdSchema,
   RevisionIdSchema,
+  TicketActivitySchema,
   TicketIdSchema,
+  type Ticket,
   TicketKeySchema,
   type Actor,
   type MessageId,
@@ -31,6 +34,7 @@ export const DIAGNOSTIC_CAPACITY = 500;
 export type DiagnosticLevel = 'info' | 'warn' | 'error';
 export type DiagnosticEventName =
   | 'organization.read'
+  | 'organization.status'
   | 'organization.edit'
   | 'workspace.setup'
   | 'workspace.reopen'
@@ -40,6 +44,7 @@ export type DiagnosticEventName =
   | 'ticket.message.append'
   | 'ticket.list'
   | 'ticket.detail'
+  | 'ticket.ui'
   | 'ticket.submit'
   | 'ticket.review'
   | 'ticket.question'
@@ -174,7 +179,140 @@ const TransitionFieldsSchema = z.object({
 });
 type TransitionFields = z.infer<typeof TransitionFieldsSchema>;
 
+const StatusDecisionSchema = z.discriminatedUnion('item', [
+  z.object({
+    item: z.literal('agent'),
+    agentId: AgentIdSchema,
+    status: z.enum(['Working', 'Ready', 'Waiting', 'Idle']),
+    active: z.int().nonnegative(),
+    target: z.int().positive(),
+    draining: z.boolean(),
+    queued: z.int().nonnegative(),
+    waiting: z.int().nonnegative(),
+    latest: z
+      .object({
+        id: z.union([ActivityIdSchema, MessageIdSchema]),
+        ticketId: TicketIdSchema,
+        key: TicketKeySchema,
+        kind: z.enum([
+          ...TicketActivitySchema.options.map((schema) => schema.shape.kind.value),
+          'reply',
+        ]),
+        at: z.iso.datetime(),
+        sequence: z.int().positive(),
+      })
+      .optional(),
+  }),
+  z.object({
+    item: z.enum(['active', 'queued', 'waiting']),
+    agentId: AgentIdSchema,
+    ticketId: TicketIdSchema,
+    key: TicketKeySchema,
+    state: TicketStatusEnum,
+    assignee: AgentIdSchema,
+    work: z.enum(['review', 'assignment']),
+    phase: z.enum(['active', 'queued', 'paused']).optional(),
+    reviewer: ActorSchema.optional(),
+    attemptId: ActivityIdSchema.optional(),
+    revision: z.int().positive().optional(),
+    position: z.int().positive().optional(),
+    readyAt: z.iso.datetime().optional(),
+    wait: z.enum(['question', 'review', 'clarification']).optional(),
+    nextActor: ActorSchema.optional(),
+    blockerCount: z.int().nonnegative().optional(),
+  }),
+  z.object({
+    item: z.literal('blocker'),
+    agentId: AgentIdSchema,
+    ticketId: TicketIdSchema,
+    blockerId: BlockerIdSchema,
+    kind: z.enum(['question', 'clarification']),
+    createdAt: z.iso.datetime(),
+    questionTicketId: TicketIdSchema.optional(),
+    clarificationId: ClarificationIdSchema.optional(),
+  }),
+]);
+type StatusDecision = z.infer<typeof StatusDecisionSchema>;
+
+export function statusDecisions(agentId: AgentId, summary: AgentStatus) {
+  const { status, active, target, draining, latest, now, worklist, waits } = summary;
+  const rows: StatusDecision[] = [
+    {
+      item: 'agent',
+      agentId,
+      status,
+      active,
+      target,
+      draining,
+      queued: worklist.length,
+      waiting: waits.length,
+      latest,
+    },
+  ];
+  function details(ticket: Ticket) {
+    const { state, assigneeAgentId: assignee } = ticket;
+    return {
+      agentId,
+      ticketId: ticket.id,
+      key: ticket.key,
+      state: state.status,
+      assignee,
+      work: assignee === agentId ? ('assignment' as const) : ('review' as const),
+      ...(state.status === 'in-progress' ? { attemptId: state.executionAttemptId } : {}),
+      ...(state.status === 'in-review'
+        ? {
+            phase: state.reviewPhase,
+            reviewer: state.reviewer,
+            attemptId: state.reviewAttemptId,
+            revision: state.revisionNumber,
+          }
+        : {}),
+      ...(state.status === 'waiting' && state.resumeTo === 'in-review'
+        ? { phase: 'paused' as const, revision: state.pausedRevisionNumber }
+        : {}),
+    };
+  }
+  for (const ticket of now) rows.push({ item: 'active', ...details(ticket) });
+  worklist.forEach(({ ticket, readyAt }, index) =>
+    rows.push({ item: 'queued', ...details(ticket), position: index + 1, readyAt }),
+  );
+  for (const { ticket, kind, actor, blockers } of waits) {
+    rows.push({
+      item: 'waiting',
+      ...details(ticket),
+      wait: kind,
+      nextActor: actor,
+      blockerCount: blockers.length,
+    });
+    for (const blocker of blockers)
+      rows.push({
+        item: 'blocker',
+        agentId,
+        ticketId: ticket.id,
+        blockerId: blocker.id,
+        kind: blocker.kind,
+        createdAt: blocker.createdAt,
+        ...(blocker.kind === 'question'
+          ? { questionTicketId: blocker.questionTicketId }
+          : { clarificationId: blocker.clarificationId }),
+      });
+  }
+  return rows;
+}
+
 const OrganizationFieldsSchema = z.object({
+  statusDecisions: z.array(StatusDecisionSchema).max(25).optional(),
+  expectedAgentCount: z.int().nonnegative().optional(),
+  observedAgentCount: z.int().nonnegative().optional(),
+  inboxCounts: z
+    .object({
+      active: z.int().nonnegative(),
+      queued: z.int().nonnegative(),
+      paused: z.int().nonnegative(),
+      pendingDispatches: z.int().nonnegative(),
+    })
+    .optional(),
+  sourceOperationId: z.string().max(39).optional(),
   attempt: z.number().int().positive().optional(),
   elapsedMs: z.number().nonnegative().optional(),
   editKind: z.enum(['team', 'sme', 'profile']).optional(),
@@ -229,6 +367,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
   level: z.enum(['info', 'warn', 'error']),
   event: z.enum([
     'organization.read',
+    'organization.status',
     'organization.edit',
     'workspace.setup',
     'workspace.reopen',
@@ -238,6 +377,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
     'ticket.message.append',
     'ticket.list',
     'ticket.detail',
+    'ticket.ui',
     'ticket.submit',
     'ticket.review',
     'ticket.question',

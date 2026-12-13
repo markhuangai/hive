@@ -446,6 +446,7 @@ export function RootWorkspace({
               </section>
             ) : (
               <TicketDetail
+                recordTicketView={store.recordTicketView}
                 organization={organization}
                 onOpenLinkedTicket={onOpenLinkedTicket}
                 onCreateChild={async (input, parentKey) => {

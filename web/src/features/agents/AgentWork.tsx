@@ -13,6 +13,7 @@ interface Props {
   navigate: (route: Route) => void;
   revision: number;
   compact?: boolean;
+  live?: boolean;
   refresh?: unknown;
 }
 
@@ -23,6 +24,7 @@ export function AgentWork({
   navigate,
   revision,
   compact = false,
+  live = !compact,
   refresh,
 }: Props) {
   const [loaded, setLoaded] = useState<{
@@ -30,21 +32,32 @@ export function AgentWork({
     summary?: AgentWorkSummary;
     error?: string;
   } | null>(null);
+  const [offline, setOffline] = useState(false);
   const identity = `${workspace}:${agent.id}:${String(revision)}`;
   useEffect(() => {
-    const controller = new AbortController();
-    void store.loadAgentWork(agent.id).then((result) => {
-      if (controller.signal.aborted) return;
-      setLoaded(
-        result.status === 'loaded'
-          ? { identity, summary: result.summary }
-          : { identity, error: result.failure.errorType },
-      );
-    });
+    let generation = 0;
+    function read(source?: string | null) {
+      if (source === null) {
+        setOffline(true);
+        return;
+      }
+      const request = ++generation;
+      void store.loadAgentWork(agent.id).then((result) => {
+        if (request !== generation) return;
+        setLoaded(
+          result.status === 'loaded'
+            ? { identity, summary: result.summary }
+            : { identity, error: result.failure.errorType },
+        );
+      });
+    }
+    const unsubscribe = live ? store.onWorkChanged(read) : undefined;
+    read();
     return () => {
-      controller.abort();
+      generation++;
+      unsubscribe?.();
     };
-  }, [agent.id, store, identity, refresh]);
+  }, [agent.id, store, identity, refresh, live]);
   const current = loaded?.identity === identity ? loaded : null;
   const summary = current?.summary;
   const target = agent.kind === 'sme' ? agent.scale : 1;
@@ -118,7 +131,9 @@ export function AgentWork({
     <div className="agent-work" aria-busy={!current}>
       <p className="agent-work-summary" role={current?.error ? 'alert' : undefined}>
         {caption}
+        {summary && ` · ${summary.status}`}
       </p>
+      {offline && <p role="status">Live updates are off. Reload to refresh.</p>}
       <div className="agent-work-panels">
         <section className="agent-work-panel agent-work-now" aria-label="Now">
           <header className="agent-work-heading">
@@ -179,10 +194,18 @@ export function AgentWork({
               <h2>Waiting</h2>
               <span>{summary.waiting.length} waiting</span>
             </header>
-            <p className="agent-work-description">Tickets waiting on blockers or clarifications</p>
+            <p className="agent-work-description">
+              Tickets waiting for a review, answer or clarification
+            </p>
             <ul className="agent-work-list">
               {summary.waiting.map((ticket) => (
-                <li key={ticket.id}>{ticketRow(ticket, false, 'Waiting')}</li>
+                <li key={ticket.id}>
+                  {ticketRow(
+                    ticket,
+                    false,
+                    ticket.state.status === 'in-review' ? 'Awaiting review' : 'Waiting',
+                  )}
+                </li>
               ))}
             </ul>
           </section>

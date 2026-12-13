@@ -851,6 +851,7 @@ export function summarizeAgentWork(
   agent: Agent,
   tickets: readonly Ticket[],
   boardId: Ticket['boardId'],
+  pausedReviews: readonly Ticket[] = [],
 ) {
   const nowAssignments = tickets
     .filter(
@@ -873,10 +874,23 @@ export function summarizeAgentWork(
   const worklist = buildAgentWorklist(agent, tickets, boardId);
   const ready = worklist.filter((item) => item.kind === 'assignment').map((item) => item.ticket);
   const waiting = tickets
-    .filter((ticket) => ticket.assigneeAgentId === agent.id && ticket.state.status === 'waiting')
+    .filter(
+      (ticket) =>
+        ticket.assigneeAgentId === agent.id &&
+        (ticket.state.status === 'waiting' || ticket.state.status === 'in-review'),
+    )
+    .concat(pausedReviews)
     .toSorted(compareTicketOrder);
+  const status: 'Working' | 'Ready' | 'Waiting' | 'Idle' = now.length
+    ? 'Working'
+    : worklist.length
+      ? 'Ready'
+      : waiting.length
+        ? 'Waiting'
+        : 'Idle';
   const target = agent.kind === 'sme' ? agent.scale : 1;
   return {
+    status,
     now,
     nowReviews,
     next: ready[0] ?? null,
@@ -885,7 +899,7 @@ export function summarizeAgentWork(
     waiting,
     active: now.length,
     target,
-    draining: now.length > target,
+    draining: agent.kind === 'sme' && now.length > target,
   };
 }
 export type AgentWorkSummary = ReturnType<typeof summarizeAgentWork>;

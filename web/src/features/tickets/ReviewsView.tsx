@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Route } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type {
@@ -16,6 +16,7 @@ import {
   newOperationId,
   type Actor,
   type AssistanceRequestId,
+  type OperationId,
   type ReviewInbox,
   type ReviewInboxItem,
   type StartReviewInput,
@@ -31,6 +32,7 @@ interface ReviewsViewProps {
   onStartReview: (input: StartReviewInput) => Promise<StartReviewResult>;
   onDispatchAssistance: (
     assistanceRequestId: AssistanceRequestId,
+    operationId: OperationId,
   ) => Promise<DispatchAssistanceResult>;
 }
 
@@ -55,6 +57,13 @@ export function ReviewsView({
     error?: string;
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
@@ -83,9 +92,10 @@ export function ReviewsView({
     if (busyIds.has(item.ticket.id)) return;
     setBusyIds((current) => new Set(current).add(item.ticket.id));
     setActionError(null);
+    const operationId = newOperationId();
     const res = await onStartReview({
       actor: activeActor,
-      operationId: newOperationId(),
+      operationId,
       ticketId: item.ticket.id,
       expectedRevisionId: item.revision.id,
       expectedRevisionNumber: item.revision.revision,
@@ -96,6 +106,15 @@ export function ReviewsView({
       return next;
     });
     if (res.status !== 'review-started' && res.status !== 'replayed') {
+      if (!mounted.current) {
+        store.recordTicketView({
+          operationId,
+          actor: activeActor,
+          ticketId: item.ticket.id,
+          reason: 'inbox-feedback-discarded',
+        });
+        return;
+      }
       if (res.status === 'failed') {
         setActionError(`Hive couldn’t start this review (${res.failure.errorType}).`);
       } else if (res.reason === 'not-oldest-eligible-ticket') {
@@ -112,13 +131,23 @@ export function ReviewsView({
     if (busyIds.has(requestId)) return;
     setBusyIds((current) => new Set(current).add(requestId));
     setActionError(null);
-    const res = await onDispatchAssistance(requestId);
+    const operationId = newOperationId();
+    const res = await onDispatchAssistance(requestId, operationId);
     setBusyIds((current) => {
       const next = new Set(current);
       next.delete(requestId);
       return next;
     });
     if (res.status !== 'dispatched' && res.status !== 'replayed') {
+      if (!mounted.current) {
+        store.recordTicketView({
+          operationId,
+          actor: activeActor,
+          assistanceRequestId: requestId,
+          reason: 'inbox-feedback-discarded',
+        });
+        return;
+      }
       setActionError(
         res.status === 'failed'
           ? `Hive couldn’t dispatch the request (${res.failure.errorType}).`
