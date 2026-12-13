@@ -1,13 +1,59 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import type { Route } from '../../routing';
-import type { WorkspaceStore } from '../../workspace/store';
-import type { Agent, AgentId } from '../agents/agent';
+import { z } from 'zod';
+import type { OrganizationStatusRead, WorkspaceStore } from '../../workspace/store';
+import { AgentIdSchema, type Agent, type AgentId } from '../agents/agent';
 import { AgentWork } from '../agents/AgentWork';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
-import type { Actor, Ticket } from '../tickets/ticket';
+import { formatActorName, type Actor, type Ticket, type TicketKey } from '../tickets/ticket';
+import type { AgentStatus, LatestAction } from './status';
 import type { Organization } from './reporting';
 import { WorkspaceLink } from './WorkspaceLink';
+
+const OrgReturn = z.object({
+  focus: AgentIdSchema,
+  expanded: z.array(AgentIdSchema),
+  showList: z.boolean(),
+});
+
+const actionLabels: Record<LatestAction['kind'], string> = {
+  'ticket-created': 'Opened',
+  'ticket-delegated': 'Delegated',
+  'ticket-claimed': 'Claimed',
+  'ticket-submitted': 'Submitted for review',
+  'ticket-review-started': 'Started review of',
+  'ticket-changes-requested': 'Requested changes on',
+  'ticket-approved': 'Approved',
+  'ticket-review-rerouted': 'Reassigned review of',
+  'ticket-assistance-requested': 'Requested help on',
+  'ticket-question-dispatched': 'Dispatched Question for',
+  'ticket-answer-delivered': 'Delivered answer to',
+  'ticket-clarification-opened': 'Asked for clarification on',
+  'ticket-clarification-advanced': 'Routed clarification on',
+  'ticket-clarification-resolved': 'Resolved clarification on',
+  reply: 'Replied on',
+};
+const actionTime = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
+function revealParents(ids: ReadonlySet<AgentId>, organization: Organization, id: AgentId) {
+  const expanded = new Set(ids);
+  const managers = new Map(organization.agents.map((agent) => [agent.id, agent.managerId]));
+  for (let parent = managers.get(id); parent; parent = managers.get(parent)) expanded.add(parent);
+  return expanded;
+}
 
 interface OrganizationViewProps {
   store: WorkspaceStore;
@@ -29,7 +75,48 @@ export function OrganizationView({
   onSaved,
 }: OrganizationViewProps) {
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
-  const [showList, setShowList] = useState(false);
+  const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
+  const [showList, setShowList] = useState(returned?.showList ?? false);
+  const [expanded, setExpanded] = useState(() =>
+    returned
+      ? revealParents(new Set(returned.expanded), organization, returned.focus)
+      : new Set([organization.rootAgentId]),
+  );
+  const [offline, setOffline] = useState(false);
+  const [snapshot, setSnapshot] = useState<OrganizationStatusRead | null>(null);
+  const displayTeams = route.kind === 'teams' && !(adding && actor.kind === 'owner');
+  const acceptSnapshot = useEffectEvent((result: OrganizationStatusRead) => {
+    if (result.status === 'loaded') {
+      if (result.organization.orgRevision < organization.orgRevision) return;
+      if (result.organization.orgRevision > organization.orgRevision) onSaved(result.organization);
+    }
+    setSnapshot(result);
+  });
+  useEffect(() => {
+    if (!displayTeams) return;
+    let generation = 0;
+    function refresh(source?: string | null) {
+      if (source === null) {
+        setOffline(true);
+        return;
+      }
+      const read = ++generation;
+      void store.loadOrganizationStatus(source).then((result) => {
+        if (read === generation) acceptSnapshot(result);
+      });
+    }
+    const unsubscribe = store.onWorkChanged(refresh);
+    refresh();
+    return () => {
+      generation++;
+      unsubscribe();
+    };
+  }, [store, displayTeams]);
+  const statuses =
+    snapshot?.status === 'loaded' && snapshot.organization.orgRevision === organization.orgRevision
+      ? snapshot.agents
+      : null;
+  const pageRef = useRef<HTMLElement>(null);
   const chartRef = useRef<HTMLElement>(null);
   const chartVisible = !(adding && actor.kind === 'owner') && route.kind !== 'agents' && !showList;
   useLayoutEffect(() => {
@@ -50,6 +137,14 @@ export function OrganizationView({
       resize.disconnect();
     };
   }, [chartVisible, organization.orgRevision]);
+  useLayoutEffect(() => {
+    if (returned)
+      pageRef.current
+        ?.querySelector<HTMLAnchorElement>(
+          `[data-agent-id="${CSS.escape(returned.focus)}"] .agent-name`,
+        )
+        ?.focus();
+  }, [returned]);
   const { workspace } = route;
   const agents = new Map(organization.agents.map((agent) => [agent.id, agent]));
   const boards = new Map(organization.boards.map((board) => [board.ownerAgentId, board]));
@@ -83,17 +178,86 @@ export function OrganizationView({
   function managerName(agent: Agent) {
     return agent.managerId ? agents.get(agent.managerId)?.name : 'Owner';
   }
+  function openAgent(next: Route) {
+    if (next.kind === 'agent') {
+      window.history.replaceState({ focus: next.agentId, showList, expanded: [...expanded] }, '');
+    }
+    navigate(next);
+  }
+  function statusLine(agent: Agent, work: AgentStatus) {
+    const { status, latest, waits } = work;
+    const ticketLink = (key: TicketKey) => (
+      <WorkspaceLink
+        className="ticket-key-link"
+        to={{ kind: 'ticket', workspace, ticketKey: key }}
+        navigate={navigate}
+      >
+        {key}
+      </WorkspaceLink>
+    );
+    const dot =
+      status === 'Working'
+        ? 'is-live'
+        : status === 'Waiting'
+          ? 'is-wait'
+          : status === 'Ready'
+            ? 'is-done'
+            : '';
+    return (
+      <div className="org-work">
+        <div className="org-status">
+          <span className={`status-dot ${dot}`} aria-hidden="true" />
+          <strong>{status}</strong>
+          {agent.kind === 'sme' && (
+            <span>
+              {work.active} of {work.target} working{work.draining && ' · draining'}
+            </span>
+          )}
+        </div>
+        {work.now.map((ticket) => (
+          <span key={ticket.id} className="org-current">
+            {ticketLink(ticket.key)} {ticket.brief?.title ?? ticket.openingMessage}
+          </span>
+        ))}
+        {status === 'Ready' && <span>{work.worklist.length} queued</span>}
+        {waits.map((wait) => (
+          <span key={wait.ticket.id}>
+            {wait.kind === 'question'
+              ? 'Question'
+              : wait.kind === 'review'
+                ? 'Review'
+                : 'Clarification'}{' '}
+            {ticketLink(wait.key)} · {formatActorName(wait.actor, organization.agents)} next
+            {wait.blockers.length > 1 && ` · +${String(wait.blockers.length - 1)} more`}
+          </span>
+        ))}
+        <span className="org-latest">
+          {latest ? (
+            <>
+              {actionLabels[latest.kind]} {ticketLink(latest.key)} ·{' '}
+              <time dateTime={latest.at}>{actionTime.format(new Date(latest.at))}</time>
+            </>
+          ) : (
+            'No activity yet'
+          )}
+        </span>
+      </div>
+    );
+  }
   function line(agent: Agent): ReactNode {
     const children = reports.get(agent.id);
+    const work = statuses?.get(agent.id);
+    const open = expanded.has(agent.id);
     return (
       <li key={agent.id}>
         <div
           className="org-person"
           role="group"
           aria-label={agent.name}
+          data-agent-id={agent.id}
           data-kind={agent.managerId ? agent.kind : 'root'}
         >
-          <AgentName agent={agent} workspace={workspace} navigate={navigate} />
+          <AgentName agent={agent} workspace={workspace} navigate={openAgent} />
           <span className="org-kind">
             {agent.kind === 'sme'
               ? `SME · Scale ${String(agent.scale)}`
@@ -105,9 +269,31 @@ export function OrganizationView({
             <span className="org-responsibilities">{agent.responsibilities}</span>
           )}
           {(showList || !agent.managerId) && <span>Reports to {managerName(agent)}</span>}
+          {work ? (
+            statusLine(agent, work)
+          ) : (
+            <span>{snapshot?.status === 'failed' ? 'Status unavailable' : 'Loading status…'}</span>
+          )}
           {boardLink(agent.id)}
+          {!showList && children && (
+            <button
+              type="button"
+              className="org-toggle btn btn-sm"
+              aria-expanded={open}
+              onClick={() => {
+                setExpanded((current) => {
+                  const next = new Set(current);
+                  if (open) next.delete(agent.id);
+                  else next.add(agent.id);
+                  return next;
+                });
+              }}
+            >
+              {open ? 'Hide' : 'Show'} reports ({children.length})
+            </button>
+          )}
         </div>
-        {!showList && children && <ul>{children.map(line)}</ul>}
+        {!showList && open && children && <ul>{children.map(line)}</ul>}
       </li>
     );
   }
@@ -165,7 +351,7 @@ export function OrganizationView({
     );
   }
   return (
-    <section className="org-page" aria-labelledby="org-heading">
+    <section className="org-page" aria-labelledby="org-heading" ref={pageRef}>
       <header className="sheet-header">
         <div>
           <h1 id="org-heading">{route.kind === 'teams' ? 'Teams' : 'Agents'}</h1>
@@ -207,6 +393,8 @@ export function OrganizationView({
             setAdding(null);
           }}
           onSaved={(org) => {
+            const added = org.agents.find((agent) => !agents.has(agent.id));
+            if (added) setExpanded((current) => revealParents(current, org, added.id));
             onSaved(org);
             setAdding(null);
           }}
@@ -235,6 +423,12 @@ export function OrganizationView({
               Reporting lines
             </button>
           </div>
+          {offline && <p role="status">Live updates are off. Reload to refresh.</p>}
+          {snapshot?.status === 'failed' && (
+            <p role="alert" className="failure">
+              Status unavailable ({snapshot.failure.errorType}). Reload to try again.
+            </p>
+          )}
           {showList ? (
             <ul className="org-list" aria-label="Reporting lines">
               {alphabetical.map(line)}

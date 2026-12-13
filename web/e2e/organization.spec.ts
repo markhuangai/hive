@@ -184,6 +184,7 @@ test('an owner builds nested teams with named managers, boards and overlapping e
     ['Finance', 'Maya', 'FIN'],
     ['Billing', 'Dana', 'BIL'],
   ] as const) {
+    if (team === 'Billing') await page.getByRole('button', { name: /Show reports/ }).click();
     await page.getByRole('link', { name: new RegExp(`${team} board`) }).click();
     await expect(page.getByRole('heading', { name: `${manager}’s board` })).toBeVisible();
     await expect(page.getByTestId('ticket-prefix')).toHaveText(prefix);
@@ -230,6 +231,13 @@ test('Scale changes capacity, not identity; valid profile changes persist across
   await expect(page.getByLabel('Direct manager').locator('option:checked')).toHaveText('Dana');
   for (const target of ['Teams', 'Agents']) {
     await link(page, target).click();
+    if (target === 'Teams') {
+      for (const name of ['Maya', 'Dana'])
+        await page
+          .getByRole('group', { name, exact: true })
+          .getByRole('button', { name: /Show reports/ })
+          .click();
+    }
     await expect(ben).toHaveCount(1);
     await expect(ben).toHaveAttribute('href', profile);
   }

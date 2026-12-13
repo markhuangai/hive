@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from 'react';
+import type { SubmitEvent } from 'react';
 import type { SubmitField, SubmitTicketResult } from '../../workspace/store';
 import {
   newOperationId,
@@ -8,16 +8,7 @@ import {
   type Ticket,
 } from './ticket';
 
-import { EMPTY_SUBMISSION_DRAFT, type WorkSubmissionDraft } from './drafts';
-
-interface WorkSubmissionFormProps {
-  ticket: Ticket;
-  activeActor: Actor;
-  idPrefix: string;
-  draft: WorkSubmissionDraft;
-  onDraftChange: (next: WorkSubmissionDraft) => void;
-  onSubmit: (input: SubmitTicketInput) => Promise<SubmitTicketResult>;
-}
+import type { WorkSubmissionDraft } from './drafts';
 
 function describeSubmitError(
   result: Exclude<SubmitTicketResult, { status: 'submitted' | 'replayed' }>,
@@ -58,27 +49,31 @@ function describeSubmitError(
   }
 }
 
+interface WorkSubmissionFormProps {
+  ticket: Ticket;
+  activeActor: Actor;
+  idPrefix: string;
+  draft: WorkSubmissionDraft;
+  saving: boolean;
+  failure: Exclude<SubmitTicketResult, { status: 'submitted' | 'replayed' }> | null;
+  missing: readonly SubmitField[];
+  updateDraft: (patch: Partial<WorkSubmissionDraft>, clearFields: readonly SubmitField[]) => void;
+  onSubmit: (input: SubmitTicketInput) => Promise<void>;
+}
+
 export function WorkSubmissionForm({
   ticket,
   activeActor,
   idPrefix,
   draft,
-  onDraftChange,
+  saving,
+  failure,
+  missing,
+  updateDraft,
   onSubmit,
 }: WorkSubmissionFormProps) {
   const { resultText, evidenceUrl, linkLabel, evidenceNote } = draft;
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [missing, setMissing] = useState<SubmitField[]>([]);
-
-  function updateDraft(patch: Partial<WorkSubmissionDraft>, clearFields: readonly SubmitField[]) {
-    onDraftChange({ ...draft, ...patch });
-    if (error !== null) setError(null);
-    if (missing.length > 0) {
-      setMissing((current) => current.filter((field) => !clearFields.includes(field)));
-    }
-  }
-
+  const error = failure && describeSubmitError(failure, ticket.kind);
   if (ticket.state.status !== 'in-progress') return null;
   const executionAttemptId = ticket.state.executionAttemptId;
   const isQuestion = ticket.kind === 'question';
@@ -86,9 +81,6 @@ export function WorkSubmissionForm({
   async function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
-    setSaving(true);
-    setError(null);
-    setMissing([]);
 
     const evidence: EvidenceInputItem[] = [];
     if (evidenceUrl.trim() || linkLabel.trim()) {
@@ -98,7 +90,7 @@ export function WorkSubmissionForm({
       evidence.push({ kind: 'note', body: evidenceNote.trim() });
     }
 
-    const res = await onSubmit({
+    await onSubmit({
       actor: activeActor,
       operationId: newOperationId(),
       ticketId: ticket.id,
@@ -107,15 +99,6 @@ export function WorkSubmissionForm({
       result: resultText.trim(),
       evidence,
     });
-    setSaving(false);
-    if (res.status === 'submitted' || res.status === 'replayed') {
-      onDraftChange(EMPTY_SUBMISSION_DRAFT);
-      return;
-    }
-    if (res.status === 'rejected' && res.reason === 'missing-fields') {
-      setMissing(res.fields);
-    }
-    setError(describeSubmitError(res, ticket.kind));
   }
 
   return (

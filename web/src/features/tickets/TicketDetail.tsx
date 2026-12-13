@@ -17,8 +17,10 @@ import type {
   QuestionRequestResult,
   ReviewDecisionResult,
   StartReviewResult,
+  SubmitField,
   SubmitTicketResult,
   Workspace,
+  WorkspaceStore,
   DelegationField,
   DelegationResult,
   ChildDeliverableResult,
@@ -27,11 +29,11 @@ import {
   clearDraft,
   draftStorageKey,
   EMPTY_SUBMISSION_DRAFT,
+  type WorkSubmissionDraft,
   loadDraft,
   rotateDraftOperationId,
   saveDraftBody,
   type ComposerDraft,
-  type WorkSubmissionDraft,
 } from './drafts';
 import {
   formatActorName,
@@ -92,6 +94,7 @@ interface TicketDetailBaseProps {
     body: string,
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
+  recordTicketView: WorkspaceStore['recordTicketView'];
   onSubmitTicket: (input: SubmitTicketInput) => Promise<SubmitTicketResult>;
   onStartReview: (input: StartReviewInput) => Promise<StartReviewResult>;
   onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult>;
@@ -400,13 +403,52 @@ export function TicketDetail(props: TicketDetailProps) {
   const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(draftKey));
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [submissionDrafts, setSubmissionDrafts] = useState<Record<string, WorkSubmissionDraft>>({});
+  const [submissionDraft, setSubmissionDraft] = useState(EMPTY_SUBMISSION_DRAFT);
+  const [pending, setPending] = useState<Pick<
+    SubmitTicketInput,
+    'actor' | 'operationId' | 'ticketId'
+  > | null>(null);
+  const [submissionFailure, setSubmissionFailure] = useState<Exclude<
+    SubmitTicketResult,
+    { status: 'submitted' | 'replayed' }
+  > | null>(null);
+  const [missing, setMissing] = useState<SubmitField[]>([]);
   const [dispatchingIds, setDispatchingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dispatchError, setDispatchError] = useState<string | null>(null);
 
-  const submissionDraft = submissionDrafts[ticket.id] ?? EMPTY_SUBMISSION_DRAFT;
-  function updateSubmissionDraft(next: WorkSubmissionDraft) {
-    setSubmissionDrafts((current) => ({ ...current, [ticket.id]: next }));
+  function updateSubmissionDraft(
+    patch: Partial<WorkSubmissionDraft>,
+    clearFields: readonly SubmitField[],
+  ) {
+    if (pending) return;
+    setSubmissionDraft((current) => ({ ...current, ...patch }));
+    setSubmissionFailure(null);
+    if (missing.length)
+      setMissing((current) => current.filter((field) => !clearFields.includes(field)));
+  }
+
+  async function submitWork(input: SubmitTicketInput) {
+    if (pending) return;
+    const { actor, operationId, ticketId } = input;
+    setPending({ actor, operationId, ticketId });
+    setSubmissionFailure(null);
+    setMissing([]);
+    const result = await props.onSubmitTicket(input);
+    setPending(null);
+    if (result.status === 'submitted' || result.status === 'replayed') {
+      setSubmissionDraft(EMPTY_SUBMISSION_DRAFT);
+      return;
+    }
+    if (result.status === 'rejected' && result.reason === 'missing-fields')
+      setMissing(result.fields);
+    setSubmissionFailure(result);
+  }
+
+  function selectTab(tab: DetailTab) {
+    if (tab === 'overview' && activeTab !== tab && pending) {
+      props.recordTicketView({ ...pending, reason: 'submission-pending-retained' });
+    }
+    setActiveTab(tab);
   }
 
   async function handleDispatchRequest(requestId: AssistanceRequestId) {
@@ -459,7 +501,7 @@ export function TicketDetail(props: TicketDetailProps) {
     event.preventDefault();
     const nextTab = TABS[nextIndex];
     if (nextTab) {
-      setActiveTab(nextTab.id);
+      selectTab(nextTab.id);
       tabRefs.current[nextTab.id]?.focus();
     }
   }
@@ -508,7 +550,7 @@ export function TicketDetail(props: TicketDetailProps) {
             tabIndex={selected ? 0 : -1}
             className={selected ? 'detail-tab active' : 'detail-tab'}
             onClick={() => {
-              setActiveTab(tab.id);
+              selectTab(tab.id);
             }}
             onKeyDown={(event) => {
               handleTabKeyDown(event, index);
@@ -850,13 +892,15 @@ export function TicketDetail(props: TicketDetailProps) {
             )}
             {activeAssignee && (
               <WorkSubmissionForm
-                key={`${ticket.id}:submit`}
                 ticket={ticket}
-                activeActor={activeActor}
                 idPrefix={idPrefix}
+                activeActor={activeActor}
                 draft={submissionDraft}
-                onDraftChange={updateSubmissionDraft}
-                onSubmit={props.onSubmitTicket}
+                saving={pending !== null}
+                failure={submissionFailure}
+                missing={missing}
+                updateDraft={updateSubmissionDraft}
+                onSubmit={submitWork}
               />
             )}
             <ReviewControls

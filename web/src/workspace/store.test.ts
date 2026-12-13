@@ -15,7 +15,7 @@ import {
   type ChildDeliverableInput,
   type Ticket,
 } from '../features/tickets/ticket';
-import { openHiveDatabase, WORKSPACE_KEY, type HiveDatabase } from './database';
+import { DATABASE_NAMES, openHiveDatabase, WORKSPACE_KEY, type HiveDatabase } from './database';
 import { createDiagnosticLog, type DiagnosticExport } from './diagnostics';
 import { ensureSampleTickets } from './sample';
 import { openWorkspaceStore, type WorkspaceStore } from './store';
@@ -1874,8 +1874,456 @@ describe('replica pickup', () => {
       boardId: fixture.finance.id,
       operationId: newOperationId(),
     };
-    return { ...fixture, tickets, input, revision: saved.organization.orgRevision };
+    return {
+      ...fixture,
+      tickets,
+      input,
+      childInput: fixture.input,
+      revision: saved.organization.orgRevision,
+    };
   }
+
+  async function statuses(store: WorkspaceStore) {
+    const result = await store.loadOrganizationStatus();
+    if (result.status !== 'loaded') throw Error(result.failure.errorType);
+    return result.agents;
+  }
+
+  it('org status agrees with agent work during pickup, draining and multiple blockers', async () => {
+    const { store, input, revision, ben, maya, dana, sales, tickets } = await readyWork(2);
+    const agents = await statuses(store);
+    expect(agents.get(ben)).toMatchObject({ status: 'Ready', target: 2, active: 0 });
+    expect(agents.get(ben)?.worklist).toHaveLength(2);
+    expect(agents.get(dana)?.status).toBe('Idle');
+    expect(agents.get(sales)?.status).toBe('Working');
+    const first = await store.claimTicket(input);
+    if (first.status !== 'claimed') throw Error('First claim failed');
+    expect((await statuses(store)).get(ben)).toMatchObject({
+      status: 'Working',
+      active: 1,
+      latest: { kind: 'ticket-claimed', key: 'FIN-1' },
+      nextItem: { ticket: { id: tickets[1]?.id } },
+    });
+    expect((await store.claimTicket({ ...input, operationId: newOperationId() })).status).toBe(
+      'claimed',
+    );
+    expect(
+      (
+        await store.saveOrganization({
+          actor: { kind: 'owner' },
+          expectedRevision: revision,
+          change: {
+            kind: 'profile',
+            agentId: ben,
+            managerId: maya,
+            role: '',
+            responsibilities: '',
+            scale: 1,
+          },
+        })
+      ).status,
+    ).toBe('saved');
+    expect((await statuses(store)).get(ben)).toMatchObject({
+      status: 'Working',
+      active: 2,
+      target: 1,
+      draining: true,
+    });
+    for (const ticket of tickets) {
+      const question = await store.requestQuestionAssistance({
+        actor: input.actor,
+        operationId: newOperationId(),
+        originTicketId: ticket.id,
+        targetAgentId: sales,
+        blocking: true,
+        questionPrompt: 'Confirm the margin?',
+      });
+      expect(question.status).toBe('requested');
+      if (ticket.id === first.ticket.id) {
+        expect((await statuses(store)).get(ben)).toMatchObject({ status: 'Working', active: 1 });
+        expect(
+          (
+            await store.createClarification({
+              actor: input.actor,
+              operationId: newOperationId(),
+              ticketId: ticket.id,
+              routeKind: 'brief',
+              blocking: true,
+              question: 'Which year?',
+            })
+          ).status,
+        ).toBe('created');
+      }
+    }
+    const waiting = (await statuses(store)).get(ben);
+    expect(waiting).toMatchObject({ status: 'Waiting', active: 0, draining: false });
+    expect(waiting?.waits[0]).toMatchObject({ kind: 'question', actor: { agentId: maya } });
+    expect(waiting?.waits[0]?.blockers).toHaveLength(2);
+    expect(await store.loadAgentWork(ben)).toMatchObject({
+      summary: { status: 'Waiting', waiting: waiting?.waiting },
+    });
+  });
+
+  it('org status keeps an older clarification visible beside ready work and ignores replays', async () => {
+    const { store, input, ben, maya, root } = await readyWork(2);
+    const updates: (string | null)[] = [];
+    const stop = store.onWorkChanged((id) => updates.push(id));
+    const first = await store.claimTicket(input);
+    if (first.status !== 'claimed') throw Error('Claim failed');
+    expect((await store.claimTicket(input)).status).toBe('replayed');
+    const ticketId = first.ticket.id;
+    const clarification = await store.createClarification({
+      actor: input.actor,
+      operationId: newOperationId(),
+      ticketId,
+      routeKind: 'brief',
+      blocking: true,
+      question: 'Which period?',
+    });
+    if (clarification.status !== 'created') throw Error('Clarification failed');
+    const summary = (await statuses(store)).get(ben);
+    expect(summary).toMatchObject({
+      status: 'Ready',
+      active: 0,
+      waits: [{ kind: 'clarification', actor: { agentId: maya } }],
+      latest: { kind: 'ticket-clarification-opened' },
+    });
+    expect(summary?.worklist).toHaveLength(1);
+    expect(
+      (
+        await store.claimTicket({
+          ...input,
+          actor: { kind: 'agent', agentId: root },
+          operationId: newOperationId(),
+        })
+      ).status,
+    ).toBe('rejected');
+    expect(updates).toHaveLength(2);
+    expect(updates[0]).toBe(input.operationId);
+    stop();
+  });
+
+  it('org status accepts only valid changes from the same workspace channel', async () => {
+    const { store, root } = await peerWork();
+    const peer = await open();
+    const sample = await open('sample');
+    await sample.setUp({ companyName: 'Northstar Studio', rootManagerName: 'Mira Chen' });
+    const ownerChanges: (string | null)[] = [];
+    const sampleChanges: (string | null)[] = [];
+    const ownerId = newOperationId();
+    const sampleId = newOperationId();
+    const received = new Promise<void>((resolve) => {
+      peer.onWorkChanged((id) => {
+        ownerChanges.push(id);
+        if (id === ownerId) resolve();
+      });
+    });
+    sample.onWorkChanged((id) => sampleChanges.push(id));
+    const channel = new BroadcastChannel(DATABASE_NAMES.owner + '-status');
+    try {
+      channel.postMessage({ message: 'PRIVATE-CHANNEL' });
+      channel.postMessage('PRIVATE-CHANNEL');
+      channel.postMessage('op-' + 'x'.repeat(256));
+      expect(
+        (await sample.createRootRequest({ operationId: sampleId, body: 'Sample request' })).status,
+      ).toBe('created');
+      expect(
+        (await store.createRootRequest({ operationId: ownerId, body: 'Owner request' })).status,
+      ).toBe('created');
+      await received;
+      expect((await statuses(peer)).get(root)?.nextItem?.ticket.key).toBe('AR-2');
+      expect((await statuses(sample)).has(root)).toBe(false);
+      expect(ownerChanges).toEqual([ownerId]);
+      expect(sampleChanges).toEqual([sampleId]);
+      expect(JSON.stringify(await diagnosticsOf(peer))).not.toContain('PRIVATE-CHANNEL');
+    } finally {
+      channel.close();
+    }
+  });
+
+  it('org status warns once when a closed channel cannot publish and preserves both committed writes', async () => {
+    const { store, root } = await peerWork();
+    const updates: (string | null)[] = [];
+    const stop = store.onWorkChanged((id) => updates.push(id));
+    // Capture the native channel so its next post hits the browser's closed-channel error.
+    const posts = vi.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const first = await store.createRootRequest({ operationId: newOperationId(), body: 'First' });
+    if (first.status !== 'created') throw Error('Create failed');
+    const channel = posts.mock.contexts[0];
+    if (!(channel instanceof BroadcastChannel)) throw Error('Missing workspace channel');
+    posts.mockRestore();
+    channel.close();
+    for (const body of ['Second', 'Third']) {
+      expect((await store.createRootRequest({ operationId: newOperationId(), body })).status).toBe(
+        'created',
+      );
+    }
+    stop();
+    const other = await open();
+    expect((await statuses(other)).get(root)?.worklist.map((item) => item.ticket.key)).toEqual([
+      'AR-2',
+      'AR-3',
+      'AR-4',
+    ]);
+    expect(updates.filter((id) => id === null)).toHaveLength(1);
+    expect(updates.filter((id) => id !== null)).toHaveLength(3);
+    const log = await diagnosticsOf(other);
+    expect(log.events.filter((row) => row.reason === 'live-unavailable')).toMatchObject([
+      { level: 'warn', errorType: 'InvalidStateError' },
+    ]);
+  });
+
+  it('org status orders a mixed queue and retains moved and completed activity despite irrelevant done fields', async () => {
+    const { store, input, childInput, revision, ben, maya } = await readyWork(1);
+    const claim = await store.claimTicket(input);
+    if (claim.status !== 'claimed' || claim.ticket.state.status !== 'in-progress')
+      throw Error('Claim failed');
+    const ticketId = claim.ticket.id;
+    expect((await statuses(store)).get(maya)?.latest).toMatchObject({
+      kind: 'ticket-delegated',
+      key: 'FIN-1',
+    });
+    const submission = await store.submitTicketForReview({
+      actor: input.actor,
+      operationId: newOperationId(),
+      ticketId,
+      expectedExecutionAttemptId: claim.ticket.state.executionAttemptId,
+      expectedActivityCount: claim.ticket.activityCount,
+      result: 'Private result',
+      evidence: [{ kind: 'note', body: 'Private evidence' }],
+    });
+    if (submission.status !== 'submitted') throw Error('Submission failed');
+    const assignment = await store.createChildDeliverable({
+      ...childInput,
+      expectedRevision: revision,
+      operationId: newOperationId(),
+    });
+    if (assignment.status !== 'created') throw Error('Child failed');
+    const mixed = (await statuses(store)).get(maya);
+    expect(mixed).toMatchObject({
+      status: 'Ready',
+      nextItem: { kind: 'review', ticket: { id: ticketId } },
+      worklist: [
+        { kind: 'review', ticket: { id: ticketId } },
+        { kind: 'assignment', ticket: { id: assignment.ticket.id } },
+      ],
+    });
+    expect(mixed?.worklist).toHaveLength(2);
+    expect(await store.loadAgentWork(maya)).toMatchObject({
+      status: 'loaded',
+      summary: { status: 'Ready', worklist: mixed?.worklist, nextItem: mixed?.nextItem },
+    });
+    const review = {
+      actor: { kind: 'agent' as const, agentId: maya },
+      ticketId,
+      expectedRevisionId: submission.revision.id,
+      expectedRevisionNumber: 1,
+    };
+    const started = await store.startTicketReview({ ...review, operationId: newOperationId() });
+    if (started.status !== 'review-started') throw Error('Review failed');
+    const done = await store.decideTicketReview({
+      ...review,
+      operationId: newOperationId(),
+      decision: 'approve',
+      feedback: '',
+      expectedReviewAttemptId: started.activity.id,
+    });
+    if (done.status !== 'approved') throw Error('Approval failed');
+    const db = await openHiveDatabase('owner', () => undefined);
+    await db.put('tickets', { ...done.ticket, openingMessage: '' });
+    db.close();
+    const result = await statuses(store);
+    expect(result.get(ben)).toMatchObject({
+      status: 'Idle',
+      latest: { kind: 'ticket-submitted', key: 'FIN-1' },
+    });
+    expect(result.get(maya)).toMatchObject({
+      status: 'Ready',
+      nextItem: { kind: 'assignment', ticket: { id: assignment.ticket.id } },
+      latest: { kind: 'ticket-approved', key: 'FIN-1' },
+    });
+  });
+
+  it('org status diagnostics distinguish invalid manager occupancy and an unknown assignee', async () => {
+    const { store, input, maya } = await readyWork(2);
+    const db = await openHiveDatabase('owner', () => undefined);
+    const assignments: Ticket[] = [];
+    for (let index = 0; index < 2; index++) {
+      const claim = await store.claimTicket({ ...input, operationId: newOperationId() });
+      if (claim.status !== 'claimed' || claim.ticket.state.status !== 'in-progress')
+        throw Error('Claim failed');
+      assignments.push({
+        ...claim.ticket,
+        assigneeAgentId: maya,
+        nextActor: { kind: 'agent', agentId: maya },
+        state: { ...claim.ticket.state, claimedByAgentId: maya },
+      });
+    }
+    for (const ticket of assignments) await db.put('tickets', ticket);
+    expect((await statuses(store)).get(maya)).toMatchObject({
+      status: 'Working',
+      active: 2,
+      target: 1,
+      draining: false,
+    });
+    const unknown = newAgentId();
+    const first = assignments[0];
+    if (!first) throw Error('Missing assignment');
+    await db.put('tickets', { ...first, assigneeAgentId: unknown });
+    db.close();
+    expect(await store.loadOrganizationStatus()).toMatchObject({
+      status: 'failed',
+      failure: { errorType: 'InvalidStoredData' },
+    });
+    const log = await diagnosticsOf(store);
+    expect(log.events.find((row) => row.reason === 'manager-over-capacity')).toMatchObject({
+      agentId: maya,
+      activeCapacity: 2,
+      targetCapacity: 1,
+      draining: false,
+      level: 'warn',
+      statusDecisions: assignments.map((ticket) => ({ item: 'active', ticketId: ticket.id })),
+    });
+    expect(log.events.find((row) => row.reason === 'unknown-assignee')).toMatchObject({
+      agentId: unknown,
+      ticketId: first.id,
+      expectedAgentCount: 1,
+      observedAgentCount: 0,
+      level: 'warn',
+    });
+    expect(log.events.at(-1)).toMatchObject({
+      event: 'organization.status',
+      level: 'error',
+      outcome: 'failed',
+      stage: 'validate',
+      errorType: 'InvalidStoredData',
+    });
+  });
+
+  it('org status diagnostics retain ordered work across numbered parts without titles or replies', async () => {
+    const { store, root, claim } = await peerWork();
+    const openedTicket = await store.createRootRequest({
+      operationId: newOperationId(),
+      body: 'Private draft',
+    });
+    if (openedTicket.status !== 'created') throw Error('Create failed');
+    const active = await claim(openedTicket.ticket);
+    for (let i = 0; i < 23; i++) {
+      expect(
+        (await store.createRootRequest({ operationId: newOperationId(), body: 'Private draft' }))
+          .status,
+      ).toBe('created');
+    }
+    const operationId = newOperationId();
+    const signals: (string | null)[] = [];
+    const stop = store.onWorkChanged((id) => signals.push(id));
+    const reply = await store.appendTicketMessage({
+      actor: { kind: 'agent', agentId: root },
+      ticketId: active.id,
+      operationId,
+      body: 'Private reply',
+    });
+    if (reply.status !== 'appended') throw Error('Reply failed');
+    expect(signals).toEqual([operationId]);
+    stop();
+    const work = await store.loadOrganizationStatus(operationId);
+    if (work.status !== 'loaded') throw Error('Read failed');
+    const manager = work.agents.get(root);
+    if (!manager) throw Error('Missing root status');
+    expect(manager.latest).toMatchObject({ kind: 'reply', key: active.key });
+    const log = await diagnosticsOf(store);
+    const parts = log.events.filter(
+      (row) =>
+        row.event === 'organization.status' &&
+        row.sourceOperationId === operationId &&
+        row.outcome === 'evaluated',
+    );
+    expect(parts.map((row) => row.decisionPart)).toEqual([0, 1]);
+    expect(
+      parts.every((row) => row.decisionParts === 2 && (row.statusDecisions?.length ?? 0) <= 25),
+    ).toBe(true);
+    const rows = parts.flatMap((row) => row.statusDecisions ?? []);
+    expect(rows.filter((row) => row.item === 'queued')).toMatchObject(
+      manager.worklist.map(({ ticket }, index) => ({ ticketId: ticket.id, position: index + 1 })),
+    );
+    expect(JSON.stringify(log)).not.toMatch(/Private draft|Private reply|Customer plan|Rowan/);
+  });
+
+  it('org status separates the submitter from queued, active and paused reviewers', async () => {
+    const { store, input, ben, maya, root, dana, revision } = await readyWork(1);
+    const claim = await store.claimTicket(input);
+    if (claim.status !== 'claimed' || claim.ticket.state.status !== 'in-progress')
+      throw Error('Claim failed');
+    const ticketId = claim.ticket.id;
+    const result = await store.submitTicketForReview({
+      actor: input.actor,
+      operationId: newOperationId(),
+      ticketId,
+      expectedExecutionAttemptId: claim.ticket.state.executionAttemptId,
+      expectedActivityCount: claim.ticket.activityCount,
+      result: 'Private result',
+      evidence: [{ kind: 'note', body: 'Private note' }],
+    });
+    if (result.status !== 'submitted') throw Error('Submission failed');
+    const queued = await statuses(store);
+    expect(queued.get(ben)).toMatchObject({
+      status: 'Waiting',
+      waits: [{ kind: 'review', actor: { agentId: maya } }],
+      latest: { kind: 'ticket-submitted' },
+    });
+    expect(queued.get(maya)).toMatchObject({ status: 'Ready', nextItem: { kind: 'review' } });
+    expect(await store.loadAgentWork(ben)).toMatchObject({ summary: { status: 'Waiting' } });
+    const actor = { kind: 'agent' as const, agentId: maya };
+    expect(
+      (
+        await store.startTicketReview({
+          actor,
+          operationId: newOperationId(),
+          ticketId,
+          expectedRevisionId: result.revision.id,
+          expectedRevisionNumber: 1,
+        })
+      ).status,
+    ).toBe('review-started');
+    expect((await statuses(store)).get(maya)).toMatchObject({ status: 'Working', active: 1 });
+    expect(
+      (
+        await store.requestQuestionAssistance({
+          actor,
+          operationId: newOperationId(),
+          originTicketId: ticketId,
+          targetAgentId: root,
+          blocking: true,
+          questionPrompt: 'Check assumptions?',
+        })
+      ).status,
+    ).toBe('dispatched');
+    expect((await statuses(store)).get(maya)).toMatchObject({
+      status: 'Waiting',
+      active: 0,
+      waits: [{ kind: 'question', actor: { agentId: root } }],
+    });
+    expect(
+      (
+        await store.saveOrganization({
+          actor: { kind: 'owner' },
+          expectedRevision: revision,
+          change: {
+            kind: 'profile',
+            agentId: ben,
+            managerId: dana,
+            role: '',
+            responsibilities: '',
+            scale: 2,
+          },
+        })
+      ).status,
+    ).toBe('saved');
+    const moved = await statuses(store);
+    expect(moved.get(maya)?.status).toBe('Idle');
+    expect(moved.get(dana)?.status).toBe('Waiting');
+    expect(await store.loadAgentWork(dana)).toMatchObject({ summary: { status: 'Waiting' } });
+  });
 
   it('claims two distinct SME attempts and keeps occupied work when Scale drains', async () => {
     const { store, tickets, input, ben, maya, revision } = await readyWork();

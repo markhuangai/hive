@@ -822,13 +822,56 @@ button.primary:hover:not(:disabled),
   flex-direction: column;
   flex-wrap: nowrap;
   gap: 0.45rem;
-  width: 14rem;
+  width: 17rem;
   min-height: 12rem;
   padding: 1rem;
   border: 1px solid var(--control);
   border-radius: var(--radius-card);
   background: var(--sheet);
   text-align: center;
+}
+
+.org-work {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  flex: 1 1 17rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.org-chart .org-work {
+  flex: none;
+  width: 100%;
+  margin: 0.2rem 0;
+  padding: 0.7rem;
+  border-radius: var(--radius-control);
+  background: var(--raised);
+}
+
+.org-status {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-left: 0.25rem;
+}
+
+.org-status strong,
+.org-current {
+  color: var(--ink);
+}
+
+.org-latest {
+  font-size: 0.86rem;
+}
+
+.org-work .ticket-key-link {
+  font-size: inherit;
+}
+
+.org-toggle {
+  width: 100%;
 }
 
 .org-chart .org-person[data-kind='root'] {

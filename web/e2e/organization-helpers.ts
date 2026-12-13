@@ -1,4 +1,19 @@
-import { expect, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { expect, test, type Page } from '@playwright/test';
+import type { DiagnosticExport } from '../src/workspace/diagnostics';
+
+export async function exportDiagnostics(page: Page, filename = 'diagnostics.json') {
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export diagnostics', exact: true }).click(),
+  ]);
+  const path = test.info().outputPath(filename);
+  await download.saveAs(path);
+  const saved = JSON.parse(await readFile(path, 'utf8')) as DiagnosticExport;
+  expect(saved.retainedCount).toBe(saved.events.length);
+  expect(saved.firstRetainedSequence).toBe(saved.events[0]?.sequence ?? null);
+  return saved;
+}
 
 export async function startCompany(page: Page, body = 'Prepare the annual report.') {
   await page.goto('/');
