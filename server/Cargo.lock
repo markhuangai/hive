@@ -783,6 +783,7 @@ name = "hive"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",
@@ -798,6 +799,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tower",
  "tower-sessions",
  "tower-sessions-sqlx-store",
  "tracing",

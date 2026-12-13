@@ -173,6 +173,7 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             *request.method(),
             axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
         );
+    let mut session_failure = None;
     let mut response = if !crate::config::allowed_request(host, origin, mutation, &state.origins) {
         Failure::new(StatusCode::FORBIDDEN, "origin-denied").into_response()
     } else if mcp {
@@ -191,13 +192,21 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             Err(failure) => failure.into_response(),
         }
     } else {
-        next.run(request).await
+        let (response, cause) = crate::diagnostics::session_response(next.run(request)).await;
+        session_failure = cause;
+        response
     };
     if route == "/api/sign-in"
         && response.status().is_server_error()
         && response.extensions().get::<Outcome>().is_none()
     {
         response = Failure::session(false).into_response();
+    }
+    if let Some(cause) = session_failure
+        && let Some(outcome) = response.extensions_mut().get_mut::<Outcome>()
+        && outcome.code == "session-store-failed"
+    {
+        outcome.cause = cause;
     }
     let status = response.status();
     let outcome = response.extensions().get::<Outcome>();
@@ -341,15 +350,18 @@ async fn enroll(State(state): State<AppState>, Json(input): Json<Enrollment>) ->
             "invalid-enrollment",
         ));
     }
-    let _permit = state
+    let permit = state
         .passwords
         .clone()
         .try_acquire_owned()
         .map_err(|_| Failure::new(StatusCode::SERVICE_UNAVAILABLE, "password-service"))?;
-    let hash = tokio::task::spawn_blocking(move || db::hash_password(&password))
-        .await
-        .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-task"))?
-        .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-hash"))?;
+    let hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        db::hash_password(&password)
+    })
+    .await
+    .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-task"))?
+    .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-hash"))?;
     let mut tx = state
         .pool
         .begin_with("BEGIN IMMEDIATE")
@@ -421,14 +433,17 @@ async fn sign_in(
         .map_err(Failure::storage)?;
     let (owner, hash) =
         row.ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "not-enrolled"))?;
-    let _permit = state
+    let permit = state
         .passwords
         .clone()
         .try_acquire_owned()
         .map_err(|_| Failure::new(StatusCode::SERVICE_UNAVAILABLE, "password-service"))?;
-    if !tokio::task::spawn_blocking(move || db::verify_password(&password, &hash))
-        .await
-        .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-task"))?
+    if !tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        db::verify_password(&password, &hash)
+    })
+    .await
+    .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "password-task"))?
     {
         return Err(Failure::new(StatusCode::UNAUTHORIZED, "invalid-password"));
     }

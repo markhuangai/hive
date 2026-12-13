@@ -122,7 +122,7 @@ async fn serve(
         ),
         mcp_config,
     );
-    let sessions = SessionManagerLayer::new(store)
+    let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
         .with_http_only(true)
         .with_secure(secure)

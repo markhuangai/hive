@@ -738,6 +738,23 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
             .unwrap(),
         0
     );
+    sqlx::query("DROP TABLE tower_sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let missing = reqwest::Client::new()
+        .post(service.url("/api/sign-in"))
+        .header("Origin", &service.base)
+        .json(&json!({"password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 500);
+    assert!(!missing.headers().contains_key("set-cookie"));
+    let missing_operation = missing.headers()["x-operation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     pool.close().await;
     service.stop();
     let events: Vec<Value> = service
@@ -751,6 +768,21 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
         .unwrap();
     assert_eq!(failed["event"], "session-store-failed");
     assert_eq!(failed["committed"], false);
+    assert_eq!(failed["reason"], "session-create-sqlite-1811");
+    let missing = events
+        .iter()
+        .find(|event| event["operationId"] == missing_operation && event["outcome"] == "failed")
+        .unwrap();
+    assert_eq!(missing["event"], "session-store-failed");
+    assert_eq!(missing["committed"], false);
+    assert_eq!(missing["reason"], "session-delete-sqlite-1");
+    let logs = service.logs();
+    for secret in [PASSWORD, code.as_str(), "acceptance-session-failure"] {
+        assert!(
+            !logs.contains(secret),
+            "session diagnostics exclude raw values"
+        );
+    }
 }
 
 #[tokio::test]
