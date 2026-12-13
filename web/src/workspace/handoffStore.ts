@@ -332,12 +332,11 @@ export function canReadPrivateQuestionRevisions(
 ): boolean {
   if (ticket.kind !== 'question') return true;
   if (!actor) return false;
-  if (sameActor(actor, ticket.requester)) return false;
-  if (actor.kind === 'agent' && actor.agentId === ticket.assigneeAgentId) return true;
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
-  if (!assignee) return false;
-  const currentReviewer = directReviewerForAgent(assignee);
-  return sameActor(actor, currentReviewer);
+  const currentReviewer = assignee ? directReviewerForAgent(assignee) : undefined;
+  if (currentReviewer && sameActor(actor, currentReviewer)) return true;
+  if (sameActor(actor, ticket.requester)) return false;
+  return actor.kind === 'agent' && actor.agentId === ticket.assigneeAgentId;
 }
 
 export function computeQueuePositions(
@@ -3220,7 +3219,13 @@ export async function resolveClarificationTx(
 
   if (ticket.state.status === 'waiting') {
     if (remainingOpen.length === 0 && ticket.escalationLink) {
-      nextActor = { kind: 'owner' };
+      const rawLinkedClar = await tx
+        .objectStore('ticketClarifications')
+        .get(ticket.escalationLink.clarificationId);
+      const linkedClar = rawLinkedClar
+        ? parseStrict(TicketClarificationSchema, rawLinkedClar, 'linked escalation clarification')
+        : undefined;
+      nextActor = linkedClar?.currentRespondent ?? { kind: 'owner' };
     } else if (remainingOpen.length === 0) {
       const assignee = organization.agents.find((a) => a.id === ticket.assigneeAgentId);
       if (ticket.state.resumeTo === 'todo') {

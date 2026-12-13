@@ -3888,7 +3888,7 @@ describe('replica pickup', () => {
       expect(resolvedEsc.clarification.resolution?.decision).not.toContain('STALE-ROOT-DRAFT');
     }
 
-    // 3. M-7 & CR2-13: TicketStateSchema rejects waiting(in-review) without paused revision and active review without claim fields.
+    // 3. M-7 & CR2-13: TicketStateSchema rejects waiting(in-review) without paused revision and active review missing any claim field.
     expect(
       TicketSchema.shape.state.safeParse({
         status: 'waiting',
@@ -3896,16 +3896,28 @@ describe('replica pickup', () => {
         resumeTo: 'in-review',
       }).success,
     ).toBe(false);
-    expect(
-      TicketSchema.shape.state.safeParse({
-        status: 'in-review',
-        revisionId: 'rev-missing-claim',
-        revisionNumber: 1,
-        submittedAt: new Date().toISOString(),
-        reviewer: { kind: 'owner' },
-        reviewPhase: 'active',
-      }).success,
-    ).toBe(false);
+    const validActiveReviewState = {
+      status: 'in-review' as const,
+      revisionId: 'rev-valid-claim',
+      revisionNumber: 1,
+      submittedAt: new Date().toISOString(),
+      reviewer: { kind: 'owner' as const },
+      reviewPhase: 'active' as const,
+      reviewClaimedAt: new Date().toISOString(),
+      reviewClaimedBy: { kind: 'owner' as const },
+      reviewAttemptId: newActivityId(),
+    };
+    expect(TicketSchema.shape.state.safeParse(validActiveReviewState).success).toBe(true);
+    for (const omittedField of ['reviewAttemptId', 'reviewClaimedAt', 'reviewClaimedBy'] as const) {
+      const incomplete = Object.fromEntries(
+        Object.entries(validActiveReviewState).filter(([key]) => key !== omittedField),
+      );
+      const parsed = TicketSchema.shape.state.safeParse(incomplete);
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues.some((issue) => issue.path.includes(omittedField))).toBe(true);
+      }
+    }
 
     // 4. CR-6 & M-2 & CR-4: Pending blocking Question reroutes on SME transfer and unblocked work resumes on SME's current board.
     const delToAda = await delegateAt(f.parent, adaId);
@@ -4286,8 +4298,18 @@ describe('replica pickup', () => {
       agentId: adaId,
     });
     expect(originAfterMgrMove.status).toBe('loaded');
-    if (originAfterMgrMove.status === 'loaded') {
+    if (originAfterMgrMove.status === 'loaded' && pendingBeforeMgrMove.status === 'requested') {
       expect(originAfterMgrMove.detail.ticket.state.status).toBe('todo');
+      const cancelledReq = originAfterMgrMove.detail.assistanceRequests?.find(
+        (req) => req.id === pendingBeforeMgrMove.assistanceRequest.id,
+      );
+      expect(cancelledReq?.status).toBe('cancelled');
+      const resolvedBlocker = originAfterMgrMove.detail.blockers?.find(
+        (blocker) =>
+          blocker.kind === 'question' &&
+          blocker.assistanceRequestId === pendingBeforeMgrMove.assistanceRequest.id,
+      );
+      expect(resolvedBlocker?.status).toBe('resolved');
     }
 
     // Verify customized sample with pre-existing SAL prefix opens cleanly and creates built-in Sales with an unused prefix (M-12).
@@ -4784,6 +4806,212 @@ describe('replica pickup', () => {
           (c) => c.id === escB.clarification.id,
         ),
       ).toBe(true);
+    }
+
+    // Resolving an unrelated nonblocking brief clarification on the owner escalation thread after owner reply preserves Rowan as nextActor.
+    const nonblockingBriefOnEsc = await f.store.createClarification({
+      actor: { kind: 'agent', agentId: f.root },
+      operationId: newOperationId(),
+      ticketId: escBOwner.ownerThread.id,
+      routeKind: 'brief',
+      blocking: false,
+      question: 'Confirm timeline label for escalation thread?',
+    });
+    if (nonblockingBriefOnEsc.status !== 'created') throw Error('nonblockingBriefOnEsc failed');
+    const resolvedBriefOnEsc = await f.store.resolveClarification({
+      actor: { kind: 'owner' },
+      operationId: newOperationId(),
+      ticketId: escBOwner.ownerThread.id,
+      clarificationId: nonblockingBriefOnEsc.clarification.id,
+      decision: 'Use Q3 label.',
+    });
+    expect(resolvedBriefOnEsc.status).toBe('resolved');
+    if (resolvedBriefOnEsc.status === 'resolved') {
+      expect(resolvedBriefOnEsc.ticket.state.status).toBe('waiting');
+      expect(resolvedBriefOnEsc.ticket.nextActor).toEqual({ kind: 'agent', agentId: f.root });
+    }
+  });
+
+  it('aborts owner-reply escalation sync atomically on corrupt ticket and allows requester-turned-reviewer review replays', async () => {
+    const f = await peerWork();
+
+    // 1. Corrupt an unrelated ticket during owner reply -> transaction aborts cleanly (no message, no receipt), exact retry succeeds after cleanup.
+    const escReq = await f.store.createClarification({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      routeKind: 'escalation',
+      blocking: true,
+      question: 'Need owner decision on scope',
+    });
+    if (escReq.status !== 'created') throw Error('escReq failed');
+    const escalatedToOwner = await f.store.advanceClarification({
+      actor: { kind: 'agent', agentId: f.root },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      clarificationId: escReq.clarification.id,
+      action: 'escalate-owner',
+      note: '',
+    });
+    if (escalatedToOwner.status !== 'escalated' || !escalatedToOwner.ownerThread) {
+      throw Error('escalatedToOwner failed');
+    }
+
+    const badTicketId = 'ticket-corrupt-owner-reply' as Ticket['id'];
+    const rawDb = await openDB<HiveDatabase>('hive-owner', 6);
+    await rawDb.put('tickets', {
+      id: badTicketId,
+      companyId: f.parent.companyId,
+      boardId: f.parent.boardId,
+      key: 'SAL-999',
+      sequenceNumber: 999,
+      kind: 'work',
+      state: { status: 'done', completedAt: new Date().toISOString() },
+      requester: { kind: 'owner' },
+      assigneeAgentId: f.sales,
+      nextActor: { kind: 'agent', agentId: f.sales },
+      brief: { title: 'Corrupt', outcome: 'Corrupt' },
+      openingMessage: '',
+      messageCount: 1,
+      activityCount: 1,
+      originalReadyAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as never);
+    rawDb.close();
+
+    const ownerReplyOpId = newOperationId();
+    const failedReply = await f.store.appendTicketMessage({
+      ticketId: escalatedToOwner.ownerThread.id,
+      actor: { kind: 'owner' },
+      body: 'Proceed with option B',
+      operationId: ownerReplyOpId,
+    });
+    expect(failedReply.status).toBe('failed');
+
+    // Verify rollback: no operation receipt, message count unchanged, no appended message.
+    const verifyDb = await openDB<HiveDatabase>('hive-owner', 6);
+    const receiptAfterAbort = await verifyDb.get('operations', ownerReplyOpId);
+    const threadAfterAbort = await verifyDb.get('tickets', escalatedToOwner.ownerThread.id);
+    expect(receiptAfterAbort).toBeUndefined();
+    expect(threadAfterAbort?.messageCount).toBe(escalatedToOwner.ownerThread.messageCount);
+    await verifyDb.delete('tickets', badTicketId);
+    verifyDb.close();
+
+    // Exact retry with the same operationId now appends and syncs sourceTicket.nextActor to Rowan.
+    const retriedReply = await f.store.appendTicketMessage({
+      ticketId: escalatedToOwner.ownerThread.id,
+      actor: { kind: 'owner' },
+      body: 'Proceed with option B',
+      operationId: ownerReplyOpId,
+    });
+    expect(retriedReply.status).toBe('appended');
+    const sourceAfterRetry = await f.store.loadTicketDetail(f.parent.id, {
+      kind: 'agent',
+      agentId: f.root,
+    });
+    expect(sourceAfterRetry.status).toBe('loaded');
+    if (sourceAfterRetry.status === 'loaded') {
+      expect(sourceAfterRetry.detail.ticket.nextActor).toEqual({
+        kind: 'agent',
+        agentId: f.root,
+      });
+    }
+
+    // 2. Manager M (Sales) requests a Question from sibling manager N (Maya), then N moves under M -> M is reviewer and startTicketReview exact replay succeeds.
+    const resolveEsc = await f.store.resolveClarification({
+      actor: { kind: 'agent', agentId: f.root },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      clarificationId: escReq.clarification.id,
+      decision: '',
+    });
+    if (resolveEsc.status !== 'resolved') throw Error('resolveEsc failed');
+    const salesReclaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.sales },
+      boardId: f.parent.boardId,
+      ticketId: f.parent.id,
+      operationId: newOperationId(),
+    });
+    if (salesReclaim.status !== 'claimed') throw Error('salesReclaim failed');
+
+    const mgrQuestion = await f.store.requestQuestionAssistance({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      originTicketId: f.parent.id,
+      targetAgentId: f.maya,
+      blocking: true,
+      questionPrompt: 'Share FY26 budget ceiling',
+    });
+    if (mgrQuestion.status !== 'dispatched' || !mgrQuestion.questionTicket) {
+      throw Error('mgrQuestion failed');
+    }
+
+    const mayaClaimQ = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: mgrQuestion.questionTicket.id,
+      operationId: newOperationId(),
+    });
+    if (mayaClaimQ.status !== 'claimed' || mayaClaimQ.ticket.state.status !== 'in-progress') {
+      throw Error('mayaClaimQ failed');
+    }
+    const mayaSubmitQ = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: mayaClaimQ.ticket.id,
+      expectedExecutionAttemptId: mayaClaimQ.ticket.state.executionAttemptId,
+      expectedActivityCount: mayaClaimQ.ticket.activityCount,
+      result: 'Budget ceiling is $1.2M',
+      evidence: [{ kind: 'note', body: 'FY26 plan tab' }],
+    });
+    if (mayaSubmitQ.status !== 'submitted') throw Error('mayaSubmitQ failed');
+
+    // Move Maya to report directly to Sales -> Sales is now Maya's direct reviewer.
+    const orgLoaded = await f.store.loadOrganization();
+    if (orgLoaded.status !== 'loaded') throw Error('orgLoaded failed');
+    const moveMayaUnderSales = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: orgLoaded.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: f.maya,
+        managerId: f.sales,
+        role: 'Finance lead',
+        responsibilities: 'Finance',
+      },
+    });
+    expect(moveMayaUnderSales.status).toBe('saved');
+
+    const startOpId = newOperationId();
+    const startFresh = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: startOpId,
+      ticketId: mayaSubmitQ.ticket.id,
+      expectedRevisionId: mayaSubmitQ.revision.id,
+      expectedRevisionNumber: mayaSubmitQ.revision.revision,
+    });
+    expect(startFresh.status).toBe('review-started');
+
+    const startReplay = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: startOpId,
+      ticketId: mayaSubmitQ.ticket.id,
+      expectedRevisionId: mayaSubmitQ.revision.id,
+      expectedRevisionNumber: mayaSubmitQ.revision.revision,
+    });
+    expect(startReplay.status).toBe('replayed');
+    if (startReplay.status === 'replayed') {
+      expect(startReplay.revision.result).toBe('Budget ceiling is $1.2M');
+    }
+
+    const detailAsNewReviewer = await f.store.loadTicketDetail(mayaSubmitQ.ticket.id, {
+      kind: 'agent',
+      agentId: f.sales,
+    });
+    expect(detailAsNewReviewer.status).toBe('loaded');
+    if (detailAsNewReviewer.status === 'loaded') {
+      expect(detailAsNewReviewer.detail.revisions?.[0]?.result).toBe('Budget ceiling is $1.2M');
     }
   });
 });

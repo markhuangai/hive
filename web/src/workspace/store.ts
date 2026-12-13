@@ -1506,9 +1506,10 @@ function createWorkspaceStore(
           ticket.kind === 'question' && actor !== undefined && actorsEqual(actor, ticket.requester);
         const canSeePrivateRevision = (rev: TicketRevision) => {
           if (ticket.kind !== 'question') return true;
-          if (!actor || isQuestionRequester) return false;
-          if (actor.kind === 'agent' && actor.agentId === rev.submittedByAgentId) return true;
-          return currentReviewer !== undefined && actorsEqual(actor, currentReviewer);
+          if (!actor) return false;
+          if (currentReviewer !== undefined && actorsEqual(actor, currentReviewer)) return true;
+          if (isQuestionRequester) return false;
+          return actor.kind === 'agent' && actor.agentId === rev.submittedByAgentId;
         };
         const visibleRevisions = allRevisions.flatMap((rev) => {
           if (canSeePrivateRevision(rev)) return [rev];
@@ -2232,79 +2233,96 @@ function createWorkspaceStore(
           recordedAt: createdAt,
         };
 
-        const messageWrites: Promise<unknown>[] = [
-          transaction.objectStore('tickets').put(updatedTicket),
-          transaction.objectStore('ticketMessages').add(message),
-          transaction.objectStore('operations').add(recordedOp),
-        ];
-        if (rootReplyForEscalation && ticket.escalationLink) {
-          const [rawClar, rawSource] = await Promise.all([
-            transaction
-              .objectStore('ticketClarifications')
-              .get(ticket.escalationLink.clarificationId),
-            transaction.objectStore('tickets').get(ticket.escalationLink.ticketId),
-          ]);
-          if (rawClar && rawSource) {
-            const clar = parseStored(TicketClarificationSchema, rawClar, 'clarification');
-            const sourceTicket = parseStored(TicketSchema, rawSource, 'source ticket');
-            if (clar.status === 'open') {
-              const rootActor: Actor = { kind: 'agent', agentId: ticket.assigneeAgentId };
-              const updatedClar = {
-                ...clar,
-                currentRespondent: rootActor,
-                updatedAt: createdAt,
-              };
-              messageWrites.push(transaction.objectStore('ticketClarifications').put(updatedClar));
-              if (sourceTicket.state.status === 'waiting') {
-                const [sourceBlockersRaw, allTicketsRaw, allClarsRaw] = await Promise.all([
-                  transaction
-                    .objectStore('ticketBlockers')
-                    .index('by-ticket')
-                    .getAll(sourceTicket.id),
-                  transaction.objectStore('tickets').getAll(),
-                  transaction.objectStore('ticketClarifications').getAll(),
-                ]);
-                const openBlockers = parseStored(
-                  z.array(TicketBlockerSchema),
-                  sourceBlockersRaw,
-                  'source blockers',
-                ).filter((b) => b.status === 'open');
-                const ticketsById = new Map(
-                  parseStored(z.array(TicketSchema), allTicketsRaw, 'tickets').map((t) => [
-                    t.id,
-                    t,
-                  ]),
+        const messageWrites: Promise<unknown>[] = [];
+        try {
+          messageWrites.push(
+            transaction.objectStore('tickets').put(updatedTicket),
+            transaction.objectStore('ticketMessages').add(message),
+            transaction.objectStore('operations').add(recordedOp),
+          );
+          if (rootReplyForEscalation && ticket.escalationLink) {
+            const [rawClar, rawSource] = await Promise.all([
+              transaction
+                .objectStore('ticketClarifications')
+                .get(ticket.escalationLink.clarificationId),
+              transaction.objectStore('tickets').get(ticket.escalationLink.ticketId),
+            ]);
+            if (rawClar && rawSource) {
+              const clar = parseStored(TicketClarificationSchema, rawClar, 'clarification');
+              const sourceTicket = parseStored(TicketSchema, rawSource, 'source ticket');
+              if (clar.status === 'open') {
+                const rootActor: Actor = { kind: 'agent', agentId: ticket.assigneeAgentId };
+                const updatedClar = {
+                  ...clar,
+                  currentRespondent: rootActor,
+                  updatedAt: createdAt,
+                };
+                messageWrites.push(
+                  transaction.objectStore('ticketClarifications').put(updatedClar),
                 );
-                const clarsById = new Map(
-                  parseStored(
-                    z.array(TicketClarificationSchema),
-                    allClarsRaw,
-                    'clarifications',
-                  ).map((c) => [c.id, c]),
-                );
-                clarsById.set(updatedClar.id, updatedClar);
-                const nextSourceActor = resolveWaitingNextActor(
-                  sourceTicket,
-                  openBlockers,
-                  ticketsById,
-                  clarsById,
-                );
-                if (!actorsEqual(sourceTicket.nextActor, nextSourceActor)) {
-                  const updatedSource: Ticket = {
-                    ...sourceTicket,
-                    nextActor: nextSourceActor,
-                    updatedAt: createdAt,
-                  };
-                  messageWrites.push(transaction.objectStore('tickets').put(updatedSource));
-                  if (updatedSource.kind === 'question') {
-                    await syncWaitingParentsForQuestion(transaction, updatedSource, messageWrites);
+                if (sourceTicket.state.status === 'waiting') {
+                  const [sourceBlockersRaw, allTicketsRaw, allClarsRaw] = await Promise.all([
+                    transaction
+                      .objectStore('ticketBlockers')
+                      .index('by-ticket')
+                      .getAll(sourceTicket.id),
+                    transaction.objectStore('tickets').getAll(),
+                    transaction.objectStore('ticketClarifications').getAll(),
+                  ]);
+                  const openBlockers = parseStored(
+                    z.array(TicketBlockerSchema),
+                    sourceBlockersRaw,
+                    'source blockers',
+                  ).filter((b) => b.status === 'open');
+                  const ticketsById = new Map(
+                    parseStored(z.array(TicketSchema), allTicketsRaw, 'tickets').map((t) => [
+                      t.id,
+                      t,
+                    ]),
+                  );
+                  const clarsById = new Map(
+                    parseStored(
+                      z.array(TicketClarificationSchema),
+                      allClarsRaw,
+                      'clarifications',
+                    ).map((c) => [c.id, c]),
+                  );
+                  clarsById.set(updatedClar.id, updatedClar);
+                  const nextSourceActor = resolveWaitingNextActor(
+                    sourceTicket,
+                    openBlockers,
+                    ticketsById,
+                    clarsById,
+                  );
+                  if (!actorsEqual(sourceTicket.nextActor, nextSourceActor)) {
+                    const updatedSource: Ticket = {
+                      ...sourceTicket,
+                      nextActor: nextSourceActor,
+                      updatedAt: createdAt,
+                    };
+                    messageWrites.push(transaction.objectStore('tickets').put(updatedSource));
+                    if (updatedSource.kind === 'question') {
+                      await syncWaitingParentsForQuestion(
+                        transaction,
+                        updatedSource,
+                        messageWrites,
+                      );
+                    }
                   }
                 }
               }
             }
           }
+          await Promise.all([...messageWrites, transaction.done]);
+        } catch (error) {
+          try {
+            transaction.abort();
+          } catch {
+            // Transaction may already be aborted.
+          }
+          await Promise.allSettled([...messageWrites, transaction.done]);
+          throw error;
         }
-        await Promise.all([...messageWrites, transaction.done]);
 
         await log.record({
           level: 'info',
