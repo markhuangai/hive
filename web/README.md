@@ -20,10 +20,12 @@ npm run format:check
 npm run test:unit
 npm run build
 npx playwright install --with-deps chromium
+npm run build:live
+cargo build --release --locked --manifest-path ../server/Cargo.toml
 npm run test:e2e
 ```
 
-`npm run test:e2e` serves the production build from `dist/`, so run `npm run build` first.
+`npm run test:e2e` serves the prototype production build from `dist/` and starts the live release executable, so build both first. Use `npm run test:e2e -- --project chromium` for prototype-only checks.
 
 ## Live owner access and coverage
 

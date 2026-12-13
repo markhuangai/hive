@@ -48,9 +48,10 @@ Use cargo-llvm-cov 0.9.4 with the pinned toolchain and `llvm-tools-preview`. Roo
 The default `HIVE_LOG=info` writes JSON to stderr. Hive filters dependency logging so HTTP headers and MCP session IDs cannot enter the capture. Each request has an operation ID and request ID. Startup records the actual address, schema, app version and embedded UI identity. WARN identifies code replay, expiry, missing access, revocation and invalid origin. ERROR identifies a failed required operation, its safe cause and commit status. Passwords, codes, tokens, cookies and credential digests are excluded.
 
 Capture four rotated files of up to 1 MiB each from the repository root.
+Stop the existing service, then restart it with the same data directory and capture enabled. The example uses the ignored `server/hive-data` directory from setup. Run the reader in another terminal.
 
 ```sh
-server/target/release/hive serve --data-dir ./hive-data 2> >(python3 scripts/collect-logs.py ./hive-logs)
+server/target/release/hive serve --data-dir ./server/hive-data 2> >(python3 scripts/collect-logs.py ./hive-logs)
 python3 scripts/collect-logs.py --read ./hive-logs | jq -c --arg id "$operation_id" 'select(.operationId == $id or .parentOperationId == $id)'
 ```
 

@@ -102,7 +102,10 @@ def main():
             fixture.chmod(0o600)
             env = {**os.environ, "HIVE_PACKAGE_FIXTURE": str(fixture)}
             run("cargo", "test", "--locked", "--manifest-path", "server/Cargo.toml", "--test", "owner_access", "packaged_clients", "--", "--ignored", "--exact", env=env)
-            assert (directory / "receipt").read_text() == "browser-api-and-real-mcp-passed"
+            receipt = json.loads((directory / "receipt").read_text())
+            assert receipt["status"] == "browser-api-and-real-mcp-passed"
+            values = json.loads(fixture.read_text())
+            fixture.write_text(json.dumps({**values, "ownerId": receipt["ownerId"]}))
             run("docker", "restart", "--time", "10", name, stdout=subprocess.DEVNULL)
             wait(url)
             run("npm", "--prefix", "web", "exec", "--", "playwright", "test", "--config", "web/e2e/live/packaging.config.ts", env=env)

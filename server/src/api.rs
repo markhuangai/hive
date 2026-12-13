@@ -193,6 +193,12 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     } else {
         next.run(request).await
     };
+    if route == "/api/sign-in"
+        && response.status().is_server_error()
+        && response.extensions().get::<Outcome>().is_none()
+    {
+        response = Failure::session(false).into_response();
+    }
     let status = response.status();
     let outcome = response.extensions().get::<Outcome>();
     let code = outcome.map_or(
@@ -427,7 +433,6 @@ async fn sign_in(
         .insert("owner", &owner)
         .await
         .map_err(|_| Failure::session(false))?;
-    session.save().await.map_err(|_| Failure::session(false))?;
     Ok(success(
         serde_json::json!({"status":"authenticated","ownerId":owner,"company":null}),
         Some(owner),
@@ -494,14 +499,28 @@ async fn mint(
     ))
 }
 
-async fn revoke(State(state): State<AppState>, session: Session) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeInput {
+    credential_id: Uuid,
+}
+
+async fn revoke(
+    State(state): State<AppState>,
+    session: Session,
+    Json(input): Json<RevokeInput>,
+) -> ApiResult {
     let owner = owner(&session, &state).await?;
-    sqlx::query("UPDATE credentials SET revoked_at=? WHERE owner_id=? AND revoked_at IS NULL")
+    let revoked = sqlx::query("UPDATE credentials SET revoked_at=? WHERE owner_id=? AND credential_id=? AND revoked_at IS NULL")
         .bind(db::now())
         .bind(&owner)
+        .bind(input.credential_id.to_string())
         .execute(&state.pool)
         .await
         .map_err(Failure::storage)?;
+    if revoked.rows_affected() != 1 {
+        return Err(Failure::new(StatusCode::CONFLICT, "credential-changed"));
+    }
     Ok(success(
         serde_json::json!({"status":"revoked"}),
         Some(owner),

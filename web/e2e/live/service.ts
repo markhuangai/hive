@@ -1,8 +1,21 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { test as base, expect } from '@playwright/test';
+
+async function finish(child: ChildProcess, signal?: NodeJS.Signals) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit', { signal: AbortSignal.timeout(10_000) });
+  if (signal) child.kill(signal);
+  try {
+    await exited;
+  } catch (error) {
+    child.kill('SIGKILL');
+    throw error;
+  }
+}
 
 export class LiveService {
   readonly binary = resolve('../server/target/release/hive');
@@ -30,7 +43,7 @@ export class LiveService {
         '--listen',
         this.url ? new URL(this.url).host : '127.0.0.1:0',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'] },
+      { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, HIVE_LOG: 'info' } },
     );
     if (!this.child.stderr || !this.collector.stdin) throw new Error('Missing diagnostic pipes');
     this.child.stderr.pipe(this.collector.stdin);
@@ -46,7 +59,13 @@ export class LiveService {
         while ((end = lines.indexOf('\n')) >= 0) {
           const line = lines.slice(0, end);
           lines = lines.slice(end + 1);
-          const parsed = JSON.parse(line) as { event?: string; address?: string };
+          let parsed: { event?: string; address?: string };
+          try {
+            parsed = JSON.parse(line) as typeof parsed;
+          } catch {
+            reject(new Error('Hive startup output was not valid diagnostic JSON'));
+            return;
+          }
           if (parsed.event === 'listening' && parsed.address) {
             this.url = `http://${parsed.address}`;
             accept();
@@ -76,26 +95,16 @@ export class LiveService {
 
   async stop() {
     const child = this.child;
-    if (child && child.exitCode === null) {
-      const exited = new Promise<void>((accept) => {
-        child.once('exit', () => {
-          accept();
-        });
-      });
-      child.kill('SIGTERM');
-      await exited;
-    }
-    this.child = null;
     const collector = this.collector;
-    if (collector && collector.exitCode === null)
-      await new Promise<void>((accept) => {
-        collector.once('exit', () => {
-          accept();
-        });
-      });
-    if (collector && collector.exitCode !== 0)
-      throw new Error('Diagnostic collector did not complete');
+    const stopped = await Promise.allSettled([
+      ...(child ? [finish(child, 'SIGTERM')] : []),
+      ...(collector ? [finish(collector)] : []),
+    ]);
+    this.child = null;
     this.collector = null;
+    for (const result of stopped) if (result.status === 'rejected') throw result.reason;
+    if ((child && child.exitCode !== 0) || (collector && collector.exitCode !== 0))
+      throw new Error('Hive or diagnostic collector did not complete successfully');
   }
 
   async logs() {
@@ -111,12 +120,17 @@ export const test = base.extend<{ live: LiveService }>({
       await live.start();
       await runFixture(live);
     } finally {
-      await live.stop();
-      if (info.status !== info.expectedStatus) {
-        await info.attach('service-log', {
-          body: await live.logs(),
-          contentType: 'application/jsonl',
-        });
+      let stopped = false;
+      try {
+        await live.stop();
+        stopped = true;
+      } finally {
+        if (!stopped || info.status !== info.expectedStatus) {
+          await info.attach('service-log', {
+            body: await live.logs(),
+            contentType: 'application/jsonl',
+          });
+        }
       }
     }
   },

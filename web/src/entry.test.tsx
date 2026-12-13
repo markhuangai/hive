@@ -1,5 +1,21 @@
-import { expect, test } from 'vitest';
+import { afterEach, expect, test } from 'vitest';
 import { page } from 'vitest/browser';
+import { DATABASE_NAMES } from './workspace/database';
+
+afterEach(async () => {
+  await new Promise<void>((accept, reject) => {
+    const request = indexedDB.deleteDatabase(DATABASE_NAMES.owner);
+    request.onsuccess = () => {
+      accept();
+    };
+    request.onerror = () => {
+      reject(request.error ?? new Error('Prototype cleanup failed'));
+    };
+    request.onblocked = () => {
+      reject(new Error('Prototype store did not close for cleanup'));
+    };
+  });
+});
 
 test('the prototype entry creates the real application and persists setup through navigation', async () => {
   window.history.replaceState({}, '', '/');

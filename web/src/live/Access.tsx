@@ -3,6 +3,7 @@ import {
   AccessFailure,
   confirmReconciliation,
   enroll,
+  hasUnconfirmedWrite,
   mintCredential,
   readCredential,
   readSession,
@@ -11,6 +12,7 @@ import {
   signOut,
   type Credential,
   type LiveSession,
+  type MintedCredential,
 } from './api';
 
 const messages: Readonly<Record<string, string>> = {
@@ -21,6 +23,8 @@ const messages: Readonly<Record<string, string>> = {
   'code-expired': 'This enrollment code has expired. Generate a fresh code on the host.',
   'owner-exists': 'An owner already exists. Sign in to continue.',
   'credential-exists': 'A credential already exists. Reconnect to check its status.',
+  'credential-changed': 'The active credential changed. Reconnect before revoking it.',
+  'reconciliation-required': 'Reconnect to confirm the previous write before another action.',
   unauthenticated: 'Your session has ended. Sign in again.',
   'connection-failed': 'Cannot connect to Hive. Reconnect to check the latest state.',
 };
@@ -28,7 +32,7 @@ const messages: Readonly<Record<string, string>> = {
 export function Access() {
   const [session, setSession] = useState<LiveSession | null>(null);
   const [credential, setCredential] = useState<Credential>(null);
-  const [token, setToken] = useState('');
+  const [issued, setIssued] = useState<MintedCredential | null>(null);
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -41,6 +45,7 @@ export function Access() {
     confirmReconciliation();
     setSession(next);
     setCredential(active);
+    setIssued((current) => (current?.id === active?.id ? current : null));
     return next;
   }, []);
 
@@ -76,8 +81,8 @@ export function Access() {
     setNotice('');
     try {
       await work();
-      await refresh();
       setNotice(success);
+      await refresh();
     } catch (error) {
       showFailure(error);
     } finally {
@@ -89,6 +94,11 @@ export function Access() {
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    const bytes = new TextEncoder().encode(password).length;
+    if (bytes < 12 || bytes > 256) {
+      setFailure('Use a password of 12 to 256 UTF-8 bytes.');
+      return;
+    }
     void act(
       async () => {
         if (session?.status === 'enrollment-required') await enroll(code, password);
@@ -99,6 +109,8 @@ export function Access() {
         : 'Signed in.',
     );
   }
+
+  const cannotWrite = busy || hasUnconfirmedWrite();
 
   return (
     <main className="app-shell">
@@ -128,7 +140,7 @@ export function Access() {
                       setCode(e.target.value);
                     }}
                     required
-                    disabled={busy}
+                    disabled={cannotWrite}
                   />
                 </label>
               </>
@@ -140,17 +152,15 @@ export function Access() {
                 autoComplete={
                   session.status === 'enrollment-required' ? 'new-password' : 'current-password'
                 }
-                minLength={12}
-                maxLength={256}
                 value={password}
                 onChange={(e) => {
                   setPassword(e.target.value);
                 }}
                 required
-                disabled={busy}
+                disabled={cannotWrite}
               />
             </label>
-            <button type="submit" disabled={busy}>
+            <button type="submit" disabled={cannotWrite}>
               {session.status === 'enrollment-required' ? 'Enroll owner' : 'Sign in'}
             </button>
           </form>
@@ -165,10 +175,10 @@ export function Access() {
             {credential ? (
               <>
                 <p>One credential is active.</p>
-                {token ? (
+                {issued && issued.id === credential.id ? (
                   <>
                     <label htmlFor="mcp-credential">MCP credential</label>
-                    <textarea id="mcp-credential" readOnly value={token} />
+                    <textarea id="mcp-credential" readOnly value={issued.token} />
                   </>
                 ) : (
                   <p>
@@ -177,10 +187,10 @@ export function Access() {
                   </p>
                 )}
                 <button
-                  disabled={busy}
+                  disabled={cannotWrite}
                   onClick={() => {
-                    setToken('');
-                    void act(revokeCredential, 'Credential revoked.');
+                    setIssued(null);
+                    void act(() => revokeCredential(credential.id), 'Credential revoked.');
                   }}
                 >
                   Revoke credential
@@ -188,10 +198,10 @@ export function Access() {
               </>
             ) : (
               <button
-                disabled={busy}
+                disabled={cannotWrite}
                 onClick={() =>
                   void act(async () => {
-                    setToken(await mintCredential());
+                    setIssued(await mintCredential());
                   }, 'Credential created. Store it securely. It is shown once.')
                 }
               >
@@ -199,9 +209,9 @@ export function Access() {
               </button>
             )}
             <button
-              disabled={busy}
+              disabled={cannotWrite}
               onClick={() => {
-                setToken('');
+                setIssued(null);
                 void act(signOut, 'Signed out.');
               }}
             >

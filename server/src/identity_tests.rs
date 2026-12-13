@@ -53,10 +53,10 @@ fn random_credentials_are_independent_and_passwords_verify_with_argon2id() {
     }
     assert!(!db::valid_password("short"));
     assert!(!db::valid_password(&"a".repeat(257)));
-    assert!(db::valid_password("strong test password"));
-    let hash = db::hash_password("strong test password").unwrap();
+    assert!(db::valid_password(&a));
+    let hash = db::hash_password(&a).unwrap();
     assert!(hash.starts_with("$argon2id$"));
-    assert!(db::verify_password("strong test password", &hash));
-    assert!(!db::verify_password("wrong password", &hash));
-    assert!(!db::verify_password("strong test password", "invalid"));
+    assert!(db::verify_password(&a, &hash));
+    assert!(!db::verify_password(&b, &hash));
+    assert!(!db::verify_password(&a, "invalid"));
 }

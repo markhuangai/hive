@@ -109,16 +109,18 @@ async fn serve(
         instance_id: instance,
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
+    let mcp_config = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins.clone())
+        .enforce_origin_validation()
+        .with_json_response(true);
+    let cancellation = mcp_config.cancellation_token.clone();
     let mcp = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         || Ok(mcp::Identity),
         Arc::new(
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
         ),
-        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
-            .with_allowed_hosts(hosts)
-            .with_allowed_origins(origins.clone())
-            .enforce_origin_validation()
-            .with_json_response(true),
+        mcp_config,
     );
     let sessions = SessionManagerLayer::new(store)
         .with_name("hive.sid")
@@ -145,10 +147,11 @@ async fn serve(
         0,
         false,
     );
-    let terminate = async {
+    let terminate = async move {
         let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=signal.recv()=>{} }
+        cancellation.cancel();
     };
     axum::serve(listener, api::observed(app, state))
         .with_graceful_shutdown(terminate)

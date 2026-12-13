@@ -31,6 +31,8 @@ def main():
         for event in events:
             if "sequence" in event:
                 instances.setdefault(event["instanceId"], []).append(event["sequence"])
+        for sequence in instances.values():
+            sequence.sort()
         summary = {
             "earliestRetainedUtc": events[0]["timestamp"] if events else None,
             "instances": {

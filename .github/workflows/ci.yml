@@ -91,7 +91,9 @@ jobs:
 
       - name: Run UI unit tests
         working-directory: web
-        run: npm run test:unit
+        run: |
+          node --test ../scripts/run-web-tests.test.mjs
+          npm run test:unit
 
       - name: Run UI integration tests with native Chromium storage
         working-directory: web
@@ -141,4 +143,6 @@ jobs:
         with:
           name: live-service-failure-logs
           retention-days: 7
-          path: web/test-results/**/attachments/*.jsonl
+          path: |
+            web/test-results/**/attachments/*.jsonl
+            web/test-results/integration-service/**/service.jsonl*

@@ -361,7 +361,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     assert!(!status.contains(token));
     assert_eq!(
         service
-            .post("/api/credential/revoke", json!({}))
+            .post("/api/credential/revoke", json!({"credentialId":body["id"]}))
             .await
             .status(),
         200
@@ -519,10 +519,8 @@ async fn packaged_clients() {
         .await
         .unwrap();
     assert_eq!(mint.status(), 200);
-    let token = mint.json::<Value>().await.unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let credential = mint.json::<Value>().await.unwrap();
+    let token = credential["token"].as_str().unwrap().to_owned();
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(&token),
     );
@@ -542,7 +540,7 @@ async fn packaged_clients() {
     let revoke = client
         .post(format!("{base}/api/credential/revoke"))
         .header("Origin", base)
-        .json(&json!({}))
+        .json(&json!({"credentialId":credential["id"]}))
         .send()
         .await
         .unwrap();
@@ -565,7 +563,273 @@ async fn packaged_clients() {
     );
     std::fs::write(
         data["receipt"].as_str().unwrap(),
-        "browser-api-and-real-mcp-passed",
+        json!({"status":"browser-api-and-real-mcp-passed","ownerId":owner}).to_string(),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn stale_revocation_does_not_revoke_a_replacement_credential() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    async fn mint(service: &Service) -> Value {
+        let operation = uuid::Uuid::new_v4().to_string();
+        let response = service
+            .client
+            .post(service.url("/api/credential"))
+            .header("Origin", &service.base)
+            .header("x-operation-id", &operation)
+            .json(&json!({"operationId":operation}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.json().await.unwrap()
+    }
+    let first = mint(&service).await;
+    assert_eq!(
+        service
+            .post(
+                "/api/credential/revoke",
+                json!({"credentialId":first["id"]})
+            )
+            .await
+            .status(),
+        200
+    );
+    let replacement = mint(&service).await;
+    let stale = service
+        .post(
+            "/api/credential/revoke",
+            json!({"credentialId":first["id"]}),
+        )
+        .await;
+    assert_eq!(
+        stale.status(),
+        409,
+        "stale tab cannot revoke the replacement"
+    );
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["code"],
+        "credential-changed"
+    );
+    let current: Value = service
+        .client
+        .get(service.url("/api/credential"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["credential"]["id"], replacement["id"]);
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(service.url("/mcp"))
+            .auth_header(replacement["token"].as_str().unwrap()),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+    assert!(
+        client
+            .call_tool(CallToolRequestParams::new("identity"))
+            .await
+            .is_ok()
+    );
+    let _ = client.cancel().await;
+    service.stop();
+}
+
+#[tokio::test]
+async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER reject_duplicate_session_save BEFORE UPDATE ON tower_sessions BEGIN SELECT RAISE(ABORT, 'duplicate-session-save'); END").execute(&pool).await.unwrap();
+    let login = service
+        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .await;
+    assert_eq!(
+        login.status(),
+        200,
+        "one successful session write must issue its cookie"
+    );
+    assert!(login.headers().contains_key("set-cookie"));
+    assert_eq!(
+        service
+            .client
+            .get(service.url("/api/identity"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    sqlx::query("DROP TRIGGER reject_duplicate_session_save")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER reject_session_insert BEFORE INSERT ON tower_sessions BEGIN SELECT RAISE(ABORT, 'acceptance-session-failure'); END").execute(&pool).await.unwrap();
+    let failed = service
+        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .await;
+    assert_eq!(failed.status(), 500);
+    assert!(!failed.headers().contains_key("set-cookie"));
+    let operation = failed.headers()["x-operation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tower_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    pool.close().await;
+    service.stop();
+    let events: Vec<Value> = service
+        .logs()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let failed = events
+        .iter()
+        .find(|event| event["operationId"] == operation && event["outcome"] == "failed")
+        .unwrap();
+    assert_eq!(failed["event"], "session-store-failed");
+    assert_eq!(failed["committed"], false);
+}
+
+#[tokio::test]
+async fn shutdown_closes_an_open_legacy_mcp_stream() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    service
+        .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+        .await;
+    service
+        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .await;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mint: Value = service
+        .client
+        .post(service.url("/api/credential"))
+        .header("Origin", &service.base)
+        .header("x-operation-id", &operation)
+        .json(&json!({"operationId":operation}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let initialize = client.post(service.url("/mcp")).bearer_auth(mint["token"].as_str().unwrap()).header("Accept", "application/json, text/event-stream").json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"shutdown-acceptance","version":"1"}}})).send().await.unwrap();
+    assert_eq!(initialize.status(), 200);
+    let session = initialize.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let initialized = client
+        .post(service.url("/mcp"))
+        .bearer_auth(mint["token"].as_str().unwrap())
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session)
+        .header("mcp-protocol-version", "2025-03-26")
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(initialized.status().is_success());
+    let stream = client
+        .get(service.url("/mcp"))
+        .bearer_auth(mint["token"].as_str().unwrap())
+        .header("Accept", "text/event-stream")
+        .header("mcp-session-id", &session)
+        .header("mcp-protocol-version", "2025-03-26")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    service.stop();
+    drop(stream);
+    assert!(service.logs().contains("\"event\":\"shutdown\""));
+}
+
+#[tokio::test]
+async fn collector_completeness_accepts_out_of_order_real_events() {
+    let mut service = Service::start().await;
+    service.stop();
+    let events: Vec<Value> = service
+        .logs()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["sequence"].is_u64())
+        .take(3)
+        .collect();
+    assert_eq!(events.len(), 3);
+    let reordered = [&events[1], &events[0], &events[2]];
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("service.jsonl"),
+        reordered
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let output = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/collect-logs.py"
+        ))
+        .arg("--read")
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let instance = report["instances"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(instance["firstSequence"], 1);
+    assert_eq!(instance["gaps"], json!([]));
+    assert_eq!(instance["truncated"], false);
+    let actual: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        actual,
+        reordered.iter().map(|v| (*v).clone()).collect::<Vec<_>>()
+    );
 }
