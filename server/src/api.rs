@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 pub struct AppState {
     pub pool: SqlitePool,
     pub origins: Arc<Vec<String>>,
+    pub loopback_http: bool,
     pub instance_id: Arc<str>,
     pub passwords: Arc<Semaphore>,
 }
@@ -184,17 +185,16 @@ pub async fn renew_session(
     let id = session.id().unwrap().to_string();
     match refresh_session(&state.pool, &id).await {
         Ok((Some(previous), Some(resulting), 1)) => {
-            let secure = state
-                .origins
-                .iter()
-                .any(|origin| origin.starts_with("https://"));
-            let cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
+            let mut cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
                 .path("/")
                 .http_only(true)
                 .same_site(tower_sessions::cookie::SameSite::Strict)
-                .secure(secure)
-                .max_age(time::Duration::days(7))
+                .secure(true)
+                .max_age(crate::INACTIVITY)
                 .build();
+            if state.loopback_http {
+                cookie.set_secure(None);
+            }
             response.headers_mut().append(
                 header::SET_COOKIE,
                 HeaderValue::from_str(&cookie.to_string()).expect("session cookie header"),
@@ -238,7 +238,7 @@ async fn refresh_session(
         tx.commit().await.map_err(session_renewal_error)?;
         return Ok((previous, None, 0));
     };
-    let resulting = previous.max(now + time::Duration::days(7));
+    let resulting = previous.max(now + crate::INACTIVITY);
     let matched =
         sqlx::query("UPDATE tower_sessions SET expiry_date=? WHERE id=? AND expiry_date>?")
             .bind(resulting)
@@ -517,8 +517,18 @@ async fn setup_company(
     let principal = Principal::Owner {
         owner_id: owner.clone(),
     };
-    let snapshot = crate::organization::setup(&state.pool, &principal, input, &operation).await?;
-    Ok(success(snapshot, Some(owner), true, "company-ready"))
+    let (snapshot, created) =
+        crate::organization::setup(&state.pool, &principal, input, &operation).await?;
+    Ok(success(
+        snapshot,
+        Some(owner),
+        created,
+        if created {
+            "company-ready"
+        } else {
+            "setup-replayed"
+        },
+    ))
 }
 
 async fn organization(State(state): State<AppState>, session: Session) -> ApiResult {
@@ -729,6 +739,12 @@ async fn sign_in(
     {
         return Err(Failure::new(StatusCode::UNAUTHORIZED, "invalid-password"));
     }
+    let principal = Principal::Owner {
+        owner_id: owner.clone(),
+    };
+    let company = crate::organization::read(&state.pool, &principal)
+        .await?
+        .map(|snapshot| snapshot.company);
     session
         .cycle_id()
         .await
@@ -737,12 +753,6 @@ async fn sign_in(
         .insert("owner", &owner)
         .await
         .map_err(|_| Failure::session(false))?;
-    let principal = Principal::Owner {
-        owner_id: owner.clone(),
-    };
-    let company = crate::organization::read(&state.pool, &principal)
-        .await?
-        .map(|snapshot| snapshot.company);
     Ok(success(
         serde_json::json!({"status":"authenticated","ownerId":owner,"company":company}),
         Some(owner),

@@ -285,6 +285,10 @@ fn valid_time(value: &str) -> bool {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).is_ok()
 }
 
+fn invalid_name(value: &str) -> bool {
+    value.trim().is_empty() || value.contains('\0')
+}
+
 fn valid_prefix(value: &str) -> bool {
     (1..=4).contains(&value.len())
         && value
@@ -296,7 +300,7 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
     let org = &snapshot.organization;
     if !valid_id(&snapshot.company.id.0, "company-")
         || snapshot.company.id != org.company_id
-        || snapshot.company.name.trim().is_empty()
+        || invalid_name(&snapshot.company.name)
         || !valid_time(&snapshot.company.created_at)
         || org.org_revision < 0
         || !valid_id(&org.root_agent_id.0, "agent-")
@@ -336,7 +340,7 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
         if !valid_id(&board.id.0, "board-")
             || board.company_id != org.company_id
             || !valid_prefix(&board.prefix)
-            || board.team_name.trim().is_empty()
+            || invalid_name(&board.team_name)
             || !valid_time(&board.created_at)
             || agents
                 .get(&board.owner_agent_id)
@@ -357,7 +361,7 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
     for agent in &org.agents {
         if !valid_id(&agent.id.0, "agent-")
             || agent.company_id != org.company_id
-            || agent.name.trim().is_empty()
+            || invalid_name(&agent.name)
             || !valid_time(&agent.created_at)
             || match agent.kind {
                 AgentKind::Manager => agent.scale.is_some() || !boards.contains_key(&agent.id),
@@ -459,8 +463,8 @@ pub async fn edit(
             responsibilities,
         } => {
             if !valid_id(&agent_id.0, "agent-")
-                || name.trim().is_empty()
-                || team_name.trim().is_empty()
+                || invalid_name(&name)
+                || invalid_name(&team_name)
                 || !valid_prefix(&prefix)
             {
                 return Err(Error::Invalid("invalid-input"));
@@ -514,7 +518,7 @@ pub async fn edit(
             scale,
         } => {
             if !valid_id(&agent_id.0, "agent-")
-                || name.trim().is_empty()
+                || invalid_name(&name)
                 || scale.is_some_and(|value| value <= 0 || value > 9_007_199_254_740_991)
             {
                 return Err(Error::Invalid("invalid-input"));
@@ -1007,12 +1011,15 @@ pub async fn setup(
     principal: &Principal,
     input: SetupInput,
     operation: &Operation,
-) -> Result<Snapshot, Error> {
+) -> Result<(Snapshot, bool), Error> {
     if !matches!(principal, Principal::Owner { .. }) {
         return Err(Error::OwnerRequired);
     }
     let company_name = input.company_name.trim();
     let root_name = input.root_manager_name.trim();
+    if company_name.contains('\0') || root_name.contains('\0') {
+        return Err(Error::Invalid("invalid-input"));
+    }
     if company_name.is_empty() || root_name.is_empty() {
         let reason = if company_name.is_empty() {
             "missing-company-name"
@@ -1076,7 +1083,7 @@ pub async fn setup(
             .ok_or(Error::Invalid("invalid-stored-company"))?;
         tx.commit().await?;
         log_setup(operation, principal, &result, "replayed", false);
-        return Ok(result);
+        return Ok((result, false));
     }
     let company = format!("company-{}", Uuid::new_v4());
     let root = format!("agent-{}", Uuid::new_v4());
@@ -1103,5 +1110,5 @@ pub async fn setup(
         .ok_or(Error::Invalid("invalid-stored-company"))?;
     tx.commit().await?;
     log_setup(operation, principal, &result, "created", true);
-    Ok(result)
+    Ok((result, true))
 }

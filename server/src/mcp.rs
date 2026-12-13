@@ -18,6 +18,31 @@ fn tool(name: &'static str, description: &'static str, schema: serde_json::Value
     )
 }
 
+fn change_schema(kind: &str) -> serde_json::Value {
+    use serde_json::json;
+    let mut properties = json!({
+        "kind":{"const":kind}, "agentId":{"type":"string"},
+        "role":{"type":"string"},"responsibilities":{"type":"string"},
+        "managerId":{"type":"string"}
+    });
+    let mut required = vec!["kind", "agentId", "role", "responsibilities"];
+    if kind == "profile" {
+        properties["managerId"] = json!({"type":["string","null"]});
+    } else {
+        properties["name"] = json!({"type":"string","minLength":1});
+        required.extend(["name", "managerId"]);
+    }
+    if kind == "team" {
+        properties["teamName"] = json!({"type":"string","minLength":1});
+        properties["prefix"] = json!({"type":"string"});
+        required.extend(["teamName", "prefix"]);
+    } else {
+        properties["scale"] =
+            json!({"type":["integer","null"],"minimum":1,"maximum":9_007_199_254_740_991_i64});
+    }
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
 fn organization_error(error: crate::organization::Error) -> ErrorData {
     match error {
         crate::organization::Error::OwnerRequired => {
@@ -62,7 +87,7 @@ impl ServerHandler for Identity {
                 tool(
                     "organization_edit",
                     "Add a team or SME or edit a profile",
-                    serde_json::json!({"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"change":{"type":"object"}},"required":["expectedRevision","change"],"additionalProperties":false}),
+                    serde_json::json!({"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"change":{"oneOf":[change_schema("team"),change_schema("sme"),change_schema("profile")]}},"required":["expectedRevision","change"],"additionalProperties":false}),
                 ),
                 tool(
                     "directory",
@@ -189,7 +214,7 @@ impl ServerHandler for Identity {
                     .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
                     let mut operation = operation.clone();
                     operation.id = input.operation_id.to_string();
-                    let snapshot =
+                    let (snapshot, _) =
                         crate::organization::setup(&self.pool, principal, input, &operation)
                             .await
                             .map_err(domain_error)?;

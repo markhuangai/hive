@@ -76,7 +76,14 @@ export function LiveWorkspace({
     let current = true;
     void readOrganization()
       .then((value) => {
-        if (current) setSnapshot(value);
+        if (current && value)
+          setSnapshot((previous) =>
+            previous &&
+            previous.company.id === value.company.id &&
+            previous.organization.orgRevision > value.organization.orgRevision
+              ? previous
+              : value,
+          );
       })
       .catch(() => {
         if (current) setError('Hive could not load the company. Reconnect and try again.');
@@ -146,6 +153,7 @@ export function LiveWorkspace({
       </nav>
       {route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
         <OrganizationView
+          key={formatRoute(route)}
           mode="live"
           store={store}
           route={route}
@@ -155,7 +163,13 @@ export function LiveWorkspace({
           actor={{ kind: 'owner' }}
           navigate={navigate}
           onSaved={(updated) => {
-            setSnapshot((current) => (current ? { ...current, organization: updated } : current));
+            setSnapshot((current) =>
+              current &&
+              current.organization.companyId === updated.companyId &&
+              current.organization.orgRevision <= updated.orgRevision
+                ? { ...current, organization: updated }
+                : current,
+            );
           }}
         />
       ) : board && manager ? (

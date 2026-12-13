@@ -212,7 +212,7 @@ impl Operation {
                 sessionPresent = self.session_present, sequence,
                 elapsedMs = self.started.elapsed().as_millis() as u64, transport = self.transport,
                 routeFamily = %self.route, ownerId = owner, status = 0, committed, attempt = 1,
-                inactivitySeconds = 604800, previousExpiryUnix = previous_expiry,
+                inactivitySeconds = crate::INACTIVITY.whole_seconds(), previousExpiryUnix = previous_expiry,
                 resultingExpiryUnix = resulting_expiry, rowsMatched = matched,
                 appVersion = env!("CARGO_PKG_VERSION"), schemaVersion = crate::db::SCHEMA_VERSION,
                 uiBuild = env!("HIVE_UI_BUILD")) }

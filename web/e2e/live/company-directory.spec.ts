@@ -8,28 +8,7 @@ test('an owner sets up a persistent company in the embedded browser', async ({
   live,
   browser,
 }) => {
-  await page.goto(live.url);
-  await page.getByLabel('Enrollment code').fill(live.code());
-  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
-  await page.getByRole('button', { name: 'Enroll owner' }).click();
-  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-  await page.getByLabel('Company name').fill('Northstar Studio', { timeout: 3_000 });
-  await page.getByLabel('Root manager name').fill('Rowan');
-  await page.getByRole('button', { name: 'Create company' }).click();
-  await expect(page.getByRole('heading', { name: 'Northstar Studio', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
-  await expect(page.getByTestId('ticket-prefix')).toHaveText('NS');
-  await page.reload();
-  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
-  await link(page, 'Teams').click({ timeout: 3_000 });
-  await addProfile(page, 'Avery', 'Rowan', 'Sales');
-  await addProfile(page, 'Maya', 'Rowan', 'Finance');
-  await addProfile(page, 'Dana', 'Maya', 'Billing');
-  await addProfile(page, 'Ben', 'Maya');
-  await addProfile(page, 'Bea', 'Maya');
-  await link(page, 'Agents').click();
-  await link(page, 'Ben').click();
+  await openBen(page, live);
   await page.getByLabel('Scale', { exact: true }).fill('2');
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByRole('status')).toHaveText('Changes saved.');
@@ -104,4 +83,104 @@ test('an owner sets up a persistent company in the embedded browser', async ({
   } finally {
     await fresh.close();
   }
+});
+
+async function openBen(
+  page: import('@playwright/test').Page,
+  live: import('./service').LiveService,
+) {
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
+  await page.getByRole('button', { name: 'Enroll owner' }).click();
+  await page.getByLabel('Password').fill('Hive browser acceptance password 42!');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByLabel('Company name').fill('Northstar Studio', { timeout: 3_000 });
+  await page.getByLabel('Root manager name').fill('Rowan');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.getByRole('heading', { name: 'Northstar Studio', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await expect(page.getByTestId('ticket-prefix')).toHaveText('NS');
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+  await link(page, 'Teams').click({ timeout: 3_000 });
+  await addProfile(page, 'Avery', 'Rowan', 'Sales');
+  await addProfile(page, 'Maya', 'Rowan', 'Finance');
+  await addProfile(page, 'Dana', 'Maya', 'Billing');
+  await addProfile(page, 'Ben', 'Maya');
+  await addProfile(page, 'Bea', 'Maya');
+  await link(page, 'Agents').click();
+  await link(page, 'Ben').click();
+}
+
+test('history between profiles does not carry over unsaved instructions', async ({
+  page,
+  live,
+}) => {
+  await openBen(page, live);
+  await link(page, 'Agents').click();
+  await link(page, 'Bea').click();
+  await page.getByLabel('Role instructions').fill('Unsaved Bea edit');
+  await page.evaluate(() => {
+    history.go(-2);
+  });
+  await expect(page.getByRole('heading', { name: 'Ben', exact: true })).toBeVisible();
+  await expect(page.getByLabel('Role instructions')).toHaveValue('Handle accounting requests.');
+});
+
+test('Reconnect refreshes agent access and clears recovered errors', async ({ page, live }) => {
+  await openBen(page, live);
+  const create = page.getByRole('button', { name: 'Create agent credential' });
+  const revoke = page.getByRole('button', { name: 'Revoke agent credential' });
+  const panel = page.getByRole('region', { name: 'Agent MCP access' });
+  for (const [path, button, next] of [
+    ['agent-credential', create, revoke],
+    ['agent-credential/revoke', revoke, create],
+  ] as const) {
+    await page.route(
+      '**/api/' + path,
+      async (route) => {
+        expect((await route.fetch({ maxRetries: 0 })).status()).toBe(200);
+        await route.abort('connectionreset');
+      },
+      { times: 1 },
+    );
+    await button.click();
+    await expect(panel.getByRole('alert')).toBeVisible();
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(next).toBeEnabled();
+    await expect(panel.getByRole('alert')).toHaveCount(0);
+  }
+});
+
+test('late organization reads cannot undo a saved profile', async ({ page, live }) => {
+  await openBen(page, live);
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  await page.route('**/api/organization', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    held();
+    await wait;
+    await route.fulfill({ response });
+  });
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await ready;
+  try {
+    await page.getByLabel('Scale', { exact: true }).fill('2');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(page.getByText('Changes saved.')).toBeVisible();
+  } finally {
+    release();
+  }
+  await page.waitForLoadState('networkidle');
+  await link(page, 'Agents').click();
+  await link(page, 'Ben').click();
+  await expect(page.getByLabel('Scale', { exact: true })).toHaveValue('2');
 });

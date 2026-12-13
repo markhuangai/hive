@@ -25,6 +25,7 @@ export function AgentAccess({ agentId }: { agentId: AgentId }) {
       try {
         const result = await readAgentCredential(agentId);
         if (active && current === revision.current) {
+          setError('');
           setCredential(result);
           setIssued((value) => (value?.id === result?.id ? value : null));
         }
@@ -33,19 +34,19 @@ export function AgentAccess({ agentId }: { agentId: AgentId }) {
           setError('Hive could not read this agent’s credential.');
       }
     }
-    const settled = (event: Event) => {
-      if (event instanceof CustomEvent && event.detail === agentId) void refresh();
+    const reconnected = () => {
+      void refresh();
     };
     const changed = () => {
       updatePending((value) => value + 1);
     };
-    window.addEventListener('hive:agent-credential-settled', settled);
+    window.addEventListener('hive:reconnected', reconnected);
     window.addEventListener('hive:pending-mint', changed);
     void refresh();
     return () => {
       active = false;
       revision.current += 1;
-      window.removeEventListener('hive:agent-credential-settled', settled);
+      window.removeEventListener('hive:reconnected', reconnected);
       window.removeEventListener('hive:pending-mint', changed);
     };
   }, [agentId]);

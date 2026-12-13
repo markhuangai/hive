@@ -639,6 +639,7 @@ test('drawer handoffs persist child work, manager-routed Questions and clarifica
   await page.getByLabelText('Clarification direction').fill('Finalize within the approved budget');
   await page.getByRole('button', { name: 'Record direction' }).click();
   await expect.element(page.getByTestId('ticket-state')).toHaveTextContent('Waiting');
+  await expect.element(page.getByText('Finalize within the approved budget')).toBeVisible();
   const persisted = await savedRecords('sample');
   const origin = persisted.tickets.find((ticket) => ticket.key === 'NS-1');
   const work = persisted.tickets.find((ticket) => ticket.key === 'SAL-1');

@@ -58,6 +58,7 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
     let state = crate::api::AppState {
         pool: pool.clone(),
         origins: Arc::new(origins),
+        loopback_http: true,
         instance_id: "test".into(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -68,6 +69,9 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
     for (host, origin, expected) in [
         ("127.0.0.1", "http://127.0.0.1", 200),
         ("localhost", "http://localhost", 200),
+        ("localhost:80", "http://localhost", 200),
+        ("127.0.0.1:80", "http://127.0.0.1", 200),
+        ("127.0.0.1:81", "http://127.0.0.1", 403),
         ("127.0.0.1:81", "http://127.0.0.1:81", 403),
     ] {
         let request = Request::get("/api/session")
@@ -80,6 +84,12 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
             expected
         );
     }
+    assert!(config::allowed_request(
+        "[::1]:80",
+        None,
+        false,
+        &config::origins("[::1]:80".parse().unwrap(), &[])
+    ));
     assert_eq!(
         config::origins("[::1]:80".parse().unwrap(), &[])[0],
         "http://[::1]"
@@ -153,7 +163,11 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
     let gate = Arc::new(Gate::default());
     let state = crate::api::AppState {
         pool: pool.clone(),
-        origins: Arc::new(vec!["http://localhost".into()]),
+        origins: Arc::new(vec![
+            "http://localhost".into(),
+            "https://hive.example".into(),
+        ]),
+        loopback_http: false,
         instance_id: "test".into(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -214,6 +228,15 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
         let completed = app.clone().oneshot(second).await.unwrap();
         assert_eq!(completed.status(), 200);
         if logout_first {
+            let attributes = completed.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split("; ")
+                .skip(1)
+                .collect::<Vec<_>>();
+            for required in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+                assert!(attributes.contains(&required));
+            }
             assert!(
                 completed.headers()["set-cookie"]
                     .to_str()
@@ -298,6 +321,7 @@ fn cancelled_password_requests_retain_the_worker_permit() {
             let state = api::AppState {
                 pool: pool.clone(),
                 origins: Arc::new(vec!["http://localhost".into()]),
+                loopback_http: true,
                 instance_id: "test".into(),
                 passwords: permits.clone(),
             };

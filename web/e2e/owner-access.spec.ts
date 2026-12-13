@@ -456,7 +456,11 @@ test('company setup reuses its operation across a lost request and reload', asyn
   await enrollAndSignIn(page, live);
   const attempts: string[] = [];
   await page.route('**/api/company', async (route) => {
-    attempts.push(route.request().headers()['x-operation-id'] ?? '');
+    const { operationId } = z
+      .object({ operationId: z.uuid() })
+      .parse(route.request().postDataJSON());
+    expect(route.request().headers()['x-operation-id']).toBe(operationId);
+    attempts.push(operationId);
     if (attempts.length === 1) await route.abort('connectionreset');
     else await route.continue();
   });
@@ -483,6 +487,10 @@ test('damaged recovery storage keeps the owner informed and blocks minting', asy
   await page.reload();
   await expect(page.getByRole('alert')).toContainText('recovery information');
   await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Sign out' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  expect((await page.request.get(live.url + '/api/identity')).status()).toBe(401);
 });
 
 test('a persistent browser survives restart until sign-out or expiry', async ({ live }) => {

@@ -71,6 +71,14 @@ async fn mcp_setup_is_visible_in_browser_and_survives_restart() {
         .expect("owner must initialize a company through MCP")
         .structured_content
         .unwrap();
+    let http_replay = service
+        .post("/api/company", Value::Object(arguments.clone()))
+        .await;
+    assert_eq!(http_replay.status(), 200);
+    let request_id = http_replay.headers()["x-operation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let mut changed = arguments.clone();
     changed.insert("companyName".into(), json!("Other"));
     assert!(
@@ -108,7 +116,16 @@ async fn mcp_setup_is_visible_in_browser_and_survives_restart() {
         setup["company"]["id"]
     );
     assert!(service.log_dir().exists());
-    assert!(service.logs().contains("company"));
+    assert!(
+        service
+            .logs()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|e| e["operationId"] == request_id
+                && e["event"] == "completed"
+                && e["committed"] == false
+                && e["reason"] == "setup-replayed")
+    );
 }
 
 #[tokio::test]
@@ -577,7 +594,65 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
             .await
             .is_err()
     );
+    let before = sqlx::query_scalar::<_, String>("SELECT id FROM tower_sessions ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let failed_login = service
+        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .await;
+    assert_eq!(failed_login.status(), 500);
+    assert!(!failed_login.headers().contains_key("set-cookie"));
+    let after = sqlx::query_scalar::<_, String>("SELECT id FROM tower_sessions ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(before == after, "failed sign-in changed session state");
     pool.close().await;
     let _ = mcp.cancel().await;
+    service.stop();
+}
+
+#[tokio::test]
+async fn names_with_nul_are_rejected_before_storage() {
+    let mut service = Service::start().await;
+    let code = service.code(600);
+    assert_eq!(
+        service
+            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        service
+            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .await
+            .status(),
+        200
+    );
+    for (company, root) in [("\0Acme", "Rowan"), ("Acme", "Row\0an")] {
+        let response=service.post("/api/company",json!({"operationId":uuid::Uuid::new_v4(),"companyName":company,"rootManagerName":root})).await;
+        assert_eq!(response.status(), 422);
+    }
+    let setup=service.post("/api/company",json!({"operationId":uuid::Uuid::new_v4(),"companyName":"Acme","rootManagerName":"Rowan"})).await.json::<Value>().await.unwrap();
+    for kind in ["team", "sme"] {
+        let mut change = json!({"kind":kind,"agentId":format!("agent-{}",uuid::Uuid::new_v4()),"managerId":setup["organization"]["rootAgentId"],"name":"Be\0a","role":"Accounts","responsibilities":"Tax"});
+        if kind == "team" {
+            change["name"] = json!("Maya");
+            change["teamName"] = json!("Fin\0ance");
+            change["prefix"] = json!("FIN");
+        }
+        assert_eq!(
+            service
+                .post(
+                    "/api/organization",
+                    json!({"expectedRevision":0,"change":change})
+                )
+                .await
+                .status(),
+            422
+        );
+    }
     service.stop();
 }

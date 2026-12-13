@@ -94,7 +94,18 @@ impl Service {
         let mut reported = false;
         for _ in 0..250 {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("service exited before readiness: {status}");
+                self.cleanup();
+                let captured = std::fs::read_to_string(log.join("service.jsonl"));
+                let cause = match captured {
+                    Ok(lines) => lines
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find(|event| event["event"] == "startup" && event["level"] == "ERROR")
+                        .and_then(|event| event["reason"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "no startup error captured".into()),
+                    Err(error) => format!("capture unavailable: {error}"),
+                };
+                panic!("service exited before readiness: {status}; startup: {cause}");
             }
             if let Some(status) = self.collector.as_mut().unwrap().try_wait().unwrap() {
                 panic!("collector exited before readiness: {status}");

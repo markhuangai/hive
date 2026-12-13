@@ -81,11 +81,9 @@ export function Access() {
           }[settled.outcome],
         );
         if (subject === 'owner') active = settled.credential;
-        else
-          window.dispatchEvent(
-            new CustomEvent('hive:agent-credential-settled', { detail: subject }),
-          );
       } else confirmReconciliation(pending);
+      if (settle && next.status === 'authenticated')
+        window.dispatchEvent(new Event('hive:reconnected'));
       setCredential(active);
       setIssued((issued) => (issued?.id === active?.id ? issued : null));
     } catch (error) {
@@ -125,8 +123,10 @@ export function Access() {
     setNotice('');
     try {
       await work();
-      if (success) setNotice(success);
-      await refresh();
+      if (success) {
+        setNotice(success);
+        await refresh();
+      }
     } catch (error) {
       showFailure(error);
     } finally {
@@ -278,7 +278,7 @@ export function Access() {
               </button>
             )}
             <button
-              disabled={cannotWrite}
+              disabled={busy || Boolean(unconfirmedWrite())}
               onClick={() => {
                 setIssued(null);
                 void act(async () => {

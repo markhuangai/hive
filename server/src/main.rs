@@ -16,6 +16,8 @@ use std::{path::Path, sync::Arc};
 use tower_sessions::{Expiry, SessionManagerLayer, cookie::SameSite};
 use tower_sessions_sqlx_store::SqliteStore;
 
+const INACTIVITY: time::Duration = time::Duration::days(7);
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = diagnostics::initialize() {
@@ -103,10 +105,11 @@ async fn serve(
         .iter()
         .map(|v| v.split_once("://").unwrap().1.to_string())
         .collect::<Vec<_>>();
-    let secure = !public.is_empty();
+    let loopback_http = bound.ip().is_loopback() && public.is_empty();
     let state = api::AppState {
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
+        loopback_http,
         instance_id: instance,
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -131,9 +134,9 @@ async fn serve(
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
         .with_http_only(true)
-        .with_secure(secure)
+        .with_secure(!loopback_http)
         .with_same_site(SameSite::Strict)
-        .with_expiry(Expiry::OnInactivity(time::Duration::days(7)));
+        .with_expiry(Expiry::OnInactivity(INACTIVITY));
     let browser = api::routes()
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -150,7 +153,7 @@ async fn serve(
         .route("/owner/agents/{id}", get(assets::index))
         .route("/assets/{*path}", get(assets::asset))
         .route_service("/mcp", mcp);
-    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),allowedOrigins=?origins,secureCookie=secure);
+    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),allowedOrigins=?origins,secureCookie=!loopback_http);
     operation.emit(
         tracing::Level::INFO,
         Event {

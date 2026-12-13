@@ -142,6 +142,19 @@ async fn readiness_uses_each_childs_bound_address_and_preserves_restart_origin()
     assert_eq!(first.base, original);
 }
 
+fn assert_no_fixture_children() {
+    // These two cases run in isolated test processes, so even an exited child must have been reaped.
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+    for task in tasks {
+        let path = task.unwrap().path().join("children");
+        let children = std::fs::read_to_string(path).unwrap();
+        assert!(
+            children.trim().is_empty(),
+            "unreaped fixture children: {children}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn collector_spawn_failure_reaps_the_service_child() {
     if std::env::var_os("HIVE_TEST_MISSING_COLLECTOR").is_some() {
@@ -150,32 +163,7 @@ async fn collector_spawn_failure_reaps_the_service_child() {
             result.is_err(),
             "a missing collector must fail fixture setup"
         );
-        let output = std::process::Command::new("/usr/bin/ps")
-            .args(["-o", "pid=", "--ppid", &std::process::id().to_string()])
-            .output()
-            .unwrap();
-        let mut survivors = Vec::new();
-        for pid in String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| line.trim().parse::<u32>().ok())
-        {
-            let Ok(command) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-                continue;
-            };
-            if command.split(|byte| *byte == 0).next()
-                == Some(env!("CARGO_BIN_EXE_hive").as_bytes())
-            {
-                survivors.push(pid);
-                let _ = std::process::Command::new("/usr/bin/kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
-            }
-        }
-        assert!(
-            survivors.is_empty(),
-            "fixture left its service child running"
-        );
+        assert_no_fixture_children();
         return;
     }
 
@@ -245,17 +233,7 @@ fn startup_probe_stops_an_unexpected_server() {
             )
             .is_err()
         );
-        let children = std::process::Command::new("ps")
-            .args(["-o", "comm=", "--ppid", &std::process::id().to_string()])
-            .output()
-            .unwrap();
-        assert!(
-            !String::from_utf8(children.stdout)
-                .unwrap()
-                .lines()
-                .any(|line| line.trim() == "hive"),
-            "the timed-out server must be reaped"
-        );
+        assert_no_fixture_children();
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -304,6 +282,17 @@ async fn startup_refuses_future_schema_and_an_unwritable_data_location() {
     assert!(!future.status.success());
     let logs = String::from_utf8(future.stderr).unwrap();
     assert!(logs.contains("ERROR") && logs.contains("9999") && !logs.contains("listening"));
+    let failure = tokio::spawn(async move {
+        service.restart().await;
+    })
+    .await
+    .unwrap_err()
+    .into_panic();
+    let reason = failure.downcast_ref::<String>().unwrap();
+    assert!(
+        reason.contains("9999") && reason.contains("startup"),
+        "early exit needs the migration cause"
+    );
     let blocked = tempfile::NamedTempFile::new().unwrap();
     let output = startup_probe(blocked.path(), std::time::Duration::from_secs(5)).unwrap();
     assert!(!output.status.success());
@@ -717,7 +706,19 @@ async fn pending_mint_and_early_snapshot_reconcile_only_after_settlement() {
             .unwrap()
     });
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !service.logs().contains(&operation) {
+        loop {
+            let file = service.log_dir().join("service.jsonl");
+            let events = tokio::task::spawn_blocking(move || std::fs::read_to_string(file))
+                .await
+                .unwrap()
+                .unwrap();
+            if events.lines().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|e| e["operationId"] == operation && e["outcome"] == "started")
+            }) {
+                break;
+            }
+
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
     })
@@ -764,7 +765,9 @@ async fn pending_mint_and_early_snapshot_reconcile_only_after_settlement() {
     match mint.status().as_u16() {
         200 => {
             assert_eq!(outcome["outcome"], "committed");
-            assert!(outcome["credential"].is_object());
+            let issued = mint.json::<Value>().await.unwrap();
+            assert_eq!(outcome["credential"]["id"], issued["id"]);
+            assert_eq!(outcome["credential"]["operationId"], operation);
         }
         409 => {
             assert_eq!(outcome["outcome"], "cancelled");
@@ -946,6 +949,28 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .await
         .expect("real SDK initialization must succeed");
     let tools = client.list_all_tools().await.unwrap();
+    let edit = tools
+        .iter()
+        .find(|tool| tool.name == "organization_edit")
+        .unwrap();
+    let variants = edit.input_schema["properties"]["change"]["oneOf"]
+        .as_array()
+        .expect("organization_edit must describe each change");
+    for kind in ["team", "sme", "profile"] {
+        let schema = variants
+            .iter()
+            .find(|v| v["properties"]["kind"]["const"] == kind)
+            .unwrap();
+        assert_eq!(schema["additionalProperties"], false);
+        for field in ["kind", "agentId", "role", "responsibilities"] {
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+        }
+    }
     let mut names = tools
         .iter()
         .map(|tool| tool.name.as_ref())
@@ -1654,6 +1679,12 @@ async fn session_activity_is_scoped_to_one_authenticated_browser() {
     assert_eq!(deadlines[0], near);
     assert!(deadlines[1] > near + time::Duration::days(6));
     assert_eq!(service.post("/api/sign-out", json!({})).await.status(), 200);
+    let remaining =
+        sqlx::query_scalar::<_, time::OffsetDateTime>("SELECT expiry_date FROM tower_sessions")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec![near]);
     assert_eq!(
         other
             .get(service.url("/api/identity"))
