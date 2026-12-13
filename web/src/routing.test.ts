@@ -6,6 +6,8 @@ describe('routing', () => {
     expect(parseRoute('/')).toEqual({ kind: 'board', workspace: 'owner' });
     expect(parseRoute('/sample')).toEqual({ kind: 'board', workspace: 'sample' });
     expect(parseRoute('/sample/')).toEqual({ kind: 'board', workspace: 'sample' });
+    expect(parseRoute('/owner/reviews')).toEqual({ kind: 'reviews', workspace: 'owner' });
+    expect(parseRoute('/sample/reviews/')).toEqual({ kind: 'reviews', workspace: 'sample' });
     expect(parseRoute('/owner/tickets/AR-1')).toEqual({
       kind: 'ticket',
       workspace: 'owner',
@@ -46,6 +48,8 @@ describe('routing', () => {
     const routes = [
       { kind: 'board', workspace: 'owner' },
       { kind: 'board', workspace: 'sample' },
+      { kind: 'reviews', workspace: 'owner' },
+      { kind: 'reviews', workspace: 'sample' },
       { kind: 'ticket', workspace: 'owner', ticketKey: 'AR-1' },
       { kind: 'ticket', workspace: 'sample', ticketKey: 'NS-1' },
       { kind: 'teams', workspace: 'owner' },
@@ -56,13 +60,15 @@ describe('routing', () => {
 
     expect(formatRoute(routes[0])).toBe('/');
     expect(formatRoute(routes[1])).toBe('/sample');
-    expect(formatRoute(routes[2])).toBe('/owner/tickets/AR-1');
-    expect(formatRoute(routes[3])).toBe('/sample/tickets/NS-1');
+    expect(formatRoute(routes[2])).toBe('/owner/reviews');
+    expect(formatRoute(routes[3])).toBe('/sample/reviews');
+    expect(formatRoute(routes[4])).toBe('/owner/tickets/AR-1');
+    expect(formatRoute(routes[5])).toBe('/sample/tickets/NS-1');
 
-    expect(formatRoute(routes[4])).toBe('/owner/teams');
-    expect(formatRoute(routes[5])).toBe('/sample/teams/board-7');
-    expect(formatRoute(routes[6])).toBe('/sample/agents');
-    expect(formatRoute(routes[7])).toBe('/owner/agents/agent-42');
+    expect(formatRoute(routes[6])).toBe('/owner/teams');
+    expect(formatRoute(routes[7])).toBe('/sample/teams/board-7');
+    expect(formatRoute(routes[8])).toBe('/sample/agents');
+    expect(formatRoute(routes[9])).toBe('/owner/agents/agent-42');
     for (const route of routes) {
       expect(parseRoute(formatRoute(route))).toEqual(route);
     }

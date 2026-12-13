@@ -49,16 +49,22 @@ Choose a named SME in **Acting as** to claim its oldest assigned ready ticket. M
 
 [Pickup decision](../docs/adr/0006-replica-pickup.md)
 
-## Diagnose a claim
+## Work reviews, routed Questions, and clarifications
 
-At the normal INFO level, **Export diagnostics** includes claim capacity and ready-order decisions. A WARN rejection names the wrong assignee, occupied capacity or winning execution attempt from a competing tab. ERROR records the failed storage stage and cause. `executionAttemptId` identifies a claim activity. The numeric `attempt` field identifies a request retry. Ticket prose and profile names are excluded.
+- **Submit & review Work:** An active assignee submits a written result plus at least one supporting evidence item (labeled HTTP(S) link without credentials and/or plain-text/Markdown note). The ticket enters **In Review** (`Queued`) in the direct manager's arrival-ordered **Reviews** inbox (or Owner's inbox for root work). Managers share one active slot across assignments and reviews. **Approve** marks the ticket **Done**; **Request changes** requires alignment guidance and returns the ticket to **To Do** at its original ready timestamp. Reporting-line edits reroute open reviews atomically and keep paused reviews paused.
+- **Manager-routed Questions:** From active Work or an active review, search the colleague directory (each scaled SME appears once) to request a blocking or nonblocking Question. Under [ADR 0005](../docs/adr/0005-manager-routed-assistance.md) and [ADR 0007](../docs/adr/0007-ticket-handoffs.md), SMEs record requests for their own manager to dispatch to sibling teams; managers dispatch directly to siblings or their own manager. Unapproved answer drafts and private feedback stay isolated to the respondent and current direct reviewer until approval delivers the answer once and clears only its named blocker.
+- **Clarifications & stalled-handoff diagnosis:** Use **Clarify assignment** to route brief questions to the delegator/requester or escalate authority conflicts one manager at a time (`SME → manager → root manager → Talk to ‹root manager›`). Each blocking Question or clarification is tracked independently (`2 → 1 → 0`) while keeping the ticket's key and assignee intact across boards, Agent Detail (**Now / Next / Waiting**), **Reviews**, and Root chat.
 
-Save the download and filter its events, preserving workspace, schema, retention counters and operation IDs.
+## Diagnose handoffs and claims
+
+At normal INFO level, **Export diagnostics** records `ticket.claim`, `ticket.submit`, `ticket.review`, `ticket.question`, `ticket.clarification`, `ticket.list`, and `organization.edit` with start and terminal outcomes, IDs, revision numbers, evidence kind counts, queue positions, blocker counts before/after, and delivery IDs. WARN records validation failures, stale revisions, wrong reviewers/respondents, unauthorized skips, and idempotent replays. ERROR records storage failures and transaction aborts. Names, prose, drafts, evidence contents, and URLs are excluded.
+
+Save the download and filter its events, preserving workspace, schema, retention counters, and operation IDs:
 
 ```sh
-jq '{workspaceKind, schemaVersion, droppedCount, firstRetainedSequence, events: [.events[] | select(.event == "ticket.claim" or .event == "organization.edit" or .event == "ticket.list")]}' "$export"
+jq '{workspaceKind,schemaVersion,capacity,droppedCount,firstRetainedSequence,events:[.events[] | select(.event | test("^(ticket[.]|organization[.]edit$)"))]}' "$export"
 ```
 
-For a race, match the named agent and ticket, then compare the two operation IDs. The loser's `observedExecutionAttemptId` names the winner's `executionAttemptId`. Follow each operation from started through evaluated to its final outcome. Decision arrays are split into numbered parts of up to 25 entries. Require every `decisionPart` through `decisionParts - 1`. A start without a terminal result can indicate an unfinished operation only when capture is complete. The latest 500 events are retained, so export promptly and inspect `droppedCount` and `firstRetainedSequence` for missing evidence. Console output is the fallback evidence if diagnostic storage itself fails.
+For a race or stale review, match the ticket and compare operation IDs, `attemptedRevisionNumber` vs `currentRevisionNumber`, or `observedExecutionAttemptId` vs `executionAttemptId`. Follow each operation from `started` through `evaluated` to its terminal outcome. Decision arrays are split into numbered parts of up to 25 entries (`decisionPart` through `decisionParts - 1`). A start without a terminal result indicates a possible stall only when capture is complete (`droppedCount` and `firstRetainedSequence`). Console output is the fallback if diagnostic storage fails.
 
-A full capacity rejection requires active work to finish or an owner Scale increase. An order rejection names the next eligible ticket. A lost race requires a refresh. A failed transaction requires fixing the reported cause before retry. An invalid upgrade leaves the original database in place. Keep it intact for a forward correction.
+A full capacity rejection requires active work or review to finish or an owner Scale increase. An order rejection names the next eligible ticket. A lost race requires a refresh. A failed transaction requires fixing the reported cause before retry. An invalid upgrade leaves the original database in place for a forward correction.

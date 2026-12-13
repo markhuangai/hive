@@ -13,7 +13,7 @@ import {
   type ChildDeliverableInput,
   type Ticket,
 } from '../features/tickets/ticket';
-import { openHiveDatabase, WORKSPACE_KEY } from './database';
+import { openHiveDatabase, WORKSPACE_KEY, type HiveDatabase } from './database';
 import { createDiagnosticLog, type DiagnosticExport } from './diagnostics';
 import { ensureSampleTickets } from './sample';
 import { openWorkspaceStore, type WorkspaceStore } from './store';
@@ -890,7 +890,7 @@ describe('root tickets, claims, messages and idempotency', () => {
         await store.delegateTicket({
           ...target,
           operationId: newOperationId(),
-          expectedRevision: 4,
+          expectedRevision: 7,
           expectedAssigneeId: actor.agentId,
           expectedActivityCount: 2,
           expectedMessageCount: ticket.messageCount,
@@ -1493,7 +1493,7 @@ describe('organization', () => {
     legacy.close();
     const db = await openHiveDatabase('owner', () => undefined);
     try {
-      expect(db.version).toBe(5);
+      expect(db.version).toBe(6);
       const tx = db.transaction('tickets', 'readwrite');
       expect(tx.store.index('by-key').unique).toBe(true);
       const saved = await tx.store.get(TicketIdSchema.parse(record.id));
@@ -1624,7 +1624,7 @@ describe('organization', () => {
       expect(
         await store.saveOrganization({
           actor,
-          expectedRevision: 4,
+          expectedRevision: 7,
           change: { ...profile, kind: 'profile', scale },
         }),
       ).toMatchObject({ status: 'rejected' });
@@ -1645,7 +1645,7 @@ describe('organization', () => {
       expect(
         await store.saveOrganization({
           actor,
-          expectedRevision: 4,
+          expectedRevision: 7,
           change: { ...profile, kind: 'profile', scale: 2 },
         }),
       ).toMatchObject({ status: 'failed', failure: { errorType: 'InvalidStoredData' } });
@@ -1690,9 +1690,9 @@ describe('organization', () => {
     expect(seeded.map((seed) => seed.status)).toEqual(['ready', 'ready']);
     const result = await left.loadOrganization();
     if (result.status !== 'loaded') throw new Error('Sample tree missing');
-    expect(result.organization.agents).toHaveLength(5);
-    expect(result.organization.boards).toHaveLength(3);
-    expect(result.organization.prefixes).toHaveLength(3);
+    expect(result.organization.agents).toHaveLength(8);
+    expect(result.organization.boards).toHaveLength(5);
+    expect(result.organization.prefixes).toHaveLength(5);
     expect(result.organization.agents.find((agent) => agent.id === maya.agentId)).toMatchObject({
       role: maya.role,
       responsibilities: maya.responsibilities,
@@ -2610,5 +2610,1128 @@ describe('replica pickup', () => {
       errorType: 'InvalidStoredData',
     });
     expect(log.operationId.length).toBeGreaterThan(0);
+  });
+
+  it('upgrades a v5 workspace to v6 preserving tickets, counters, prefixes, operations, and diagnostics', async () => {
+    const legacy = await openDB('hive-owner', 5, {
+      upgrade(db) {
+        db.createObjectStore('workspace');
+        db.createObjectStore('companies', { keyPath: 'id' });
+        db.createObjectStore('agents', { keyPath: 'id' });
+        db.createObjectStore('boards', { keyPath: 'id' });
+        db.createObjectStore('prefixes', { keyPath: 'prefix' });
+        db.createObjectStore('diagnostics', { keyPath: 'sequence', autoIncrement: true });
+        db.createObjectStore('diagnosticCounters');
+        db.createObjectStore('ticketCounters', { keyPath: 'boardId' });
+        const tickets = db.createObjectStore('tickets', { keyPath: 'id' });
+        tickets.createIndex('by-key', 'key', { unique: true });
+        tickets.createIndex('by-board-number', ['boardId', 'number']);
+        tickets.createIndex('by-assignee-status', ['assigneeAgentId', 'state.status']);
+        tickets.createIndex('by-board-assignee-status-number', [
+          'boardId',
+          'assigneeAgentId',
+          'state.status',
+          'number',
+        ]);
+        const messages = db.createObjectStore('ticketMessages', { keyPath: 'id' });
+        messages.createIndex('by-ticket-sequence', ['ticketId', 'sequence'], { unique: true });
+        const activities = db.createObjectStore('ticketActivities', { keyPath: 'id' });
+        activities.createIndex('by-ticket-sequence', ['ticketId', 'sequence'], { unique: true });
+        db.createObjectStore('operations', { keyPath: 'operationId' });
+      },
+    });
+    const createdAt = '2026-12-01T00:00:00.000Z';
+    const companyId = newCompanyId();
+    const rootAgentId = newAgentId();
+    const boardId = 'board-legacy-v5';
+    const ticketId = TicketIdSchema.parse('ticket-legacy-v5');
+    const msgId = 'msg-legacy-v5';
+    const actId = newActivityId();
+    const claimActId = newActivityId();
+    await legacy.put(
+      'workspace',
+      { companyId, rootAgentId, boardId, orgRevision: 0, setupOperationId: 'op-v5', createdAt },
+      WORKSPACE_KEY,
+    );
+    await legacy.put('companies', { id: companyId, name: 'Legacy V5', createdAt });
+    await legacy.put('agents', {
+      id: rootAgentId,
+      companyId,
+      name: 'Rowan',
+      kind: 'manager',
+      role: '',
+      responsibilities: '',
+      managerId: null,
+      createdAt,
+    });
+    await legacy.put('boards', {
+      id: boardId,
+      companyId,
+      ownerAgentId: rootAgentId,
+      teamName: 'Legacy V5',
+      prefix: 'LV',
+      createdAt,
+    });
+    await legacy.put('prefixes', { prefix: 'LV', boardId, issuedAt: createdAt });
+    await legacy.put('ticketCounters', { boardId, lastNumber: 1 });
+    await legacy.put('tickets', {
+      id: ticketId,
+      key: formatTicketKey('LV' as never, 1),
+      number: 1,
+      boardId,
+      companyId,
+      kind: 'work',
+      state: {
+        status: 'in-progress',
+        claimedAt: createdAt,
+        claimedByAgentId: rootAgentId,
+        executionAttemptId: claimActId,
+      },
+      requester: { kind: 'owner' },
+      assigneeAgentId: rootAgentId,
+      nextActor: { kind: 'agent', agentId: rootAgentId },
+      openingMessageId: msgId,
+      openingMessage: 'Existing v5 ticket',
+      messageCount: 1,
+      activityCount: 2,
+      originalReadyAt: createdAt,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    await legacy.put('ticketMessages', {
+      id: msgId,
+      ticketId,
+      sequence: 1,
+      actor: { kind: 'owner' },
+      body: 'Existing v5 ticket',
+      createdAt,
+      operationId: 'op-v5-create',
+    });
+    await legacy.put('ticketActivities', {
+      id: actId,
+      ticketId,
+      sequence: 1,
+      at: createdAt,
+      operationId: 'op-v5-create',
+      kind: 'ticket-created',
+      actor: { kind: 'owner' },
+      toStatus: 'todo',
+    });
+    await legacy.put('ticketActivities', {
+      id: claimActId,
+      ticketId,
+      sequence: 2,
+      at: createdAt,
+      operationId: 'op-v5-claim',
+      kind: 'ticket-claimed',
+      actor: { kind: 'agent', agentId: rootAgentId },
+      fromStatus: 'todo',
+      toStatus: 'in-progress',
+    });
+    await legacy.put('operations', {
+      kind: 'ticket.create',
+      operationId: 'op-v5-create',
+      ticketId,
+      messageId: msgId,
+      activityId: actId,
+      recordedAt: createdAt,
+    });
+    await legacy.put('operations', {
+      kind: 'ticket.claim',
+      operationId: 'op-v5-claim',
+      ticketId,
+      activityId: claimActId,
+      recordedAt: createdAt,
+    });
+    await legacy.put('diagnostics', {
+      at: createdAt,
+      level: 'info',
+      event: 'workspace.setup',
+      operationId: 'op-v5',
+      workspaceKind: 'owner',
+      schemaVersion: 5,
+      outcome: 'created',
+      companyId,
+    });
+    await legacy.put('diagnosticCounters', { droppedCount: 3 }, 'counters');
+    legacy.close();
+
+    // Test concurrent opens during v5 -> v6 upgrade.
+    const [openA, openB] = await Promise.all([
+      openWorkspaceStore('owner'),
+      openWorkspaceStore('owner'),
+    ]);
+    expect(openA.status).toBe('opened');
+    expect(openB.status).toBe('opened');
+    if (openA.status !== 'opened' || openB.status !== 'opened')
+      throw Error('Concurrent open failed');
+    opened.push(openA.store, openB.store);
+    const store = openA.store;
+    const reopened = await store.reopen();
+    expect(reopened.status).toBe('reopened');
+    const listed = await store.listBoardTickets();
+    expect(listed.status).toBe('loaded');
+    if (listed.status === 'loaded') {
+      expect(listed.tickets).toHaveLength(1);
+      expect(listed.tickets[0]?.key).toBe('LV-1');
+      expect(listed.tickets[0]?.state).toMatchObject({
+        status: 'in-progress',
+        executionAttemptId: claimActId,
+      });
+    }
+    const detail = await store.loadTicketDetailByKey('LV-1');
+    expect(detail.status).toBe('loaded');
+    const exported = await diagnosticsOf(store);
+    expect(exported.droppedCount).toBe(3);
+    expect(exported.events.some((e) => e.operationId === 'op-v5' && e.schemaVersion === 5)).toBe(
+      true,
+    );
+    const nextReq = await store.createRootRequest({
+      body: 'Second after v6 upgrade',
+      operationId: newOperationId(),
+    });
+    expect(nextReq.status).toBe('created');
+    if (nextReq.status === 'created') expect(nextReq.ticket.key).toBe('LV-2');
+  });
+
+  it('validates Work evidence URLs (rejecting embedded credentials), enforces concurrent review decisions, and reroutes paused vs open reviews on org edit', async () => {
+    const f = await peerWork();
+    const child = await f.store.createChildDeliverable({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      boardId: f.parent.boardId,
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.sales,
+      expectedActivityCount: f.parent.activityCount,
+      expectedMessageCount: f.parent.messageCount,
+      receivingBoardId: f.finance.id,
+      title: 'Revenue check',
+      outcome: 'Check Q3 revenue',
+      criteria: '',
+    });
+    if (child.status !== 'created') throw Error('Child failed');
+    const mayaClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (mayaClaim.status !== 'claimed') throw Error('Maya claim failed');
+    const toBen = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.maya,
+      expectedActivityCount: mayaClaim.ticket.activityCount,
+      expectedMessageCount: mayaClaim.ticket.messageCount,
+      recipientId: f.ben,
+      title: 'Revenue check',
+      outcome: 'Check Q3 revenue',
+      criteria: '',
+      context: 'Tax',
+    });
+    if (toBen.status !== 'delegated') throw Error('Delegate failed');
+    const benClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (benClaim.status !== 'claimed' || benClaim.ticket.state.status !== 'in-progress')
+      throw Error('Ben claim failed');
+
+    // Reject URL with embedded credentials and javascript: URLs.
+    const badCreds = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      expectedExecutionAttemptId: benClaim.ticket.state.executionAttemptId,
+      expectedActivityCount: benClaim.ticket.activityCount,
+      result: 'Revenue is 90',
+      evidence: [{ kind: 'link', url: 'https://user:secret@example.org/ledger', label: 'Ledger' }],
+    });
+    expect(badCreds).toEqual({
+      status: 'rejected',
+      reason: 'missing-fields',
+      fields: ['evidence-url'],
+    });
+
+    const badScheme = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      expectedExecutionAttemptId: benClaim.ticket.state.executionAttemptId,
+      expectedActivityCount: benClaim.ticket.activityCount,
+      result: 'Revenue is 90',
+      evidence: [{ kind: 'link', url: 'javascript:alert(1)', label: 'Bad' }],
+    });
+    expect(badScheme).toEqual({
+      status: 'rejected',
+      reason: 'missing-fields',
+      fields: ['evidence-url'],
+    });
+
+    const submitOp = newOperationId();
+    const submitInput = {
+      actor: { kind: 'agent' as const, agentId: f.ben },
+      operationId: submitOp,
+      ticketId: child.ticket.id,
+      expectedExecutionAttemptId: benClaim.ticket.state.executionAttemptId,
+      expectedActivityCount: benClaim.ticket.activityCount,
+      result: 'Revenue is 90',
+      evidence: [
+        { kind: 'link' as const, url: 'https://example.org/ledger', label: 'Ledger' },
+        { kind: 'note' as const, body: '100 - 10 = 90' },
+      ],
+    };
+    const submitted = await f.store.submitTicketForReview(submitInput);
+    expect(submitted.status).toBe('submitted');
+    if (submitted.status !== 'submitted') throw Error('Submit failed');
+    // Same op replays; conflicting op is rejected.
+    expect((await f.store.submitTicketForReview(submitInput)).status).toBe('replayed');
+    expect(
+      (await f.store.submitTicketForReview({ ...submitInput, result: 'Different' })).status,
+    ).toBe('rejected');
+
+    // Competing tabs race to start review on Revision 1 -> only one succeeds!
+    const [startA, startB] = await Promise.all([
+      f.store.startTicketReview({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        ticketId: child.ticket.id,
+        expectedRevisionId: submitted.revision.id,
+        expectedRevisionNumber: 1,
+      }),
+      f.store.startTicketReview({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        ticketId: child.ticket.id,
+        expectedRevisionId: submitted.revision.id,
+        expectedRevisionNumber: 1,
+      }),
+    ]);
+    const started = [startA, startB].filter((r) => r.status === 'review-started');
+    const rejectedStart = [startA, startB].filter((r) => r.status === 'rejected');
+    expect(started).toHaveLength(1);
+    expect(rejectedStart).toHaveLength(1);
+
+    // Maya pauses active review by asking blocking Question to Rowan -> ticket moves to Waiting (paused).
+    const pauseQ = await f.store.requestQuestionAssistance({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      originTicketId: child.ticket.id,
+      targetAgentId: f.root,
+      blocking: true,
+      questionPrompt: 'Confirm audit threshold?',
+    });
+    expect(pauseQ.status).toBe('dispatched');
+    if (pauseQ.status !== 'dispatched' || !pauseQ.questionTicket) throw Error('Pause Q failed');
+    expect(pauseQ.originTicket.state.status).toBe('waiting');
+
+    // Reporting-line edit moves Ben from Maya to Dana while review is paused -> paused review stays paused, reviewer becomes Dana!
+    const moved = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: f.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: f.ben,
+        managerId: f.dana,
+        role: '',
+        responsibilities: '',
+        scale: 1,
+      },
+    });
+    expect(moved.status).toBe('saved');
+    const afterMove = await f.store.loadTicketDetail(child.ticket.id, {
+      kind: 'agent',
+      agentId: f.dana,
+    });
+    expect(afterMove.status).toBe('loaded');
+    if (afterMove.status === 'loaded') {
+      expect(afterMove.detail.ticket.state.status).toBe('waiting');
+      expect(afterMove.detail.publicReview?.reviewStatus).toBe('paused');
+      expect(afterMove.detail.publicReview?.reviewer).toEqual({
+        kind: 'agent',
+        agentId: f.dana,
+      });
+    }
+  });
+
+  it('enforces manager-routed Question bypasses, draft privacy, idempotent approval replay, and atomic rollback on real storage collision', async () => {
+    const f = await peerWork();
+    // Add Ada under Sales manager Avery
+    const adaId = newAgentId();
+    const addAda = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: f.organization.orgRevision,
+      change: {
+        kind: 'sme',
+        agentId: adaId,
+        name: 'Ada',
+        managerId: f.sales,
+        role: 'Sales SME',
+        responsibilities: 'Pricing',
+      },
+    });
+    if (addAda.status !== 'saved') throw Error('Add Ada failed');
+    const org = addAda.organization;
+
+    // Delegate parent AR-1 from Avery to Ada, Ada claims it.
+    const toAda = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.sales },
+      boardId: f.parent.boardId,
+      ticketId: f.parent.id,
+      operationId: newOperationId(),
+      expectedRevision: org.orgRevision,
+      expectedAssigneeId: f.sales,
+      expectedActivityCount: f.parent.activityCount,
+      expectedMessageCount: f.parent.messageCount,
+      recipientId: adaId,
+      title: f.parent.brief?.title ?? 'Customer plan',
+      outcome: f.parent.brief?.outcome ?? 'Plan the customer work',
+      criteria: f.parent.brief?.criteria ?? '',
+      context: 'Pricing',
+    });
+    if (toAda.status !== 'delegated') throw Error('Delegate to Ada failed');
+    const adaClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: adaId },
+      boardId: f.parent.boardId,
+      ticketId: f.parent.id,
+      operationId: newOperationId(),
+    });
+    if (adaClaim.status !== 'claimed') throw Error('Ada claim failed');
+
+    // Unsupported route: Ada -> Dana (Billing is not sibling of Sales) rejected in storage.
+    expect(
+      await f.store.requestQuestionAssistance({
+        actor: { kind: 'agent', agentId: adaId },
+        operationId: newOperationId(),
+        originTicketId: f.parent.id,
+        targetAgentId: f.dana,
+        blocking: true,
+        questionPrompt: 'Can I bypass?',
+      }),
+    ).toEqual({ status: 'rejected', reason: 'unsupported-route' });
+
+    // Ada records blocking request to Avery for Ben (Finance).
+    const req = await f.store.requestQuestionAssistance({
+      actor: { kind: 'agent', agentId: adaId },
+      operationId: newOperationId(),
+      originTicketId: f.parent.id,
+      targetAgentId: f.ben,
+      blocking: true,
+      questionPrompt: 'Need approved margin floor.',
+    });
+    expect(req.status).toBe('requested');
+    if (req.status !== 'requested') throw Error('Request failed');
+
+    // SME bypass attempt: Ada cannot dispatch her own request!
+    expect(
+      await f.store.dispatchAssistanceRequest({
+        actor: { kind: 'agent', agentId: adaId },
+        operationId: newOperationId(),
+        assistanceRequestId: req.assistanceRequest.id,
+      }),
+    ).toEqual({ status: 'rejected', reason: 'not-routing-manager' });
+
+    // Avery dispatches -> creates Finance Question FIN-1.
+    const dispatched = await f.store.dispatchAssistanceRequest({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      assistanceRequestId: req.assistanceRequest.id,
+    });
+    if (dispatched.status !== 'dispatched') throw Error('Dispatch failed');
+    const qTicket = dispatched.questionTicket;
+
+    // Maya claims FIN-1, delegates to Ben; Ben claims and submits DRAFT-ONLY-90.
+    const mClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: qTicket.boardId,
+      ticketId: qTicket.id,
+      operationId: newOperationId(),
+    });
+    if (mClaim.status !== 'claimed') throw Error('Maya Q claim failed');
+    const qToBen = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: qTicket.boardId,
+      ticketId: qTicket.id,
+      operationId: newOperationId(),
+      expectedRevision: org.orgRevision,
+      expectedAssigneeId: f.maya,
+      expectedActivityCount: mClaim.ticket.activityCount,
+      expectedMessageCount: mClaim.ticket.messageCount,
+      recipientId: f.ben,
+      title: qTicket.brief?.title ?? 'Question',
+      outcome: qTicket.brief?.outcome ?? qTicket.openingMessage,
+      criteria: '',
+      context: 'Tax',
+    });
+    if (qToBen.status !== 'delegated') throw Error('Delegate Q failed');
+    const bClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: qTicket.boardId,
+      ticketId: qTicket.id,
+      operationId: newOperationId(),
+    });
+    if (bClaim.status !== 'claimed' || bClaim.ticket.state.status !== 'in-progress')
+      throw Error('Ben Q claim failed');
+
+    const rev1 = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: qTicket.id,
+      expectedExecutionAttemptId: bClaim.ticket.state.executionAttemptId,
+      expectedActivityCount: bClaim.ticket.activityCount,
+      result: 'DRAFT-ONLY-90 secret draft',
+      evidence: [{ kind: 'note', body: 'DRAFT-EVIDENCE-ONLY' }],
+    });
+    if (rev1.status !== 'submitted') throw Error('Rev1 submit failed');
+
+    // Draft privacy check at store layer: Ada sees ZERO draft prose; Ben and Maya DO see it.
+    const adaView = await f.store.loadTicketDetail(qTicket.id, { kind: 'agent', agentId: adaId });
+    expect(adaView.status).toBe('loaded');
+    if (adaView.status === 'loaded') {
+      expect(JSON.stringify(adaView.detail)).not.toMatch(/DRAFT-ONLY-90|DRAFT-EVIDENCE-ONLY/);
+      expect(adaView.detail.publicReview?.reviewStatus).toBe('queued');
+    }
+    const mayaView = await f.store.loadTicketDetail(qTicket.id, { kind: 'agent', agentId: f.maya });
+    expect(mayaView.status).toBe('loaded');
+    if (mayaView.status === 'loaded') {
+      expect(mayaView.detail.revisions?.[0]?.result).toBe('DRAFT-ONLY-90 secret draft');
+    }
+
+    // Maya starts review on rev1; induce a REAL IndexedDB storage collision on ticketActivities to prove full rollback!
+    const startRev = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: qTicket.id,
+      expectedRevisionId: rev1.revision.id,
+      expectedRevisionNumber: 1,
+    });
+    if (startRev.status !== 'review-started' || startRev.ticket.state.status !== 'in-review')
+      throw Error('Start Q review failed');
+    const reviewAttemptId = startRev.ticket.state.reviewAttemptId;
+    if (!reviewAttemptId) throw Error('Missing reviewAttemptId');
+
+    // Insert a colliding activity sequence on origin AR-1 to force ConstraintError during atomic delivery!
+    const rawDb = await openDB<HiveDatabase>('hive-owner', 6);
+    const originSnap = await rawDb.get('tickets', f.parent.id);
+    if (!originSnap) throw Error('Missing origin snapshot');
+    const collidingActId = newActivityId();
+    await rawDb.add('ticketActivities', {
+      id: collidingActId,
+      ticketId: f.parent.id,
+      sequence: originSnap.activityCount + 1,
+      at: new Date().toISOString(),
+      operationId: OperationIdSchema.parse('op-collision'),
+      kind: 'ticket-claimed',
+      actor: { kind: 'agent', agentId: adaId },
+      fromStatus: 'todo',
+      toStatus: 'in-progress',
+    });
+
+    const failedApprove = await f.store.decideTicketReview({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: qTicket.id,
+      expectedRevisionId: rev1.revision.id,
+      expectedRevisionNumber: 1,
+      expectedReviewAttemptId: reviewAttemptId,
+      decision: 'approve',
+      feedback: '',
+    });
+    expect(failedApprove.status).toBe('failed');
+    // Verify ERROR diagnostic records stage, errorType, and outcome!
+    const errDiag = (await diagnosticsOf(f.store)).events.find(
+      (e) =>
+        e.event === 'ticket.review' &&
+        e.level === 'error' &&
+        e.outcome === 'failed' &&
+        e.errorType === 'ConstraintError',
+    );
+    expect(errDiag).toMatchObject({
+      stage: 'write',
+      errorType: 'ConstraintError',
+      outcome: 'failed',
+    });
+    // Verify complete rollback: Question is STILL In Review, origin is STILL Waiting, ZERO deliveries committed!
+    const afterAbortQ = await rawDb.get('tickets', qTicket.id);
+    const afterAbortOrigin = await rawDb.get('tickets', f.parent.id);
+    const deliveriesAfterAbort = await rawDb.getAll('ticketDeliveries');
+    expect(afterAbortQ?.state.status).toBe('in-review');
+    expect(afterAbortOrigin?.state.status).toBe('waiting');
+    expect(deliveriesAfterAbort).toHaveLength(0);
+
+    // Clean up injected collision, then approve with optional private feedback and idempotent retry!
+    await rawDb.delete('ticketActivities', collidingActId);
+    rawDb.close();
+
+    const approveOp = newOperationId();
+    const approveInput = {
+      actor: { kind: 'agent' as const, agentId: f.maya },
+      operationId: approveOp,
+      ticketId: qTicket.id,
+      expectedRevisionId: rev1.revision.id,
+      expectedRevisionNumber: 1,
+      expectedReviewAttemptId: reviewAttemptId,
+      decision: 'approve' as const,
+      feedback: 'PRIVATE-APPROVAL-NOTE-FOR-BEN',
+    };
+    const approved = await f.store.decideTicketReview(approveInput);
+    expect(approved.status).toBe('approved');
+    if (approved.status !== 'approved' || !approved.delivery) throw Error('Approve failed');
+    // Unauthorized requester Ada must NOT receive private approval feedback on approved Question revision!
+    const adaApprovedQ = await f.store.loadTicketDetail(qTicket.id, {
+      kind: 'agent',
+      agentId: adaId,
+    });
+    expect(adaApprovedQ.status).toBe('loaded');
+    if (adaApprovedQ.status === 'loaded') {
+      expect(JSON.stringify(adaApprovedQ.detail)).not.toContain('PRIVATE-APPROVAL-NOTE-FOR-BEN');
+    }
+    const replayed = await f.store.decideTicketReview(approveInput);
+    expect(replayed.status).toBe('replayed');
+    if (replayed.status === 'replayed') {
+      expect(replayed.delivery?.id).toBe(approved.delivery.id);
+    }
+    // Different op after approval is rejected (already-decided), zero duplicate delivery!
+    expect(
+      await f.store.decideTicketReview({ ...approveInput, operationId: newOperationId() }),
+    ).toEqual({ status: 'rejected', reason: 'already-decided' });
+    const originAfter = await f.store.loadTicketDetail(f.parent.id, {
+      kind: 'agent',
+      agentId: adaId,
+    });
+    expect(originAfter.status).toBe('loaded');
+    if (originAfter.status === 'loaded') {
+      expect(originAfter.detail.ticket.state.status).toBe('todo');
+      expect(originAfter.detail.deliveries).toHaveLength(1);
+    }
+
+    // Verify committed write + failed read/refresh are logged separately with stage: 'read'.
+    const corruptDb = await openDB<HiveDatabase>('hive-owner', 6);
+    const savedOrigin = await corruptDb.get('tickets', f.parent.id);
+    if (!savedOrigin) throw Error('Missing origin');
+    await corruptDb.put('tickets', { ...savedOrigin, messageCount: 999 });
+    corruptDb.close();
+    const failedRead = await f.store.loadTicketDetail(f.parent.id, {
+      kind: 'agent',
+      agentId: adaId,
+    });
+    expect(failedRead.status).toBe('failed');
+    const postReadEvents = (await diagnosticsOf(f.store)).events;
+    expect(
+      postReadEvents.some(
+        (e) => e.event === 'ticket.review' && e.level === 'info' && e.outcome === 'approved',
+      ),
+    ).toBe(true);
+    expect(
+      postReadEvents.some(
+        (e) =>
+          e.event === 'ticket.detail' &&
+          e.level === 'error' &&
+          e.outcome === 'failed' &&
+          e.stage === 'read' &&
+          e.errorType === 'InvalidStoredData',
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects wrong-respondent replies and skip-to-owner escalations at WARN while tracking 2 -> 1 -> 0 blockers', async () => {
+    const f = await peerWork();
+    const child = await f.store.createChildDeliverable({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      boardId: f.parent.boardId,
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.sales,
+      expectedActivityCount: f.parent.activityCount,
+      expectedMessageCount: f.parent.messageCount,
+      receivingBoardId: f.finance.id,
+      title: 'Deal forecast',
+      outcome: 'Build forecast',
+      criteria: '',
+    });
+    if (child.status !== 'created') throw Error('Child failed');
+    const mClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (mClaim.status !== 'claimed') throw Error('Claim failed');
+    const toBen = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.maya,
+      expectedActivityCount: mClaim.ticket.activityCount,
+      expectedMessageCount: mClaim.ticket.messageCount,
+      recipientId: f.ben,
+      title: 'Deal forecast',
+      outcome: 'Build forecast',
+      criteria: '',
+      context: 'Forecast',
+    });
+    if (toBen.status !== 'delegated') throw Error('Delegate failed');
+    const bClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (bClaim.status !== 'claimed') throw Error('Ben claim failed');
+
+    // Blocker 1: Brief clarification Ben -> Maya
+    const c1 = await f.store.createClarification({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      routeKind: 'brief',
+      blocking: true,
+      question: 'Clarify scope?',
+    });
+    if (c1.status !== 'created') throw Error('C1 failed');
+
+    // Blocker 2: Escalation Ben -> Maya on same waiting ticket
+    const c2 = await f.store.createClarification({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      routeKind: 'escalation',
+      blocking: true,
+      question: 'Need discount authority.',
+    });
+    if (c2.status !== 'created') throw Error('C2 failed');
+
+    // Wrong respondent (Dana) rejected!
+    expect(
+      await f.store.resolveClarification({
+        actor: { kind: 'agent', agentId: f.dana },
+        operationId: newOperationId(),
+        ticketId: child.ticket.id,
+        clarificationId: c2.clarification.id,
+        decision: 'Unauthorized answer',
+      }),
+    ).toEqual({ status: 'rejected', reason: 'wrong-respondent' });
+
+    // Skip-to-owner attempt by Maya rejected!
+    expect(
+      await f.store.advanceClarification({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        ticketId: child.ticket.id,
+        clarificationId: c2.clarification.id,
+        action: 'escalate-owner',
+        note: '',
+      }),
+    ).toEqual({ status: 'rejected', reason: 'skip-to-owner-not-allowed' });
+
+    // Maya forwards brief clarification c1 to Sales (Avery); Avery resolves c1 (2 -> 1) -> still Waiting!
+    const fwd = await f.store.advanceClarification({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      clarificationId: c1.clarification.id,
+      action: 'forward-brief',
+      note: '',
+    });
+    expect(fwd.status).toBe('forwarded');
+    const res1 = await f.store.resolveClarification({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      clarificationId: c1.clarification.id,
+      decision: 'Include renewals',
+    });
+    expect(res1.status).toBe('resolved');
+    if (res1.status === 'resolved') expect(res1.ticket.state.status).toBe('waiting');
+
+    // Maya resolves c2 (1 -> 0) -> returns to To Do preserving assignee Ben!
+    const res2Op = newOperationId();
+    const res2 = await f.store.resolveClarification({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: res2Op,
+      ticketId: child.ticket.id,
+      clarificationId: c2.clarification.id,
+      decision: '15% limit approved',
+    });
+    expect(res2.status).toBe('resolved');
+    if (res2.status === 'resolved') {
+      expect(res2.ticket.state.status).toBe('todo');
+      expect(res2.ticket.assigneeAgentId).toBe(f.ben);
+    }
+    // Replay returns replayed!
+    expect(
+      (
+        await f.store.resolveClarification({
+          actor: { kind: 'agent', agentId: f.maya },
+          operationId: res2Op,
+          ticketId: child.ticket.id,
+          clarificationId: c2.clarification.id,
+          decision: '15% limit approved',
+        })
+      ).status,
+    ).toBe('replayed');
+  });
+
+  it('fails closed on actorless reads of root-assigned Question drafts, replays claim after transfer+changes, and handles two-connection concurrent review decisions and transfers', async () => {
+    const f = await peerWork();
+    const second = await open('owner');
+
+    // 1) Root-assigned Question draft: Maya asks Rowan; Rowan submits ROOT-DRAFT-SECRET.
+    const child = await f.store.createChildDeliverable({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      boardId: f.parent.boardId,
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.sales,
+      expectedActivityCount: f.parent.activityCount,
+      expectedMessageCount: f.parent.messageCount,
+      receivingBoardId: f.finance.id,
+      title: 'Policy check',
+      outcome: 'Verify policy',
+      criteria: '',
+    });
+    if (child.status !== 'created') throw Error('Child failed');
+    const mClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (mClaim.status !== 'claimed') throw Error('Maya claim failed');
+    const qToRowan = await f.store.requestQuestionAssistance({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      originTicketId: child.ticket.id,
+      targetAgentId: f.root,
+      blocking: false,
+      questionPrompt: 'Can we waive standard net-30?',
+    });
+    if (qToRowan.status !== 'dispatched' || !qToRowan.questionTicket)
+      throw Error('Question to Rowan failed');
+    const rClaim = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.root },
+      boardId: qToRowan.questionTicket.boardId,
+      ticketId: qToRowan.questionTicket.id,
+      operationId: newOperationId(),
+    });
+    if (rClaim.status !== 'claimed' || rClaim.ticket.state.status !== 'in-progress')
+      throw Error('Rowan claim failed');
+    const rSub = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.root },
+      operationId: newOperationId(),
+      ticketId: qToRowan.questionTicket.id,
+      expectedExecutionAttemptId: rClaim.ticket.state.executionAttemptId,
+      expectedActivityCount: rClaim.ticket.activityCount,
+      result: 'ROOT-DRAFT-SECRET-42',
+      evidence: [],
+    });
+    if (rSub.status !== 'submitted') throw Error('Rowan submit failed');
+    // Actorless loadTicketDetail MUST fail closed (NOT default to OWNER_ACTOR)!
+    const actorless = await f.store.loadTicketDetail(qToRowan.questionTicket.id);
+    expect(actorless.status).toBe('loaded');
+    if (actorless.status === 'loaded') {
+      expect(JSON.stringify(actorless.detail)).not.toContain('ROOT-DRAFT-SECRET-42');
+    }
+    // Explicit Owner actor (Rowan's direct reviewer) CAN read it.
+    const explicitOwner = await f.store.loadTicketDetail(qToRowan.questionTicket.id, {
+      kind: 'owner',
+    });
+    expect(explicitOwner.status).toBe('loaded');
+    if (explicitOwner.status === 'loaded') {
+      expect(explicitOwner.detail.revisions?.[0]?.result).toBe('ROOT-DRAFT-SECRET-42');
+    }
+
+    // 2) Two-connection concurrent decideTicketReview vs decideTicketReview: only ONE succeeds!
+    const ownerStart = await f.store.startTicketReview({
+      actor: { kind: 'owner' },
+      operationId: newOperationId(),
+      ticketId: qToRowan.questionTicket.id,
+      expectedRevisionId: rSub.revision.id,
+      expectedRevisionNumber: 1,
+    });
+    if (
+      ownerStart.status !== 'review-started' ||
+      ownerStart.ticket.state.status !== 'in-review' ||
+      !ownerStart.ticket.state.reviewAttemptId
+    )
+      throw Error('Owner start failed');
+    const [decA, decB] = await Promise.all([
+      f.store.decideTicketReview({
+        actor: { kind: 'owner' },
+        operationId: newOperationId(),
+        ticketId: qToRowan.questionTicket.id,
+        expectedRevisionId: rSub.revision.id,
+        expectedRevisionNumber: 1,
+        expectedReviewAttemptId: ownerStart.ticket.state.reviewAttemptId,
+        decision: 'approve',
+        feedback: '',
+      }),
+      second.decideTicketReview({
+        actor: { kind: 'owner' },
+        operationId: newOperationId(),
+        ticketId: qToRowan.questionTicket.id,
+        expectedRevisionId: rSub.revision.id,
+        expectedRevisionNumber: 1,
+        expectedReviewAttemptId: ownerStart.ticket.state.reviewAttemptId,
+        decision: 'request-changes',
+        feedback: 'Competing change request',
+      }),
+    ]);
+    const won = [decA, decB].filter(
+      (r) => r.status === 'approved' || r.status === 'changes-requested',
+    );
+    const lost = [decA, decB].filter((r) => r.status === 'rejected');
+    expect(won).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+
+    // 3) Reporting-line transfer + Request changes -> claimTicket replay on NEW board succeeds!
+    const refreshedChild = await f.store.loadTicketDetail(child.ticket.id, {
+      kind: 'agent',
+      agentId: f.maya,
+    });
+    if (refreshedChild.status !== 'loaded') throw Error('Refresh child failed');
+    const toBen = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+      expectedRevision: f.organization.orgRevision,
+      expectedAssigneeId: f.maya,
+      expectedActivityCount: refreshedChild.detail.ticket.activityCount,
+      expectedMessageCount: refreshedChild.detail.ticket.messageCount,
+      recipientId: f.ben,
+      title: 'Policy check',
+      outcome: 'Verify policy',
+      criteria: '',
+      context: 'Check',
+    });
+    if (toBen.status !== 'delegated') throw Error('Delegate to Ben failed');
+    const benClaim1 = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: f.finance.id,
+      ticketId: child.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (benClaim1.status !== 'claimed' || benClaim1.ticket.state.status !== 'in-progress')
+      throw Error('Ben claim 1 failed');
+    const benClaim1AttemptId = benClaim1.ticket.state.executionAttemptId;
+    const benSub1 = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      expectedExecutionAttemptId: benClaim1AttemptId,
+      expectedActivityCount: benClaim1.ticket.activityCount,
+      result: 'Policy checked',
+      evidence: [{ kind: 'note', body: 'Notes v1' }],
+    });
+    if (benSub1.status !== 'submitted') throw Error('Ben submit 1 failed');
+    const mayaStart = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: child.ticket.id,
+      expectedRevisionId: benSub1.revision.id,
+      expectedRevisionNumber: 1,
+    });
+    if (
+      mayaStart.status !== 'review-started' ||
+      mayaStart.ticket.state.status !== 'in-review' ||
+      !mayaStart.ticket.state.reviewAttemptId
+    )
+      throw Error('Maya start failed');
+
+    // Race two connections: Maya deciding vs Owner transferring Ben to Dana!
+    const [raceDecision, raceTransfer] = await Promise.all([
+      second.decideTicketReview({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        ticketId: child.ticket.id,
+        expectedRevisionId: benSub1.revision.id,
+        expectedRevisionNumber: 1,
+        expectedReviewAttemptId: mayaStart.ticket.state.reviewAttemptId,
+        decision: 'approve',
+        feedback: '',
+      }),
+      f.store.saveOrganization({
+        actor: { kind: 'owner' },
+        expectedRevision: f.organization.orgRevision,
+        change: {
+          kind: 'profile',
+          agentId: f.ben,
+          managerId: f.dana,
+          role: '',
+          responsibilities: '',
+          scale: 1,
+        },
+      }),
+    ]);
+    expect(raceTransfer.status).toBe('saved');
+    expect(['approved', 'rejected']).toContain(raceDecision.status);
+    if (raceDecision.status === 'rejected') {
+      expect(raceDecision.reason).toBe('wrong-reviewer');
+    }
+
+    // Create another Finance ticket for Ben under Dana, request changes, and verify claim replay on Dana's board!
+    const loadedOrg = await f.store.loadOrganization();
+    if (loadedOrg.status !== 'loaded') throw Error('Org read failed');
+    const danaBoard = loadedOrg.organization.boards.find((b) => b.ownerAgentId === f.dana);
+    if (!danaBoard) throw Error('Missing Dana board');
+    // Verify listReviews emits started + loaded with stage: 'read', and ticket.submit records executionAttemptId!
+    const inboxRes = await f.store.listReviews({ kind: 'agent', agentId: f.dana });
+    expect(inboxRes.status).toBe('loaded');
+    const diagEvents = (await diagnosticsOf(f.store)).events;
+    expect(
+      diagEvents.some(
+        (e) =>
+          e.event === 'ticket.submit' &&
+          e.outcome === 'submitted' &&
+          e.executionAttemptId === benClaim1AttemptId,
+      ),
+    ).toBe(true);
+    expect(
+      diagEvents.some(
+        (e) =>
+          e.event === 'ticket.list' &&
+          e.outcome === 'started' &&
+          e.stage === 'read' &&
+          e.actor?.kind === 'agent' &&
+          e.actor.agentId === f.dana,
+      ),
+    ).toBe(true);
+
+    // Move Ben back to Maya -> create ticket -> submit -> move Ben to Dana -> Dana requests changes -> Ben claims & replays on Dana's board!
+    const moveBack = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: loadedOrg.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: f.ben,
+        managerId: f.maya,
+        role: '',
+        responsibilities: '',
+        scale: 1,
+      },
+    });
+    if (moveBack.status !== 'saved') throw Error('Move back failed');
+    const child2 = await f.store.createChildDeliverable({
+      actor: { kind: 'agent', agentId: f.sales },
+      operationId: newOperationId(),
+      ticketId: f.parent.id,
+      boardId: f.parent.boardId,
+      expectedRevision: moveBack.organization.orgRevision,
+      expectedAssigneeId: f.sales,
+      expectedActivityCount: f.parent.activityCount,
+      expectedMessageCount: f.parent.messageCount,
+      receivingBoardId: f.finance.id,
+      title: 'Transfer replay test',
+      outcome: 'Check transfer replay',
+      criteria: '',
+    });
+    if (child2.status !== 'created') throw Error('Child2 failed');
+    const mClaim2 = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child2.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (mClaim2.status !== 'claimed') throw Error('Maya claim2 failed');
+    const toBen2 = await f.store.delegateTicket({
+      actor: { kind: 'agent', agentId: f.maya },
+      boardId: f.finance.id,
+      ticketId: child2.ticket.id,
+      operationId: newOperationId(),
+      expectedRevision: moveBack.organization.orgRevision,
+      expectedAssigneeId: f.maya,
+      expectedActivityCount: mClaim2.ticket.activityCount,
+      expectedMessageCount: mClaim2.ticket.messageCount,
+      recipientId: f.ben,
+      title: 'Transfer replay test',
+      outcome: 'Check transfer replay',
+      criteria: '',
+      context: 'Check',
+    });
+    if (toBen2.status !== 'delegated') throw Error('Delegate2 failed');
+    const benClaim2 = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: f.finance.id,
+      ticketId: child2.ticket.id,
+      operationId: newOperationId(),
+    });
+    if (benClaim2.status !== 'claimed' || benClaim2.ticket.state.status !== 'in-progress')
+      throw Error('Ben claim2 failed');
+    const benSub2 = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: child2.ticket.id,
+      expectedExecutionAttemptId: benClaim2.ticket.state.executionAttemptId,
+      expectedActivityCount: benClaim2.ticket.activityCount,
+      result: 'Initial check',
+      evidence: [{ kind: 'note', body: 'Initial note' }],
+    });
+    if (benSub2.status !== 'submitted') throw Error('Ben sub2 failed');
+    const moveToDana = await f.store.saveOrganization({
+      actor: { kind: 'owner' },
+      expectedRevision: moveBack.organization.orgRevision,
+      change: {
+        kind: 'profile',
+        agentId: f.ben,
+        managerId: f.dana,
+        role: '',
+        responsibilities: '',
+        scale: 1,
+      },
+    });
+    if (moveToDana.status !== 'saved') throw Error('Move to Dana failed');
+    const danaStart = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.dana },
+      operationId: newOperationId(),
+      ticketId: child2.ticket.id,
+      expectedRevisionId: benSub2.revision.id,
+      expectedRevisionNumber: 1,
+    });
+    if (
+      danaStart.status !== 'review-started' ||
+      danaStart.ticket.state.status !== 'in-review' ||
+      !danaStart.ticket.state.reviewAttemptId
+    )
+      throw Error('Dana start failed');
+    const danaChanges = await f.store.decideTicketReview({
+      actor: { kind: 'agent', agentId: f.dana },
+      operationId: newOperationId(),
+      ticketId: child2.ticket.id,
+      expectedRevisionId: benSub2.revision.id,
+      expectedRevisionNumber: 1,
+      expectedReviewAttemptId: danaStart.ticket.state.reviewAttemptId,
+      decision: 'request-changes',
+      feedback: 'Revise under Billing',
+    });
+    expect(danaChanges.status).toBe('changes-requested');
+    if (danaChanges.status === 'changes-requested') {
+      expect(danaChanges.ticket.boardId).toBe(danaBoard.id);
+    }
+    const replayClaimOp = newOperationId();
+    const claimOnNewBoard = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: danaBoard.id,
+      ticketId: child2.ticket.id,
+      operationId: replayClaimOp,
+    });
+    expect(claimOnNewBoard.status).toBe('claimed');
+    const replayedOnNewBoard = await f.store.claimTicket({
+      actor: { kind: 'agent', agentId: f.ben },
+      boardId: danaBoard.id,
+      ticketId: child2.ticket.id,
+      operationId: replayClaimOp,
+    });
+    expect(replayedOnNewBoard.status).toBe('replayed');
   });
 });

@@ -43,6 +43,16 @@ export function TicketCard({
 }: TicketCardProps) {
   const href = formatRoute({ kind: 'ticket', workspace: workspaceKind, ticketKey: ticket.key });
   const isInProgress = ticket.state.status === 'in-progress';
+  const reviewBadge =
+    ticket.state.status === 'in-review'
+      ? ticket.state.reviewPhase === 'active'
+        ? 'Active review'
+        : 'Queued review'
+      : ticket.state.status === 'waiting'
+        ? 'Waiting'
+        : ticket.state.status === 'done'
+          ? 'Done'
+          : null;
 
   return (
     <article className={selected ? 'ticket-card is-selected' : 'ticket-card'}>
@@ -60,9 +70,22 @@ export function TicketCard({
           >
             {ticket.key}
           </a>
-          <span className={isInProgress ? 'chip chip-live' : 'chip'}>
-            {formatTicketKind(ticket.kind)}
-          </span>
+          <div className="ticket-card-badges">
+            <span className={isInProgress ? 'chip chip-live' : 'chip'}>
+              {formatTicketKind(ticket.kind)}
+            </span>
+            {reviewBadge && (
+              <span
+                className={
+                  ticket.state.status === 'in-review' && ticket.state.reviewPhase === 'active'
+                    ? 'chip chip-live'
+                    : 'chip'
+                }
+              >
+                {reviewBadge}
+              </span>
+            )}
+          </div>
         </div>
         <a
           className="ticket-card-link"
@@ -79,7 +102,11 @@ export function TicketCard({
         >
           <p className="ticket-card-summary">{ticket.openingMessage}</p>
           <div className="ticket-card-meta">
-            <span>Next: {formatActorName(ticket.nextActor, agents)}</span>
+            <span>
+              {ticket.state.status === 'done'
+                ? 'Approved'
+                : `Next: ${formatActorName(ticket.nextActor, agents)}`}
+            </span>
             <span className="ticket-card-msgs">
               {ticket.messageCount} {ticket.messageCount === 1 ? 'msg' : 'msgs'}
             </span>

@@ -22,21 +22,36 @@ import {
   type IssuedPrefix,
 } from '../features/tickets/board';
 import {
+  AssistanceRequestSchema,
+  buildAgentWorklist,
   compareTicketOrder,
+  DeliveredAnswerSchema,
   summarizeAgentWork,
+  TicketBlockerSchema,
+  TicketClarificationSchema,
+  TicketRevisionSchema,
+  type AdvanceClarificationInput,
   type AgentWorkSummary,
   ClaimInputSchema,
   ChildDeliverableInputSchema,
   siblingBoards,
   type ChildDeliverableInput,
+  type CreateClarificationInput,
   DelegationInputSchema,
   type ClaimInput,
   type DelegationInput,
+  type DispatchAssistanceInput,
   formatTicketKey,
   newActivityId,
   newMessageId,
   newTicketId,
+  type PublicReviewSummary,
+  type QuestionRequestInput,
   RecordedOperationSchema,
+  type ResolveClarificationInput,
+  type ReviewDecisionInput,
+  type StartReviewInput,
+  type SubmitTicketInput,
   TicketActivitySchema,
   TicketCounterSchema,
   TicketKeySchema,
@@ -61,6 +76,7 @@ import {
   TICKET_ACTION_STORES,
   TICKET_CREATE_STORES,
   TICKET_DETAIL_STORES,
+  TICKET_HANDOFF_STORES,
   TICKET_LIST_STORES,
   TICKET_MESSAGE_STORES,
   WORKSPACE_KEY,
@@ -71,6 +87,48 @@ import {
   type WorkspaceKind,
   type WorkspacePointer,
 } from './database';
+import {
+  AdvanceClarificationInputSchema,
+  CreateClarificationInputSchema,
+  DispatchAssistanceInputSchema,
+  QuestionRequestInputSchema,
+  ResolveClarificationInputSchema,
+  ReviewDecisionInputSchema,
+  StartReviewInputSchema,
+  SubmitTicketInputSchema,
+  advanceClarificationTx,
+  canReadPrivateQuestionRevisions,
+  computeQueuePosition,
+  createClarificationTx,
+  decideReviewTx,
+  dispatchAssistanceTx,
+  listReviewsTx,
+  requestQuestionTx,
+  rerouteReviewsOnOrgEdit,
+  resolveClarificationTx,
+  startReviewTx,
+  submitRevisionTx,
+  syncWaitingParentsForQuestion,
+  type ClarificationActionResult,
+  type DispatchAssistanceResult,
+  type ListReviewsResult,
+  type QuestionRequestResult,
+  type ReviewDecisionResult,
+  type StartReviewResult,
+  type SubmitField,
+  type SubmitTicketResult,
+} from './handoffStore';
+
+export type {
+  ClarificationActionResult,
+  DispatchAssistanceResult,
+  ListReviewsResult,
+  QuestionRequestResult,
+  ReviewDecisionResult,
+  StartReviewResult,
+  SubmitField,
+  SubmitTicketResult,
+};
 import {
   createDiagnosticLog,
   errorType,
@@ -249,6 +307,15 @@ export interface WorkspaceStore {
   claimTicket(input: ClaimInput): Promise<ClaimTicketResult>;
   delegateTicket(input: DelegationInput): Promise<DelegationResult>;
   appendTicketMessage(input: AppendTicketMessageInput): Promise<AppendMessageResult>;
+  submitTicketForReview(input: SubmitTicketInput): Promise<SubmitTicketResult>;
+  startTicketReview(input: StartReviewInput): Promise<StartReviewResult>;
+  decideTicketReview(input: ReviewDecisionInput): Promise<ReviewDecisionResult>;
+  listReviews(actor: Actor): Promise<ListReviewsResult>;
+  requestQuestionAssistance(input: QuestionRequestInput): Promise<QuestionRequestResult>;
+  dispatchAssistanceRequest(input: DispatchAssistanceInput): Promise<DispatchAssistanceResult>;
+  createClarification(input: CreateClarificationInput): Promise<ClarificationActionResult>;
+  advanceClarification(input: AdvanceClarificationInput): Promise<ClarificationActionResult>;
+  resolveClarification(input: ResolveClarificationInput): Promise<ClarificationActionResult>;
   loadAgentWork(
     agentId: AgentId,
   ): Promise<
@@ -261,8 +328,8 @@ export interface WorkspaceStore {
     boardId?: BoardId,
     refresh?: { operationId: OperationId; ticketId: TicketId; attempt: number },
   ): Promise<ListTicketsResult>;
-  loadTicketDetail(ticketId: TicketId): Promise<TicketDetailResult>;
-  loadTicketDetailByKey(rawKey: string): Promise<TicketDetailResult>;
+  loadTicketDetail(ticketId: TicketId, actor?: Actor): Promise<TicketDetailResult>;
+  loadTicketDetailByKey(rawKey: string, actor?: Actor): Promise<TicketDetailResult>;
   exportDiagnostics(): Promise<ExportResult>;
   /** Notifies when another tab deletes or upgrades this database, or the browser closes it. */
   onStorageClosed(listener: () => void): () => void;
@@ -329,6 +396,12 @@ function parseStored<T>(schema: z.ZodType<T>, value: unknown, label: string): T 
   return parsed.data;
 }
 
+function parseStrictCompanyTickets(raw: unknown[], companyId: Company['id']): Ticket[] {
+  return parseStored(z.array(TicketSchema), raw, 'tickets').filter(
+    (ticket) => ticket.companyId === companyId,
+  );
+}
+
 function assertContiguousSequences(items: readonly { sequence: number }[], label: string): void {
   for (let index = 0; index < items.length; index += 1) {
     if (items[index]?.sequence !== index + 1) {
@@ -359,7 +432,10 @@ async function readOrganization(
     | typeof SETUP_STORES
     | typeof ORGANIZATION_EDIT_STORES
     | typeof TICKET_ACTION_STORES
-    | typeof TICKET_CREATE_STORES,
+    | typeof TICKET_CREATE_STORES
+    | typeof TICKET_HANDOFF_STORES
+    | typeof TICKET_LIST_STORES
+    | typeof TICKET_DETAIL_STORES,
     'readonly' | 'readwrite'
   >,
   fields: DiagnosticFields,
@@ -458,6 +534,18 @@ async function writeOrganization(
     writes.push(
       tx.objectStore('workspace').put({ ...pointer, orgRevision: next.orgRevision }, WORKSPACE_KEY),
     );
+    if (change.kind === 'profile' && previous && previous.managerId !== agent.managerId) {
+      const reroutes = await rerouteReviewsOnOrgEdit(
+        tx,
+        organization,
+        next,
+        agent,
+        input.actor,
+        fields.operationId,
+        fields,
+      );
+      writes.push(...reroutes);
+    }
   } catch (error) {
     // A synchronous exception while queuing a request does not roll back earlier requests.
     tx.abort();
@@ -558,9 +646,11 @@ async function claimWork(
     const creation = history[0];
     if (creation?.kind !== 'ticket-created' || history.at(-1)?.id !== activity.id)
       throw new InvalidStoredDataError('Missing claim history');
-    const handoff = history.findLast((entry) => entry.kind === 'ticket-delegated');
+    const boardMove = history.findLast(
+      (entry) => entry.kind === 'ticket-delegated' || entry.kind === 'ticket-changes-requested',
+    );
     const originalBoardId =
-      handoff?.toBoardId ??
+      boardMove?.toBoardId ??
       creation.origin?.receivingBoardId ??
       parseStored(
         IssuedPrefixSchema,
@@ -592,8 +682,37 @@ async function claimWork(
       : board.ownerAgentId !== agent.managerId)
   )
     return { status: 'rejected', reason: 'wrong-agent' };
+  const allCompanyTickets =
+    agent.kind === 'manager'
+      ? parseStrictCompanyTickets(
+          (await tickets.getAll()).filter((raw) => {
+            const candidate = raw as {
+              assigneeAgentId?: unknown;
+              state?: { status?: unknown; reviewer?: { kind?: unknown; agentId?: unknown } };
+            };
+            return (
+              candidate.assigneeAgentId === agent.id ||
+              (candidate.state?.status === 'in-review' &&
+                candidate.state.reviewer?.kind === 'agent' &&
+                candidate.state.reviewer.agentId === agent.id)
+            );
+          }),
+          board.companyId,
+        )
+      : [];
   const rawActive = await tickets.index('by-assignee-status').getAll([agent.id, 'in-progress']);
-  const activeTickets = parseStored(z.array(TicketSchema), rawActive, 'active tickets');
+  const activeAssignments = parseStored(z.array(TicketSchema), rawActive, 'active tickets');
+  const activeReviews =
+    agent.kind === 'manager'
+      ? allCompanyTickets.filter(
+          (ticket) =>
+            ticket.state.status === 'in-review' &&
+            ticket.state.reviewPhase === 'active' &&
+            ticket.state.reviewer.kind === 'agent' &&
+            ticket.state.reviewer.agentId === agent.id,
+        )
+      : [];
+  const activeTickets = [...activeAssignments, ...activeReviews];
   const target = agent.kind === 'sme' ? agent.scale : 1;
   if (agent.kind === 'manager' && activeTickets.length > 1)
     throw new InvalidStoredDataError('Multiple active tickets found for manager');
@@ -601,33 +720,53 @@ async function claimWork(
   fields.targetCapacity = target;
   fields.draining = activeTickets.length > target;
   fields.activeAttempts = activeTickets.map((ticket) => {
+    if (ticket.state.status === 'in-progress') {
+      if (ticket.companyId !== board.companyId || ticket.state.claimedByAgentId !== agent.id)
+        throw new InvalidStoredDataError('Invalid active attempt');
+      return { ticketId: ticket.id, executionAttemptId: ticket.state.executionAttemptId };
+    }
     if (
-      ticket.state.status !== 'in-progress' ||
-      ticket.companyId !== board.companyId ||
-      ticket.state.claimedByAgentId !== agent.id
-    )
-      throw new InvalidStoredDataError('Invalid active attempt');
-    return { ticketId: ticket.id, executionAttemptId: ticket.state.executionAttemptId };
+      ticket.state.status === 'in-review' &&
+      ticket.state.reviewPhase === 'active' &&
+      ticket.state.reviewAttemptId
+    ) {
+      return { ticketId: ticket.id, executionAttemptId: ticket.state.reviewAttemptId };
+    }
+    throw new InvalidStoredDataError('Invalid active attempt');
   });
-  const todo = IDBKeyRange.bound(
-    [boardId, agent.id, 'todo', 1],
-    [boardId, agent.id, 'todo', Number.MAX_SAFE_INTEGER],
-  );
-  const candidates = parseStored(
-    z.array(TicketSchema),
-    await tickets.index('by-board-assignee-status-number').getAll(todo),
-    'eligible tickets',
-  ).sort(compareTicketOrder);
-  if (candidates.some((ticket) => ticket.companyId !== board.companyId))
+  const worklist =
+    agent.kind === 'manager'
+      ? buildAgentWorklist(agent, allCompanyTickets, boardId)
+      : parseStored(
+          z.array(TicketSchema),
+          await tickets
+            .index('by-board-assignee-status-number')
+            .getAll(
+              IDBKeyRange.bound(
+                [boardId, agent.id, 'todo', 1],
+                [boardId, agent.id, 'todo', Number.MAX_SAFE_INTEGER],
+              ),
+            ),
+          'eligible tickets',
+        )
+          .sort(compareTicketOrder)
+          .map((ticket) => ({
+            kind: 'assignment' as const,
+            ticket,
+            readyAt: ticket.originalReadyAt,
+          }));
+  if (worklist.some((item) => item.ticket.companyId !== board.companyId))
     throw new InvalidStoredDataError('Foreign ticket');
-  fields.readyOrder = candidates.map((ticket) => ({
-    ticketId: ticket.id,
-    key: ticket.key,
-    originalReadyAt: ticket.originalReadyAt,
-    number: ticket.number,
+  fields.readyOrder = worklist.map((item) => ({
+    ticketId: item.ticket.id,
+    key: item.ticket.key,
+    originalReadyAt: item.readyAt,
+    number: item.ticket.number,
+    itemKind: item.kind,
   }));
-  const oldest = candidates[0];
-  if (oldest) fields.eligibleTicketId = oldest.id;
+  const oldestItem = worklist[0];
+  const oldest = oldestItem?.kind === 'assignment' ? oldestItem.ticket : undefined;
+  if (oldestItem) fields.eligibleTicketId = oldestItem.ticket.id;
   if (ticketId) {
     const raw = await tickets.get(ticketId);
     if (!raw) return { status: 'rejected', reason: 'ticket-not-found' };
@@ -660,6 +799,15 @@ async function claimWork(
     };
   }
   fields.stage = 'order';
+  if (!oldestItem) return { status: 'rejected', reason: 'no-eligible-ticket' };
+  if (oldestItem.kind === 'review') {
+    return {
+      status: 'rejected',
+      reason: 'not-oldest-eligible-ticket',
+      eligibleTicketId: oldestItem.ticket.id,
+      eligibleTicketKey: oldestItem.ticket.key,
+    };
+  }
   if (!oldest) return { status: 'rejected', reason: 'no-eligible-ticket' };
   if (ticketId && ticketId !== oldest.id)
     return {
@@ -797,6 +945,11 @@ async function delegateWork(
       'Direct report selected by manager',
   };
   await persistAction(tx, ticket, activity, input);
+  if (ticket.kind === 'question') {
+    const syncWrites: Promise<unknown>[] = [];
+    await syncWaitingParentsForQuestion(tx, ticket, syncWrites);
+    await Promise.all(syncWrites);
+  }
   return { status: 'delegated', ticket, activity };
 }
 
@@ -1092,11 +1245,125 @@ function createWorkspaceStore(
     }
   }
 
+  async function runHandoffAction<I, R extends { status: string; reason?: string }>(
+    event: 'ticket.submit' | 'ticket.review' | 'ticket.question' | 'ticket.clarification',
+    operation: StorageOperation,
+    schema: z.ZodType<I>,
+    request: I,
+    apply: (
+      tx: IDBPTransaction<HiveDatabase, typeof TICKET_HANDOFF_STORES, 'readwrite'>,
+      organization: Organization,
+      input: I,
+      fields: DiagnosticFields,
+    ) => Promise<R>,
+  ): Promise<
+    | R
+    | { status: 'rejected'; reason: 'invalid-input' | 'workspace-not-set-up' }
+    | { status: 'failed'; failure: StorageFailure }
+  > {
+    const started = performance.now();
+    const parsed = schema.safeParse(request);
+    if (!parsed.success) {
+      await log.record({
+        event,
+        operationId: crypto.randomUUID(),
+        attempt: 1,
+        level: 'warn',
+        outcome: 'rejected',
+        reason: 'invalid-input',
+      });
+      return { status: 'rejected', reason: 'invalid-input' };
+    }
+    const input = parsed.data;
+    const rawObj = input as Record<string, unknown>;
+    const opId = typeof rawObj.operationId === 'string' ? rawObj.operationId : crypto.randomUUID();
+    const fields: DiagnosticFields = {
+      event,
+      operationId: opId,
+      ...(rawObj.actor !== undefined ? { actor: rawObj.actor as Actor } : {}),
+      ...(typeof rawObj.ticketId === 'string' ? { ticketId: rawObj.ticketId as TicketId } : {}),
+      attempt: 1,
+      stage: 'validate',
+      level: 'info',
+      outcome: 'started',
+    };
+    await log.record(fields);
+    try {
+      fields.stage = 'read';
+      const tx = db.transaction(TICKET_HANDOFF_STORES, 'readwrite');
+      const action = (async () => {
+        const workspace = await loadWorkspace(tx);
+        if (!workspace) {
+          return { status: 'rejected', reason: 'workspace-not-set-up' } as const;
+        }
+        const { organization } = await readOrganization(tx, fields);
+        return apply(tx, organization, input, fields);
+      })().catch((error: unknown) => {
+        if (!tx.error) tx.abort();
+        throw error;
+      });
+      const [write, commit] = await Promise.allSettled([action, tx.done]);
+      if (write.status === 'rejected') throw write.reason;
+      if (commit.status === 'rejected') throw commit.reason;
+      const result = write.value;
+      fields.elapsedMs = performance.now() - started;
+      const { readyOrder, activeAttempts } = fields;
+      if (readyOrder || activeAttempts) {
+        delete fields.readyOrder;
+        delete fields.activeAttempts;
+        for (const part of splitDecisionFields({
+          ...fields,
+          outcome: 'evaluated',
+          ...(readyOrder ? { readyOrder } : {}),
+          ...(activeAttempts ? { activeAttempts } : {}),
+          reason: result.status === 'rejected' ? (result.reason ?? 'rejected') : result.status,
+        })) {
+          await log.record(part);
+        }
+      }
+      if (result.status === 'rejected') {
+        const missing =
+          'fields' in result && Array.isArray(result.fields)
+            ? `missing:${(result.fields as string[]).join(',')}`
+            : (result.reason ?? 'rejected');
+        await log.record({ ...fields, level: 'warn', outcome: 'rejected', reason: missing });
+      } else if (result.status === 'replayed') {
+        await log.record({
+          ...fields,
+          level: 'warn',
+          outcome: 'replayed',
+          reason: 'duplicate-operation',
+        });
+      } else if (result.status !== 'failed') {
+        await log.record({
+          ...fields,
+          level: 'info',
+          outcome: result.status as DiagnosticFields['outcome'],
+        });
+      }
+      return result;
+    } catch (error) {
+      const failure: StorageFailure = { operation, errorType: errorType(error) };
+      for (const part of splitDecisionFields({
+        ...fields,
+        level: 'error',
+        outcome: 'failed',
+        attemptedOperation: failure.operation,
+        errorType: failure.errorType,
+        elapsedMs: performance.now() - started,
+      })) {
+        await log.record(part);
+      }
+      return { status: 'failed', failure };
+    }
+  }
+
   async function loadDetailFromTicket(
     lookup: (
       tickets: IDBPObjectStore<HiveDatabase, typeof TICKET_DETAIL_STORES, 'tickets'>,
     ) => Promise<Ticket | undefined>,
     fallbackTicketId?: TicketId,
+    actor?: Actor,
   ): Promise<TicketDetailResult> {
     const operationId = crypto.randomUUID();
     try {
@@ -1107,11 +1374,36 @@ function createWorkspaceStore(
           return { status: 'not-found' };
         }
         const ticket = parseStored(TicketSchema, rawTicket, 'ticket');
+        const fields: DiagnosticFields = {
+          event: 'ticket.detail',
+          operationId,
+          level: 'info',
+          outcome: 'loaded',
+        };
+        const { organization } = await readOrganization(transaction, fields);
         const range = IDBKeyRange.bound([ticket.id, 1], [ticket.id, Number.MAX_SAFE_INTEGER]);
-        const [rawMessages, rawActivities, origins] = await Promise.all([
+        const needsQueuePosition =
+          ticket.state.status === 'in-review' && ticket.state.reviewPhase === 'queued';
+        const [
+          rawMessages,
+          rawActivities,
+          origins,
+          rawRevisions,
+          rawBlockers,
+          rawAssistance,
+          rawDeliveries,
+          rawClarifications,
+          rawAllTickets,
+        ] = await Promise.all([
           transaction.objectStore('ticketMessages').index('by-ticket-sequence').getAll(range),
           transaction.objectStore('ticketActivities').index('by-ticket-sequence').getAll(range),
           transaction.objectStore('ticketActivities').getAll(),
+          transaction.objectStore('ticketRevisions').index('by-ticket').getAll(ticket.id),
+          transaction.objectStore('ticketBlockers').index('by-ticket').getAll(ticket.id),
+          transaction.objectStore('assistanceRequests').index('by-origin-ticket').getAll(ticket.id),
+          transaction.objectStore('ticketDeliveries').index('by-origin-ticket').getAll(ticket.id),
+          transaction.objectStore('ticketClarifications').index('by-ticket').getAll(ticket.id),
+          needsQueuePosition ? transaction.objectStore('tickets').getAll() : Promise.resolve([]),
         ]);
         const messages = parseStored(z.array(TicketMessageSchema), rawMessages, 'ticket messages');
         const activities = parseStored(
@@ -1133,7 +1425,82 @@ function createWorkspaceStore(
         const creation = activities[0];
         if (creation?.kind !== 'ticket-created')
           throw new InvalidStoredDataError('Missing creation activity');
-        const detail: TicketDetail = { ticket, messages, activities };
+        const allRevisions = parseStored(
+          z.array(TicketRevisionSchema),
+          rawRevisions,
+          'ticket revisions',
+        ).sort((left, right) => left.revision - right.revision);
+        const blockers = parseStored(
+          z.array(TicketBlockerSchema),
+          rawBlockers,
+          'ticket blockers',
+        ).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+        const assistanceRequests = parseStored(
+          z.array(AssistanceRequestSchema),
+          rawAssistance,
+          'assistance requests',
+        ).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+        const deliveries = parseStored(
+          z.array(DeliveredAnswerSchema),
+          rawDeliveries,
+          'delivered answers',
+        ).sort((left, right) => Date.parse(left.deliveredAt) - Date.parse(right.deliveredAt));
+        const clarifications = parseStored(
+          z.array(TicketClarificationSchema),
+          rawClarifications,
+          'ticket clarifications',
+        ).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+        const allCompanyTickets = parseStrictCompanyTickets(rawAllTickets, organization.companyId);
+
+        const allowPrivate = canReadPrivateQuestionRevisions(actor, ticket, organization);
+        const visibleRevisions = allowPrivate
+          ? allRevisions
+          : allRevisions
+              .filter((rev) => rev.decision?.outcome === 'approved')
+              .map((rev) => {
+                if (!rev.decision) return rev;
+                return {
+                  ...rev,
+                  decision: {
+                    outcome: rev.decision.outcome,
+                    decidedAt: rev.decision.decidedAt,
+                    decidedBy: rev.decision.decidedBy,
+                    ...(rev.decision.deliveryId ? { deliveryId: rev.decision.deliveryId } : {}),
+                  },
+                };
+              });
+        const latestRev = allRevisions.at(-1);
+        let publicReview: PublicReviewSummary | undefined;
+        if (latestRev) {
+          const { position } =
+            ticket.state.status === 'in-review' && ticket.state.reviewPhase === 'queued'
+              ? computeQueuePosition(
+                  ticket.state.reviewer,
+                  ticket.id,
+                  organization,
+                  allCompanyTickets,
+                )
+              : {};
+          publicReview = {
+            revisionNumber: latestRev.revision,
+            reviewStatus: latestRev.reviewStatus,
+            reviewer: latestRev.reviewer,
+            submittedAt: latestRev.submittedAt,
+            ...(position !== undefined ? { queuePosition: position } : {}),
+          };
+        }
+
+        const detail: TicketDetail = {
+          ticket,
+          messages,
+          activities,
+          ...(visibleRevisions.length ? { revisions: visibleRevisions } : {}),
+          ...(publicReview ? { publicReview } : {}),
+          ...(blockers.length ? { blockers } : {}),
+          ...(assistanceRequests.length ? { assistanceRequests } : {}),
+          ...(deliveries.length ? { deliveries } : {}),
+          ...(clarifications.length ? { clarifications } : {}),
+        };
         if (creation.origin) {
           const parent = parseStored(
             TicketSchema,
@@ -1147,6 +1514,24 @@ function createWorkspaceStore(
           )
             throw new InvalidStoredDataError('Invalid parent relationship');
           detail.parent = parent;
+        }
+        if (ticket.escalationLink) {
+          const [rawSourceTicket, rawSourceClar] = await Promise.all([
+            transaction.objectStore('tickets').get(ticket.escalationLink.ticketId),
+            transaction
+              .objectStore('ticketClarifications')
+              .get(ticket.escalationLink.clarificationId),
+          ]);
+          if (rawSourceTicket && rawSourceClar) {
+            detail.escalationSource = {
+              ticket: parseStored(TicketSchema, rawSourceTicket, 'escalation source ticket'),
+              clarification: parseStored(
+                TicketClarificationSchema,
+                rawSourceClar,
+                'escalation clarification',
+              ),
+            };
+          }
         }
         for (const candidate of origins) {
           const reference = ChildOriginReferenceSchema.safeParse(candidate);
@@ -1180,6 +1565,7 @@ function createWorkspaceStore(
         level: 'error',
         event: 'ticket.detail',
         operationId,
+        stage: 'read',
         outcome: 'failed',
         attemptedOperation: failure.operation,
         errorType: failure.errorType,
@@ -1870,19 +2256,10 @@ function createWorkspaceStore(
             (item) => item.ownerAgentId === (agent.kind === 'manager' ? agent.id : agent.managerId),
           );
           if (!board) throw new InvalidStoredDataError('Missing agent board');
-          const tickets = parseStored(
-            z.array(TicketSchema),
-            (
-              await Promise.all(
-                (['todo', 'in-progress'] as const).map((status) =>
-                  tx.objectStore('tickets').index('by-assignee-status').getAll([agent.id, status]),
-                ),
-              )
-            ).flat(),
-            'agent work',
+          const tickets = parseStrictCompanyTickets(
+            await tx.objectStore('tickets').getAll(),
+            organization.companyId,
           );
-          if (tickets.some((ticket) => ticket.companyId !== organization.companyId))
-            throw new InvalidStoredDataError('Foreign ticket');
           fields.boardId = board.id;
           fields.prefix = board.prefix;
           return { agent, summary: summarizeAgentWork(agent, tickets, board.id) };
@@ -2099,16 +2476,145 @@ function createWorkspaceStore(
       }
     },
 
-    loadTicketDetail(ticketId) {
-      return loadDetailFromTicket((tickets) => tickets.get(ticketId), ticketId);
+    submitTicketForReview(input) {
+      return runHandoffAction(
+        'ticket.submit',
+        'ticket-submit',
+        SubmitTicketInputSchema,
+        input,
+        submitRevisionTx,
+      );
     },
 
-    loadTicketDetailByKey(rawKey) {
+    startTicketReview(input) {
+      return runHandoffAction(
+        'ticket.review',
+        'ticket-review',
+        StartReviewInputSchema,
+        input,
+        startReviewTx,
+      );
+    },
+
+    decideTicketReview(input) {
+      return runHandoffAction(
+        'ticket.review',
+        'ticket-review',
+        ReviewDecisionInputSchema,
+        input,
+        decideReviewTx,
+      );
+    },
+
+    async listReviews(actor) {
+      const started = performance.now();
+      const operationId = crypto.randomUUID();
+      const fields: DiagnosticFields = {
+        event: 'ticket.list',
+        operationId,
+        actor,
+        stage: 'read',
+        level: 'info',
+        outcome: 'started',
+        attempt: 1,
+      };
+      await log.record(fields);
+      try {
+        const tx = db.transaction(TICKET_LIST_STORES, 'readonly');
+        const read = async (): Promise<ListReviewsResult> => {
+          const workspace = await loadWorkspace(tx);
+          if (!workspace) return { status: 'setup-required' };
+          const { organization } = await readOrganization(tx, fields);
+          const inbox = await listReviewsTx(tx, organization, actor);
+          return { status: 'loaded', inbox };
+        };
+        const [result, completion] = await Promise.allSettled([read(), tx.done]);
+        if (result.status === 'rejected') throw result.reason;
+        if (completion.status === 'rejected') throw completion.reason;
+        await log.record({
+          ...fields,
+          outcome: result.value.status === 'loaded' ? 'loaded' : 'setup-required',
+          elapsedMs: performance.now() - started,
+        });
+        return result.value;
+      } catch (error) {
+        const failure: StorageFailure = { operation: 'ticket-list', errorType: errorType(error) };
+        await log.record({
+          ...fields,
+          level: 'error',
+          outcome: 'failed',
+          attemptedOperation: failure.operation,
+          errorType: failure.errorType,
+          elapsedMs: performance.now() - started,
+        });
+        return { status: 'failed', failure };
+      }
+    },
+
+    requestQuestionAssistance(input) {
+      return runHandoffAction(
+        'ticket.question',
+        'ticket-question',
+        QuestionRequestInputSchema,
+        input,
+        requestQuestionTx,
+      );
+    },
+
+    dispatchAssistanceRequest(input) {
+      return runHandoffAction(
+        'ticket.question',
+        'ticket-question',
+        DispatchAssistanceInputSchema,
+        input,
+        dispatchAssistanceTx,
+      );
+    },
+
+    createClarification(input) {
+      return runHandoffAction(
+        'ticket.clarification',
+        'ticket-clarification',
+        CreateClarificationInputSchema,
+        input,
+        createClarificationTx,
+      );
+    },
+
+    advanceClarification(input) {
+      return runHandoffAction(
+        'ticket.clarification',
+        'ticket-clarification',
+        AdvanceClarificationInputSchema,
+        input,
+        advanceClarificationTx,
+      );
+    },
+
+    resolveClarification(input) {
+      return runHandoffAction(
+        'ticket.clarification',
+        'ticket-clarification',
+        ResolveClarificationInputSchema,
+        input,
+        resolveClarificationTx,
+      );
+    },
+
+    loadTicketDetail(ticketId, actor) {
+      return loadDetailFromTicket((tickets) => tickets.get(ticketId), ticketId, actor);
+    },
+
+    loadTicketDetailByKey(rawKey, actor) {
       const parsedKey = TicketKeySchema.safeParse(rawKey);
       if (!parsedKey.success) {
         return Promise.resolve({ status: 'not-found' });
       }
-      return loadDetailFromTicket((tickets) => tickets.index('by-key').get(parsedKey.data));
+      return loadDetailFromTicket(
+        (tickets) => tickets.index('by-key').get(parsedKey.data),
+        undefined,
+        actor,
+      );
     },
 
     async exportDiagnostics() {

@@ -138,7 +138,7 @@ test('theme switching preserves the full left navigation and sidebar width', asy
   const dark = await sidebar.boundingBox();
   if (!dark) throw new Error('Missing dark workspace navigation');
   expect(dark.width).toBeCloseTo(light.width, 0);
-  for (const name of ['Board', 'Root chat', 'Teams', 'Agents']) {
+  for (const name of ['Board', 'Root chat', 'Reviews', 'Teams', 'Agents']) {
     const label = sidebar.getByText(name, { exact: true });
     await expect(label).toBeVisible();
     const box = await label.boundingBox();
@@ -670,7 +670,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
   const log = JSON.parse(text) as DiagnosticExport;
   expect(log).toMatchObject({
     workspaceKind: 'owner',
-    schemaVersion: 5,
+    schemaVersion: 6,
     capacity: 500,
     firstRetainedSequence: 1,
     droppedCount: 0,
@@ -704,7 +704,7 @@ test('export and console identify a cycle, a Scale edit, a stale save and a stor
       actor: { kind: 'owner' },
       attempt: 1,
       workspaceKind: 'owner',
-      schemaVersion: 5,
+      schemaVersion: 6,
       companyId: setup?.companyId,
       elapsedMs: expect.any(Number),
     });

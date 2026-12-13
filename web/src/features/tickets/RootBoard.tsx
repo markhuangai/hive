@@ -80,6 +80,9 @@ export function RootBoard({
   const next = worker ? summarizeAgentWork(worker, tickets, board.id).next : null;
   const todo = tickets.filter((ticket) => ticket.state.status === 'todo');
   const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
+  const waiting = tickets.filter((ticket) => ticket.state.status === 'waiting');
+  const inReview = tickets.filter((ticket) => ticket.state.status === 'in-review');
+  const done = tickets.filter((ticket) => ticket.state.status === 'done');
 
   const lanes = [
     {
@@ -95,17 +98,17 @@ export function RootBoard({
     {
       title: 'Waiting',
       dotClass: 'status-dot is-wait',
-      items: [] as readonly Ticket[],
+      items: waiting,
     },
     {
       title: 'In Review',
       dotClass: 'status-dot is-review',
-      items: [] as readonly Ticket[],
+      items: inReview,
     },
     {
       title: 'Done',
       dotClass: 'status-dot is-done',
-      items: [] as readonly Ticket[],
+      items: done,
     },
   ] as const;
 

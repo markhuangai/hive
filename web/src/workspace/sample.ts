@@ -16,6 +16,7 @@ export type SampleSeedResult =
 
 function sampleProfiles(root: AgentId): OrganizationChange[] {
   const maya = AgentIdSchema.parse('agent-sample-finance');
+  const avery = AgentIdSchema.parse('agent-sample-sales');
   return [
     {
       kind: 'team',
@@ -53,6 +54,34 @@ function sampleProfiles(root: AgentId): OrganizationChange[] {
       managerId: maya,
       role: 'Reconcile invoices and payroll.',
       responsibilities: 'Invoices, payroll',
+    },
+    {
+      kind: 'team',
+      agentId: avery,
+      name: 'Avery',
+      managerId: root,
+      teamName: 'Sales',
+      prefix: deriveTicketPrefix('Sales'),
+      role: 'Lead customer deals and enterprise renewals.',
+      responsibilities: 'Deals, renewals',
+    },
+    {
+      kind: 'sme',
+      agentId: AgentIdSchema.parse('agent-sample-account'),
+      name: 'Ada',
+      managerId: avery,
+      role: 'Prepare customer pricing proposals.',
+      responsibilities: 'Pricing, proposals',
+    },
+    {
+      kind: 'team',
+      agentId: AgentIdSchema.parse('agent-sample-legal'),
+      name: 'Elena',
+      managerId: root,
+      teamName: 'Legal',
+      prefix: deriveTicketPrefix('Legal'),
+      role: 'Review contracts and compliance policies.',
+      responsibilities: 'Contracts, compliance',
     },
   ];
 }
