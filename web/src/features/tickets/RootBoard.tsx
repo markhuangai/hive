@@ -17,6 +17,7 @@ interface RootBoardProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
+  crossBoardReviews?: readonly Ticket[];
   agents: readonly Agent[];
   activeActor: Actor;
   notice: string | null;
@@ -38,6 +39,7 @@ export function RootBoard({
   workspace,
   selection,
   tickets,
+  crossBoardReviews = [],
   agents,
   activeActor,
   notice,
@@ -77,9 +79,16 @@ export function RootBoard({
             (agent.id === manager.id || (agent.kind === 'sme' && agent.managerId === manager.id)),
         )
       : undefined;
-  const next = worker ? summarizeAgentWork(worker, tickets, board.id).next : null;
+  const summary = worker
+    ? summarizeAgentWork(worker, [...tickets, ...crossBoardReviews], board.id)
+    : null;
+  const nextAssignment = summary?.nextItem?.kind === 'assignment' ? summary.nextItem.ticket : null;
+  const nextReview = summary?.nextItem?.kind === 'review' ? summary.nextItem.ticket : null;
   const todo = tickets.filter((ticket) => ticket.state.status === 'todo');
   const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
+  const waiting = tickets.filter((ticket) => ticket.state.status === 'waiting');
+  const inReview = tickets.filter((ticket) => ticket.state.status === 'in-review');
+  const done = tickets.filter((ticket) => ticket.state.status === 'done');
 
   const lanes = [
     {
@@ -95,17 +104,17 @@ export function RootBoard({
     {
       title: 'Waiting',
       dotClass: 'status-dot is-wait',
-      items: [] as readonly Ticket[],
+      items: waiting,
     },
     {
       title: 'In Review',
       dotClass: 'status-dot is-review',
-      items: [] as readonly Ticket[],
+      items: inReview,
     },
     {
       title: 'Done',
       dotClass: 'status-dot is-done',
-      items: [] as readonly Ticket[],
+      items: done,
     },
   ] as const;
 
@@ -130,16 +139,27 @@ export function RootBoard({
         </div>
 
         <div className="header-actions">
-          {worker && next && (
+          {worker && nextAssignment && (
             <button
               type="button"
               className="btn"
               disabled={claiming}
               onClick={() => {
-                onClaimTicket(next.id);
+                onClaimTicket(nextAssignment.id);
               }}
             >
               Claim oldest ticket
+            </button>
+          )}
+          {worker && !nextAssignment && nextReview && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                onOpenTicket(nextReview.key);
+              }}
+            >
+              Review {nextReview.key} next
             </button>
           )}
           {isRoot && (

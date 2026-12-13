@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState, type MouseEvent, type SubmitEvent } from 'react';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
-import type { AppendMessageResult, CreateTicketResult, Workspace } from '../../workspace/store';
+import type {
+  AppendMessageResult,
+  ClarificationActionResult,
+  CreateTicketResult,
+  Workspace,
+} from '../../workspace/store';
 import {
   clearDraft,
   draftStorageKey,
@@ -14,8 +19,10 @@ import {
   formatActorName,
   formatTicketStatus,
   isAssignedManager,
+  newOperationId,
   type Actor,
   type OperationId,
+  type ResolveClarificationInput,
   type Ticket,
   type TicketDetail,
   type TicketId,
@@ -45,6 +52,7 @@ interface RootChatPanelProps {
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
   onClaimTicket: (ticketId: TicketId) => void;
+  onResolveClarification?: (input: ResolveClarificationInput) => Promise<ClarificationActionResult>;
 }
 
 function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
@@ -124,6 +132,7 @@ export function RootChatPanel({
   onCreateRequest,
   onAppendMessage,
   onClaimTicket,
+  onResolveClarification,
 }: RootChatPanelProps) {
   const { rootAgent } = workspace;
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -139,6 +148,8 @@ export function RootChatPanel({
     error: null,
   }));
   const [sending, setSending] = useState(false);
+  const [linkingReply, setLinkingReply] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -351,6 +362,24 @@ export function RootChatPanel({
                 >
                   {formatTicketStatus(selectedTicket.state.status)}
                 </span>
+                {selectedTicket.escalationLink && (
+                  <a
+                    className="ticket-key-link"
+                    href={formatRoute({
+                      kind: 'ticket',
+                      workspace: workspaceKind,
+                      ticketKey: selectedTicket.escalationLink.ticketKey,
+                    })}
+                    onClick={(event) => {
+                      if (selectedTicket.escalationLink && isPlainLeftClick(event)) {
+                        event.preventDefault();
+                        onOpenTicket(selectedTicket.escalationLink.ticketKey);
+                      }
+                    }}
+                  >
+                    {selectedTicket.escalationLink.ticketKey}
+                  </a>
+                )}
               </div>
               {selectedDetail?.ticket.state.status === 'todo' &&
                 selectedDetail.ticket.boardId === workspace.board.id &&
@@ -366,7 +395,49 @@ export function RootChatPanel({
                     Claim {selectedTicket.key}
                   </button>
                 )}
+              {selectedTicket.escalationLink &&
+                selectedDetail?.escalationSource?.clarification.status === 'open' &&
+                activeActor.kind === 'agent' &&
+                activeActor.agentId === rootAgent.id &&
+                selectedDetail.messages.some((msg) => msg.actor.kind === 'owner') &&
+                onResolveClarification && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={linkingReply}
+                    onClick={() => {
+                      const linkInfo = selectedTicket.escalationLink;
+                      if (!linkInfo) return;
+                      setLinkingReply(true);
+                      setLinkError(null);
+                      void onResolveClarification({
+                        actor: activeActor,
+                        operationId: newOperationId(),
+                        ticketId: linkInfo.ticketId,
+                        clarificationId: linkInfo.clarificationId,
+                        decision: '',
+                        ownerThreadTicketId: selectedTicket.id,
+                      }).then((res) => {
+                        setLinkingReply(false);
+                        if (res.status === 'failed') {
+                          setLinkError(
+                            `Hive couldn’t link the owner reply (${res.failure.errorType}).`,
+                          );
+                        } else if (res.status === 'rejected') {
+                          setLinkError(`Could not link owner reply (${res.reason}).`);
+                        }
+                      });
+                    }}
+                  >
+                    Link owner reply to {selectedTicket.escalationLink.ticketKey}
+                  </button>
+                )}
             </div>
+            {linkError && (
+              <div className="failure" role="alert">
+                {linkError}
+              </div>
+            )}
 
             {claimError && (
               <div className="failure" role="alert">

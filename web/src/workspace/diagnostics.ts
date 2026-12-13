@@ -4,7 +4,12 @@ import { z } from 'zod';
 import {
   ActorSchema,
   ActivityIdSchema,
+  AssistanceRequestIdSchema,
+  BlockerIdSchema,
+  ClarificationIdSchema,
+  DeliveryIdSchema,
   MessageIdSchema,
+  RevisionIdSchema,
   TicketIdSchema,
   TicketKeySchema,
   type Actor,
@@ -34,7 +39,11 @@ export type DiagnosticEventName =
   | 'ticket.delegate'
   | 'ticket.message.append'
   | 'ticket.list'
-  | 'ticket.detail';
+  | 'ticket.detail'
+  | 'ticket.submit'
+  | 'ticket.review'
+  | 'ticket.question'
+  | 'ticket.clarification';
 export type StorageOperation =
   | 'org-read'
   | 'org-save'
@@ -47,7 +56,11 @@ export type StorageOperation =
   | 'ticket-delegate'
   | 'ticket-message-append'
   | 'ticket-list'
-  | 'ticket-detail';
+  | 'ticket-detail'
+  | 'ticket-submit'
+  | 'ticket-review'
+  | 'ticket-question'
+  | 'ticket-clarification';
 export type DiagnosticOutcome =
   | 'evaluated'
   | 'loaded'
@@ -62,11 +75,24 @@ export type DiagnosticOutcome =
   | 'delegated'
   | 'appended'
   | 'replayed'
+  | 'submitted'
+  | 'review-started'
+  | 'approved'
+  | 'changes-requested'
+  | 'requested'
+  | 'dispatched'
+  | 'delivered'
+  | 'escalated'
+  | 'forwarded'
+  | 'resolved'
   | 'failed';
+
+const TicketStatusEnum = z.enum(['todo', 'in-progress', 'waiting', 'in-review', 'done']);
 
 const TransitionFieldsSchema = z.object({
   executionAttemptId: ActivityIdSchema.optional(),
   observedExecutionAttemptId: ActivityIdSchema.optional(),
+  reviewAttemptId: ActivityIdSchema.optional(),
   originalReadyAt: z.iso.datetime().optional(),
   activeCapacity: z.number().int().nonnegative().optional(),
   resultingCapacity: z.number().int().nonnegative().optional(),
@@ -84,6 +110,7 @@ const TransitionFieldsSchema = z.object({
         key: TicketKeySchema,
         originalReadyAt: z.iso.datetime(),
         number: z.number().int().positive(),
+        itemKind: z.enum(['assignment', 'review']).optional(),
       }),
     )
     .optional(),
@@ -101,11 +128,49 @@ const TransitionFieldsSchema = z.object({
   resultingAssigneeId: AgentIdSchema.optional(),
   recipientId: AgentIdSchema.optional(),
   resultingBoardId: z.string().optional(),
-  previousState: z.enum(['todo', 'in-progress']).optional(),
+  previousState: TicketStatusEnum.optional(),
   expectedMessageCount: z.number().int().positive().optional(),
   observedMessageCount: z.number().int().positive().optional(),
   expectedActivityCount: z.number().int().positive().optional(),
   observedActivityCount: z.number().int().positive().optional(),
+  // Review, submission, Question and clarification diagnostic fields (IDs, codes, counts only)
+  revisionId: RevisionIdSchema.optional(),
+  attemptedRevisionNumber: z.number().int().positive().optional(),
+  currentRevisionNumber: z.number().int().positive().optional(),
+  evidenceCount: z.number().int().nonnegative().optional(),
+  evidenceLinkCount: z.number().int().nonnegative().optional(),
+  evidenceNoteCount: z.number().int().nonnegative().optional(),
+  missingFields: z.array(z.string()).optional(),
+  reviewer: ActorSchema.optional(),
+  previousReviewer: ActorSchema.optional(),
+  queuePosition: z.number().int().positive().optional(),
+  reviewAction: z.enum(['start', 'approve', 'request-changes']).optional(),
+  reroutedReviewCount: z.number().int().nonnegative().optional(),
+  reroutedReviewTicketIds: z.array(TicketIdSchema).optional(),
+  assistanceRequestId: AssistanceRequestIdSchema.optional(),
+  questionTicketId: TicketIdSchema.optional(),
+  questionTicketKey: TicketKeySchema.optional(),
+  routingManagerId: AgentIdSchema.optional(),
+  receivingManagerId: AgentIdSchema.optional(),
+  targetAgentId: AgentIdSchema.optional(),
+  deliveryId: DeliveryIdSchema.optional(),
+  blockerId: BlockerIdSchema.optional(),
+  blockerIds: z.array(BlockerIdSchema).optional(),
+  blockerCountBefore: z.number().int().nonnegative().optional(),
+  blockerCountAfter: z.number().int().nonnegative().optional(),
+  blocking: z.boolean().optional(),
+  clarificationId: ClarificationIdSchema.optional(),
+  routeKind: z
+    .enum(['sme-via-manager', 'manager-to-sibling', 'to-own-manager', 'brief', 'escalation'])
+    .optional(),
+  hopAction: z
+    .enum(['opened', 'forward-brief', 'escalate-manager', 'escalate-owner', 'resolved'])
+    .optional(),
+  authorizedRespondent: ActorSchema.optional(),
+  attemptedRespondent: ActorSchema.optional(),
+  ownerThreadTicketId: TicketIdSchema.optional(),
+  ownerThreadTicketKey: TicketKeySchema.optional(),
+  decisionSourceCode: z.enum(['direct-respondent', 'owner-chat-link']).optional(),
 });
 type TransitionFields = z.infer<typeof TransitionFieldsSchema>;
 
@@ -173,6 +238,10 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
     'ticket.message.append',
     'ticket.list',
     'ticket.detail',
+    'ticket.submit',
+    'ticket.review',
+    'ticket.question',
+    'ticket.clarification',
   ]),
   operationId: z.string(),
   workspaceKind: z.enum(['owner', 'sample']),
@@ -191,6 +260,16 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
     'delegated',
     'appended',
     'replayed',
+    'submitted',
+    'review-started',
+    'approved',
+    'changes-requested',
+    'requested',
+    'dispatched',
+    'delivered',
+    'escalated',
+    'forwarded',
+    'resolved',
     'failed',
   ]),
   companyId: z.string().optional(),
@@ -205,7 +284,7 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
   messageId: MessageIdSchema.optional(),
   messageSequence: z.number().int().positive().optional(),
   activitySequence: z.number().int().positive().optional(),
-  state: z.enum(['todo', 'in-progress']).optional(),
+  state: TicketStatusEnum.optional(),
   reason: z.string().optional(),
   attemptedOperation: z
     .enum([
@@ -221,6 +300,10 @@ const DiagnosticEventSchema = OrganizationFieldsSchema.extend({
       'ticket-message-append',
       'ticket-list',
       'ticket-detail',
+      'ticket-submit',
+      'ticket-review',
+      'ticket-question',
+      'ticket-clarification',
     ])
     .optional(),
   errorType: z.string().optional(),

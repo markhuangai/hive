@@ -2,9 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkspaceKind } from '../../workspace/database';
 import type {
   AppendMessageResult,
+  ClarificationActionResult,
   CreateTicketResult,
   DelegationResult,
+  DispatchAssistanceResult,
   ChildDeliverableResult,
+  QuestionRequestResult,
+  ReviewDecisionResult,
+  StartReviewResult,
+  SubmitTicketResult,
   Workspace,
   WorkspaceStore,
 } from '../../workspace/store';
@@ -15,9 +21,17 @@ import { RootChatPanel } from './RootChatPanel';
 import { TicketDetail } from './TicketDetail';
 import type {
   Actor,
+  AdvanceClarificationInput,
+  AssistanceRequestId,
+  CreateClarificationInput,
   DelegationInput,
   ChildDeliverableInput,
   OperationId,
+  QuestionRequestInput,
+  ResolveClarificationInput,
+  ReviewDecisionInput,
+  StartReviewInput,
+  SubmitTicketInput,
   Ticket,
   TicketDetail as TicketDetailRecord,
   TicketId,
@@ -32,6 +46,7 @@ interface RootWorkspaceProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
+  crossBoardReviews?: readonly Ticket[];
   threads: readonly Ticket[];
   threadError: string | null;
   organization: Organization;
@@ -58,13 +73,27 @@ interface RootWorkspaceProps {
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
   onClaimTicket: (ticketId?: TicketId) => Promise<void>;
+  onSubmitTicket: (input: SubmitTicketInput) => Promise<SubmitTicketResult>;
+  onStartReview: (input: StartReviewInput) => Promise<StartReviewResult>;
+  onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult>;
+  onRequestQuestion: (input: QuestionRequestInput) => Promise<QuestionRequestResult>;
+  onDispatchAssistance: (
+    assistanceRequestId: AssistanceRequestId,
+  ) => Promise<DispatchAssistanceResult>;
+  onCreateClarification: (input: CreateClarificationInput) => Promise<ClarificationActionResult>;
+  onAdvanceClarification: (input: AdvanceClarificationInput) => Promise<ClarificationActionResult>;
+  onResolveClarification: (input: ResolveClarificationInput) => Promise<ClarificationActionResult>;
 }
 
 type DrawerState = { kind: 'closed' } | { kind: 'chat' } | { kind: 'ticket'; ticketId: TicketId };
 
 type DetailLoadState =
-  | { status: 'loaded'; ticketId: TicketId; detail: TicketDetailRecord }
-  | { status: 'failed'; ticketId: TicketId; message: string };
+  | { status: 'loaded'; ticketId: TicketId; actorKey: string; detail: TicketDetailRecord }
+  | { status: 'failed'; ticketId: TicketId; actorKey: string; message: string };
+
+function actorKeyOf(actor: Actor): string {
+  return actor.kind === 'owner' ? 'owner' : `agent:${actor.agentId}`;
+}
 
 export function RootWorkspace({
   store,
@@ -72,6 +101,7 @@ export function RootWorkspace({
   workspace,
   selection,
   tickets,
+  crossBoardReviews = [],
   threads,
   threadError,
   organization,
@@ -91,6 +121,14 @@ export function RootWorkspace({
   onCreateRequest,
   onAppendMessage,
   onClaimTicket,
+  onSubmitTicket,
+  onStartReview,
+  onDecideReview,
+  onRequestQuestion,
+  onDispatchAssistance,
+  onCreateClarification,
+  onAdvanceClarification,
+  onResolveClarification,
 }: RootWorkspaceProps) {
   const isRoot = selection.board.id === workspace.board.id;
   const [drawer, setDrawer] = useState<DrawerState>(() =>
@@ -152,8 +190,13 @@ export function RootWorkspace({
     };
   }, [drawer, activeTicket]);
 
+  const currentActorKey = actorKeyOf(activeActor);
   const matchingState =
-    activeTicket !== null && detailState?.ticketId === activeTicket.id ? detailState : null;
+    activeTicket !== null &&
+    detailState?.ticketId === activeTicket.id &&
+    detailState.actorKey === currentActorKey
+      ? detailState
+      : null;
   const activeDetail = matchingState?.status === 'loaded' ? matchingState.detail : null;
   const detailError = matchingState?.status === 'failed' ? matchingState.message : null;
   const detailLoading = activeTicket !== null && matchingState === null;
@@ -165,20 +208,27 @@ export function RootWorkspace({
     const effect = new AbortController();
     const isCurrent = () => !effect.signal.aborted;
     void (async () => {
-      const result = await store.loadTicketDetail(activeTicketId);
+      const result = await store.loadTicketDetail(activeTicketId, activeActor);
       if (!isCurrent()) return;
       if (result.status === 'loaded') {
-        setDetailState({ status: 'loaded', ticketId: activeTicketId, detail: result.detail });
+        setDetailState({
+          status: 'loaded',
+          ticketId: activeTicketId,
+          actorKey: currentActorKey,
+          detail: result.detail,
+        });
       } else if (result.status === 'not-found') {
         setDetailState({
           status: 'failed',
           ticketId: activeTicketId,
+          actorKey: currentActorKey,
           message: 'This ticket could not be found in browser storage.',
         });
       } else {
         setDetailState({
           status: 'failed',
           ticketId: activeTicketId,
+          actorKey: currentActorKey,
           message: `Hive couldn’t read this ticket because browser storage reported ${result.failure.errorType}.`,
         });
       }
@@ -186,7 +236,7 @@ export function RootWorkspace({
     return () => {
       effect.abort();
     };
-  }, [store, activeTicketId, activeUpdatedAt, reloadNonce]);
+  }, [store, activeTicketId, activeUpdatedAt, reloadNonce, activeActor, currentActorKey]);
 
   const closeTicketDrawer = useCallback(
     (ticketKey: TicketKey) => {
@@ -264,6 +314,7 @@ export function RootWorkspace({
           workspaceKind={workspaceKind}
           workspace={workspace}
           tickets={tickets}
+          crossBoardReviews={crossBoardReviews}
           activeActor={activeActor}
           notice={notice}
           actionError={drawer.kind === 'closed' ? actionError : null}
@@ -330,6 +381,13 @@ export function RootWorkspace({
             onAppendMessage={handleDrawerAppendMessage}
             onClaimTicket={(ticketId) => {
               void handleDrawerClaimTicket(ticketId);
+            }}
+            onResolveClarification={async (input) => {
+              const res = await onResolveClarification(input);
+              if (res.status === 'resolved' || res.status === 'replayed') {
+                setReloadNonce((current) => current + 1);
+              }
+              return res;
             }}
           />
         )}
@@ -423,6 +481,74 @@ export function RootWorkspace({
                   void handleDrawerClaimTicket(ticketId);
                 }}
                 onAppendMessage={handleDrawerAppendMessage}
+                onSubmitTicket={async (input) => {
+                  const res = await onSubmitTicket(input);
+                  if (res.status === 'submitted' || res.status === 'replayed') {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onStartReview={async (input) => {
+                  const res = await onStartReview(input);
+                  if (res.status === 'review-started' || res.status === 'replayed') {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onDecideReview={async (input) => {
+                  const res = await onDecideReview(input);
+                  if (
+                    res.status === 'approved' ||
+                    res.status === 'changes-requested' ||
+                    res.status === 'replayed'
+                  ) {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onRequestQuestion={async (input) => {
+                  const res = await onRequestQuestion(input);
+                  if (
+                    res.status === 'requested' ||
+                    res.status === 'dispatched' ||
+                    res.status === 'replayed'
+                  ) {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onDispatchAssistance={async (requestId) => {
+                  const res = await onDispatchAssistance(requestId);
+                  if (res.status === 'dispatched' || res.status === 'replayed') {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onCreateClarification={async (input) => {
+                  const res = await onCreateClarification(input);
+                  if (res.status === 'created' || res.status === 'replayed') {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onAdvanceClarification={async (input) => {
+                  const res = await onAdvanceClarification(input);
+                  if (
+                    res.status === 'forwarded' ||
+                    res.status === 'escalated' ||
+                    res.status === 'replayed'
+                  ) {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
+                onResolveClarification={async (input) => {
+                  const res = await onResolveClarification(input);
+                  if (res.status === 'resolved' || res.status === 'replayed') {
+                    setReloadNonce((current) => current + 1);
+                  }
+                  return res;
+                }}
               />
             )}
           </>

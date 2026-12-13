@@ -1,6 +1,10 @@
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import type { OrganizationChange } from '../features/organization/reporting';
-import { deriveTicketPrefix } from '../features/tickets/board';
+import {
+  deriveTicketPrefix,
+  TicketPrefixSchema,
+  type TicketPrefix,
+} from '../features/tickets/board';
 import { OperationIdSchema, type Ticket } from '../features/tickets/ticket';
 import type { StorageFailure, Workspace, WorkspaceStore } from './store';
 
@@ -11,11 +15,17 @@ const SAMPLE_OP_FIRST_REPLY = OperationIdSchema.parse('sample-ns-1-reply');
 const SAMPLE_OP_SECOND_REQUEST = OperationIdSchema.parse('sample-ns-2-create');
 
 export type SampleSeedResult =
-  | { status: 'ready'; tickets: Ticket[]; threads: Ticket[] }
+  | {
+      status: 'ready';
+      tickets: Ticket[];
+      threads: Ticket[];
+      activeCrossBoardReviews?: Ticket[];
+    }
   | { status: 'failed'; failure: StorageFailure };
 
 function sampleProfiles(root: AgentId): OrganizationChange[] {
   const maya = AgentIdSchema.parse('agent-sample-finance');
+  const avery = AgentIdSchema.parse('agent-sample-sales');
   return [
     {
       kind: 'team',
@@ -54,7 +64,51 @@ function sampleProfiles(root: AgentId): OrganizationChange[] {
       role: 'Reconcile invoices and payroll.',
       responsibilities: 'Invoices, payroll',
     },
+    {
+      kind: 'team',
+      agentId: avery,
+      name: 'Avery',
+      managerId: root,
+      teamName: 'Sales',
+      prefix: deriveTicketPrefix('Sales'),
+      role: 'Lead customer deals and enterprise renewals.',
+      responsibilities: 'Deals, renewals',
+    },
+    {
+      kind: 'sme',
+      agentId: AgentIdSchema.parse('agent-sample-account'),
+      name: 'Ada',
+      managerId: avery,
+      role: 'Prepare customer pricing proposals.',
+      responsibilities: 'Pricing, proposals',
+    },
+    {
+      kind: 'team',
+      agentId: AgentIdSchema.parse('agent-sample-legal'),
+      name: 'Elena',
+      managerId: root,
+      teamName: 'Legal',
+      prefix: deriveTicketPrefix('Legal'),
+      role: 'Review contracts and compliance policies.',
+      responsibilities: 'Contracts, compliance',
+    },
   ];
+}
+
+function pickAvailablePrefix(preferred: TicketPrefix, used: ReadonlySet<string>): TicketPrefix {
+  if (!used.has(preferred)) return preferred;
+  const base = preferred.slice(0, 3);
+  for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const candidate = `${base}${letter}`;
+    if (candidate.length <= 4 && !used.has(candidate)) return TicketPrefixSchema.parse(candidate);
+  }
+  for (const first of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    for (const second of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+      const candidate = `${first}${second}`;
+      if (!used.has(candidate)) return TicketPrefixSchema.parse(candidate);
+    }
+  }
+  return preferred;
 }
 
 async function ensureSampleOrganization(
@@ -64,8 +118,13 @@ async function ensureSampleOrganization(
   const initial = await store.loadOrganization();
   if (initial.status === 'failed') return initial.failure;
   let org = initial.organization;
-  for (const change of sampleProfiles(root)) {
-    if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+  for (const template of sampleProfiles(root)) {
+    if (org.agents.some((agent) => agent.id === template.agentId)) continue;
+    const usedPrefixes = new Set(org.prefixes.map((entry) => entry.prefix));
+    const change: OrganizationChange =
+      template.kind === 'team'
+        ? { ...template, prefix: pickAvailablePrefix(template.prefix, usedPrefixes) }
+        : template;
     const result = await store.saveOrganization({
       actor: { kind: 'owner' },
       expectedRevision: org.orgRevision,
@@ -80,7 +139,7 @@ async function ensureSampleOrganization(
       const latest = await store.loadOrganization();
       if (latest.status === 'failed') return latest.failure;
       org = latest.organization;
-      if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+      if (org.agents.some((agent) => agent.id === template.agentId)) continue;
     }
     return { operation: 'org-save', errorType: result.reason };
   }
@@ -106,7 +165,14 @@ export async function ensureSampleTickets(
   }
   if (initial.threadFailure) return { status: 'failed', failure: initial.threadFailure };
   if (initial.threads.some((ticket) => ticket.key === 'NS-2')) {
-    return { status: 'ready', tickets: initial.tickets, threads: initial.threads };
+    return {
+      status: 'ready',
+      tickets: initial.tickets,
+      threads: initial.threads,
+      ...(initial.activeCrossBoardReviews
+        ? { activeCrossBoardReviews: initial.activeCrossBoardReviews }
+        : {}),
+    };
   }
 
   const first = await store.createRootRequest({
@@ -181,5 +247,12 @@ export async function ensureSampleTickets(
     };
   }
   if (finalList.threadFailure) return { status: 'failed', failure: finalList.threadFailure };
-  return { status: 'ready', tickets: finalList.tickets, threads: finalList.threads };
+  return {
+    status: 'ready',
+    tickets: finalList.tickets,
+    threads: finalList.threads,
+    ...(finalList.activeCrossBoardReviews
+      ? { activeCrossBoardReviews: finalList.activeCrossBoardReviews }
+      : {}),
+  };
 }

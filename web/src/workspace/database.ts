@@ -17,20 +17,30 @@ import {
 } from '../features/tickets/ticket';
 import type {
   ActivityId,
+  AssistanceRequest,
+  AssistanceRequestId,
+  BlockerId,
+  ClarificationId,
+  DeliveredAnswer,
+  DeliveryId,
   MessageId,
   OperationId,
   RecordedOperation,
+  RevisionId,
   Ticket,
   TicketActivity,
+  TicketBlocker,
+  TicketClarification,
   TicketCounter,
   TicketId,
   TicketKey,
   TicketMessage,
+  TicketRevision,
   TicketStatus,
 } from '../features/tickets/ticket';
 import type { DiagnosticCounters, DiagnosticEventInput } from './diagnostics';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export type WorkspaceKind = 'owner' | 'sample';
 
@@ -90,13 +100,59 @@ export interface HiveDatabase extends DBSchema {
     key: OperationId;
     value: RecordedOperation;
   };
+  ticketRevisions: {
+    key: RevisionId;
+    value: TicketRevision;
+    indexes: {
+      'by-ticket': TicketId;
+      'by-ticket-revision': [TicketId, number];
+    };
+  };
+  ticketBlockers: {
+    key: BlockerId;
+    value: TicketBlocker;
+    indexes: {
+      'by-ticket': TicketId;
+    };
+  };
+  assistanceRequests: {
+    key: AssistanceRequestId;
+    value: AssistanceRequest;
+    indexes: {
+      'by-origin-ticket': TicketId;
+      'by-routing-manager': AgentId;
+    };
+  };
+  ticketDeliveries: {
+    key: DeliveryId;
+    value: DeliveredAnswer;
+    indexes: {
+      'by-question-ticket': TicketId;
+      'by-origin-ticket': TicketId;
+    };
+  };
+  ticketClarifications: {
+    key: ClarificationId;
+    value: TicketClarification;
+    indexes: {
+      'by-ticket': TicketId;
+    };
+  };
 }
 
 export type HiveDb = IDBPDatabase<HiveDatabase>;
 
 export const SETUP_STORES = ['workspace', 'companies', 'agents', 'boards', 'prefixes'] as const;
 
-export const ORGANIZATION_EDIT_STORES = [...SETUP_STORES, 'tickets'] as const;
+export const ORGANIZATION_EDIT_STORES = [
+  ...SETUP_STORES,
+  'tickets',
+  'ticketRevisions',
+  'ticketActivities',
+  'ticketBlockers',
+  'assistanceRequests',
+  'ticketClarifications',
+] as const;
 
 export const TICKET_CREATE_STORES = [
   ...SETUP_STORES,
@@ -111,6 +167,22 @@ export const TICKET_ACTION_STORES = [
   ...SETUP_STORES,
   'tickets',
   'ticketActivities',
+  'ticketBlockers',
+  'ticketClarifications',
+  'operations',
+] as const;
+
+export const TICKET_HANDOFF_STORES = [
+  ...SETUP_STORES,
+  'ticketCounters',
+  'tickets',
+  'ticketMessages',
+  'ticketActivities',
+  'ticketRevisions',
+  'ticketBlockers',
+  'assistanceRequests',
+  'ticketDeliveries',
+  'ticketClarifications',
   'operations',
 ] as const;
 
@@ -121,6 +193,8 @@ export const TICKET_MESSAGE_STORES = [
   'boards',
   'tickets',
   'ticketMessages',
+  'ticketBlockers',
+  'ticketClarifications',
   'operations',
 ] as const;
 
@@ -131,9 +205,27 @@ export const TICKET_LIST_STORES = [
   'agents',
   'boards',
   'tickets',
+  'ticketRevisions',
+  'ticketBlockers',
+  'assistanceRequests',
+  'ticketClarifications',
 ] as const;
 
-export const TICKET_DETAIL_STORES = ['tickets', 'ticketMessages', 'ticketActivities'] as const;
+export const TICKET_DETAIL_STORES = [
+  'workspace',
+  'companies',
+  'agents',
+  'boards',
+  'prefixes',
+  'tickets',
+  'ticketMessages',
+  'ticketActivities',
+  'ticketRevisions',
+  'ticketBlockers',
+  'assistanceRequests',
+  'ticketDeliveries',
+  'ticketClarifications',
+] as const;
 
 async function upgradeOrganization(
   tx: IDBPTransaction<HiveDatabase, StoreNames<HiveDatabase>[], 'versionchange'>,
@@ -215,6 +307,31 @@ export function openHiveDatabase(kind: WorkspaceKind, onClosed: () => void): Pro
           'state.status',
           'number',
         ]);
+      }
+      if (oldVersion < 6) {
+        if (!db.objectStoreNames.contains('ticketRevisions')) {
+          const revisions = db.createObjectStore('ticketRevisions', { keyPath: 'id' });
+          revisions.createIndex('by-ticket', 'ticketId');
+          revisions.createIndex('by-ticket-revision', ['ticketId', 'revision'], { unique: true });
+        }
+        if (!db.objectStoreNames.contains('ticketBlockers')) {
+          const blockers = db.createObjectStore('ticketBlockers', { keyPath: 'id' });
+          blockers.createIndex('by-ticket', 'ticketId');
+        }
+        if (!db.objectStoreNames.contains('assistanceRequests')) {
+          const assistance = db.createObjectStore('assistanceRequests', { keyPath: 'id' });
+          assistance.createIndex('by-origin-ticket', 'originTicketId');
+          assistance.createIndex('by-routing-manager', 'routingManagerId');
+        }
+        if (!db.objectStoreNames.contains('ticketDeliveries')) {
+          const deliveries = db.createObjectStore('ticketDeliveries', { keyPath: 'id' });
+          deliveries.createIndex('by-question-ticket', 'questionTicketId', { unique: true });
+          deliveries.createIndex('by-origin-ticket', 'originTicketId');
+        }
+        if (!db.objectStoreNames.contains('ticketClarifications')) {
+          const clarifications = db.createObjectStore('ticketClarifications', { keyPath: 'id' });
+          clarifications.createIndex('by-ticket', 'ticketId');
+        }
       }
       if (oldVersion > 0 && oldVersion < 5) {
         void transaction.done.catch((error: unknown) => {

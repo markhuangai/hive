@@ -308,9 +308,9 @@ test('the sample opened after setup returns to the same real board', async ({ pa
   });
   expect(await countRecords(page, 'hive-sample')).toEqual({
     companies: 1,
-    agents: 5,
-    boards: 3,
-    prefixes: 3,
+    agents: 8,
+    boards: 5,
+    prefixes: 5,
   });
 });
 

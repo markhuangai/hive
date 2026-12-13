@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { DiagnosticExport } from '../src/workspace/diagnostics';
 import {
   addProfile,
+  financeWork,
   link,
   startCompany,
   holdTickets,
@@ -10,74 +11,6 @@ import {
   releaseTickets,
   setTicketMessageCount,
 } from './organization-helpers';
-
-async function financeWork(
-  page: Page,
-  recipients = ['Ben', 'Ben', 'Bea', 'Ben'],
-  mixedPrefix = false,
-  delegateOlder = true,
-) {
-  await startCompany(page);
-  await link(page, 'Teams').click();
-  await addProfile(page, 'Avery', 'Rowan', 'Sales');
-  await addProfile(page, 'Maya', 'Rowan', 'Finance');
-  await addProfile(page, 'Ben', 'Maya');
-  await addProfile(page, 'Bea', 'Maya');
-  await link(page, 'Ben').click();
-  await page.getByLabel('Scale', { exact: true }).fill('2');
-  await page.getByRole('button', { name: 'Save changes' }).click();
-  await expect(page.getByRole('status')).toHaveText('Changes saved.');
-  await page.goto('/owner/tickets/AR-1');
-  await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
-  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
-  await page.getByLabel('Work title', { exact: true }).fill('Plan');
-  await page.getByLabel('Desired outcome', { exact: true }).fill('PRIVATE-OUTCOME');
-  await page.getByRole('radio', { name: /Avery.*Sales/ }).check();
-  await page.getByRole('button', { name: 'Delegate ticket' }).click();
-  await expect(page.getByTestId('ticket-assignee')).toHaveText('Avery');
-  await page.getByLabel('Team manager').selectOption({ label: 'Avery · Sales' });
-  await page.getByRole('button', { name: 'Claim AR-1', exact: true }).click();
-  await expect(page.getByRole('form', { name: 'Child deliverable' })).toBeVisible();
-  if (mixedPrefix) {
-    await page.getByRole('radio', { name: 'Owner', exact: true }).check();
-    await page.getByRole('button', { name: 'Board', exact: true }).click();
-    await page.getByRole('button', { name: 'Talk to Rowan' }).click();
-    await page.getByLabel('Message to Rowan').fill('Older work');
-    await page.getByRole('button', { name: 'Send request' }).click();
-    await link(page, 'Open AR-2').click();
-    if (delegateOlder) {
-      await page.getByRole('radio', { name: 'Rowan (Root manager)' }).check();
-      await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
-      await page.getByLabel('Work title', { exact: true }).fill('Older work');
-      await page.getByLabel('Desired outcome', { exact: true }).fill('Original result');
-      await page.getByRole('radio', { name: /Maya.*Finance/ }).check();
-      await page.getByRole('button', { name: 'Delegate ticket' }).click();
-      await expect(page.getByTestId('ticket-assignee')).toHaveText('Maya');
-      await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
-      await page.getByRole('button', { name: 'Claim AR-2', exact: true }).click();
-      await page.getByRole('radio', { name: /Ben.*Invoices, tax/ }).check();
-      await page.getByRole('button', { name: 'Delegate ticket' }).click();
-      await expect(page.getByTestId('ticket-assignee')).toHaveText('Ben');
-    }
-  }
-  for (const [index, recipient] of recipients.entries()) {
-    await page.goto('/owner/tickets/AR-1');
-    await page.getByLabel('Team manager').selectOption({ label: 'Avery · Sales' });
-    const form = page.getByRole('form', { name: 'Child deliverable' });
-    await form.getByLabel('Receiving team').selectOption({ label: 'Finance · FIN · Maya' });
-    await form.getByLabel('Child title').fill(`PRIVATE-FINANCE-${String(index + 1)}`);
-    await form.getByLabel('Child desired outcome').fill('PRIVATE-CALCULATION');
-    await form.getByRole('button', { name: 'Create child deliverable' }).click();
-    const key = `FIN-${String(index + 1)}`;
-    await link(page, `Child deliverable ${key}`).click();
-    await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
-    await page.getByRole('button', { name: `Claim ${key}`, exact: true }).click();
-    await page.getByRole('radio', { name: new RegExp(`${recipient}.*Invoices`) }).check();
-    await page.getByRole('button', { name: 'Delegate ticket' }).click();
-    await expect(page.getByTestId('ticket-assignee')).toHaveText(recipient);
-  }
-  await link(page, 'Back to Maya’s board').click();
-}
 
 test('Ben fills two replicas in order while Bea claims only her own work', async ({ page }) => {
   test.setTimeout(60_000);
@@ -269,7 +202,7 @@ test('diagnostics identify the winning attempt from a real two-tab claim race', 
   expect(loser?.operationId).not.toBe(winner?.operationId);
   for (const result of [winner, loser]) {
     expect(result).toMatchObject({
-      schemaVersion: 5,
+      schemaVersion: 6,
       agentId: expect.stringMatching(/^agent-/),
       originalReadyAt: expect.any(String),
       elapsedMs: expect.any(Number),

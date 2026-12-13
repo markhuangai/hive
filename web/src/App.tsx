@@ -6,6 +6,7 @@ import type { Organization } from './features/organization/reporting';
 import type { BoardContext, BoardId } from './features/tickets/board';
 import { SetupForm } from './features/organization/SetupForm';
 import { ActorSwitcher } from './features/tickets/ActorSwitcher';
+import { ReviewsView } from './features/tickets/ReviewsView';
 import { RootWorkspace, type RightDrawerMode } from './features/tickets/RootWorkspace';
 import { TicketDetail } from './features/tickets/TicketDetail';
 import {
@@ -13,9 +14,17 @@ import {
   summarizeAgentWork,
   newOperationId,
   type Actor,
+  type AdvanceClarificationInput,
+  type AssistanceRequestId,
+  type CreateClarificationInput,
   type DelegationInput,
   type ChildDeliverableInput,
   type OperationId,
+  type QuestionRequestInput,
+  type ResolveClarificationInput,
+  type ReviewDecisionInput,
+  type StartReviewInput,
+  type SubmitTicketInput,
   type Ticket,
   type TicketDetail as TicketDetailRecord,
   type TicketId,
@@ -28,14 +37,20 @@ import { ensureSampleTickets } from './workspace/sample';
 import type {
   AppendMessageResult,
   ClaimTicketResult,
+  ClarificationActionResult,
   DelegationResult,
+  DispatchAssistanceResult,
   ChildDeliverableResult,
   ListTicketsResult,
   CreateTicketResult,
   OpenResult,
+  QuestionRequestResult,
+  ReviewDecisionResult,
   SetupField,
   SetupInput,
+  StartReviewResult,
   StorageFailure,
+  SubmitTicketResult,
   Workspace,
   WorkspaceStore,
 } from './workspace/store';
@@ -61,15 +76,32 @@ type WorkspaceView =
       organization: Organization;
       tickets: Ticket[];
       threads: Ticket[];
+      activeCrossBoardReviews?: Ticket[];
       notice: string | null;
     }
   | { kind: 'unavailable'; store: WorkspaceStore | null; failure: StorageFailure };
 
 type TicketViewState =
   | { kind: 'idle' }
-  | { kind: 'loaded'; workspaceKind: WorkspaceKind; key: string; detail: TicketDetailRecord }
-  | { kind: 'not-found'; workspaceKind: WorkspaceKind; key: string }
-  | { kind: 'failed'; workspaceKind: WorkspaceKind; key: string; failure: StorageFailure };
+  | {
+      kind: 'loaded';
+      workspaceKind: WorkspaceKind;
+      actorKey: string;
+      key: string;
+      detail: TicketDetailRecord;
+    }
+  | { kind: 'not-found'; workspaceKind: WorkspaceKind; actorKey: string; key: string }
+  | {
+      kind: 'failed';
+      workspaceKind: WorkspaceKind;
+      actorKey: string;
+      key: string;
+      failure: StorageFailure;
+    };
+
+function actorKeyOf(actor: Actor): string {
+  return actor.kind === 'owner' ? 'owner' : `agent:${actor.agentId}`;
+}
 
 interface HistoryState {
   restoreFocusTicketKey?: string | null;
@@ -105,19 +137,30 @@ const OPERATION_LABELS: Readonly<Record<StorageFailure['operation'], string>> = 
   'ticket-message-append': 'saving the message',
   'ticket-list': 'reading board tickets',
   'ticket-detail': 'reading the ticket',
+  'ticket-submit': 'submitting the revision',
+  'ticket-review': 'recording the review',
+  'ticket-question': 'saving the question',
+  'ticket-clarification': 'saving the clarification',
 };
 
 async function loadInitialTickets(
   store: WorkspaceStore,
   workspace: Workspace,
 ): Promise<
-  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[] }
+  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[]; activeCrossBoardReviews?: Ticket[] }
   | { status: 'failed'; failure: StorageFailure }
 > {
   if (store.kind === 'sample') {
     const seeded = await ensureSampleTickets(store, workspace);
     return seeded.status === 'ready'
-      ? { status: 'loaded', tickets: seeded.tickets, threads: seeded.threads }
+      ? {
+          status: 'loaded',
+          tickets: seeded.tickets,
+          threads: seeded.threads,
+          ...(seeded.activeCrossBoardReviews
+            ? { activeCrossBoardReviews: seeded.activeCrossBoardReviews }
+            : {}),
+        }
       : { status: 'failed', failure: seeded.failure };
   }
   const listed = await store.listBoardTickets();
@@ -179,6 +222,9 @@ async function loadWorkspaceView(
     organization: result.organization,
     tickets: ticketsResult.tickets,
     threads: ticketsResult.threads,
+    ...(ticketsResult.activeCrossBoardReviews
+      ? { activeCrossBoardReviews: ticketsResult.activeCrossBoardReviews }
+      : {}),
     notice,
   };
 }
@@ -254,13 +300,19 @@ export function App({ openWorkspace }: AppProps) {
   const [restoreFocusTicketKey, setRestoreFocusTicketKey] = useState<string | null>(null);
   const [boardDrawerMode, setBoardDrawerMode] = useState<RightDrawerMode>('closed');
   const [pendingBoardDrawer, setPendingBoardDrawer] = useState<'closed' | 'chat'>('closed');
+  const [reviewsRefreshNonce, setReviewsRefreshNonce] = useState(0);
   const [drawerCommand, setDrawerCommand] = useState<{
     seq: number;
     mode: 'closed' | 'chat';
   } | null>(null);
 
   const activeKind = route.workspace;
+  const activeActorKey = actorKeyOf(activeActor);
+  const activeActorRef = useRef<Actor>(activeActor);
   const activeRouteRef = useRef<Route>(route);
+  useEffect(() => {
+    activeActorRef.current = activeActor;
+  }, [activeActor]);
   const workspaceGenRef = useRef(0);
   const routeGenRef = useRef(0);
   const boardReadsRef = useRef(new Map<BoardId, number>());
@@ -314,6 +366,12 @@ export function App({ openWorkspace }: AppProps) {
       routeGenRef.current += 1;
       setClaimFeedback(null);
       setPendingBoardDrawer(options?.openChatOnBoard === true ? 'chat' : 'closed');
+      if (
+        nextRoute.kind !== 'ticket' ||
+        nextRoute.ticketKey !== (currentRoute.kind === 'ticket' ? currentRoute.ticketKey : null)
+      ) {
+        setTicketView({ kind: 'idle' });
+      }
       if (nextRoute.workspace !== currentRoute.workspace) {
         workspaceGenRef.current += 1;
         setClaiming(false);
@@ -341,6 +399,12 @@ export function App({ openWorkspace }: AppProps) {
       routeGenRef.current += 1;
       setClaimFeedback(null);
       setPendingBoardDrawer('closed');
+      if (
+        nextRoute.kind !== 'ticket' ||
+        nextRoute.ticketKey !== (currentRoute.kind === 'ticket' ? currentRoute.ticketKey : null)
+      ) {
+        setTicketView({ kind: 'idle' });
+      }
       if (nextRoute.workspace !== currentRoute.workspace) {
         workspaceGenRef.current += 1;
         setClaiming(false);
@@ -394,13 +458,15 @@ export function App({ openWorkspace }: AppProps) {
     };
   }, [activeKind, openWorkspace]);
 
-  const detailTicket =
+  const ticketViewMatches =
     route.kind === 'ticket' &&
-    ticketView.kind === 'loaded' &&
+    ticketView.kind !== 'idle' &&
     ticketView.workspaceKind === activeKind &&
-    ticketView.key === route.ticketKey
-      ? ticketView.detail.ticket
-      : null;
+    ticketView.key === route.ticketKey &&
+    (ticketView.actorKey === activeActorKey ||
+      (ticketView.kind === 'loaded' && ticketView.detail.ticket.kind === 'work'));
+  const detailTicket =
+    ticketViewMatches && ticketView.kind === 'loaded' ? ticketView.detail.ticket : null;
   const readyStore = view.kind === 'ready' ? view.store : null;
   const teamBoardId =
     route.kind === 'team' && view.kind === 'ready'
@@ -443,21 +509,29 @@ export function App({ openWorkspace }: AppProps) {
     };
   }, [readyStore, route, teamBoardId]);
 
+  const actorReloadKey =
+    ticketView.kind === 'loaded' && ticketView.detail.ticket.kind === 'work'
+      ? 'work'
+      : activeActorKey;
+
   useEffect(() => {
     if (!readyStore || route.kind !== 'ticket') {
       return;
     }
-    const effect = new AbortController();
-    const isCurrent = () => !effect.signal.aborted;
     const requestedKey = route.ticketKey;
     const requestedWorkspace = route.workspace;
+    const effect = new AbortController();
+    const isCurrent = () => !effect.signal.aborted;
+    const requestedActor = activeActorRef.current;
+    const requestedActorKey = actorKeyOf(requestedActor);
     void (async () => {
-      const result = await readyStore.loadTicketDetailByKey(requestedKey);
+      const result = await readyStore.loadTicketDetailByKey(requestedKey, requestedActor);
       if (!isCurrent()) return;
       if (result.status === 'loaded') {
         setTicketView({
           kind: 'loaded',
           workspaceKind: requestedWorkspace,
+          actorKey: requestedActorKey,
           key: requestedKey,
           detail: result.detail,
         });
@@ -465,12 +539,14 @@ export function App({ openWorkspace }: AppProps) {
         setTicketView({
           kind: 'not-found',
           workspaceKind: requestedWorkspace,
+          actorKey: requestedActorKey,
           key: requestedKey,
         });
       } else {
         setTicketView({
           kind: 'failed',
           workspaceKind: requestedWorkspace,
+          actorKey: requestedActorKey,
           key: requestedKey,
           failure: result.failure,
         });
@@ -479,7 +555,7 @@ export function App({ openWorkspace }: AppProps) {
     return () => {
       effect.abort();
     };
-  }, [readyStore, route]);
+  }, [readyStore, route, actorReloadKey]);
 
   const clearRestoreFocus = useCallback(() => {
     setRestoreFocusTicketKey(null);
@@ -600,6 +676,10 @@ export function App({ openWorkspace }: AppProps) {
           ? {
               ...current,
               tickets: boardId === current.workspace.board.id ? listed.tickets : current.tickets,
+              activeCrossBoardReviews:
+                boardId === current.workspace.board.id
+                  ? (listed.activeCrossBoardReviews ?? [])
+                  : (current.activeCrossBoardReviews ?? []),
               threads:
                 threadReadRef.current !== readSequence || listed.threadFailure
                   ? current.threads
@@ -665,10 +745,19 @@ export function App({ openWorkspace }: AppProps) {
     expectedWorkspaceGen: number,
     expectedRouteGen: number,
   ) {
-    const loaded = await store.loadTicketDetail(ticketId);
+    const actor = activeActorRef.current;
+    const actorKey = actorKeyOf(actor);
+    const loaded = await store.loadTicketDetail(ticketId, actor);
     if (
       workspaceGenRef.current !== expectedWorkspaceGen ||
       routeGenRef.current !== expectedRouteGen
+    ) {
+      return;
+    }
+    const currentActorKey = actorKeyOf(activeActorRef.current);
+    if (
+      currentActorKey !== actorKey &&
+      !(loaded.status === 'loaded' && loaded.detail.ticket.kind === 'work')
     ) {
       return;
     }
@@ -676,6 +765,7 @@ export function App({ openWorkspace }: AppProps) {
       setTicketView({
         kind: 'loaded',
         workspaceKind: store.kind,
+        actorKey: currentActorKey,
         key,
         detail: loaded.detail,
       });
@@ -683,8 +773,52 @@ export function App({ openWorkspace }: AppProps) {
       setTicketView({
         kind: 'failed',
         workspaceKind: store.kind,
+        actorKey: currentActorKey,
         key,
         failure: loaded.failure,
+      });
+    }
+  }
+
+  async function refreshCrossBoardParents(
+    store: WorkspaceStore,
+    ticket: Ticket,
+    operationId: OperationId,
+    workspaceGen: number,
+    routeGen: number,
+    forceRootRefresh = false,
+  ) {
+    if (workspaceGenRef.current !== workspaceGen) return;
+    if (ticket.kind !== 'question' && !forceRootRefresh) return;
+    const currentRoute = activeRouteRef.current;
+    const openTeamBoardId =
+      currentRoute.kind === 'team' && view.kind === 'ready'
+        ? view.organization.boards.find((b) => b.id === currentRoute.boardId)?.id
+        : undefined;
+    setTeams((current) => {
+      const next: Record<string, ListTicketsResult> = {};
+      const keptTicket = current[ticket.boardId];
+      if (keptTicket) next[ticket.boardId] = keptTicket;
+      const keptOpen = openTeamBoardId ? current[openTeamBoardId] : undefined;
+      if (openTeamBoardId && keptOpen) {
+        next[openTeamBoardId] = keptOpen;
+      }
+      return next;
+    });
+    if (openTeamBoardId && openTeamBoardId !== ticket.boardId) {
+      await refreshTickets(store, ticket, operationId, workspaceGen, routeGen, {
+        boardId: openTeamBoardId,
+        saved: false,
+      });
+    }
+    if (
+      view.kind === 'ready' &&
+      view.store === store &&
+      view.workspace.board.id !== ticket.boardId
+    ) {
+      await refreshTickets(store, ticket, operationId, workspaceGen, routeGen, {
+        boardId: view.workspace.board.id,
+        saved: false,
       });
     }
   }
@@ -755,6 +889,17 @@ export function App({ openWorkspace }: AppProps) {
       operationId,
     });
     if (result.status === 'appended' || result.status === 'replayed') {
+      if (result.ticket.escalationLink) {
+        setReviewsRefreshNonce((current) => current + 1);
+        await refreshCrossBoardParents(
+          store,
+          result.ticket,
+          operationId,
+          expectedWorkspaceGen,
+          expectedRouteGen,
+          true,
+        );
+      }
       await refreshTickets(
         store,
         result.ticket,
@@ -834,7 +979,7 @@ export function App({ openWorkspace }: AppProps) {
         result.reason === 'not-oldest-eligible-ticket' ||
         result.reason === 'active-slot-occupied')
     ) {
-      const latest = await store.loadTicketDetail(ticketId);
+      const latest = await store.loadTicketDetail(ticketId, activeActorRef.current);
       if (
         workspaceGenRef.current !== expectedWorkspaceGen ||
         routeGenRef.current !== expectedRouteGen
@@ -953,6 +1098,279 @@ export function App({ openWorkspace }: AppProps) {
     return result;
   }
 
+  async function handleSubmitTicket(
+    store: WorkspaceStore,
+    input: SubmitTicketInput,
+  ): Promise<SubmitTicketResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.submitTicketForReview(input);
+    if (
+      (result.status === 'submitted' || result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+      );
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.ticket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.ticket.id,
+          result.ticket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleStartReview(
+    store: WorkspaceStore,
+    input: StartReviewInput,
+  ): Promise<StartReviewResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.startTicketReview(input);
+    if (
+      (result.status === 'review-started' || result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+      );
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.ticket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.ticket.id,
+          result.ticket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleDecideReview(
+    store: WorkspaceStore,
+    input: ReviewDecisionInput,
+  ): Promise<ReviewDecisionResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.decideTicketReview(input);
+    if (
+      (result.status === 'approved' ||
+        result.status === 'changes-requested' ||
+        result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
+      if (result.originTicket) {
+        await refreshTickets(store, result.originTicket, input.operationId, workspaceGen, routeGen);
+      }
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+        true,
+      );
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.ticket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.ticket.id,
+          result.ticket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleRequestQuestion(
+    store: WorkspaceStore,
+    input: QuestionRequestInput,
+  ): Promise<QuestionRequestResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.requestQuestionAssistance(input);
+    if (
+      (result.status === 'requested' ||
+        result.status === 'dispatched' ||
+        result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.originTicket, input.operationId, workspaceGen, routeGen);
+      if (result.questionTicket) {
+        await refreshTickets(
+          store,
+          result.questionTicket,
+          input.operationId,
+          workspaceGen,
+          routeGen,
+        );
+      }
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.originTicket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.originTicket.id,
+          result.originTicket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleDispatchAssistance(
+    store: WorkspaceStore,
+    assistanceRequestId: AssistanceRequestId,
+  ): Promise<DispatchAssistanceResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const operationId = newOperationId();
+    const result = await store.dispatchAssistanceRequest({
+      actor: activeActorRef.current,
+      operationId,
+      assistanceRequestId,
+    });
+    if (
+      (result.status === 'dispatched' || result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.questionTicket, operationId, workspaceGen, routeGen);
+      await refreshTickets(store, result.originTicket, operationId, workspaceGen, routeGen);
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.originTicket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.originTicket.id,
+          result.originTicket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleClarificationResult(
+    store: WorkspaceStore,
+    operationId: OperationId,
+    workspaceGen: number,
+    routeGen: number,
+    result: ClarificationActionResult,
+  ): Promise<ClarificationActionResult> {
+    if (
+      (result.status === 'created' ||
+        result.status === 'forwarded' ||
+        result.status === 'escalated' ||
+        result.status === 'resolved' ||
+        result.status === 'replayed') &&
+      workspaceGenRef.current === workspaceGen
+    ) {
+      setReviewsRefreshNonce((current) => current + 1);
+      await refreshTickets(store, result.ticket, operationId, workspaceGen, routeGen);
+      if (result.ownerThread) {
+        await refreshTickets(store, result.ownerThread, operationId, workspaceGen, routeGen);
+      }
+      const currentRoute = activeRouteRef.current;
+      if (
+        workspaceGenRef.current === workspaceGen &&
+        routeGenRef.current === routeGen &&
+        currentRoute.kind === 'ticket' &&
+        currentRoute.ticketKey === result.ticket.key
+      ) {
+        await refreshCurrentTicket(
+          store,
+          result.ticket.id,
+          result.ticket.key,
+          workspaceGen,
+          routeGen,
+        );
+      }
+    }
+    return result;
+  }
+
+  async function handleCreateClarification(
+    store: WorkspaceStore,
+    input: CreateClarificationInput,
+  ): Promise<ClarificationActionResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.createClarification(input);
+    return handleClarificationResult(store, input.operationId, workspaceGen, routeGen, result);
+  }
+
+  async function handleAdvanceClarification(
+    store: WorkspaceStore,
+    input: AdvanceClarificationInput,
+  ): Promise<ClarificationActionResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.advanceClarification(input);
+    return handleClarificationResult(store, input.operationId, workspaceGen, routeGen, result);
+  }
+
+  async function handleResolveClarification(
+    store: WorkspaceStore,
+    input: ResolveClarificationInput,
+  ): Promise<ClarificationActionResult> {
+    const workspaceGen = workspaceGenRef.current;
+    const routeGen = routeGenRef.current;
+    const result = await store.resolveClarification(input);
+    return handleClarificationResult(store, input.operationId, workspaceGen, routeGen, result);
+  }
+
   async function exportDiagnostics(store: WorkspaceStore) {
     const expectedWorkspaceGen = workspaceGenRef.current;
     const result = await store.exportDiagnostics();
@@ -977,11 +1395,13 @@ export function App({ openWorkspace }: AppProps) {
       : null;
   const boardRefresh = selection ? boardRefreshes[selection.board.id] : undefined;
   const section =
-    route.kind === 'teams' || route.kind === 'team'
-      ? 'Teams'
-      : route.kind === 'agents' || route.kind === 'agent'
-        ? 'Agents'
-        : null;
+    route.kind === 'reviews'
+      ? 'Reviews'
+      : route.kind === 'teams' || route.kind === 'team'
+        ? 'Teams'
+        : route.kind === 'agents' || route.kind === 'agent'
+          ? 'Agents'
+          : null;
   const store = view.kind === 'loading' ? null : view.store;
   const busy = view.kind === 'setup' && view.saving;
   const hasSidebar = view.kind === 'ready';
@@ -1018,9 +1438,19 @@ export function App({ openWorkspace }: AppProps) {
         )
       : undefined;
   const workAgent = profileAgent ?? slotSme;
+  const crossBoardReviews =
+    route.kind === 'ticket' && detailTicket === null
+      ? []
+      : route.kind === 'team' || (route.kind === 'ticket' && teamBoardId !== undefined)
+        ? teamResult?.status === 'loaded'
+          ? (teamResult.activeCrossBoardReviews ?? [])
+          : []
+        : view.kind === 'ready'
+          ? (view.activeCrossBoardReviews ?? [])
+          : [];
   const slotSummary =
     slotManager && boardTickets && selection
-      ? summarizeAgentWork(slotManager, boardTickets, selection.board.id)
+      ? summarizeAgentWork(slotManager, [...boardTickets, ...crossBoardReviews], selection.board.id)
       : null;
   const activeInProgress = slotSummary?.now[0];
 
@@ -1062,6 +1492,12 @@ export function App({ openWorkspace }: AppProps) {
               rootAgent={view.workspace.rootAgent}
               activeActor={activeActor}
               onChange={(nextActor) => {
+                activeActorRef.current = nextActor;
+                setTicketView((current) =>
+                  current.kind === 'loaded' && current.detail.ticket.kind === 'work'
+                    ? current
+                    : { kind: 'idle' },
+                );
                 setActiveActor(nextActor);
                 setClaimFeedback(null);
               }}
@@ -1195,6 +1631,27 @@ export function App({ openWorkspace }: AppProps) {
                 </span>
               </button>
               <WorkspaceLink
+                className={section === 'Reviews' ? 'nav-item is-active' : 'nav-item'}
+                to={{ kind: 'reviews', workspace: activeKind }}
+                current={section === 'Reviews'}
+                title="Reviews"
+                navigate={navigate}
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  aria-hidden="true"
+                >
+                  <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2" />
+                  <path d="M5 8.2l2 2 4-4.2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span className="nav-text">Reviews</span>
+              </WorkspaceLink>
+              <WorkspaceLink
                 className={section === 'Teams' ? 'nav-item is-active' : 'nav-item'}
                 to={{ kind: 'teams', workspace: activeKind }}
                 current={section === 'Teams'}
@@ -1256,7 +1713,7 @@ export function App({ openWorkspace }: AppProps) {
                 <div className="slot-head">
                   <span>Active slot</span>
                   <strong>
-                    {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
+                    {slotSummary === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
                   </strong>
                 </div>
                 <div className="slot-track">
@@ -1267,8 +1724,10 @@ export function App({ openWorkspace }: AppProps) {
                 </div>
                 <span className="slot-caption">
                   {activeInProgress
-                    ? `Working on ${activeInProgress.key}`
-                    : slotManager && boardTickets
+                    ? activeInProgress.state.status === 'in-review'
+                      ? `Reviewing ${activeInProgress.key}`
+                      : `Working on ${activeInProgress.key}`
+                    : slotManager && slotSummary !== null
                       ? `${slotManager.name} is ready`
                       : 'Board slot unavailable'}
                 </span>
@@ -1356,6 +1815,20 @@ export function App({ openWorkspace }: AppProps) {
                 }}
               />
             )}
+            {view.kind === 'ready' && route.kind === 'reviews' && (
+              <ReviewsView
+                store={view.store}
+                workspaceKind={activeKind}
+                organization={view.organization}
+                activeActor={activeActor}
+                refreshNonce={reviewsRefreshNonce}
+                navigate={navigate}
+                onStartReview={(input) => handleStartReview(view.store, input)}
+                onDispatchAssistance={(requestId) =>
+                  handleDispatchAssistance(view.store, requestId)
+                }
+              />
+            )}
             {view.kind === 'ready' &&
               (route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent') && (
                 <OrganizationView
@@ -1374,6 +1847,8 @@ export function App({ openWorkspace }: AppProps) {
                         ? { ...current, organization }
                         : current,
                     );
+                    setReviewsRefreshNonce((current) => current + 1);
+                    setTeams({});
                   }}
                 />
               )}
@@ -1404,6 +1879,7 @@ export function App({ openWorkspace }: AppProps) {
                   workspaceKind={activeKind}
                   workspace={view.workspace}
                   tickets={boardTickets}
+                  crossBoardReviews={crossBoardReviews}
                   threads={view.threads}
                   threadError={
                     threadFailure
@@ -1437,115 +1913,125 @@ export function App({ openWorkspace }: AppProps) {
                     handleAppendMessage(view.store, ticketId, body, operationId)
                   }
                   onClaimTicket={(ticketId) => handleClaimTicket(view.store, selection, ticketId)}
+                  onSubmitTicket={(input) => handleSubmitTicket(view.store, input)}
+                  onStartReview={(input) => handleStartReview(view.store, input)}
+                  onDecideReview={(input) => handleDecideReview(view.store, input)}
+                  onRequestQuestion={(input) => handleRequestQuestion(view.store, input)}
+                  onDispatchAssistance={(requestId) =>
+                    handleDispatchAssistance(view.store, requestId)
+                  }
+                  onCreateClarification={(input) => handleCreateClarification(view.store, input)}
+                  onAdvanceClarification={(input) => handleAdvanceClarification(view.store, input)}
+                  onResolveClarification={(input) => handleResolveClarification(view.store, input)}
                 />
               )}
             {view.kind === 'ready' && route.kind === 'ticket' && (
               <>
-                {(ticketView.kind === 'idle' ||
-                  ticketView.workspaceKind !== activeKind ||
-                  ticketView.key !== route.ticketKey) && (
-                  <p className="loading">Opening ticket {route.ticketKey}…</p>
+                {!ticketViewMatches && <p className="loading">Opening ticket {route.ticketKey}…</p>}
+                {ticketViewMatches && ticketView.kind === 'loaded' && selection && (
+                  <TicketDetail
+                    organization={view.organization}
+                    onDelegate={(input) => handleDelegate(view.store, input)}
+                    onCreateChild={(input, parentKey) =>
+                      handleCreateChild(view.store, input, parentKey)
+                    }
+                    onOpenLinkedTicket={(ticketKey, sourceKey) => {
+                      navigate({ kind: 'ticket', workspace: activeKind, ticketKey }, { sourceKey });
+                    }}
+                    selection={selection}
+                    key={`${activeKind}:${ticketView.detail.ticket.key}`}
+                    variant="page"
+                    workspaceKind={activeKind}
+                    workspace={view.workspace}
+                    detail={ticketView.detail}
+                    activeActor={activeActor}
+                    actionError={actionError}
+                    claiming={claiming}
+                    onBackToBoard={(ticketKey) => {
+                      navigate(
+                        selection.board.id === view.workspace.board.id
+                          ? { kind: 'board', workspace: activeKind }
+                          : { kind: 'team', workspace: activeKind, boardId: selection.board.id },
+                        { restoreFocusTicketKey: ticketKey },
+                      );
+                    }}
+                    onClaimTicket={(ticketId) => {
+                      void handleClaimTicket(view.store, selection, ticketId);
+                    }}
+                    onAppendMessage={(ticketId, body, operationId) =>
+                      handleAppendMessage(view.store, ticketId, body, operationId)
+                    }
+                    onSubmitTicket={(input) => handleSubmitTicket(view.store, input)}
+                    onStartReview={(input) => handleStartReview(view.store, input)}
+                    onDecideReview={(input) => handleDecideReview(view.store, input)}
+                    onRequestQuestion={(input) => handleRequestQuestion(view.store, input)}
+                    onDispatchAssistance={(requestId) =>
+                      handleDispatchAssistance(view.store, requestId)
+                    }
+                    onCreateClarification={(input) => handleCreateClarification(view.store, input)}
+                    onAdvanceClarification={(input) =>
+                      handleAdvanceClarification(view.store, input)
+                    }
+                    onResolveClarification={(input) =>
+                      handleResolveClarification(view.store, input)
+                    }
+                  />
                 )}
-                {ticketView.kind === 'loaded' &&
-                  ticketView.workspaceKind === activeKind &&
-                  ticketView.key === route.ticketKey &&
-                  selection && (
-                    <TicketDetail
-                      organization={view.organization}
-                      onDelegate={(input) => handleDelegate(view.store, input)}
-                      onCreateChild={(input, parentKey) =>
-                        handleCreateChild(view.store, input, parentKey)
-                      }
-                      onOpenLinkedTicket={(ticketKey, sourceKey) => {
-                        navigate(
-                          { kind: 'ticket', workspace: activeKind, ticketKey },
-                          { sourceKey },
-                        );
+                {ticketViewMatches && ticketView.kind === 'not-found' && (
+                  <section className="unavailable" role="status">
+                    <h1>Ticket not found</h1>
+                    <p>
+                      Hive could not find ticket <code>{ticketView.key}</code> in this workspace.
+                    </p>
+                    <a
+                      className="back-link"
+                      href={formatRoute({ kind: 'board', workspace: activeKind })}
+                      onClick={(event) => {
+                        if (
+                          event.button === 0 &&
+                          !event.metaKey &&
+                          !event.ctrlKey &&
+                          !event.shiftKey &&
+                          !event.altKey
+                        ) {
+                          event.preventDefault();
+                          navigate({ kind: 'board', workspace: activeKind });
+                        }
                       }}
-                      selection={selection}
-                      key={`${activeKind}:${ticketView.detail.ticket.key}`}
-                      variant="page"
-                      workspaceKind={activeKind}
-                      workspace={view.workspace}
-                      detail={ticketView.detail}
-                      activeActor={activeActor}
-                      actionError={actionError}
-                      claiming={claiming}
-                      onBackToBoard={(ticketKey) => {
-                        navigate(
-                          selection.board.id === view.workspace.board.id
-                            ? { kind: 'board', workspace: activeKind }
-                            : { kind: 'team', workspace: activeKind, boardId: selection.board.id },
-                          { restoreFocusTicketKey: ticketKey },
-                        );
+                    >
+                      <span aria-hidden="true">← </span>Back to {view.workspace.rootAgent.name}’s
+                      board
+                    </a>
+                  </section>
+                )}
+                {ticketViewMatches && ticketView.kind === 'failed' && (
+                  <section className="unavailable" role="alert">
+                    <h1>Hive can’t read this ticket</h1>
+                    <p>
+                      The browser reported <code>{ticketView.failure.errorType}</code> while{' '}
+                      {OPERATION_LABELS[ticketView.failure.operation]}.
+                    </p>
+                    <a
+                      className="back-link"
+                      href={formatRoute({ kind: 'board', workspace: activeKind })}
+                      onClick={(event) => {
+                        if (
+                          event.button === 0 &&
+                          !event.metaKey &&
+                          !event.ctrlKey &&
+                          !event.shiftKey &&
+                          !event.altKey
+                        ) {
+                          event.preventDefault();
+                          navigate({ kind: 'board', workspace: activeKind });
+                        }
                       }}
-                      onClaimTicket={(ticketId) => {
-                        void handleClaimTicket(view.store, selection, ticketId);
-                      }}
-                      onAppendMessage={(ticketId, body, operationId) =>
-                        handleAppendMessage(view.store, ticketId, body, operationId)
-                      }
-                    />
-                  )}
-                {ticketView.kind === 'not-found' &&
-                  ticketView.workspaceKind === activeKind &&
-                  ticketView.key === route.ticketKey && (
-                    <section className="unavailable" role="status">
-                      <h1>Ticket not found</h1>
-                      <p>
-                        Hive could not find ticket <code>{ticketView.key}</code> in this workspace.
-                      </p>
-                      <a
-                        className="back-link"
-                        href={formatRoute({ kind: 'board', workspace: activeKind })}
-                        onClick={(event) => {
-                          if (
-                            event.button === 0 &&
-                            !event.metaKey &&
-                            !event.ctrlKey &&
-                            !event.shiftKey &&
-                            !event.altKey
-                          ) {
-                            event.preventDefault();
-                            navigate({ kind: 'board', workspace: activeKind });
-                          }
-                        }}
-                      >
-                        <span aria-hidden="true">← </span>Back to {view.workspace.rootAgent.name}’s
-                        board
-                      </a>
-                    </section>
-                  )}
-                {ticketView.kind === 'failed' &&
-                  ticketView.workspaceKind === activeKind &&
-                  ticketView.key === route.ticketKey && (
-                    <section className="unavailable" role="alert">
-                      <h1>Hive can’t read this ticket</h1>
-                      <p>
-                        The browser reported <code>{ticketView.failure.errorType}</code> while{' '}
-                        {OPERATION_LABELS[ticketView.failure.operation]}.
-                      </p>
-                      <a
-                        className="back-link"
-                        href={formatRoute({ kind: 'board', workspace: activeKind })}
-                        onClick={(event) => {
-                          if (
-                            event.button === 0 &&
-                            !event.metaKey &&
-                            !event.ctrlKey &&
-                            !event.shiftKey &&
-                            !event.altKey
-                          ) {
-                            event.preventDefault();
-                            navigate({ kind: 'board', workspace: activeKind });
-                          }
-                        }}
-                      >
-                        <span aria-hidden="true">← </span>Back to {view.workspace.rootAgent.name}’s
-                        board
-                      </a>
-                    </section>
-                  )}
+                    >
+                      <span aria-hidden="true">← </span>Back to {view.workspace.rootAgent.name}’s
+                      board
+                    </a>
+                  </section>
+                )}
               </>
             )}
             {view.kind === 'unavailable' && (

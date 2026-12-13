@@ -12,6 +12,12 @@ import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type {
   AppendMessageResult,
+  ClarificationActionResult,
+  DispatchAssistanceResult,
+  QuestionRequestResult,
+  ReviewDecisionResult,
+  StartReviewResult,
+  SubmitTicketResult,
   Workspace,
   DelegationField,
   DelegationResult,
@@ -20,10 +26,12 @@ import type {
 import {
   clearDraft,
   draftStorageKey,
+  EMPTY_SUBMISSION_DRAFT,
   loadDraft,
   rotateDraftOperationId,
   saveDraftBody,
   type ComposerDraft,
+  type WorkSubmissionDraft,
 } from './drafts';
 import {
   formatActorName,
@@ -31,8 +39,16 @@ import {
   newOperationId,
   isAssignedManager,
   canClaimTicket,
+  type AdvanceClarificationInput,
+  type AssistanceRequestId,
+  type CreateClarificationInput,
   type DelegationInput,
   type ChildDeliverableInput,
+  type QuestionRequestInput,
+  type ResolveClarificationInput,
+  type ReviewDecisionInput,
+  type StartReviewInput,
+  type SubmitTicketInput,
   formatTicketStatus,
   type Actor,
   type OperationId,
@@ -42,6 +58,10 @@ import {
   type TicketKey,
 } from './ticket';
 import { ChildDeliverableForm } from './ChildDeliverableForm';
+import { ClarificationPanel } from './ClarificationPanel';
+import { QuestionAssistanceForm } from './QuestionAssistanceForm';
+import { EvidenceList, ReviewControls } from './ReviewControls';
+import { WorkSubmissionForm } from './WorkSubmissionForm';
 
 type DetailTab = 'overview' | 'conversation' | 'history';
 
@@ -72,6 +92,16 @@ interface TicketDetailBaseProps {
     body: string,
     operationId: OperationId,
   ) => Promise<AppendMessageResult>;
+  onSubmitTicket: (input: SubmitTicketInput) => Promise<SubmitTicketResult>;
+  onStartReview: (input: StartReviewInput) => Promise<StartReviewResult>;
+  onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult>;
+  onRequestQuestion: (input: QuestionRequestInput) => Promise<QuestionRequestResult>;
+  onDispatchAssistance: (
+    assistanceRequestId: AssistanceRequestId,
+  ) => Promise<DispatchAssistanceResult>;
+  onCreateClarification: (input: CreateClarificationInput) => Promise<ClarificationActionResult>;
+  onAdvanceClarification: (input: AdvanceClarificationInput) => Promise<ClarificationActionResult>;
+  onResolveClarification: (input: ResolveClarificationInput) => Promise<ClarificationActionResult>;
 }
 
 type TicketDetailProps =
@@ -135,17 +165,47 @@ function describeActivity(
   const actor = formatActorName(activity.actor, organization.agents);
   switch (activity.kind) {
     case 'ticket-created':
-      return `${actor} opened ${ticketKey} in To Do`;
+      return `${actor} opened ${ticketKey} in ${formatTicketStatus(activity.toStatus)}`;
     case 'ticket-delegated':
       return `${actor} delegated ${ticketKey} to ${formatActorName({ kind: 'agent', agentId: activity.recipientId }, organization.agents)} — ${activity.context}`;
     case 'ticket-claimed':
       return `${actor} claimed ${ticketKey} into In Progress`;
+    case 'ticket-submitted':
+      return `${actor} submitted revision ${String(activity.revisionNumber)} for review by ${formatActorName(activity.reviewer, organization.agents)}`;
+    case 'ticket-review-started':
+      return `${actor} started reviewing revision ${String(activity.revisionNumber)}`;
+    case 'ticket-changes-requested':
+      return `${actor} requested changes on revision ${String(activity.revisionNumber)} and returned ${ticketKey} to To Do`;
+    case 'ticket-approved':
+      return `${actor} approved revision ${String(activity.revisionNumber)} — ${ticketKey} is Done`;
+    case 'ticket-review-rerouted':
+      return `${actor} rerouted revision ${String(activity.revisionNumber)} review from ${formatActorName(activity.previousReviewer, organization.agents)} to ${formatActorName(activity.newReviewer, organization.agents)}`;
+    case 'ticket-assistance-requested':
+      return `${actor} requested help from ${formatActorName({ kind: 'agent', agentId: activity.targetAgentId }, organization.agents)} via ${formatActorName({ kind: 'agent', agentId: activity.routingManagerId }, organization.agents)}${activity.questionTicketKey ? ` (${activity.questionTicketKey})` : ''}`;
+    case 'ticket-question-dispatched':
+      return `${actor} dispatched Question ${activity.questionTicketKey} to ${formatActorName({ kind: 'agent', agentId: activity.receivingManagerId }, organization.agents)}`;
+    case 'ticket-answer-delivered':
+      return `${actor} delivered approved answer from ${activity.questionTicketKey} (${String(activity.remainingBlockers)} blockers remaining)`;
+    case 'ticket-clarification-opened':
+      return `${actor} opened a ${activity.routeKind} clarification for ${formatActorName(activity.respondent, organization.agents)}`;
+    case 'ticket-clarification-advanced':
+      return `${actor} routed clarification to ${formatActorName(activity.toRespondent, organization.agents)}${activity.ownerThreadTicketKey ? ` (${activity.ownerThreadTicketKey})` : ''}`;
+    case 'ticket-clarification-resolved':
+      return `${actor} recorded clarification direction (${String(activity.remainingBlockers)} blockers remaining)`;
   }
 }
 
 function DelegationForm({ detail, organization, activeActor, onDelegate }: TicketDetailBaseProps) {
   const { ticket } = detail;
-  const reports = organization.agents.filter((agent) => agent.managerId === ticket.assigneeAgentId);
+  const reports = organization.agents.filter(
+    (agent) =>
+      agent.managerId === ticket.assigneeAgentId &&
+      !(
+        ticket.kind === 'question' &&
+        ticket.requester.kind === 'agent' &&
+        agent.id === ticket.requester.agentId
+      ),
+  );
   const form = useRef<HTMLFormElement>(null);
   const [saving, setSaving] = useState(false);
   const [missing, setMissing] = useState<DelegationField[]>([]);
@@ -191,7 +251,9 @@ function DelegationForm({ detail, organization, activeActor, onDelegate }: Ticke
         setError(
           result.reason === 'stale-organization'
             ? 'The reporting line changed. Reload before delegating.'
-            : 'The ticket changed or this handoff is no longer allowed. Reload to see the current assignment.',
+            : result.reason === 'requester-cannot-answer'
+              ? 'A Question cannot be delegated back to its requester.'
+              : 'The ticket changed or this handoff is no longer allowed. Reload to see the current assignment.',
         );
     }
   }
@@ -298,6 +360,22 @@ export function TicketDetail(props: TicketDetailProps) {
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
   const assigned = isAssignedManager(activeActor, manager, ticket) && ticket.boardId === board.id;
+  const activeAssignee =
+    activeActor.kind === 'agent' &&
+    activeActor.agentId === ticket.assigneeAgentId &&
+    ticket.state.status === 'in-progress' &&
+    ticket.state.claimedByAgentId === activeActor.agentId;
+  const activeReviewer =
+    activeActor.kind === 'agent' &&
+    ticket.state.status === 'in-review' &&
+    ticket.state.reviewPhase === 'active' &&
+    ticket.state.reviewClaimedBy?.kind === 'agent' &&
+    ticket.state.reviewClaimedBy.agentId === activeActor.agentId;
+  const canAskQuestion = activeAssignee || activeReviewer;
+  const openBlockers = (detail.blockers ?? []).filter((b) => b.status === 'open');
+  const pendingRequests = (detail.assistanceRequests ?? []).filter(
+    (req) => req.status === 'pending-dispatch',
+  );
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
   const reviewer = organization.agents.find((agent) => agent.id === assignee?.managerId);
   const draftKey = draftStorageKey(workspaceKind, workspace.company.id, ticket.id);
@@ -322,6 +400,31 @@ export function TicketDetail(props: TicketDetailProps) {
   const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(draftKey));
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [submissionDrafts, setSubmissionDrafts] = useState<Record<string, WorkSubmissionDraft>>({});
+  const [dispatchingIds, setDispatchingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+
+  const submissionDraft = submissionDrafts[ticket.id] ?? EMPTY_SUBMISSION_DRAFT;
+  function updateSubmissionDraft(next: WorkSubmissionDraft) {
+    setSubmissionDrafts((current) => ({ ...current, [ticket.id]: next }));
+  }
+
+  async function handleDispatchRequest(requestId: AssistanceRequestId) {
+    if (dispatchingIds.has(requestId)) return;
+    setDispatchingIds((current) => new Set(current).add(requestId));
+    setDispatchError(null);
+    const res = await props.onDispatchAssistance(requestId);
+    setDispatchingIds((current) => {
+      const next = new Set(current);
+      next.delete(requestId);
+      return next;
+    });
+    if (res.status === 'failed') {
+      setDispatchError(`Hive couldn’t dispatch the request (${res.failure.errorType}).`);
+    } else if (res.status === 'rejected') {
+      setDispatchError(`Could not dispatch request (${res.reason}).`);
+    }
+  }
 
   useEffect(() => {
     if (variant === 'drawer') {
@@ -380,7 +483,11 @@ export function TicketDetail(props: TicketDetailProps) {
   }
 
   const actorLabel = formatActorName(activeActor, organization.agents);
-  const statusChipClass = ticket.state.status === 'in-progress' ? 'chip chip-live' : 'chip';
+  const statusChipClass =
+    ticket.state.status === 'in-progress' ||
+    (ticket.state.status === 'in-review' && ticket.state.reviewPhase === 'active')
+      ? 'chip chip-live'
+      : 'chip';
   const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
 
   const tabBar = (
@@ -509,7 +616,9 @@ export function TicketDetail(props: TicketDetailProps) {
                               }
                             }}
                           >
-                            Child deliverable {child.key}
+                            {child.kind === 'question'
+                              ? `Question ${child.key}`
+                              : `Child deliverable ${child.key}`}
                           </a>
                           <span>
                             {' '}
@@ -517,7 +626,9 @@ export function TicketDetail(props: TicketDetailProps) {
                             {formatActorName(
                               { kind: 'agent', agentId: childOrigin.firstManagerId },
                               organization.agents,
-                            )}{' '}
+                            )}
+                            {childOrigin.requestedTargetAgentId &&
+                              ` (for ${formatActorName({ kind: 'agent', agentId: childOrigin.requestedTargetAgentId }, organization.agents)})`}{' '}
                             · Now{' '}
                             {formatActorName(
                               { kind: 'agent', agentId: child.assigneeAgentId },
@@ -547,7 +658,242 @@ export function TicketDetail(props: TicketDetailProps) {
                 {organization.boards.find((item) => item.id === origin.receivingBoardId)?.teamName}
               </p>
             )}
+            {openBlockers.length > 0 && (
+              <section className="handoff-section" aria-label="Waiting on blockers">
+                <h2>Waiting on ({openBlockers.length})</h2>
+                <ul className="blocker-list">
+                  {openBlockers.map((blocker) => {
+                    if (blocker.kind === 'question') {
+                      const req = (detail.assistanceRequests ?? []).find(
+                        (item) => item.id === blocker.assistanceRequestId,
+                      );
+                      return (
+                        <li key={blocker.id} className="blocker-card">
+                          <div className="review-inbox-head">
+                            <strong>
+                              {blocker.questionTicketKey ? (
+                                <a
+                                  href={formatRoute({
+                                    kind: 'ticket',
+                                    workspace: workspaceKind,
+                                    ticketKey: blocker.questionTicketKey,
+                                  })}
+                                  onClick={(event) => {
+                                    if (blocker.questionTicketKey && isPlainLeftClick(event)) {
+                                      event.preventDefault();
+                                      props.onOpenLinkedTicket(
+                                        blocker.questionTicketKey,
+                                        ticket.key,
+                                      );
+                                    }
+                                  }}
+                                >
+                                  Blocking Question {blocker.questionTicketKey}
+                                </a>
+                              ) : (
+                                `Pending Question request for ${formatActorName({ kind: 'agent', agentId: blocker.targetAgentId }, organization.agents)}`
+                              )}
+                            </strong>
+                            {!blocker.questionTicketKey &&
+                              activeActor.kind === 'agent' &&
+                              activeActor.agentId === blocker.routingManagerId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={dispatchingIds.has(blocker.assistanceRequestId)}
+                                  onClick={() => {
+                                    void handleDispatchRequest(blocker.assistanceRequestId);
+                                  }}
+                                >
+                                  Dispatch Question
+                                </button>
+                              )}
+                          </div>
+                          {req && <p className="revision-result">{req.questionPrompt}</p>}
+                          <p className="review-inbox-meta">
+                            Routing manager:{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: blocker.routingManagerId },
+                              organization.agents,
+                            )}{' '}
+                            → Receiving manager:{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: blocker.receivingManagerId },
+                              organization.agents,
+                            )}
+                          </p>
+                        </li>
+                      );
+                    }
+                    const clar = (detail.clarifications ?? []).find(
+                      (item) => item.id === blocker.clarificationId,
+                    );
+                    return (
+                      <li key={blocker.id} className="blocker-card">
+                        <strong>
+                          Blocking{' '}
+                          {clar?.routeKind === 'escalation' ? 'escalation' : 'clarification'}
+                        </strong>
+                        {clar && <p className="revision-result">{clar.question}</p>}
+                        {clar && (
+                          <p className="review-inbox-meta">
+                            Awaiting {formatActorName(clar.currentRespondent, organization.agents)}
+                            {clar.ownerThreadTicketKey && (
+                              <>
+                                {' · '}
+                                <a
+                                  href={formatRoute({
+                                    kind: 'ticket',
+                                    workspace: workspaceKind,
+                                    ticketKey: clar.ownerThreadTicketKey,
+                                  })}
+                                  onClick={(event) => {
+                                    if (clar.ownerThreadTicketKey && isPlainLeftClick(event)) {
+                                      event.preventDefault();
+                                      props.onOpenLinkedTicket(
+                                        clar.ownerThreadTicketKey,
+                                        ticket.key,
+                                      );
+                                    }
+                                  }}
+                                >
+                                  Owner thread {clar.ownerThreadTicketKey}
+                                </a>
+                              </>
+                            )}
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+                {dispatchError && (
+                  <p className="failure" role="alert">
+                    {dispatchError}
+                  </p>
+                )}
+              </section>
+            )}
+            {pendingRequests.some((req) => !req.blocking) && (
+              <section className="handoff-section" aria-label="Pending Question requests">
+                <h2>Pending Question requests</h2>
+                <ul className="blocker-list">
+                  {pendingRequests
+                    .filter((req) => !req.blocking)
+                    .map((req) => (
+                      <li key={req.id} className="blocker-card">
+                        <div className="review-inbox-head">
+                          <strong>
+                            Nonblocking request for{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: req.targetAgentId },
+                              organization.agents,
+                            )}
+                          </strong>
+                          {activeActor.kind === 'agent' &&
+                            activeActor.agentId === req.routingManagerId && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={dispatchingIds.has(req.id)}
+                                onClick={() => {
+                                  void handleDispatchRequest(req.id);
+                                }}
+                              >
+                                Dispatch Question
+                              </button>
+                            )}
+                        </div>
+                        <p className="revision-result">{req.questionPrompt}</p>
+                      </li>
+                    ))}
+                </ul>
+                {dispatchError && openBlockers.length === 0 && (
+                  <p className="failure" role="alert">
+                    {dispatchError}
+                  </p>
+                )}
+              </section>
+            )}
+            {detail.deliveries && detail.deliveries.length > 0 && (
+              <section className="handoff-section" aria-label="Delivered answers">
+                <h2>Delivered answers</h2>
+                <ul className="delivery-list">
+                  {detail.deliveries.map((delivery) => (
+                    <li key={delivery.id} className="delivery-card">
+                      <div className="review-inbox-head">
+                        <a
+                          href={formatRoute({
+                            kind: 'ticket',
+                            workspace: workspaceKind,
+                            ticketKey: delivery.questionTicketKey,
+                          })}
+                          onClick={(event) => {
+                            if (isPlainLeftClick(event)) {
+                              event.preventDefault();
+                              props.onOpenLinkedTicket(delivery.questionTicketKey, ticket.key);
+                            }
+                          }}
+                        >
+                          Answer from {delivery.questionTicketKey}
+                        </a>
+                        <span className="chip">
+                          Approved by {formatActorName(delivery.approvedBy, organization.agents)}
+                        </span>
+                      </div>
+                      <p className="revision-result">{delivery.answer}</p>
+                      <EvidenceList evidence={delivery.evidence} />
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {activeAssignee && (
+              <WorkSubmissionForm
+                key={`${ticket.id}:submit`}
+                ticket={ticket}
+                activeActor={activeActor}
+                idPrefix={idPrefix}
+                draft={submissionDraft}
+                onDraftChange={updateSubmissionDraft}
+                onSubmit={props.onSubmitTicket}
+              />
+            )}
+            <ReviewControls
+              ticket={ticket}
+              {...(detail.revisions ? { revisions: detail.revisions } : {})}
+              {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
+              organization={organization}
+              activeActor={activeActor}
+              idPrefix={idPrefix}
+              onStartReview={props.onStartReview}
+              onDecideReview={props.onDecideReview}
+            />
+            {canAskQuestion && (
+              <QuestionAssistanceForm
+                key={`${ticket.id}:ask`}
+                ticket={ticket}
+                organization={organization}
+                activeActor={activeActor}
+                idPrefix={idPrefix}
+                onRequestQuestion={props.onRequestQuestion}
+              />
+            )}
+            <ClarificationPanel
+              workspaceKind={workspaceKind}
+              ticket={ticket}
+              activities={activities}
+              {...(detail.clarifications ? { clarifications: detail.clarifications } : {})}
+              organization={organization}
+              activeActor={activeActor}
+              idPrefix={idPrefix}
+              onOpenLinkedTicket={props.onOpenLinkedTicket}
+              onCreateClarification={props.onCreateClarification}
+              onAdvanceClarification={props.onAdvanceClarification}
+              onResolveClarification={props.onResolveClarification}
+            />
             {assigned &&
+              ticket.kind === 'work' &&
               ticket.state.status === 'in-progress' &&
               ticket.state.claimedByAgentId === manager.id && (
                 <ChildDeliverableForm
@@ -764,7 +1110,9 @@ export function TicketDetail(props: TicketDetailProps) {
               <div className="meta-cell meta-cell-span">
                 <dt>Next actor</dt>
                 <dd data-testid="ticket-next-actor">
-                  {formatActorName(ticket.nextActor, organization.agents)}
+                  {ticket.state.status === 'done'
+                    ? 'Complete'
+                    : formatActorName(ticket.nextActor, organization.agents)}
                 </dd>
               </div>
             </dl>

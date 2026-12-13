@@ -71,7 +71,11 @@ export function AgentWork({
       {ticket.key}
     </WorkspaceLink>
   );
-  const ticketRow = (ticket: NonNullable<AgentWorkSummary['next']>, working: boolean) => (
+  const ticketRow = (
+    ticket: NonNullable<AgentWorkSummary['next']>,
+    working: boolean,
+    label?: string,
+  ) => (
     <div className="agent-work-ticket" key={ticket.id}>
       <svg
         className={working ? 'agent-work-indicator is-working' : 'agent-work-indicator'}
@@ -93,7 +97,14 @@ export function AgentWork({
       <div className="agent-work-ticket-copy">
         <div className="agent-work-ticket-meta">
           {ticketLink(ticket)}
-          <span>{working ? 'In progress' : 'Queued'}</span>
+          <span>
+            {label ??
+              (working
+                ? ticket.state.status === 'in-review'
+                  ? 'Active review'
+                  : 'In progress'
+                : 'Queued')}
+          </span>
         </div>
         <p className="agent-work-ticket-title">{ticket.brief?.title ?? ticket.openingMessage}</p>
       </div>
@@ -114,7 +125,7 @@ export function AgentWork({
             <h2>Now</h2>
             {summary && <span>{summary.active} active</span>}
           </header>
-          <p className="agent-work-description">Tickets currently in progress</p>
+          <p className="agent-work-description">Tickets currently in progress or under review</p>
           {summary ? (
             summary.now.length ? (
               <ul className="agent-work-list">
@@ -134,11 +145,15 @@ export function AgentWork({
             <h2>Next</h2>
             <span>Oldest ready</span>
           </header>
-          <p className="agent-work-description">The next ticket in this agent’s queue</p>
+          <p className="agent-work-description">The next item in this agent’s worklist</p>
           {summary ? (
-            summary.next ? (
+            summary.nextItem ? (
               <>
-                {ticketRow(summary.next, false)}
+                {ticketRow(
+                  summary.nextItem.ticket,
+                  false,
+                  summary.nextItem.kind === 'review' ? 'Queued review' : 'Queued',
+                )}
                 <p
                   className={
                     summary.draining ? 'agent-work-queue-note is-draining' : 'agent-work-queue-note'
@@ -158,6 +173,20 @@ export function AgentWork({
             <p className="agent-work-empty">{unavailable}</p>
           )}
         </section>
+        {summary && summary.waiting.length > 0 && (
+          <section className="agent-work-panel agent-work-waiting" aria-label="Waiting">
+            <header className="agent-work-heading">
+              <h2>Waiting</h2>
+              <span>{summary.waiting.length} waiting</span>
+            </header>
+            <p className="agent-work-description">Tickets waiting on blockers or clarifications</p>
+            <ul className="agent-work-list">
+              {summary.waiting.map((ticket) => (
+                <li key={ticket.id}>{ticketRow(ticket, false, 'Waiting')}</li>
+              ))}
+            </ul>
+          </section>
+        )}
       </div>
     </div>
   );
