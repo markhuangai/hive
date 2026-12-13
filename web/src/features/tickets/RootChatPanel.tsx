@@ -408,9 +408,6 @@ export function RootChatPanel({
                     onClick={() => {
                       const linkInfo = selectedTicket.escalationLink;
                       if (!linkInfo) return;
-                      const ownerReply = selectedDetail.messages.findLast(
-                        (msg) => msg.actor.kind === 'owner',
-                      );
                       setLinkingReply(true);
                       setLinkError(null);
                       void onResolveClarification({
@@ -418,7 +415,7 @@ export function RootChatPanel({
                         operationId: newOperationId(),
                         ticketId: linkInfo.ticketId,
                         clarificationId: linkInfo.clarificationId,
-                        decision: ownerReply?.body ?? '',
+                        decision: '',
                         ownerThreadTicketId: selectedTicket.id,
                       }).then((res) => {
                         setLinkingReply(false);

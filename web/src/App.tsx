@@ -76,6 +76,7 @@ type WorkspaceView =
       organization: Organization;
       tickets: Ticket[];
       threads: Ticket[];
+      activeCrossBoardReviews?: Ticket[];
       notice: string | null;
     }
   | { kind: 'unavailable'; store: WorkspaceStore | null; failure: StorageFailure };
@@ -146,7 +147,7 @@ async function loadInitialTickets(
   store: WorkspaceStore,
   workspace: Workspace,
 ): Promise<
-  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[] }
+  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[]; activeCrossBoardReviews?: Ticket[] }
   | { status: 'failed'; failure: StorageFailure }
 > {
   if (store.kind === 'sample') {
@@ -214,6 +215,9 @@ async function loadWorkspaceView(
     organization: result.organization,
     tickets: ticketsResult.tickets,
     threads: ticketsResult.threads,
+    ...(ticketsResult.activeCrossBoardReviews
+      ? { activeCrossBoardReviews: ticketsResult.activeCrossBoardReviews }
+      : {}),
     notice,
   };
 }
@@ -665,6 +669,9 @@ export function App({ openWorkspace }: AppProps) {
           ? {
               ...current,
               tickets: boardId === current.workspace.board.id ? listed.tickets : current.tickets,
+              ...(boardId === current.workspace.board.id && listed.activeCrossBoardReviews
+                ? { activeCrossBoardReviews: listed.activeCrossBoardReviews }
+                : {}),
               threads:
                 threadReadRef.current !== readSequence || listed.threadFailure
                   ? current.threads
@@ -735,8 +742,14 @@ export function App({ openWorkspace }: AppProps) {
     const loaded = await store.loadTicketDetail(ticketId, actor);
     if (
       workspaceGenRef.current !== expectedWorkspaceGen ||
-      routeGenRef.current !== expectedRouteGen ||
-      actorKeyOf(activeActorRef.current) !== actorKey
+      routeGenRef.current !== expectedRouteGen
+    ) {
+      return;
+    }
+    const currentActorKey = actorKeyOf(activeActorRef.current);
+    if (
+      currentActorKey !== actorKey &&
+      !(loaded.status === 'loaded' && loaded.detail.ticket.kind === 'work')
     ) {
       return;
     }
@@ -744,7 +757,7 @@ export function App({ openWorkspace }: AppProps) {
       setTicketView({
         kind: 'loaded',
         workspaceKind: store.kind,
-        actorKey,
+        actorKey: currentActorKey,
         key,
         detail: loaded.detail,
       });
@@ -752,9 +765,33 @@ export function App({ openWorkspace }: AppProps) {
       setTicketView({
         kind: 'failed',
         workspaceKind: store.kind,
-        actorKey,
+        actorKey: currentActorKey,
         key,
         failure: loaded.failure,
+      });
+    }
+  }
+
+  async function refreshCrossBoardParents(
+    store: WorkspaceStore,
+    ticket: Ticket,
+    operationId: OperationId,
+    workspaceGen: number,
+    routeGen: number,
+  ) {
+    if (ticket.kind !== 'question' || workspaceGenRef.current !== workspaceGen) return;
+    setTeams((current) => {
+      const kept = current[ticket.boardId];
+      return kept ? { [ticket.boardId]: kept } : {};
+    });
+    if (
+      view.kind === 'ready' &&
+      view.store === store &&
+      view.workspace.board.id !== ticket.boardId
+    ) {
+      await refreshTickets(store, ticket, operationId, workspaceGen, routeGen, {
+        boardId: view.workspace.board.id,
+        saved: false,
       });
     }
   }
@@ -1036,6 +1073,13 @@ export function App({ openWorkspace }: AppProps) {
     ) {
       setReviewsRefreshNonce((current) => current + 1);
       await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+      );
       const currentRoute = activeRouteRef.current;
       if (
         workspaceGenRef.current === workspaceGen &&
@@ -1068,6 +1112,13 @@ export function App({ openWorkspace }: AppProps) {
     ) {
       setReviewsRefreshNonce((current) => current + 1);
       await refreshTickets(store, result.ticket, input.operationId, workspaceGen, routeGen);
+      await refreshCrossBoardParents(
+        store,
+        result.ticket,
+        input.operationId,
+        workspaceGen,
+        routeGen,
+      );
       const currentRoute = activeRouteRef.current;
       if (
         workspaceGenRef.current === workspaceGen &&
@@ -1341,9 +1392,19 @@ export function App({ openWorkspace }: AppProps) {
         )
       : undefined;
   const workAgent = profileAgent ?? slotSme;
+  const crossBoardReviews =
+    route.kind === 'ticket' && detailTicket === null
+      ? []
+      : route.kind === 'team' || (route.kind === 'ticket' && teamBoardId !== undefined)
+        ? teamResult?.status === 'loaded'
+          ? (teamResult.activeCrossBoardReviews ?? [])
+          : []
+        : view.kind === 'ready'
+          ? (view.activeCrossBoardReviews ?? [])
+          : [];
   const slotSummary =
     slotManager && boardTickets && selection
-      ? summarizeAgentWork(slotManager, boardTickets, selection.board.id)
+      ? summarizeAgentWork(slotManager, [...boardTickets, ...crossBoardReviews], selection.board.id)
       : null;
   const activeInProgress = slotSummary?.now[0];
 
@@ -1606,7 +1667,7 @@ export function App({ openWorkspace }: AppProps) {
                 <div className="slot-head">
                   <span>Active slot</span>
                   <strong>
-                    {boardTickets === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
+                    {slotSummary === null ? '? / 1' : activeInProgress ? '1 / 1' : '0 / 1'}
                   </strong>
                 </div>
                 <div className="slot-track">
@@ -1617,8 +1678,10 @@ export function App({ openWorkspace }: AppProps) {
                 </div>
                 <span className="slot-caption">
                   {activeInProgress
-                    ? `Working on ${activeInProgress.key}`
-                    : slotManager && boardTickets
+                    ? activeInProgress.state.status === 'in-review'
+                      ? `Reviewing ${activeInProgress.key}`
+                      : `Working on ${activeInProgress.key}`
+                    : slotManager && slotSummary !== null
                       ? `${slotManager.name} is ready`
                       : 'Board slot unavailable'}
                 </span>

@@ -26,10 +26,12 @@ import type {
 import {
   clearDraft,
   draftStorageKey,
+  EMPTY_SUBMISSION_DRAFT,
   loadDraft,
   rotateDraftOperationId,
   saveDraftBody,
   type ComposerDraft,
+  type WorkSubmissionDraft,
 } from './drafts';
 import {
   formatActorName,
@@ -388,6 +390,31 @@ export function TicketDetail(props: TicketDetailProps) {
   const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(draftKey));
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [submissionDrafts, setSubmissionDrafts] = useState<Record<string, WorkSubmissionDraft>>({});
+  const [dispatchingIds, setDispatchingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+
+  const submissionDraft = submissionDrafts[ticket.id] ?? EMPTY_SUBMISSION_DRAFT;
+  function updateSubmissionDraft(next: WorkSubmissionDraft) {
+    setSubmissionDrafts((current) => ({ ...current, [ticket.id]: next }));
+  }
+
+  async function handleDispatchRequest(requestId: AssistanceRequestId) {
+    if (dispatchingIds.has(requestId)) return;
+    setDispatchingIds((current) => new Set(current).add(requestId));
+    setDispatchError(null);
+    const res = await props.onDispatchAssistance(requestId);
+    setDispatchingIds((current) => {
+      const next = new Set(current);
+      next.delete(requestId);
+      return next;
+    });
+    if (res.status === 'failed') {
+      setDispatchError(`Hive couldn’t dispatch the request (${res.failure.errorType}).`);
+    } else if (res.status === 'rejected') {
+      setDispatchError(`Could not dispatch request (${res.reason}).`);
+    }
+  }
 
   useEffect(() => {
     if (variant === 'drawer') {
@@ -663,8 +690,9 @@ export function TicketDetail(props: TicketDetailProps) {
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-primary"
+                                  disabled={dispatchingIds.has(blocker.assistanceRequestId)}
                                   onClick={() => {
-                                    void props.onDispatchAssistance(blocker.assistanceRequestId);
+                                    void handleDispatchRequest(blocker.assistanceRequestId);
                                   }}
                                 >
                                   Dispatch Question
@@ -729,6 +757,11 @@ export function TicketDetail(props: TicketDetailProps) {
                     );
                   })}
                 </ul>
+                {dispatchError && (
+                  <p className="failure" role="alert">
+                    {dispatchError}
+                  </p>
+                )}
               </section>
             )}
             {pendingRequests.some((req) => !req.blocking) && (
@@ -752,8 +785,9 @@ export function TicketDetail(props: TicketDetailProps) {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
+                                disabled={dispatchingIds.has(req.id)}
                                 onClick={() => {
-                                  void props.onDispatchAssistance(req.id);
+                                  void handleDispatchRequest(req.id);
                                 }}
                               >
                                 Dispatch Question
@@ -764,6 +798,11 @@ export function TicketDetail(props: TicketDetailProps) {
                       </li>
                     ))}
                 </ul>
+                {dispatchError && openBlockers.length === 0 && (
+                  <p className="failure" role="alert">
+                    {dispatchError}
+                  </p>
+                )}
               </section>
             )}
             {detail.deliveries && detail.deliveries.length > 0 && (
@@ -801,10 +840,12 @@ export function TicketDetail(props: TicketDetailProps) {
             )}
             {activeAssignee && (
               <WorkSubmissionForm
-                key={`${ticket.id}:submit:${String(ticket.activityCount)}`}
+                key={`${ticket.id}:submit`}
                 ticket={ticket}
                 activeActor={activeActor}
                 idPrefix={idPrefix}
+                draft={submissionDraft}
+                onDraftChange={updateSubmissionDraft}
                 onSubmit={props.onSubmitTicket}
               />
             )}
@@ -820,7 +861,7 @@ export function TicketDetail(props: TicketDetailProps) {
             />
             {canAskQuestion && (
               <QuestionAssistanceForm
-                key={`${ticket.id}:ask:${String(ticket.activityCount)}`}
+                key={`${ticket.id}:ask`}
                 ticket={ticket}
                 organization={organization}
                 activeActor={activeActor}

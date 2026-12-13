@@ -128,41 +128,60 @@ export {
   type TicketRevision,
 } from './handoffs';
 
-export const TicketStateSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('todo') }),
-  z.object({
-    status: z.literal('in-progress'),
-    claimedAt: z.iso.datetime(),
-    claimedByAgentId: AgentIdSchema,
-    executionAttemptId: ActivityIdSchema,
-  }),
-  z.object({
-    status: z.literal('waiting'),
-    waitingSince: z.iso.datetime(),
-    resumeTo: z.enum(['todo', 'in-review']),
-    pausedRevisionId: RevisionIdSchema.optional(),
-    pausedRevisionNumber: z.number().int().positive().optional(),
-  }),
-  z.object({
-    status: z.literal('in-review'),
-    revisionId: RevisionIdSchema,
-    revisionNumber: z.number().int().positive(),
-    submittedAt: z.iso.datetime(),
-    reviewer: ActorSchema,
-    reviewPhase: z.enum(['queued', 'active']),
-    reviewClaimedAt: z.iso.datetime().optional(),
-    reviewClaimedBy: ActorSchema.optional(),
-    reviewAttemptId: ActivityIdSchema.optional(),
-  }),
-  z.object({
-    status: z.literal('done'),
-    completedAt: z.iso.datetime(),
-    approvedRevisionId: RevisionIdSchema.optional(),
-    approvedRevisionNumber: z.number().int().positive().optional(),
-    approvedBy: ActorSchema,
-    deliveryId: DeliveryIdSchema.optional(),
-  }),
-]);
+export const TicketStateSchema = z
+  .discriminatedUnion('status', [
+    z.object({ status: z.literal('todo') }),
+    z.object({
+      status: z.literal('in-progress'),
+      claimedAt: z.iso.datetime(),
+      claimedByAgentId: AgentIdSchema,
+      executionAttemptId: ActivityIdSchema,
+    }),
+    z.object({
+      status: z.literal('waiting'),
+      waitingSince: z.iso.datetime(),
+      resumeTo: z.enum(['todo', 'in-review']),
+      pausedRevisionId: RevisionIdSchema.optional(),
+      pausedRevisionNumber: z.number().int().positive().optional(),
+    }),
+    z.object({
+      status: z.literal('in-review'),
+      revisionId: RevisionIdSchema,
+      revisionNumber: z.number().int().positive(),
+      submittedAt: z.iso.datetime(),
+      reviewer: ActorSchema,
+      reviewPhase: z.enum(['queued', 'active']),
+      reviewClaimedAt: z.iso.datetime().optional(),
+      reviewClaimedBy: ActorSchema.optional(),
+      reviewAttemptId: ActivityIdSchema.optional(),
+    }),
+    z.object({
+      status: z.literal('done'),
+      completedAt: z.iso.datetime(),
+      approvedRevisionId: RevisionIdSchema.optional(),
+      approvedRevisionNumber: z.number().int().positive().optional(),
+      approvedBy: ActorSchema,
+      deliveryId: DeliveryIdSchema.optional(),
+    }),
+  ])
+  .superRefine((state, ctx) => {
+    if (state.status === 'waiting' && state.resumeTo === 'in-review') {
+      if (!state.pausedRevisionId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['pausedRevisionId'],
+          message: 'pausedRevisionId is required when waiting to resume a review',
+        });
+      }
+      if (state.pausedRevisionNumber === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['pausedRevisionNumber'],
+          message: 'pausedRevisionNumber is required when waiting to resume a review',
+        });
+      }
+    }
+  });
 export type TicketState = z.infer<typeof TicketStateSchema>;
 export type TicketStatus = TicketState['status'];
 
@@ -415,6 +434,7 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
     blockerId: BlockerIdSchema.optional(),
     remainingBlockers: z.number().int().nonnegative(),
     toStatus: z.enum(['todo', 'in-progress', 'waiting', 'in-review', 'done']),
+    toBoardId: BoardIdSchema.optional(),
   }),
   z.object({
     id: ActivityIdSchema,
@@ -458,6 +478,7 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
     blockerId: BlockerIdSchema.optional(),
     remainingBlockers: z.number().int().nonnegative(),
     toStatus: z.enum(['todo', 'in-progress', 'waiting', 'in-review', 'done']),
+    toBoardId: BoardIdSchema.optional(),
     ownerThreadTicketId: TicketIdSchema.optional(),
     ownerThreadTicketKey: TicketKeySchema.optional(),
   }),

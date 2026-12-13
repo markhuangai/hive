@@ -41,6 +41,7 @@ import {
   type Actor,
   type AdvanceClarificationInput,
   type AssistanceRequest,
+  type BlockerId,
   type ClarificationId,
   type CreateClarificationInput,
   type DeliveredAnswer,
@@ -336,12 +337,12 @@ export function canReadPrivateQuestionRevisions(
   return sameActor(actor, currentReviewer);
 }
 
-export function computeQueuePosition(
+export function computeQueuePositions(
   reviewer: Actor,
-  targetTicketId: TicketId,
   organization: Organization,
   allCompanyTickets: readonly Ticket[],
-): { position?: number; blockedAheadBy?: TicketKey } {
+): Map<TicketId, { position: number; blockedAheadBy?: TicketKey }> {
+  const result = new Map<TicketId, { position: number; blockedAheadBy?: TicketKey }>();
   if (reviewer.kind === 'owner') {
     const ownerQueued = allCompanyTickets
       .filter(
@@ -357,27 +358,38 @@ export function computeQueuePosition(
           ticket.state.status === 'in-review' ? ticket.state.submittedAt : ticket.originalReadyAt,
       }))
       .sort(compareWorklistOrder);
-    const index = ownerQueued.findIndex((item) => item.ticket.id === targetTicketId);
-    if (index === -1) return {};
     const first = ownerQueued[0];
-    return {
-      position: index + 1,
-      ...(index > 0 && first ? { blockedAheadBy: first.ticket.key } : {}),
-    };
+    ownerQueued.forEach((item, index) => {
+      result.set(item.ticket.id, {
+        position: index + 1,
+        ...(index > 0 && first ? { blockedAheadBy: first.ticket.key } : {}),
+      });
+    });
+    return result;
   }
   const manager = organization.agents.find((agent) => agent.id === reviewer.agentId);
-  if (!manager) return {};
+  if (!manager) return result;
   const board = boardForAgent(organization, manager);
   const worklist = buildAgentWorklist(manager, allCompanyTickets, board.id);
-  const index = worklist.findIndex(
-    (item) => item.kind === 'review' && item.ticket.id === targetTicketId,
-  );
-  if (index === -1) return {};
   const first = worklist[0];
-  return {
-    position: index + 1,
-    ...(index > 0 && first ? { blockedAheadBy: first.ticket.key } : {}),
-  };
+  worklist.forEach((item, index) => {
+    if (item.kind === 'review') {
+      result.set(item.ticket.id, {
+        position: index + 1,
+        ...(index > 0 && first ? { blockedAheadBy: first.ticket.key } : {}),
+      });
+    }
+  });
+  return result;
+}
+
+export function computeQueuePosition(
+  reviewer: Actor,
+  targetTicketId: TicketId,
+  organization: Organization,
+  allCompanyTickets: readonly Ticket[],
+): { position?: number; blockedAheadBy?: TicketKey } {
+  return computeQueuePositions(reviewer, organization, allCompanyTickets).get(targetTicketId) ?? {};
 }
 
 export function resolveWaitingNextActor(
@@ -416,13 +428,13 @@ export async function syncWaitingParentsForQuestion(
     await tx.objectStore('ticketBlockers').getAll(),
     'ticket blockers',
   );
-  const matching = allBlockers.filter(
+  const hasMatching = allBlockers.some(
     (blocker) =>
       blocker.kind === 'question' &&
       blocker.status === 'open' &&
       blocker.questionTicketId === questionTicket.id,
   );
-  if (!matching.length) return;
+  if (!hasMatching) return;
   const [allTicketsRaw, allClarificationsRaw] = await Promise.all([
     tx.objectStore('tickets').getAll(),
     tx.objectStore('ticketClarifications').getAll(),
@@ -436,17 +448,36 @@ export async function syncWaitingParentsForQuestion(
       (c) => [c.id, c],
     ),
   );
-  for (const blocker of matching) {
-    const parent = ticketsById.get(blocker.ticketId);
-    if (!parent || parent.state.status !== 'waiting') continue;
-    const parentOpen = allBlockers.filter(
-      (item) => item.ticketId === parent.id && item.status === 'open',
+  const queue: Ticket[] = [questionTicket];
+  const visited = new Set<TicketId>([questionTicket.id]);
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) break;
+    const matching = allBlockers.filter(
+      (blocker) =>
+        blocker.kind === 'question' &&
+        blocker.status === 'open' &&
+        blocker.questionTicketId === current.id,
     );
-    const nextActor = resolveWaitingNextActor(parent, parentOpen, ticketsById, clarificationsById);
-    if (!sameActor(parent.nextActor, nextActor)) {
-      const updatedParent: Ticket = { ...parent, nextActor, updatedAt: questionTicket.updatedAt };
-      ticketsById.set(parent.id, updatedParent);
-      writes.push(tx.objectStore('tickets').put(updatedParent));
+    for (const blocker of matching) {
+      const parent = ticketsById.get(blocker.ticketId);
+      if (!parent || parent.state.status !== 'waiting' || visited.has(parent.id)) continue;
+      visited.add(parent.id);
+      const parentOpen = allBlockers.filter(
+        (item) => item.ticketId === parent.id && item.status === 'open',
+      );
+      const nextActor = resolveWaitingNextActor(
+        parent,
+        parentOpen,
+        ticketsById,
+        clarificationsById,
+      );
+      if (!sameActor(parent.nextActor, nextActor)) {
+        const updatedParent: Ticket = { ...parent, nextActor, updatedAt: current.updatedAt };
+        ticketsById.set(parent.id, updatedParent);
+        writes.push(tx.objectStore('tickets').put(updatedParent));
+        queue.push(updatedParent);
+      }
     }
   }
 }
@@ -464,25 +495,48 @@ export async function rerouteReviewsOnOrgEdit(
   if (!previousAgent || previousAgent.managerId === editedAgent.managerId) return [];
   const newReviewer = directReviewerForAgent(editedAgent);
   const newBoard = boardForAgent(nextOrg, editedAgent);
-  const allTickets = parseStrict(
-    z.array(TicketSchema),
-    await tx.objectStore('tickets').getAll(),
-    'tickets',
+  const [allTicketsRaw, allRequestsRaw, allBlockersRaw, allClarificationsRaw] = await Promise.all([
+    tx.objectStore('tickets').getAll(),
+    tx.objectStore('assistanceRequests').getAll(),
+    tx.objectStore('ticketBlockers').getAll(),
+    tx.objectStore('ticketClarifications').getAll(),
+  ]);
+  const allTickets = parseStrict(z.array(TicketSchema), allTicketsRaw, 'tickets');
+  const ticketsById = new Map(allTickets.map((t) => [t.id, t]));
+  const allRequests = parseStrict(
+    z.array(AssistanceRequestSchema),
+    allRequestsRaw,
+    'assistance requests',
   );
-  const affected = allTickets.filter(
+  const allBlockers = parseStrict(z.array(TicketBlockerSchema), allBlockersRaw, 'ticket blockers');
+  const blockersById = new Map(allBlockers.map((b) => [b.id, b]));
+  const clarificationsById = new Map(
+    parseStrict(z.array(TicketClarificationSchema), allClarificationsRaw, 'clarifications').map(
+      (c) => [c.id, c],
+    ),
+  );
+
+  const affectedReviews = allTickets.filter(
     (ticket) =>
       ticket.companyId === nextOrg.companyId &&
       ticket.assigneeAgentId === editedAgent.id &&
       (ticket.state.status === 'in-review' ||
         (ticket.state.status === 'waiting' && ticket.state.resumeTo === 'in-review')),
   );
-  if (!affected.length) return [];
+  const affectedRequests = allRequests.filter(
+    (req) =>
+      req.companyId === nextOrg.companyId &&
+      req.status === 'pending-dispatch' &&
+      (req.requesterAgentId === editedAgent.id || req.targetAgentId === editedAgent.id),
+  );
+  if (!affectedReviews.length && !affectedRequests.length) return [];
+
   const writes: Promise<unknown>[] = [];
   const reroutedIds: TicketId[] = [];
   const at = new Date().toISOString();
   const parsedOpId = z.string().trim().min(1).parse(operationId) as TicketActivity['operationId'];
 
-  for (const ticket of affected) {
+  for (const ticket of affectedReviews) {
     const revisionId =
       ticket.state.status === 'in-review'
         ? ticket.state.revisionId
@@ -547,6 +601,7 @@ export async function rerouteReviewsOnOrgEdit(
       paused,
     };
     reroutedIds.push(ticket.id);
+    ticketsById.set(nextTicket.id, nextTicket);
     writes.push(tx.objectStore('ticketRevisions').put(nextRevision));
     writes.push(tx.objectStore('tickets').put(nextTicket));
     writes.push(tx.objectStore('ticketActivities').add(activity));
@@ -554,6 +609,153 @@ export async function rerouteReviewsOnOrgEdit(
       await syncWaitingParentsForQuestion(tx, nextTicket, writes);
     }
   }
+
+  for (const request of affectedRequests) {
+    const requester = nextOrg.agents.find((agent) => agent.id === request.requesterAgentId);
+    const target = nextOrg.agents.find((agent) => agent.id === request.targetAgentId);
+    const route =
+      requester && target
+        ? resolveQuestionRoute(nextOrg, requester.id, target.id)
+        : ({ supported: false, reason: 'unsupported-route' } as const);
+    const originTicket = ticketsById.get(request.originTicketId);
+    const existingBlocker = request.blockerId ? blockersById.get(request.blockerId) : undefined;
+
+    if (route.supported && route.routeKind === 'sme-via-manager') {
+      const updatedRequest: AssistanceRequest = {
+        ...request,
+        routingManagerId: route.routingManagerId,
+        receivingManagerId: route.receivingManagerId,
+        receivingBoardId: route.receivingBoardId,
+      };
+      writes.push(tx.objectStore('assistanceRequests').put(updatedRequest));
+      if (
+        existingBlocker &&
+        existingBlocker.kind === 'question' &&
+        existingBlocker.status === 'open'
+      ) {
+        const updatedBlocker: TicketBlocker = {
+          ...existingBlocker,
+          routingManagerId: route.routingManagerId,
+          receivingManagerId: route.receivingManagerId,
+        };
+        blockersById.set(updatedBlocker.id, updatedBlocker);
+        writes.push(tx.objectStore('ticketBlockers').put(updatedBlocker));
+      }
+      if (originTicket && originTicket.state.status === 'waiting') {
+        const openBlockers = [...blockersById.values()].filter(
+          (b) => b.ticketId === originTicket.id && b.status === 'open',
+        );
+        const nextActor = resolveWaitingNextActor(
+          originTicket,
+          openBlockers,
+          ticketsById,
+          clarificationsById,
+        );
+        if (!sameActor(originTicket.nextActor, nextActor)) {
+          const updatedOrigin: Ticket = { ...originTicket, nextActor, updatedAt: at };
+          ticketsById.set(updatedOrigin.id, updatedOrigin);
+          writes.push(tx.objectStore('tickets').put(updatedOrigin));
+          if (updatedOrigin.kind === 'question') {
+            await syncWaitingParentsForQuestion(tx, updatedOrigin, writes);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Cancel un-dispatched request whose route is no longer valid so the origin ticket cannot be stranded.
+    const cancelledRequest: AssistanceRequest = {
+      ...request,
+      status: 'cancelled',
+    };
+    writes.push(tx.objectStore('assistanceRequests').put(cancelledRequest));
+    if (
+      existingBlocker &&
+      existingBlocker.kind === 'question' &&
+      existingBlocker.status === 'open'
+    ) {
+      const resolvedBlocker: TicketBlocker = {
+        ...existingBlocker,
+        status: 'resolved',
+        resolvedAt: at,
+        resolvedBy: actor,
+      };
+      blockersById.set(resolvedBlocker.id, resolvedBlocker);
+      writes.push(tx.objectStore('ticketBlockers').put(resolvedBlocker));
+    }
+    if (originTicket && originTicket.state.status === 'waiting') {
+      const remainingOpen = [...blockersById.values()].filter(
+        (b) => b.ticketId === originTicket.id && b.status === 'open',
+      );
+      let nextOriginState: Ticket['state'] = originTicket.state;
+      let nextOriginBoardId = originTicket.boardId;
+      let nextOriginActor = originTicket.nextActor;
+      if (remainingOpen.length === 0 && !originTicket.escalationLink) {
+        const originAssignee = nextOrg.agents.find(
+          (agent) => agent.id === originTicket.assigneeAgentId,
+        );
+        if (originTicket.state.resumeTo === 'todo') {
+          nextOriginState = { status: 'todo' };
+          nextOriginActor = { kind: 'agent', agentId: originTicket.assigneeAgentId };
+          if (originAssignee && originAssignee.kind === 'sme') {
+            nextOriginBoardId = boardForAgent(nextOrg, originAssignee).id;
+          }
+        } else {
+          const pausedId = originTicket.state.pausedRevisionId;
+          if (!pausedId) throw new HandoffStoredDataError('Missing paused revision');
+          const rawPaused = await tx.objectStore('ticketRevisions').get(pausedId);
+          const pausedRev = parseStrict(TicketRevisionSchema, rawPaused, 'paused revision');
+          if (!originAssignee) throw new HandoffStoredDataError('Missing origin assignee');
+          const originReviewer = directReviewerForAgent(originAssignee);
+          const resumedRevision: TicketRevision = {
+            id: pausedRev.id,
+            ticketId: pausedRev.ticketId,
+            revision: pausedRev.revision,
+            kind: pausedRev.kind,
+            submittedByAgentId: pausedRev.submittedByAgentId,
+            submittedAt: pausedRev.submittedAt,
+            executionAttemptId: pausedRev.executionAttemptId,
+            result: pausedRev.result,
+            evidence: pausedRev.evidence,
+            reviewer: originReviewer,
+            reviewStatus: 'queued',
+            operationId: pausedRev.operationId,
+            ...(pausedRev.decision ? { decision: pausedRev.decision } : {}),
+          };
+          writes.push(tx.objectStore('ticketRevisions').put(resumedRevision));
+          nextOriginState = {
+            status: 'in-review',
+            revisionId: pausedRev.id,
+            revisionNumber: pausedRev.revision,
+            submittedAt: pausedRev.submittedAt,
+            reviewer: originReviewer,
+            reviewPhase: 'queued',
+          };
+          nextOriginActor = originReviewer;
+        }
+      } else if (remainingOpen.length > 0) {
+        nextOriginActor = resolveWaitingNextActor(
+          originTicket,
+          remainingOpen,
+          ticketsById,
+          clarificationsById,
+        );
+      }
+      const updatedOrigin: Ticket = {
+        ...originTicket,
+        boardId: nextOriginBoardId,
+        state: nextOriginState,
+        nextActor: nextOriginActor,
+        updatedAt: at,
+      };
+      ticketsById.set(updatedOrigin.id, updatedOrigin);
+      writes.push(tx.objectStore('tickets').put(updatedOrigin));
+      if (updatedOrigin.kind === 'question') {
+        await syncWaitingParentsForQuestion(tx, updatedOrigin, writes);
+      }
+    }
+  }
+
   fields.reroutedReviewCount = reroutedIds.length;
   fields.reroutedReviewTicketIds = reroutedIds;
   fields.reviewer = newReviewer;
@@ -587,6 +789,12 @@ export async function submitRevisionTx(
     const ticket = parseStrict(TicketSchema, rawTicket, 'ticket');
     const revision = parseStrict(TicketRevisionSchema, rawRev, 'ticket revision');
     const activity = parseStrict(TicketActivitySchema, rawAct, 'activity');
+    if (
+      ticket.kind === 'question' &&
+      !canReadPrivateQuestionRevisions(input.actor, ticket, organization)
+    ) {
+      return { status: 'rejected', reason: 'claim-required' };
+    }
     fields.ticketId = ticket.id;
     fields.ticketKey = ticket.key;
     fields.revisionId = revision.id;
@@ -812,6 +1020,12 @@ export async function startReviewTx(
     const ticket = parseStrict(TicketSchema, rawTicket, 'ticket');
     const revision = parseStrict(TicketRevisionSchema, rawRev, 'ticket revision');
     const activity = parseStrict(TicketActivitySchema, rawAct, 'activity');
+    if (
+      ticket.kind === 'question' &&
+      !canReadPrivateQuestionRevisions(input.actor, ticket, organization)
+    ) {
+      return { status: 'rejected', reason: 'wrong-reviewer' };
+    }
     fields.ticketId = ticket.id;
     fields.ticketKey = ticket.key;
     fields.currentRevisionNumber = revision.revision;
@@ -1008,6 +1222,9 @@ export async function startReviewTx(
     writes.push(tx.objectStore('ticketRevisions').put(updatedRevision));
     writes.push(tx.objectStore('tickets').put(updatedTicket));
     writes.push(tx.objectStore('ticketActivities').add(activity));
+    if (updatedTicket.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedTicket, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -1050,6 +1267,12 @@ export async function decideReviewTx(
     const ticket = parseStrict(TicketSchema, rawTicket, 'ticket');
     const revision = parseStrict(TicketRevisionSchema, rawRev, 'ticket revision');
     const activity = parseStrict(TicketActivitySchema, rawAct, 'activity');
+    if (
+      ticket.kind === 'question' &&
+      !canReadPrivateQuestionRevisions(input.actor, ticket, organization)
+    ) {
+      return { status: 'rejected', reason: 'wrong-reviewer' };
+    }
     const delivery = rawDelivery
       ? parseStrict(DeliveredAnswerSchema, rawDelivery, 'delivered answer')
       : undefined;
@@ -1226,6 +1449,8 @@ export async function decideReviewTx(
   let updatedBlocker: TicketBlocker | undefined;
   let resumedRevision: TicketRevision | undefined;
   let deliveryId: DeliveryId | undefined;
+  let committedDeliveryFields:
+    { deliveryId: DeliveryId; blockerCountAfter: number; blockerIds: BlockerId[] } | undefined;
 
   if (ticket.kind === 'question') {
     const creationRaw = await tx
@@ -1258,11 +1483,13 @@ export async function decideReviewTx(
       }
       const remainingOpen = openBefore.filter((item) => item.id !== matchingBlocker?.id);
       fields.parentId = originTicket.id;
-      fields.deliveryId = deliveryId;
       fields.blockerCountBefore = openBefore.length;
-      fields.blockerCountAfter = remainingOpen.length;
       if (matchingBlocker) fields.blockerId = matchingBlocker.id;
-      fields.blockerIds = remainingOpen.map((item) => item.id);
+      committedDeliveryFields = {
+        deliveryId,
+        blockerCountAfter: remainingOpen.length,
+        blockerIds: remainingOpen.map((item) => item.id),
+      };
 
       delivery = {
         id: deliveryId,
@@ -1292,20 +1519,24 @@ export async function decideReviewTx(
       };
 
       let nextOriginState = originTicket.state;
+      let nextOriginBoardId = originTicket.boardId;
       let nextOriginActor = originTicket.nextActor;
       if (originTicket.state.status === 'waiting') {
-        if (remainingOpen.length === 0) {
+        if (remainingOpen.length === 0 && !originTicket.escalationLink) {
+          const originAssignee = organization.agents.find(
+            (agent) => agent.id === originTicket.assigneeAgentId,
+          );
           if (originTicket.state.resumeTo === 'todo') {
             nextOriginState = { status: 'todo' };
             nextOriginActor = { kind: 'agent', agentId: originTicket.assigneeAgentId };
+            if (originAssignee && originAssignee.kind === 'sme') {
+              nextOriginBoardId = boardForAgent(organization, originAssignee).id;
+            }
           } else {
             const pausedId = originTicket.state.pausedRevisionId;
             if (!pausedId) throw new HandoffStoredDataError('Missing paused revision');
             const rawPaused = await tx.objectStore('ticketRevisions').get(pausedId);
             const pausedRev = parseStrict(TicketRevisionSchema, rawPaused, 'paused revision');
-            const originAssignee = organization.agents.find(
-              (agent) => agent.id === originTicket.assigneeAgentId,
-            );
             if (!originAssignee) throw new HandoffStoredDataError('Missing origin assignee');
             const originReviewer = directReviewerForAgent(originAssignee);
             resumedRevision = {
@@ -1359,6 +1590,7 @@ export async function decideReviewTx(
 
       updatedOrigin = {
         ...originTicket,
+        boardId: nextOriginBoardId,
         state: nextOriginState,
         nextActor: nextOriginActor,
         messageCount: deliveryMessage.sequence,
@@ -1379,6 +1611,7 @@ export async function decideReviewTx(
         ...(matchingBlocker ? { blockerId: matchingBlocker.id } : {}),
         remainingBlockers: remainingOpen.length,
         toStatus: updatedOrigin.state.status,
+        ...(nextOriginBoardId !== originTicket.boardId ? { toBoardId: nextOriginBoardId } : {}),
       };
     }
   }
@@ -1447,6 +1680,9 @@ export async function decideReviewTx(
     if (updatedOrigin) writes.push(tx.objectStore('tickets').put(updatedOrigin));
     if (deliveryMessage) writes.push(tx.objectStore('ticketMessages').add(deliveryMessage));
     if (originActivity) writes.push(tx.objectStore('ticketActivities').add(originActivity));
+    if (updatedOrigin && updatedOrigin.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedOrigin, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -1454,6 +1690,11 @@ export async function decideReviewTx(
     throw error;
   }
   await Promise.all(writes);
+  if (committedDeliveryFields) {
+    fields.deliveryId = committedDeliveryFields.deliveryId;
+    fields.blockerCountAfter = committedDeliveryFields.blockerCountAfter;
+    fields.blockerIds = committedDeliveryFields.blockerIds;
+  }
   fields.stage = 'commit';
   return {
     status: 'approved',
@@ -1499,6 +1740,7 @@ export async function listReviewsTx(
   const active: ReviewInboxItem[] = [];
   const queued: ReviewInboxItem[] = [];
   const paused: ReviewInboxItem[] = [];
+  const queuePositions = computeQueuePositions(actor, organization, allTickets);
 
   for (const ticket of allTickets) {
     if (ticket.state.status === 'in-review' && sameActor(ticket.state.reviewer, actor)) {
@@ -1507,12 +1749,7 @@ export async function listReviewsTx(
       if (ticket.state.reviewPhase === 'active') {
         active.push({ ticket, revision });
       } else {
-        const { position, blockedAheadBy } = computeQueuePosition(
-          actor,
-          ticket.id,
-          organization,
-          allTickets,
-        );
+        const { position, blockedAheadBy } = queuePositions.get(ticket.id) ?? {};
         queued.push({
           ticket,
           revision,
@@ -1907,6 +2144,9 @@ export async function requestQuestionTx(
     if (questionTicket) writes.push(tx.objectStore('tickets').add(questionTicket));
     if (questionMessage) writes.push(tx.objectStore('ticketMessages').add(questionMessage));
     if (questionActivity) writes.push(tx.objectStore('ticketActivities').add(questionActivity));
+    if (updatedOrigin.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedOrigin, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -1987,13 +2227,16 @@ export async function dispatchAssistanceTx(
   if (request.status === 'dispatched') {
     return { status: 'rejected', reason: 'already-dispatched' };
   }
+  if (request.status === 'cancelled') {
+    return { status: 'rejected', reason: 'unsupported-route' };
+  }
   if (input.actor.kind !== 'agent' || input.actor.agentId !== request.routingManagerId) {
     return { status: 'rejected', reason: 'not-routing-manager' };
   }
   const actorAgentId = input.actor.agentId;
   const requesterAgent = organization.agents.find((a) => a.id === request.requesterAgentId);
   const routingManager = organization.agents.find((a) => a.id === actorAgentId);
-  const receivingManager = organization.agents.find((a) => a.id === request.receivingManagerId);
+  const targetAgent = organization.agents.find((a) => a.id === request.targetAgentId);
   if (
     !requesterAgent ||
     requesterAgent.managerId !== actorAgentId ||
@@ -2002,16 +2245,22 @@ export async function dispatchAssistanceTx(
   ) {
     return { status: 'rejected', reason: 'reporting-line-changed' };
   }
+  const liveRoute = targetAgent
+    ? resolveQuestionRoute(organization, requesterAgent.id, targetAgent.id)
+    : ({ supported: false, reason: 'unsupported-route' } as const);
   if (
-    !receivingManager ||
-    receivingManager.kind !== 'manager' ||
-    routingManager.managerId === null ||
-    receivingManager.managerId !== routingManager.managerId ||
-    receivingManager.id === routingManager.id
+    !liveRoute.supported ||
+    liveRoute.routeKind !== 'sme-via-manager' ||
+    liveRoute.routingManagerId !== actorAgentId
   ) {
     return { status: 'rejected', reason: 'unsupported-route' };
   }
+  const receivingManager = organization.agents.find((a) => a.id === liveRoute.receivingManagerId);
+  if (!receivingManager || receivingManager.kind !== 'manager') {
+    return { status: 'rejected', reason: 'unsupported-route' };
+  }
   const receivingBoard = boardForAgent(organization, receivingManager);
+  fields.receivingManagerId = receivingManager.id;
   const rawOrigin = await tx.objectStore('tickets').get(request.originTicketId);
   if (!rawOrigin) throw new HandoffStoredDataError('Missing origin ticket');
   const originTicket = parseStrict(TicketSchema, rawOrigin, 'origin ticket');
@@ -2079,6 +2328,7 @@ export async function dispatchAssistanceTx(
   };
   const updatedRequest: AssistanceRequest = {
     ...request,
+    receivingManagerId: receivingManager.id,
     receivingBoardId: receivingBoard.id,
     status: 'dispatched',
     questionTicketId: questionTicket.id,
@@ -2095,6 +2345,7 @@ export async function dispatchAssistanceTx(
       if (parsedBlocker.kind === 'question') {
         updatedBlocker = {
           ...parsedBlocker,
+          receivingManagerId: receivingManager.id,
           questionTicketId: questionTicket.id,
           questionTicketKey: questionTicket.key,
         };
@@ -2176,6 +2427,9 @@ export async function dispatchAssistanceTx(
     if (updatedBlocker) writes.push(tx.objectStore('ticketBlockers').put(updatedBlocker));
     writes.push(tx.objectStore('tickets').put(updatedOrigin));
     writes.push(tx.objectStore('ticketActivities').add(originActivity));
+    if (updatedOrigin.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedOrigin, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -2553,6 +2807,9 @@ export async function createClarificationTx(
     writes.push(tx.objectStore('ticketActivities').add(activity));
     if (blocker) writes.push(tx.objectStore('ticketBlockers').add(blocker));
     if (pausedRevision) writes.push(tx.objectStore('ticketRevisions').put(pausedRevision));
+    if (updatedTicket.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedTicket, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -2656,7 +2913,15 @@ export async function advanceClarificationTx(
       'ticket activities',
     );
     const upstream = findUpstreamBriefRespondent(ticket, activities, actorAgent.id);
-    if (!upstream) return { status: 'rejected', reason: 'invalid-hop' };
+    if (
+      !upstream ||
+      sameActor(upstream, clarification.requester) ||
+      clarification.hops.some(
+        (hop) => sameActor(hop.actor, upstream) || sameActor(hop.toRespondent, upstream),
+      )
+    ) {
+      return { status: 'rejected', reason: 'invalid-hop' };
+    }
     toRespondent = upstream;
   } else if (input.action === 'escalate-manager') {
     if (clarification.routeKind !== 'escalation' || actorAgent.managerId === null) {
@@ -2779,6 +3044,9 @@ export async function advanceClarificationTx(
     writes.push(tx.objectStore('ticketClarifications').put(updatedClarification));
     writes.push(tx.objectStore('tickets').put(updatedTicket));
     writes.push(tx.objectStore('ticketActivities').add(activity));
+    if (updatedTicket.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedTicket, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();
@@ -2885,9 +3153,8 @@ export async function resolveClarificationTx(
     if (!ownerReply) {
       return { status: 'rejected', reason: 'owner-reply-required' };
     }
-    if (!decisionText) {
-      decisionText = ownerReply.body;
-    }
+    // Always bind owner-thread resolution to the latest stored owner reply read inside this transaction.
+    decisionText = ownerReply.body;
     sourceDecision = `Owner reply via ${thread.key}`;
     fields.ownerThreadTicketId = thread.id;
     fields.ownerThreadTicketKey = thread.key;
@@ -2930,20 +3197,24 @@ export async function resolveClarificationTx(
   fields.blockerIds = remainingOpen.map((b) => b.id);
 
   let nextState = ticket.state;
+  let nextBoardId = ticket.boardId;
   let nextActor = ticket.nextActor;
   let resumedRevision: TicketRevision | undefined;
 
   if (ticket.state.status === 'waiting') {
-    if (remainingOpen.length === 0) {
+    if (remainingOpen.length === 0 && !ticket.escalationLink) {
+      const assignee = organization.agents.find((a) => a.id === ticket.assigneeAgentId);
       if (ticket.state.resumeTo === 'todo') {
         nextState = { status: 'todo' };
         nextActor = { kind: 'agent', agentId: ticket.assigneeAgentId };
+        if (assignee && assignee.kind === 'sme') {
+          nextBoardId = boardForAgent(organization, assignee).id;
+        }
       } else {
         const pausedId = ticket.state.pausedRevisionId;
         if (!pausedId) throw new HandoffStoredDataError('Missing paused revision');
         const rawPaused = await tx.objectStore('ticketRevisions').get(pausedId);
         const pausedRev = parseStrict(TicketRevisionSchema, rawPaused, 'paused revision');
-        const assignee = organization.agents.find((a) => a.id === ticket.assigneeAgentId);
         if (!assignee) throw new HandoffStoredDataError('Missing assignee');
         const reviewer = directReviewerForAgent(assignee);
         resumedRevision = {
@@ -3033,6 +3304,7 @@ export async function resolveClarificationTx(
   };
   const updatedTicket: Ticket = {
     ...ticket,
+    boardId: nextBoardId,
     state: nextState,
     nextActor,
     messageCount: directionMessage.sequence,
@@ -3051,6 +3323,7 @@ export async function resolveClarificationTx(
     ...(matchingBlocker ? { blockerId: matchingBlocker.id } : {}),
     remainingBlockers: remainingOpen.length,
     toStatus: updatedTicket.state.status,
+    ...(nextBoardId !== ticket.boardId ? { toBoardId: nextBoardId } : {}),
     ...(ownerThreadToClose
       ? {
           ownerThreadTicketId: ownerThreadToClose.id,
@@ -3098,6 +3371,9 @@ export async function resolveClarificationTx(
     if (updatedBlocker) writes.push(tx.objectStore('ticketBlockers').put(updatedBlocker));
     if (resumedRevision) writes.push(tx.objectStore('ticketRevisions').put(resumedRevision));
     if (closedOwnerThread) writes.push(tx.objectStore('tickets').put(closedOwnerThread));
+    if (updatedTicket.kind === 'question') {
+      await syncWaitingParentsForQuestion(tx, updatedTicket, writes);
+    }
     writes.push(tx.objectStore('operations').add(op));
   } catch (error) {
     tx.abort();

@@ -150,6 +150,7 @@ export const ORGANIZATION_EDIT_STORES = [
   'ticketRevisions',
   'ticketActivities',
   'ticketBlockers',
+  'assistanceRequests',
   'ticketClarifications',
 ] as const;
 

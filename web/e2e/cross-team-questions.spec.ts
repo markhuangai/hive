@@ -157,6 +157,7 @@ test('manager-routed cross-team Question enforces draft privacy, stale rejection
   await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });
   await page.getByRole('tab', { name: 'Overview' }).click();
   await page.getByRole('button', { name: 'Start review' }).click();
+  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
 
   // Open stale second tab for Maya on Revision 1.
   await staleTab.goto('/owner/tickets/FIN-1');
@@ -174,10 +175,16 @@ test('manager-routed cross-team Question enforces draft privacy, stale rejection
   await page.getByRole('button', { name: 'Claim FIN-1', exact: true }).click();
   await page.getByLabel('Written answer').fill('FINAL-ANSWER-95 confirmed discount floor');
   await page.getByRole('button', { name: 'Submit for review' }).click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('In Review');
 
-  // Stale tab approval of Revision 1 is rejected and AR-1 remains Waiting.
+  // Stale tab approval of Revision 1 is rejected and AR-1 remains Waiting with no delivered answer.
   await staleTab.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(staleTab.getByRole('alert')).toContainText(/older revision|Start this review/i);
+  const checkOrigin = await context.newPage();
+  await checkOrigin.goto('/owner/tickets/AR-1');
+  await expect(checkOrigin.getByTestId('ticket-state')).toHaveText('Waiting');
+  await expect(checkOrigin.getByText('Delivered answers')).toHaveCount(0);
+  await checkOrigin.close();
 
   // Maya approves Revision 2 -> FIN-1 Done, delivered ONCE to AR-1, AR-1 returns to To Do, AR-2 uninterrupted.
   await page.getByLabel('Team manager').selectOption({ label: 'Maya · Finance' });

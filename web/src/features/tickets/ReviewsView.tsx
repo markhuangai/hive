@@ -55,7 +55,7 @@ export function ReviewsView({
     error?: string;
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     const controller = new AbortController();
@@ -80,7 +80,8 @@ export function ReviewsView({
   const actorName = formatActorName(activeActor, organization.agents);
 
   async function startItem(item: ReviewInboxItem) {
-    setBusyId(item.ticket.id);
+    if (busyIds.has(item.ticket.id)) return;
+    setBusyIds((current) => new Set(current).add(item.ticket.id));
     setActionError(null);
     const res = await onStartReview({
       actor: activeActor,
@@ -89,7 +90,11 @@ export function ReviewsView({
       expectedRevisionId: item.revision.id,
       expectedRevisionNumber: item.revision.revision,
     });
-    setBusyId(null);
+    setBusyIds((current) => {
+      const next = new Set(current);
+      next.delete(item.ticket.id);
+      return next;
+    });
     if (res.status !== 'review-started' && res.status !== 'replayed') {
       if (res.status === 'failed') {
         setActionError(`Hive couldn’t start this review (${res.failure.errorType}).`);
@@ -104,10 +109,15 @@ export function ReviewsView({
   }
 
   async function dispatchItem(requestId: AssistanceRequestId) {
-    setBusyId(requestId);
+    if (busyIds.has(requestId)) return;
+    setBusyIds((current) => new Set(current).add(requestId));
     setActionError(null);
     const res = await onDispatchAssistance(requestId);
-    setBusyId(null);
+    setBusyIds((current) => {
+      const next = new Set(current);
+      next.delete(requestId);
+      return next;
+    });
     if (res.status !== 'dispatched' && res.status !== 'replayed') {
       setActionError(
         res.status === 'failed'
@@ -142,7 +152,7 @@ export function ReviewsView({
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={busyId === item.ticket.id}
+              disabled={busyIds.has(item.ticket.id)}
               onClick={() => {
                 void startItem(item);
               }}
@@ -275,7 +285,7 @@ export function ReviewsView({
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        disabled={busyId === req.id}
+                        disabled={busyIds.has(req.id)}
                         onClick={() => {
                           void dispatchItem(req.id);
                         }}

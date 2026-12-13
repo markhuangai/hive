@@ -282,7 +282,13 @@ export type AppendMessageResult =
   | { status: 'failed'; failure: StorageFailure };
 
 export type ListTicketsResult =
-  | { status: 'loaded'; tickets: Ticket[]; threads: Ticket[]; threadFailure?: StorageFailure }
+  | {
+      status: 'loaded';
+      tickets: Ticket[];
+      threads: Ticket[];
+      activeCrossBoardReviews?: Ticket[];
+      threadFailure?: StorageFailure;
+    }
   | { status: 'setup-required' }
   | { status: 'failed'; failure: StorageFailure };
 
@@ -647,10 +653,15 @@ async function claimWork(
     if (creation?.kind !== 'ticket-created' || history.at(-1)?.id !== activity.id)
       throw new InvalidStoredDataError('Missing claim history');
     const boardMove = history.findLast(
-      (entry) => entry.kind === 'ticket-delegated' || entry.kind === 'ticket-changes-requested',
+      (entry) =>
+        entry.kind === 'ticket-delegated' ||
+        entry.kind === 'ticket-changes-requested' ||
+        ((entry.kind === 'ticket-answer-delivered' ||
+          entry.kind === 'ticket-clarification-resolved') &&
+          entry.toBoardId !== undefined),
     );
     const originalBoardId =
-      boardMove?.toBoardId ??
+      (boardMove && 'toBoardId' in boardMove ? boardMove.toBoardId : undefined) ??
       creation.origin?.receivingBoardId ??
       parseStored(
         IssuedPrefixSchema,
@@ -684,21 +695,31 @@ async function claimWork(
     return { status: 'rejected', reason: 'wrong-agent' };
   const allCompanyTickets =
     agent.kind === 'manager'
-      ? parseStrictCompanyTickets(
-          (await tickets.getAll()).filter((raw) => {
+      ? (await tickets.getAll())
+          .filter((raw) => {
             const candidate = raw as {
               assigneeAgentId?: unknown;
               state?: { status?: unknown; reviewer?: { kind?: unknown; agentId?: unknown } };
             };
             return (
-              candidate.assigneeAgentId === agent.id ||
+              (candidate.assigneeAgentId === agent.id &&
+                (candidate.state?.status === 'todo' ||
+                  candidate.state?.status === 'in-progress')) ||
               (candidate.state?.status === 'in-review' &&
                 candidate.state.reviewer?.kind === 'agent' &&
                 candidate.state.reviewer.agentId === agent.id)
             );
-          }),
-          board.companyId,
-        )
+          })
+          .map((raw) => parseStored(TicketSchema, raw, 'ticket'))
+          .filter((ticket) => {
+            if (ticket.companyId !== board.companyId) {
+              if (ticket.boardId === board.id && ticket.assigneeAgentId === agent.id) {
+                throw new InvalidStoredDataError('Foreign ticket');
+              }
+              return false;
+            }
+            return true;
+          })
       : [];
   const rawActive = await tickets.index('by-assignee-status').getAll([agent.id, 'in-progress']);
   const activeAssignments = parseStored(z.array(TicketSchema), rawActive, 'active tickets');
@@ -947,8 +968,18 @@ async function delegateWork(
   await persistAction(tx, ticket, activity, input);
   if (ticket.kind === 'question') {
     const syncWrites: Promise<unknown>[] = [];
-    await syncWaitingParentsForQuestion(tx, ticket, syncWrites);
-    await Promise.all(syncWrites);
+    try {
+      await syncWaitingParentsForQuestion(tx, ticket, syncWrites);
+      await Promise.all(syncWrites);
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      await Promise.allSettled(syncWrites);
+      throw error;
+    }
   }
   return { status: 'delegated', ticket, activity };
 }
@@ -1299,7 +1330,11 @@ function createWorkspaceStore(
         const { organization } = await readOrganization(tx, fields);
         return apply(tx, organization, input, fields);
       })().catch((error: unknown) => {
-        if (!tx.error) tx.abort();
+        try {
+          tx.abort();
+        } catch {
+          // The transaction may already be finished after an explicit or failed-request abort.
+        }
         throw error;
       });
       const [write, commit] = await Promise.allSettled([action, tx.done]);
@@ -2145,9 +2180,11 @@ function createWorkspaceStore(
         const createdAt = new Date().toISOString();
         const nextSequence = ticket.messageCount + 1;
         const nextActor: Actor =
-          input.actor.kind === 'agent'
-            ? ticket.requester
-            : { kind: 'agent', agentId: ticket.assigneeAgentId };
+          ticket.state.status === 'waiting'
+            ? ticket.nextActor
+            : input.actor.kind === 'agent'
+              ? ticket.requester
+              : { kind: 'agent', agentId: ticket.assigneeAgentId };
         const message: TicketMessage = {
           id: newMessageId(),
           ticketId: ticket.id,
@@ -2256,10 +2293,23 @@ function createWorkspaceStore(
             (item) => item.ownerAgentId === (agent.kind === 'manager' ? agent.id : agent.managerId),
           );
           if (!board) throw new InvalidStoredDataError('Missing agent board');
-          const tickets = parseStrictCompanyTickets(
-            await tx.objectStore('tickets').getAll(),
-            organization.companyId,
-          );
+          const rawTickets = (await tx.objectStore('tickets').getAll()).filter((raw) => {
+            const candidate = raw as {
+              assigneeAgentId?: unknown;
+              state?: { status?: unknown; reviewer?: { kind?: unknown; agentId?: unknown } };
+            };
+            return (
+              (candidate.assigneeAgentId === agent.id &&
+                (candidate.state?.status === 'todo' ||
+                  candidate.state?.status === 'in-progress' ||
+                  candidate.state?.status === 'waiting')) ||
+              (agent.kind === 'manager' &&
+                candidate.state?.status === 'in-review' &&
+                candidate.state.reviewer?.kind === 'agent' &&
+                candidate.state.reviewer.agentId === agent.id)
+            );
+          });
+          const tickets = parseStrictCompanyTickets(rawTickets, organization.companyId);
           fields.boardId = board.id;
           fields.prefix = board.prefix;
           return { agent, summary: summarizeAgentWork(agent, tickets, board.id) };
@@ -2405,13 +2455,38 @@ function createWorkspaceStore(
           const range = IDBKeyRange.bound([board.id, 1], [board.id, Number.MAX_SAFE_INTEGER]);
           const ticketsStore = transaction.objectStore('tickets');
           const prefix = `${workspace.board.prefix}-`;
-          const [rawTickets, rawThreads] = await Promise.all([
+          const [rawTickets, rawThreads, rawAllTickets] = await Promise.all([
             ticketsStore.index('by-board-number').getAll(range),
             ticketsStore.index('by-key').getAll(IDBKeyRange.bound(prefix, `${prefix}\uffff`)),
+            ticketsStore.getAll(),
             transaction.done,
           ]);
           const tickets = parseStored(z.array(TicketSchema), rawTickets, 'board tickets').sort(
             compareTicketOrder,
+          );
+          const rawCrossBoardReviews = rawAllTickets.filter((raw) => {
+            const candidate = raw as {
+              companyId?: unknown;
+              boardId?: unknown;
+              state?: {
+                status?: unknown;
+                reviewPhase?: unknown;
+                reviewer?: { kind?: unknown; agentId?: unknown };
+              };
+            };
+            return (
+              candidate.companyId === workspace.company.id &&
+              candidate.boardId !== board.id &&
+              candidate.state?.status === 'in-review' &&
+              candidate.state.reviewPhase === 'active' &&
+              candidate.state.reviewer?.kind === 'agent' &&
+              candidate.state.reviewer.agentId === board.ownerAgentId
+            );
+          });
+          const activeCrossBoardReviews = parseStored(
+            z.array(TicketSchema),
+            rawCrossBoardReviews,
+            'active cross-board reviews',
           );
           const activeCount = tickets.filter(
             (ticket) =>
@@ -2448,9 +2523,20 @@ function createWorkspaceStore(
               errorType: threadFailure.errorType,
               elapsedMs: performance.now() - started,
             });
-            return { status: 'loaded', tickets, threads: [], threadFailure };
+            return {
+              status: 'loaded',
+              tickets,
+              threads: [],
+              ...(activeCrossBoardReviews.length > 0 ? { activeCrossBoardReviews } : {}),
+              threadFailure,
+            };
           }
-          return { status: 'loaded', tickets, threads };
+          return {
+            status: 'loaded',
+            tickets,
+            threads,
+            ...(activeCrossBoardReviews.length > 0 ? { activeCrossBoardReviews } : {}),
+          };
         };
         const [result, completion] = await Promise.allSettled([read(), transaction.done]);
         if (result.status === 'rejected') throw result.reason;

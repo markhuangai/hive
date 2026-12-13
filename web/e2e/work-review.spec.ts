@@ -36,6 +36,12 @@ test('Ben submits a result and two kinds of evidence for Maya to review', async 
   await expect(page.getByRole('alert')).toContainText('result');
   await expect(page.getByTestId('ticket-state')).toHaveText('In Progress');
   await result.fill('Revenue is 90');
+  await page.getByLabel('Evidence note').fill('**Calculation** 100 - 10');
+  // Switching tabs preserves the in-progress submission draft (Overview -> Conversation -> Overview).
+  await page.getByRole('tab', { name: 'Conversation' }).click();
+  await page.getByRole('tab', { name: 'Overview' }).click();
+  await expect(page.getByLabel('Written result')).toHaveValue('Revenue is 90');
+  await expect(page.getByLabel('Evidence note')).toHaveValue('**Calculation** 100 - 10');
   await page.getByLabel('Evidence URL').fill('https://example.org/ledger');
   await page.getByLabel('Link label').fill('Finance ledger');
   await submit.click();

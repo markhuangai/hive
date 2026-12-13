@@ -196,7 +196,7 @@ export const AssistanceRequestSchema = z.object({
   blocking: z.boolean(),
   blockerId: BlockerIdSchema.optional(),
   questionPrompt: z.string().trim().min(1),
-  status: z.enum(['pending-dispatch', 'dispatched']),
+  status: z.enum(['pending-dispatch', 'dispatched', 'cancelled']),
   questionTicketId: TicketIdSchema.optional(),
   questionTicketKey: TicketKeySchema.optional(),
   createdAt: z.iso.datetime(),

@@ -144,6 +144,7 @@ test('peer brief clarification, multi-hop escalation through owner chat, dual bl
   await expect(page.getByTestId('ticket-state')).toHaveText('Waiting');
   await expect(page.getByText('Waiting on (1)')).toBeVisible();
   await expect(page.getByTestId('ticket-next-actor')).toHaveText('Elena');
+  await expect(page.getByText('Approved 20% discount for Q4 deal.')).toBeVisible();
 
   // Cross-surface diagnosis: Ben's agent detail shows FIN-1 in Waiting, keyboard + phone viewport check!
   await link(page, 'Agents').click();

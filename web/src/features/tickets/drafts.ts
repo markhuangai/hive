@@ -136,3 +136,17 @@ export function clearDraft(key: DraftStorageKey, submitted?: ComposerDraft): Com
   writeDraft(key, null, submitted, 'if-unchanged');
   return emptyDraft();
 }
+
+export interface WorkSubmissionDraft {
+  resultText: string;
+  evidenceUrl: string;
+  linkLabel: string;
+  evidenceNote: string;
+}
+
+export const EMPTY_SUBMISSION_DRAFT: WorkSubmissionDraft = {
+  resultText: '',
+  evidenceUrl: '',
+  linkLabel: '',
+  evidenceNote: '',
+};

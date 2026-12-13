@@ -8,10 +8,14 @@ import {
   type Ticket,
 } from './ticket';
 
+import { EMPTY_SUBMISSION_DRAFT, type WorkSubmissionDraft } from './drafts';
+
 interface WorkSubmissionFormProps {
   ticket: Ticket;
   activeActor: Actor;
   idPrefix: string;
+  draft: WorkSubmissionDraft;
+  onDraftChange: (next: WorkSubmissionDraft) => void;
   onSubmit: (input: SubmitTicketInput) => Promise<SubmitTicketResult>;
 }
 
@@ -58,15 +62,22 @@ export function WorkSubmissionForm({
   ticket,
   activeActor,
   idPrefix,
+  draft,
+  onDraftChange,
   onSubmit,
 }: WorkSubmissionFormProps) {
-  const [resultText, setResultText] = useState('');
-  const [evidenceUrl, setEvidenceUrl] = useState('');
-  const [linkLabel, setLinkLabel] = useState('');
-  const [evidenceNote, setEvidenceNote] = useState('');
+  const { resultText, evidenceUrl, linkLabel, evidenceNote } = draft;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState<SubmitField[]>([]);
+
+  function updateDraft(patch: Partial<WorkSubmissionDraft>, clearFields: readonly SubmitField[]) {
+    onDraftChange({ ...draft, ...patch });
+    if (error !== null) setError(null);
+    if (missing.length > 0) {
+      setMissing((current) => current.filter((field) => !clearFields.includes(field)));
+    }
+  }
 
   if (ticket.state.status !== 'in-progress') return null;
   const executionAttemptId = ticket.state.executionAttemptId;
@@ -98,10 +109,7 @@ export function WorkSubmissionForm({
     });
     setSaving(false);
     if (res.status === 'submitted' || res.status === 'replayed') {
-      setResultText('');
-      setEvidenceUrl('');
-      setLinkLabel('');
-      setEvidenceNote('');
+      onDraftChange(EMPTY_SUBMISSION_DRAFT);
       return;
     }
     if (res.status === 'rejected' && res.reason === 'missing-fields') {
@@ -136,7 +144,7 @@ export function WorkSubmissionForm({
               : 'Summarize the completed work result…'
           }
           onChange={(event) => {
-            setResultText(event.target.value);
+            updateDraft({ resultText: event.target.value }, ['result']);
           }}
         />
       </div>
@@ -153,7 +161,7 @@ export function WorkSubmissionForm({
             aria-invalid={missing.includes('evidence-url')}
             placeholder="https://example.org/ledger"
             onChange={(event) => {
-              setEvidenceUrl(event.target.value);
+              updateDraft({ evidenceUrl: event.target.value }, ['evidence', 'evidence-url']);
             }}
           />
         </div>
@@ -167,7 +175,7 @@ export function WorkSubmissionForm({
             aria-invalid={missing.includes('evidence-label')}
             placeholder="Describe this link"
             onChange={(event) => {
-              setLinkLabel(event.target.value);
+              updateDraft({ linkLabel: event.target.value }, ['evidence', 'evidence-label']);
             }}
           />
         </div>
@@ -181,7 +189,7 @@ export function WorkSubmissionForm({
             aria-invalid={missing.includes('evidence')}
             placeholder="Paste calculation notes or Markdown source…"
             onChange={(event) => {
-              setEvidenceNote(event.target.value);
+              updateDraft({ evidenceNote: event.target.value }, ['evidence']);
             }}
           />
         </div>

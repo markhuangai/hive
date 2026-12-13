@@ -1,6 +1,10 @@
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import type { OrganizationChange } from '../features/organization/reporting';
-import { deriveTicketPrefix } from '../features/tickets/board';
+import {
+  deriveTicketPrefix,
+  TicketPrefixSchema,
+  type TicketPrefix,
+} from '../features/tickets/board';
 import { OperationIdSchema, type Ticket } from '../features/tickets/ticket';
 import type { StorageFailure, Workspace, WorkspaceStore } from './store';
 
@@ -86,6 +90,22 @@ function sampleProfiles(root: AgentId): OrganizationChange[] {
   ];
 }
 
+function pickAvailablePrefix(preferred: TicketPrefix, used: ReadonlySet<string>): TicketPrefix {
+  if (!used.has(preferred)) return preferred;
+  const base = preferred.slice(0, 3);
+  for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const candidate = `${base}${letter}`;
+    if (candidate.length <= 4 && !used.has(candidate)) return TicketPrefixSchema.parse(candidate);
+  }
+  for (const first of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    for (const second of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+      const candidate = `${first}${second}`;
+      if (!used.has(candidate)) return TicketPrefixSchema.parse(candidate);
+    }
+  }
+  return preferred;
+}
+
 async function ensureSampleOrganization(
   store: WorkspaceStore,
   root: AgentId,
@@ -93,8 +113,13 @@ async function ensureSampleOrganization(
   const initial = await store.loadOrganization();
   if (initial.status === 'failed') return initial.failure;
   let org = initial.organization;
-  for (const change of sampleProfiles(root)) {
-    if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+  for (const template of sampleProfiles(root)) {
+    if (org.agents.some((agent) => agent.id === template.agentId)) continue;
+    const usedPrefixes = new Set(org.prefixes.map((entry) => entry.prefix));
+    const change: OrganizationChange =
+      template.kind === 'team'
+        ? { ...template, prefix: pickAvailablePrefix(template.prefix, usedPrefixes) }
+        : template;
     const result = await store.saveOrganization({
       actor: { kind: 'owner' },
       expectedRevision: org.orgRevision,
@@ -109,7 +134,7 @@ async function ensureSampleOrganization(
       const latest = await store.loadOrganization();
       if (latest.status === 'failed') return latest.failure;
       org = latest.organization;
-      if (org.agents.some((agent) => agent.id === change.agentId)) continue;
+      if (org.agents.some((agent) => agent.id === template.agentId)) continue;
     }
     return { operation: 'org-save', errorType: result.reason };
   }

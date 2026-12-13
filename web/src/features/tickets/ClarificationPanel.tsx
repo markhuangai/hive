@@ -154,6 +154,10 @@ export function ClarificationPanel({
       note: '',
     });
     setBusy(false);
+    if (res.status === 'forwarded' || res.status === 'escalated' || res.status === 'replayed') {
+      setDirections((current) => ({ ...current, [clar.id]: '' }));
+      return;
+    }
     if (res.status === 'rejected' || res.status === 'failed') {
       setError(describeClarificationError(res));
     }
@@ -163,7 +167,7 @@ export function ClarificationPanel({
     if (busy) return;
     setBusy(true);
     setError(null);
-    const decision = (directions[clar.id] ?? '').trim();
+    const decision = clar.ownerThreadTicketId ? '' : (directions[clar.id] ?? '').trim();
     const res = await onResolveClarification({
       actor: activeActor,
       operationId: newOperationId(),
