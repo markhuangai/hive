@@ -1,0 +1,167 @@
+use std::{
+    cell::RefCell,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tower_sessions::{
+    session::{Id, Record},
+    session_store,
+};
+use tower_sessions_sqlx_store::SqliteStore;
+use uuid::Uuid;
+
+tokio::task_local! {
+    static SESSION_FAILURE: RefCell<Option<String>>;
+}
+
+pub async fn session_response<T>(response: impl Future<Output = T>) -> (T, Option<String>) {
+    SESSION_FAILURE
+        .scope(RefCell::new(None), async {
+            let response = response.await;
+            let cause = SESSION_FAILURE.with(|failure| failure.take());
+            (response, cause)
+        })
+        .await
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionStore(pub SqliteStore);
+
+fn session_result<T>(
+    operation: &str,
+    result: session_store::Result<T>,
+) -> session_store::Result<T> {
+    if let Err(error) = &result {
+        let cause = match error {
+            session_store::Error::Encode(_) => "encode".into(),
+            session_store::Error::Decode(_) => "decode".into(),
+            session_store::Error::Backend(message) => {
+                // The pinned SQLx store erases typed errors; retain only its numeric SQLite code.
+                message
+                    .strip_prefix("error returned from database: (code: ")
+                    .and_then(|message| message.split_once(')'))
+                    .and_then(|(code, _)| code.parse::<u32>().ok())
+                    .map_or_else(|| "backend".into(), |code| format!("sqlite-{code}"))
+            }
+        };
+        SESSION_FAILURE.with(|failure| {
+            failure
+                .borrow_mut()
+                .get_or_insert_with(|| format!("session-{operation}-{cause}"));
+        });
+    }
+    result
+}
+
+#[async_trait::async_trait]
+impl tower_sessions::SessionStore for SessionStore {
+    async fn create(&self, record: &mut Record) -> session_store::Result<()> {
+        session_result("create", self.0.create(record).await)
+    }
+
+    async fn save(&self, record: &Record) -> session_store::Result<()> {
+        session_result("save", self.0.save(record).await)
+    }
+
+    async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
+        session_result("load", self.0.load(id).await)
+    }
+
+    async fn delete(&self, id: &Id) -> session_store::Result<()> {
+        session_result("delete", self.0.delete(id).await)
+    }
+}
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub struct Event<'a> {
+    pub name: &'a str,
+    pub outcome: &'a str,
+}
+
+#[derive(Clone)]
+pub struct Operation {
+    pub id: String,
+    pub request_id: String,
+    pub parent_id: Option<String>,
+    pub session_present: bool,
+    pub instance_id: Arc<str>,
+    pub transport: &'static str,
+    pub route: String,
+    pub started: Instant,
+}
+
+impl Operation {
+    pub fn new(
+        instance_id: Arc<str>,
+        id: Option<&str>,
+        transport: &'static str,
+        route: &str,
+    ) -> Self {
+        Self {
+            id: id
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .unwrap_or_else(Uuid::new_v4)
+                .to_string(),
+            request_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            session_present: false,
+            instance_id,
+            transport,
+            route: route.into(),
+            started: Instant::now(),
+        }
+    }
+
+    pub fn emit(
+        &self,
+        level: tracing::Level,
+        event: Event<'_>,
+        reason: &str,
+        owner: Option<&str>,
+        status: u16,
+        committed: bool,
+    ) {
+        let Event {
+            name: event,
+            outcome,
+        } = event;
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        macro_rules! log {
+            ($level:expr) => { tracing::event!(target: "hive", $level,
+                event, outcome, reason, operationId = %self.id, requestId = %self.request_id,
+                instanceId = %self.instance_id, sessionPresent = self.session_present, parentOperationId = self.parent_id.as_deref().unwrap_or(""), sequence, elapsedMs = self.started.elapsed().as_millis() as u64,
+                transport = self.transport, routeFamily = %self.route, ownerId = owner.unwrap_or(""),
+                status, committed, attempt = 1, appVersion = env!("CARGO_PKG_VERSION"),
+                schemaVersion = crate::db::SCHEMA_VERSION, uiBuild = env!("HIVE_UI_BUILD")) }
+        }
+        match level {
+            tracing::Level::ERROR => log!(tracing::Level::ERROR),
+            tracing::Level::WARN => log!(tracing::Level::WARN),
+            tracing::Level::DEBUG => log!(tracing::Level::DEBUG),
+            tracing::Level::TRACE => log!(tracing::Level::TRACE),
+            _ => log!(tracing::Level::INFO),
+        }
+    }
+}
+
+pub fn initialize() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let level = std::env::var("HIVE_LOG").unwrap_or_else(|_| "info".into());
+    let parsed = level.parse::<tracing::Level>()?;
+    let filter = tracing_subscriber::filter::Targets::new().with_target("hive", parsed);
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_max_level(parsed)
+        .with_writer(std::io::stderr)
+        .finish()
+        .with(filter)
+        .try_init()?;
+    Ok(())
+}
+
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};

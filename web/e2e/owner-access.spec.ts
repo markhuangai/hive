@@ -1,0 +1,419 @@
+import { test, expect } from './live/service';
+import type { Page } from '@playwright/test';
+import { z } from 'zod';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import type { LiveService } from './live/service';
+
+const password = 'Hive browser acceptance password 42!';
+
+async function enrollAndSignIn(page: Page, live: LiveService) {
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+}
+
+for (const interrupted of [false, true]) {
+  test(`an earlier read cannot replace ${interrupted ? 'an unconfirmed' : 'a confirmed'} credential write`, async ({
+    page,
+    live,
+  }) => {
+    await enrollAndSignIn(page, live);
+    let markHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      markHeld = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let firstRead = true;
+    const delivery = randomUUID();
+    await page.route('**/api/credential', async (route) => {
+      if (route.request().method() === 'GET' && firstRead) {
+        firstRead = false;
+        const response = await route.fetch();
+        markHeld();
+        await released;
+        await route.fulfill({
+          response,
+          headers: { ...response.headers(), 'x-review-delivery': delivery },
+        });
+      } else if (route.request().method() === 'POST' && interrupted) {
+        const response = await route.fetch({ maxRetries: 0 });
+        expect(response.status()).toBe(200);
+        await route.abort('connectionreset');
+      } else await route.continue();
+    });
+    await page.reload();
+    await held;
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Create credential' }).click();
+    if (interrupted) {
+      await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+      await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+    } else await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+    const delivered = page.waitForResponse(
+      (response) => response.headers()['x-review-delivery'] === delivery,
+    );
+    release();
+    await (await delivered).finished();
+    await page.getByRole('heading', { level: 1 }).evaluate(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        });
+      });
+    });
+    if (interrupted) {
+      await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeDisabled();
+      await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+    } else {
+      await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+    }
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+  });
+}
+
+test('confirmed writes update controls when the following read disconnects', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.route('**/api/session', (route) => route.abort('connectionreset'));
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Revoke credential' }).click();
+  await expect(page.getByRole('status')).toHaveText('Credential revoked.');
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Signed out.');
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toHaveCount(0);
+  await expect(page.getByText('You are signed in.', { exact: false })).toHaveCount(0);
+});
+
+test('a confirmed sign-in does not offer minting before credential state is known', async ({
+  page,
+  live,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
+  await page.route('**/api/session', (route) => route.abort('connectionreset'));
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await expect(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+  await page.unroute('**/api/session');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByRole('button', { name: 'Revoke credential' })).toBeEnabled();
+});
+
+test('a confirmed enrollment remains visible when its state refresh disconnects', async ({
+  page,
+  live,
+}) => {
+  await page.goto(live.url);
+  await expect(page.getByLabel('Enrollment code')).toBeVisible();
+  await page.route('**/api/session', async (route) => {
+    await route.abort('connectionreset');
+  });
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Owner enrolled. Sign in to continue.');
+  await expect(page.getByRole('alert')).toContainText('Cannot connect');
+  await page.unroute('**/api/session');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
+});
+
+test('fixture stop reports an already signal-terminated service without waiting again', async ({
+  live,
+}) => {
+  const child = live.child;
+  if (!child) throw new Error('Missing running service');
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  await exited;
+  await expect(live.stop()).rejects.toThrow(
+    'Hive or diagnostic collector did not complete successfully',
+  );
+});
+
+const EventSchema = z.object({
+  operationId: z.uuid(),
+  parentOperationId: z.union([z.uuid(), z.literal('')]).optional(),
+  outcome: z.string(),
+});
+function accessEvents(page: Page) {
+  const events: Array<z.infer<typeof EventSchema> & { level: string }> = [];
+  page.on('console', (message) => {
+    if (message.text().startsWith('Hive access ')) {
+      const data: unknown = JSON.parse(message.text().slice('Hive access '.length));
+      events.push({ ...EventSchema.parse(data), level: message.type() });
+    }
+  });
+  return events;
+}
+
+test('live access preserves a populated prototype on its own origin', async ({ browser, live }) => {
+  const prototype = await browser.newContext();
+  const sample = await prototype.newPage();
+  await sample.goto('http://localhost:4173/');
+  await sample.getByLabel('Company name').fill('Browser Prototype');
+  await sample.getByLabel('Root manager name').fill('Prototype Manager');
+  await sample.getByRole('button', { name: 'Create company' }).click();
+  await expect(
+    sample.getByRole('heading', { name: 'Browser Prototype', exact: true }),
+  ).toBeVisible();
+  const saved = await prototype.storageState({ indexedDB: true });
+  const isolated = await browser.newContext({
+    storageState: {
+      cookies: [],
+      origins: saved.origins.map((entry) => ({ ...entry, origin: live.url })),
+    },
+  });
+  const page = await isolated.newPage();
+  await page.goto(live.url);
+  await expect(page.getByRole('heading', { name: 'Enroll owner' })).toBeVisible();
+  const after = await isolated.storageState({ indexedDB: true });
+  expect(JSON.stringify(after.origins)).toBe(
+    JSON.stringify(saved.origins.map((entry) => ({ ...entry, origin: live.url }))),
+  );
+  await expect(
+    sample.getByRole('heading', { name: 'Browser Prototype', exact: true }),
+  ).toBeVisible();
+  await isolated.close();
+  await prototype.close();
+});
+
+test('a fresh embedded service offers owner enrollment', async ({ page, live }) => {
+  await page.goto(live.url);
+  await expect(page.getByRole('heading', { name: 'Enroll owner' })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Enroll owner' })).toBeVisible();
+});
+
+test('enroll, sign in, restart, revoke and reconcile a committed write after losing its response', async ({
+  page,
+  browser,
+  live,
+}) => {
+  const events = accessEvents(page);
+  const code = live.code();
+  await page.goto(`${live.url}/sign-in`);
+  await page.getByLabel('Enrollment code').fill(code);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+  const owner = await page.getByTestId('owner-id').textContent();
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  const secret = await page.getByLabel('MCP credential', { exact: true }).inputValue();
+  expect(secret.length).toBe(43);
+  await page.route('**/api/credential/revoke', async (route) => {
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Revoke credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  await page.unroute('**/api/credential/revoke');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeVisible();
+  const clean = await browser.newContext();
+  const other = await clean.newPage();
+  await other.goto(live.url);
+  await other.getByLabel('Password', { exact: true }).fill(password);
+  await other.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(other.getByTestId('owner-id')).toHaveText(owner ?? '');
+  await expect(other.getByRole('button', { name: 'Create credential' })).toBeVisible();
+  await clean.close();
+  await live.stop();
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  await live.start();
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(page.getByTestId('owner-id')).toHaveText(owner ?? '');
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeVisible();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await live.stop();
+  const logs = await live.logs();
+  expect(logs.includes(code) || logs.includes(password) || logs.includes(secret)).toBe(false);
+  const serverEvents = logs
+    .trim()
+    .split('\n')
+    .map((line) => EventSchema.partial().parse(JSON.parse(line) as unknown));
+  const uncertain = events.filter(
+    (event) => event.outcome === 'unconfirmed' && event.level === 'warning',
+  );
+  expect(uncertain.length).toBe(2);
+  for (const event of uncertain) {
+    expect(
+      events.some(
+        (next) => next.outcome === 'completed' && next.parentOperationId === event.operationId,
+      ),
+    ).toBe(true);
+    expect(
+      serverEvents.some(
+        (next) => next.outcome === 'completed' && next.parentOperationId === event.operationId,
+      ),
+    ).toBe(true);
+  }
+});
+
+test('a lost committed mint is reconciled without replaying its secret before explicit replacement', async ({
+  page,
+  live,
+}) => {
+  const code = live.code();
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(code);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+  await page.route('**/api/credential', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByRole('alert')).toContainText('Write unconfirmed');
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeDisabled();
+  await page.unroute('**/api/credential');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await expect(
+    page.getByText(
+      'The secret is shown only when created. Revoke this credential if you did not receive it.',
+    ),
+  ).toBeVisible();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Create credential' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Revoke credential' }).click();
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+});
+
+test('expired and second-browser reused codes cannot replace the owner', async ({
+  page,
+  browser,
+  live,
+}) => {
+  const expired = live.code(1);
+  await page.goto(live.url);
+  await page.waitForTimeout(2000);
+  await page.getByLabel('Enrollment code').fill(expired);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('expired');
+  const code = live.code();
+  const second = await browser.newContext();
+  const stale = await second.newPage();
+  await stale.goto(live.url);
+  await expect(stale.getByRole('heading', { name: 'Enroll owner' })).toBeVisible();
+  await page.getByLabel('Enrollment code').fill(code);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await stale.getByLabel('Enrollment code').fill(code);
+  await stale.getByLabel('Password', { exact: true }).fill('A different owner password 42!');
+  await stale.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(stale.getByRole('alert')).toContainText('already been used');
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const owner = await page.getByTestId('owner-id').textContent();
+  await stale.getByRole('button', { name: 'Reconnect' }).click();
+  await stale.getByLabel('Password', { exact: true }).fill(password);
+  await stale.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(stale.getByTestId('owner-id')).toHaveText(owner ?? '');
+  await second.close();
+});
+
+test('UTF-8 byte-valid passwords enroll and sign in through the real form', async ({
+  page,
+  live,
+}) => {
+  const unicodePassword = '密码密码密码';
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password', { exact: true }).fill(unicodePassword);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await page.getByLabel('Password', { exact: true }).fill(unicodePassword);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+});
+
+test('stale tabs cannot display or revoke another tab’s replacement credential', async ({
+  page,
+  browser,
+  live,
+}) => {
+  await page.goto(live.url);
+  await page.getByLabel('Enrollment code').fill(live.code());
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('button', { name: 'Create credential' }).click();
+  await expect(page.getByLabel('MCP credential', { exact: true })).toBeVisible();
+  const stale = await page.context().newPage();
+  await stale.goto(live.url);
+  await expect(stale.getByRole('button', { name: 'Revoke credential' })).toBeVisible();
+  const peer = await browser.newContext();
+  try {
+    const other = await peer.newPage();
+    await other.goto(live.url);
+    await other.getByLabel('Password', { exact: true }).fill(password);
+    await other.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await other.getByRole('button', { name: 'Revoke credential' }).click();
+    await other.getByRole('button', { name: 'Create credential' }).click();
+    await expect(other.getByLabel('MCP credential', { exact: true })).toBeVisible();
+    const before = await peer.request.get(`${live.url}/api/credential`);
+    const replacement = z
+      .object({ credential: z.object({ id: z.uuid() }) })
+      .parse(await before.json());
+    await page.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(page.getByLabel('MCP credential', { exact: true })).toHaveCount(0);
+    await stale.getByRole('button', { name: 'Revoke credential' }).click();
+    await expect(stale.getByRole('alert')).toContainText('credential changed');
+    const after = await peer.request.get(`${live.url}/api/credential`);
+    expect(
+      z.object({ credential: z.object({ id: z.uuid() }) }).parse(await after.json()).credential.id,
+    ).toBe(replacement.credential.id);
+    await stale.getByRole('button', { name: 'Reconnect' }).click();
+    await expect(stale.getByRole('alert')).toHaveCount(0);
+  } finally {
+    await peer.close();
+  }
+});

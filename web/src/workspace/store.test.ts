@@ -7,7 +7,10 @@ import { BoardIdSchema, deriveTicketPrefix } from '../features/tickets/board';
 import {
   formatTicketKey,
   newActivityId,
+  newAssistanceRequestId,
+  newClarificationId,
   newOperationId,
+  newRevisionId,
   OperationIdSchema,
   summarizeAgentWork,
   TicketIdSchema,
@@ -5462,4 +5465,381 @@ describe('replica pickup', () => {
       expect(detailAsNewReviewer.detail.revisions?.[0]?.result).toBe('Budget ceiling is $1.2M');
     }
   });
+});
+
+it('replays SME Question creation, manager dispatch and upstream clarification forwarding without duplicate records', async () => {
+  const f = await peerWork();
+  const child = await f.store.createChildDeliverable(f.input);
+  if (child.status !== 'created') throw Error('Child creation failed');
+  const active = await f.claim(await f.delegate(await f.claim(child.ticket), f.ben));
+  const question = {
+    actor: { kind: 'agent' as const, agentId: f.ben },
+    operationId: newOperationId(),
+    originTicketId: active.id,
+    targetAgentId: f.sales,
+    blocking: true,
+    questionPrompt: 'Confirm customer requirements',
+  };
+  const requested = await f.store.requestQuestionAssistance(question);
+  if (requested.status !== 'requested') throw Error('Expected manager-routed request');
+  const replay = await f.store.requestQuestionAssistance(question);
+  expect(replay.status).toBe('replayed');
+  if (replay.status === 'replayed')
+    expect(replay.assistanceRequest.id).toBe(requested.assistanceRequest.id);
+  expect(
+    await f.store.requestQuestionAssistance({ ...question, questionPrompt: 'Changed prompt' }),
+  ).toEqual({
+    status: 'rejected',
+    reason: 'operation-id-conflict',
+  });
+  const dispatch = {
+    actor: { kind: 'agent' as const, agentId: f.maya },
+    operationId: newOperationId(),
+    assistanceRequestId: requested.assistanceRequest.id,
+  };
+  const dispatched = await f.store.dispatchAssistanceRequest(dispatch);
+  if (dispatched.status !== 'dispatched') throw Error('Dispatch failed');
+  const repeated = await f.store.dispatchAssistanceRequest(dispatch);
+  expect(repeated.status).toBe('replayed');
+  if (repeated.status === 'replayed')
+    expect(repeated.questionTicket.id).toBe(dispatched.questionTicket.id);
+  expect(
+    await f.store.dispatchAssistanceRequest({ ...dispatch, operationId: newOperationId() }),
+  ).toEqual({ status: 'rejected', reason: 'already-dispatched' });
+  const clarification = {
+    actor: question.actor,
+    operationId: newOperationId(),
+    ticketId: active.id,
+    routeKind: 'brief' as const,
+    blocking: true,
+    question: 'Confirm the source ledger',
+  };
+  const created = await f.store.createClarification(clarification);
+  if (created.status !== 'created') throw Error('Clarification failed');
+  expect((await f.store.createClarification(clarification)).status).toBe('replayed');
+  expect(
+    await f.store.createClarification({ ...clarification, question: 'Different question' }),
+  ).toEqual({ status: 'rejected', reason: 'operation-id-conflict' });
+  const forward = {
+    actor: { kind: 'agent' as const, agentId: f.maya },
+    operationId: newOperationId(),
+    ticketId: active.id,
+    clarificationId: created.clarification.id,
+    action: 'forward-brief' as const,
+    note: 'Requester owns this requirement',
+  };
+  const advanced = await f.store.advanceClarification(forward);
+  expect(advanced.status).toBe('forwarded');
+  expect((await f.store.advanceClarification(forward)).status).toBe('replayed');
+  const resolved = await f.store.resolveClarification({
+    actor: { kind: 'agent', agentId: f.sales },
+    operationId: newOperationId(),
+    ticketId: active.id,
+    clarificationId: created.clarification.id,
+    decision: 'Use the original ledger',
+  });
+  expect(resolved.status).toBe('resolved');
+  const detail = await f.store.loadTicketDetail(active.id, question.actor);
+  if (detail.status !== 'loaded') throw Error('Detail read failed');
+  expect(detail.detail.ticket.state.status).toBe('waiting');
+});
+
+for (const kind of ['question', 'clarification'] as const) {
+  it(`resumes a paused Work review after its blocking ${kind} is resolved`, async () => {
+    const f = await peerWork();
+    const child = await f.store.createChildDeliverable(f.input);
+    if (child.status !== 'created') throw Error('Child creation failed');
+    const active = await f.claim(await f.delegate(await f.claim(child.ticket), f.ben));
+    if (active.state.status !== 'in-progress') throw Error('Claim failed');
+    const submitted = await f.store.submitTicketForReview({
+      actor: { kind: 'agent', agentId: f.ben },
+      operationId: newOperationId(),
+      ticketId: active.id,
+      expectedExecutionAttemptId: active.state.executionAttemptId,
+      expectedActivityCount: active.activityCount,
+      result: 'Forecast ready',
+      evidence: [{ kind: 'note', body: 'Ledger reconciled' }],
+    });
+    if (submitted.status !== 'submitted') throw Error('Submission failed');
+    const started = await f.store.startTicketReview({
+      actor: { kind: 'agent', agentId: f.maya },
+      operationId: newOperationId(),
+      ticketId: active.id,
+      expectedRevisionId: submitted.revision.id,
+      expectedRevisionNumber: submitted.revision.revision,
+    });
+    if (started.status !== 'review-started') throw Error('Review failed');
+    if (kind === 'clarification') {
+      const clarification = await f.store.createClarification({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        ticketId: active.id,
+        routeKind: 'escalation',
+        blocking: true,
+        question: 'Confirm review authority',
+      });
+      if (clarification.status !== 'created') throw Error('Review clarification failed');
+      expect(clarification.ticket.state.status).toBe('waiting');
+      const inbox = await f.store.listReviews({ kind: 'agent', agentId: f.maya });
+      if (inbox.status !== 'loaded') throw Error('Inbox failed');
+      expect(inbox.inbox.paused.map((item) => item.ticket.id)).toContain(active.id);
+      const resolved = await f.store.resolveClarification({
+        actor: { kind: 'agent', agentId: f.root },
+        operationId: newOperationId(),
+        ticketId: active.id,
+        clarificationId: clarification.clarification.id,
+        decision: 'Proceed with the review',
+      });
+      expect(resolved.status).toBe('resolved');
+    } else {
+      const question = await f.store.requestQuestionAssistance({
+        actor: { kind: 'agent', agentId: f.maya },
+        operationId: newOperationId(),
+        originTicketId: active.id,
+        targetAgentId: f.root,
+        blocking: true,
+        questionPrompt: 'Confirm the approval limit',
+      });
+      if (question.status !== 'dispatched' || !question.questionTicket)
+        throw Error('Reviewer Question failed');
+      const answer = await f.claim(question.questionTicket);
+      if (answer.state.status !== 'in-progress') throw Error('Answer claim failed');
+      const draft = await f.store.submitTicketForReview({
+        actor: { kind: 'agent', agentId: f.root },
+        operationId: newOperationId(),
+        ticketId: answer.id,
+        expectedExecutionAttemptId: answer.state.executionAttemptId,
+        expectedActivityCount: answer.activityCount,
+        result: 'Approval limit confirmed',
+        evidence: [],
+      });
+      if (draft.status !== 'submitted') throw Error('Answer submission failed');
+      const review = await f.store.startTicketReview({
+        actor: { kind: 'owner' },
+        operationId: newOperationId(),
+        ticketId: answer.id,
+        expectedRevisionId: draft.revision.id,
+        expectedRevisionNumber: draft.revision.revision,
+      });
+      if (
+        review.status !== 'review-started' ||
+        review.ticket.state.status !== 'in-review' ||
+        !review.ticket.state.reviewAttemptId
+      )
+        throw Error('Owner review failed');
+      const approved = await f.store.decideTicketReview({
+        actor: { kind: 'owner' },
+        operationId: newOperationId(),
+        ticketId: answer.id,
+        expectedRevisionId: draft.revision.id,
+        expectedRevisionNumber: draft.revision.revision,
+        expectedReviewAttemptId: review.ticket.state.reviewAttemptId,
+        decision: 'approve',
+        feedback: '',
+      });
+      expect(approved.status).toBe('approved');
+    }
+    const resumed = await f.store.loadTicketDetail(active.id, { kind: 'agent', agentId: f.maya });
+    if (resumed.status !== 'loaded') throw Error('Resumed review unavailable');
+    expect(resumed.detail.ticket.state).toMatchObject({
+      status: 'in-review',
+      reviewPhase: 'queued',
+    });
+    expect(resumed.detail.publicReview?.reviewer).toEqual({ kind: 'agent', agentId: f.maya });
+  });
+}
+
+it('rejects missing, empty and unauthorized handoffs without changing a claimed ticket', async () => {
+  const f = await peerWork();
+  const missing = TicketIdSchema.parse('ticket-missing');
+  const question = {
+    actor: { kind: 'agent' as const, agentId: f.sales },
+    operationId: newOperationId(),
+    originTicketId: f.parent.id,
+    targetAgentId: f.maya,
+    blocking: true,
+    questionPrompt: 'Confirm budget',
+  };
+  for (const [input, reason] of [
+    [{ ...question, questionPrompt: ' ' }, 'question-empty'],
+    [{ ...question, originTicketId: missing }, 'ticket-not-found'],
+    [{ ...question, actor: { kind: 'owner' as const } }, 'claim-required'],
+    [{ ...question, actor: { kind: 'agent' as const, agentId: f.ben } }, 'claim-required'],
+  ] as const) {
+    expect(await f.store.requestQuestionAssistance(input)).toEqual({ status: 'rejected', reason });
+  }
+  expect(
+    await f.store.dispatchAssistanceRequest({
+      actor: question.actor,
+      operationId: newOperationId(),
+      assistanceRequestId: newAssistanceRequestId(),
+    }),
+  ).toEqual({ status: 'rejected', reason: 'request-not-found' });
+  const clarification = {
+    actor: question.actor,
+    operationId: newOperationId(),
+    ticketId: f.parent.id,
+    routeKind: 'brief' as const,
+    blocking: true,
+    question: 'Confirm source',
+  };
+  for (const [input, reason] of [
+    [{ ...clarification, question: ' ' }, 'question-empty'],
+    [{ ...clarification, ticketId: missing }, 'ticket-not-found'],
+    [{ ...clarification, actor: { kind: 'owner' as const } }, 'claim-required'],
+    [{ ...clarification, actor: { kind: 'agent' as const, agentId: f.ben } }, 'claim-required'],
+  ] as const) {
+    expect(await f.store.createClarification(input)).toEqual({ status: 'rejected', reason });
+  }
+  const reference = {
+    actor: question.actor,
+    operationId: newOperationId(),
+    ticketId: f.parent.id,
+    clarificationId: newClarificationId(),
+  };
+  for (const ticketId of [missing, f.parent.id]) {
+    const reason = ticketId === missing ? 'ticket-not-found' : 'clarification-not-found';
+    expect(
+      await f.store.advanceClarification({
+        ...reference,
+        ticketId,
+        action: 'forward-brief',
+        note: '',
+      }),
+    ).toEqual({ status: 'rejected', reason });
+    expect(
+      await f.store.resolveClarification({ ...reference, ticketId, decision: 'Proceed' }),
+    ).toEqual({ status: 'rejected', reason });
+  }
+  const detail = await f.store.loadTicketDetail(f.parent.id, question.actor);
+  if (detail.status !== 'loaded') throw Error('Read failed');
+  expect(detail.detail.ticket).toEqual(f.parent);
+  const db = await openHiveDatabase('owner', () => undefined);
+  expect(await db.count('ticketBlockers')).toBe(0);
+  db.close();
+});
+
+it('binds clarification hops and direction to the named respondent and exact operation', async () => {
+  const f = await peerWork();
+  const created = await f.store.createClarification({
+    actor: { kind: 'agent', agentId: f.sales },
+    operationId: newOperationId(),
+    ticketId: f.parent.id,
+    routeKind: 'escalation',
+    blocking: false,
+    question: 'Confirm authority',
+  });
+  if (created.status !== 'created') throw Error('Clarification failed');
+  const reference = {
+    actor: { kind: 'agent' as const, agentId: f.root },
+    operationId: newOperationId(),
+    ticketId: f.parent.id,
+    clarificationId: created.clarification.id,
+  };
+  expect(
+    await f.store.advanceClarification({
+      ...reference,
+      actor: { kind: 'owner' },
+      action: 'escalate-owner',
+      note: '',
+    }),
+  ).toEqual({ status: 'rejected', reason: 'wrong-respondent' });
+  expect(
+    await f.store.advanceClarification({ ...reference, action: 'forward-brief', note: '' }),
+  ).toEqual({ status: 'rejected', reason: 'invalid-hop' });
+  expect(
+    await f.store.advanceClarification({ ...reference, action: 'escalate-manager', note: '' }),
+  ).toEqual({ status: 'rejected', reason: 'invalid-hop' });
+  expect(await f.store.resolveClarification({ ...reference, decision: '' })).toEqual({
+    status: 'rejected',
+    reason: 'decision-empty',
+  });
+  const direction = { ...reference, decision: 'Proceed within policy' };
+  expect((await f.store.resolveClarification(direction)).status).toBe('resolved');
+  expect((await f.store.resolveClarification(direction)).status).toBe('replayed');
+  expect(
+    await f.store.resolveClarification({ ...direction, decision: 'Different direction' }),
+  ).toEqual({ status: 'rejected', reason: 'operation-id-conflict' });
+  expect(
+    await f.store.resolveClarification({ ...direction, operationId: newOperationId() }),
+  ).toEqual({ status: 'rejected', reason: 'already-resolved' });
+  expect(
+    await f.store.advanceClarification({
+      ...reference,
+      operationId: newOperationId(),
+      action: 'escalate-owner',
+      note: '',
+    }),
+  ).toEqual({ status: 'rejected', reason: 'already-resolved' });
+  const detail = await f.store.loadTicketDetail(f.parent.id, { kind: 'agent', agentId: f.sales });
+  if (detail.status !== 'loaded') throw Error('Read failed');
+  expect(detail.detail.ticket.state).toEqual(f.parent.state);
+});
+
+it('rejects absent and stale review targets without recording a revision or decision', async () => {
+  const f = await peerWork();
+  if (f.parent.state.status !== 'in-progress') throw Error('Claim failed');
+  const missing = TicketIdSchema.parse('ticket-missing');
+  const submission = {
+    actor: { kind: 'agent' as const, agentId: f.sales },
+    operationId: newOperationId(),
+    ticketId: f.parent.id,
+    expectedExecutionAttemptId: f.parent.state.executionAttemptId,
+    expectedActivityCount: f.parent.activityCount,
+    result: 'Plan ready',
+    evidence: [{ kind: 'note' as const, body: 'Checked the source' }],
+  };
+  expect(await f.store.submitTicketForReview({ ...submission, ticketId: missing })).toEqual({
+    status: 'rejected',
+    reason: 'ticket-not-found',
+  });
+  expect(
+    await f.store.submitTicketForReview({
+      ...submission,
+      expectedExecutionAttemptId: newActivityId(),
+    }),
+  ).toEqual({ status: 'rejected', reason: 'stale-ticket' });
+  const review = {
+    actor: { kind: 'agent' as const, agentId: f.root },
+    operationId: newOperationId(),
+    ticketId: missing,
+    expectedRevisionId: newRevisionId(),
+    expectedRevisionNumber: 1,
+  };
+  expect(await f.store.startTicketReview(review)).toEqual({
+    status: 'rejected',
+    reason: 'ticket-not-found',
+  });
+  expect(
+    await f.store.decideTicketReview({
+      ...review,
+      expectedReviewAttemptId: newActivityId(),
+      decision: 'approve',
+      feedback: '',
+    }),
+  ).toEqual({ status: 'rejected', reason: 'ticket-not-found' });
+  const detail = await f.store.loadTicketDetail(f.parent.id, submission.actor);
+  if (detail.status !== 'loaded') throw Error('Read failed');
+  expect(detail.detail.ticket).toEqual(f.parent);
+  const db = await openHiveDatabase('owner', () => undefined);
+  expect(await db.count('ticketRevisions')).toBe(0);
+  db.close();
+});
+
+it('cannot append messages or expose a review inbox before company setup', async () => {
+  const store = await open();
+  expect(
+    await store.appendTicketMessage({
+      ticketId: TicketIdSchema.parse('ticket-not-created'),
+      actor: { kind: 'owner' },
+      body: 'This must not create an orphan message',
+      operationId: newOperationId(),
+    }),
+  ).toEqual({ status: 'rejected', reason: 'workspace-not-set-up' });
+  expect(await store.listReviews({ kind: 'owner' })).toEqual({ status: 'setup-required' });
+  const db = await openHiveDatabase('owner', () => undefined);
+  expect(await db.count('ticketMessages')).toBe(0);
+  expect(await db.count('operations')).toBe(0);
+  db.close();
+  expect((await store.reopen()).status).toBe('setup-required');
 });

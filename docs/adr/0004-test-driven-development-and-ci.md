@@ -19,3 +19,9 @@ GitHub Actions runs the `Hive CI` job on a GitHub-hosted Linux runner for pull r
 | Rust backend | Check formatting and Clippy, run unit and integration tests against the real behavior, then build the release binary. |
 
 The first implementation PR for each component must replace that component’s guard in the workflow with its real checks. Keep the other component’s guard until its own implementation begins. This prevents a documentation-only result from approving product code. [Workflow](../../.github/workflows/ci.yml)
+
+## Full-stack release checks
+
+With the first Rust API, require unit, integration and end-to-end tests for both components. Vitest V8 includes every production TypeScript and TSX file, including the prototype and live UI. Browser integration runs React with native IndexedDB in Chromium. Rust uses cargo-llvm-cov with the pinned toolchain, including the service entry point and build script. Each component must reach at least 90% executable-line coverage independently. Missing, empty, stale or incomplete reports fail the gate. Test-only and generated files are excluded. Untested production files remain in the denominator.
+
+Build the prototype and live UI separately before compiling the service. Run Playwright against both production builds. Live scenarios use the embedded UI from the release executable. A packaging check runs that executable alone, exercises browser sign-in and a real MCP client, rejects missing assets and proves UI-only incremental rebuilds. Keep credentials out of browser captures and upload only checked coverage summaries and safe service logs for seven days. See [owner access](0008-owner-access-and-release-checks.md) and [service checks](../../server/README.md).
