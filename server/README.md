@@ -23,6 +23,22 @@ Open the UI, enter that code and a password of 12 to 256 bytes, then sign in. A 
 
 Create an MCP credential in the UI and store the secret securely. Configure your MCP client for Streamable HTTP at `http://127.0.0.1:4183/mcp` with that bearer token. Use `identity` to check the caller and company. An owner can instead call `company_setup` with `companyName`, `rootManagerName` and a fresh UUID as `operationId`. Reuse that UUID and the same inputs on retry. Read the current revision with `organization_read` before calling `organization_edit`. Refresh after a stale revision. Use `agent_credential_mint` and `agent_credential_revoke` or the agent profile to manage access. Agents can call `identity` and `directory`. Revoking a credential denies the next request, including inside an existing MCP session. The browser session uses a separate cookie.
 
+## Work with the root manager
+
+Use the owner session or one bearer credential on the ticket API. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
+
+| HTTP | MCP | Caller and input |
+| --- | --- | --- |
+| GET /api/tickets | `ticket_list` | Owner or root, in issue order |
+| GET /api/tickets/{key} | `ticket_read` | Owner or root, with messages and activity |
+| POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |
+| POST /api/tickets/claim | `ticket_claim` | Root takes the oldest ready ticket. Optional `ticketKey` must match |
+| POST /api/tickets/{key}/messages | `ticket_message_append` | Owner anytime or root after claim sends `body` |
+
+Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID, target and text. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. This release has no completion or automated execution.
+
+Back up the stopped data directory before upgrading. Schema 4 adds ticket storage. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
+
 ## Remote access and recovery
 
 Put TLS on a reverse proxy. Keep the service listener reachable only by that proxy and trusted host processes. Configure an exact HTTPS public origin with `--public-origin https://hive.example`; this enables Secure cookies. Preserve the public Host header. The service does not trust forwarded headers and requires a matching Origin on browser writes. Native MCP clients may omit Origin. A non-loopback listener requires a configured public origin. Protect the data directory with host filesystem permissions.
@@ -60,3 +76,5 @@ python3 scripts/collect-logs.py --read ./hive-logs | jq -c --arg id "$operation_
 ```
 
 The reader reports the earliest retained UTC, first sequence, gaps and truncation per process on stderr. Follow the IDs through the final event. An operation without a final event suggests a stall only when capture is complete. For a rejected code, follow its reason to use a fresh code or sign in as the existing owner. For revocation, replace the credential. For storage errors, correct the logged database or permission cause before retrying. Build identity and route status distinguish a missing embedded asset from an API failure.
+
+For ticket events, match `operationId` and follow `requestId` to the HTTP or MCP result. One INFO commit and a WARN replay with the same message ID and sequence mean the retry recovered a send. Check `stage` for a changed target or body, and `activeTicketId` or `eligibleTicketId` for a rejected claim. Refresh before claiming again. On ERROR, check the SQLite code and write stage, repair storage and retry with the original UUID. Read events list positions in order. Check capture gaps and rotation before interpreting a missing terminal event. Never add message text or credentials to diagnostics.

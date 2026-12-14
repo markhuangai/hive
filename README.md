@@ -4,6 +4,6 @@ Hive is a self-hostable platform for running a one-person company with a team of
 
 You’ll be able to organize agents into teams, set reporting lines, and see what each agent is working on and what comes next. When an agent asks another team for help, you can follow the conversation on a linked ticket all the way to the manager who approves the answer.
 
-Try the [browser prototype](web/README.md), or [run the service](server/README.md) to enroll as owner and name your company and root manager. Ticket workflows are available in the prototype. Prototype data stays in your browser and is separate from live service data.
+Try the [browser prototype](web/README.md), or [run the service](server/README.md) to enroll as owner and name your company and root manager. On the live board, choose **Talk to** your root manager to start a Work ticket before adding any team. You can reopen the conversation after a restart. Try delegation and approvals in the prototype. Prototype data stays in your browser and is separate from live service data.
 
 [Project background](docs/README.md) · [Apache 2.0 license](LICENSE)

@@ -4,6 +4,7 @@ import type { Company } from '../features/organization/company';
 import { OrganizationView } from '../features/organization/OrganizationView';
 import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
+import { RootTickets } from './RootTickets';
 import { RootBoard } from '../features/tickets/RootBoard';
 import { formatRoute, parseRoute, type Route } from '../routing';
 import type { SetupField, SetupInput, WorkspaceStore } from '../workspace/store';
@@ -17,9 +18,11 @@ import {
 import { AgentAccess } from './AgentAccess';
 
 export function LiveWorkspace({
+  ownerId,
   company,
   onCompany,
 }: {
+  ownerId: string;
   company: Company | null;
   onCompany: (company: Company) => void;
 }) {
@@ -171,6 +174,15 @@ export function LiveWorkspace({
                 : current,
             );
           }}
+        />
+      ) : route.kind === 'ticket' || board?.id === rootBoard.id ? (
+        <RootTickets
+          key={ownerId + company.id}
+          ownerId={ownerId}
+          workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
+          organization={organization}
+          route={route}
+          navigate={navigate}
         />
       ) : board && manager ? (
         <RootBoard

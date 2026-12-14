@@ -12,5 +12,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0007 · Unify Work reviews, manager-routed Questions, and same-ticket clarifications](0007-ticket-handoffs.md)
 - [0008 · Establish owner access through one packaged service](0008-owner-access-and-release-checks.md)
 - [0009 · Persist one company and recover interrupted access](0009-company-directory.md)
+- [0010 · Keep root conversations with their Work tickets](0010-root-conversations.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

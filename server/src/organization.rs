@@ -84,7 +84,7 @@ pub struct CompanyId(pub String);
 #[serde(transparent)]
 pub struct BoardId(pub String);
 
-fn valid_id(value: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(value: &str, prefix: &str) -> bool {
     value
         .strip_prefix(prefix)
         .is_some_and(|id| Uuid::parse_str(id).is_ok())
@@ -704,7 +704,10 @@ pub fn derive_prefix(name: &str) -> String {
     }
 }
 
-async fn read_from(conn: &mut SqliteConnection, owner: &str) -> Result<Option<Snapshot>, Error> {
+pub(crate) async fn read_from(
+    conn: &mut SqliteConnection,
+    owner: &str,
+) -> Result<Option<Snapshot>, Error> {
     let row: Option<CompanyRow> = sqlx::query_as("SELECT id,name,root_agent_id,board_id,revision,setup_operation_id,setup_company_name,setup_manager_name,created_at FROM companies WHERE owner_id=?")
         .bind(owner).fetch_optional(&mut *conn).await?;
     let Some(row) = row else {

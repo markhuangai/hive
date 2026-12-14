@@ -5,6 +5,7 @@ mod db;
 mod diagnostics;
 mod mcp;
 mod organization;
+mod tickets;
 
 #[cfg(test)]
 mod identity_tests;
@@ -147,6 +148,7 @@ async fn serve(
         .merge(browser)
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
+        .route("/owner/tickets/{key}", get(assets::index))
         .route("/owner/teams", get(assets::index))
         .route("/owner/teams/{id}", get(assets::index))
         .route("/owner/agents", get(assets::index))
