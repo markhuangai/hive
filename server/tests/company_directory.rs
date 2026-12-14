@@ -8,7 +8,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
-use support::{PASSWORD, Service};
+use support::{Service, test_password};
 
 #[tokio::test]
 async fn mcp_setup_is_visible_in_browser_and_survives_restart() {
@@ -16,14 +16,17 @@ async fn mcp_setup_is_visible_in_browser_and_survives_restart() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -134,14 +137,17 @@ async fn organization_edits_and_agent_directory_share_persisted_state() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -363,14 +369,17 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -437,7 +446,7 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
         other
             .post(service.url("/api/sign-in"))
             .header("Origin", &service.base)
-            .json(&json!({"password":PASSWORD}))
+            .json(&json!({"password":test_password()}))
             .send()
             .await
             .unwrap()
@@ -599,7 +608,7 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
         .await
         .unwrap();
     let failed_login = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(failed_login.status(), 500);
     assert!(!failed_login.headers().contains_key("set-cookie"));
@@ -619,14 +628,17 @@ async fn names_with_nul_are_rejected_before_storage() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200

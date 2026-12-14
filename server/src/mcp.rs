@@ -234,13 +234,19 @@ impl ServerHandler for Identity {
         ) {
             use crate::providers;
             providers::owner(principal).map_err(|e| ErrorData::invalid_request(e.0, None))?;
-            let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let result = if request.name == "provider_settings" {
                 providers::read(&self.pool, principal).await
-            } else if matches!(args["kind"].as_str(), Some("binding" | "off")) {
-                providers::write(&self.pool, principal, operation, args).await
             } else {
-                return Err(ErrorData::invalid_params("invalid-input", None));
+                let args = request.arguments.unwrap_or_default();
+                if !matches!(
+                    args.get("kind").and_then(|v| v.as_str()),
+                    Some("binding" | "off")
+                ) {
+                    return Err(ErrorData::invalid_params("invalid-input", None));
+                }
+                let edit = rmcp::handler::server::tool::parse_json_object(args)
+                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                providers::write(&self.pool, principal, operation, edit).await
             };
             return Ok(CallToolResult::structured(
                 result.map_err(|e| ErrorData::invalid_params(e.0, None))?,

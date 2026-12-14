@@ -148,7 +148,7 @@ async fn online_backup_preserves_an_approved_answer_and_rejects_old_access() {
     assert_eq!(c.send("Rowan", "/NS-1", Value::Null).await.status(), 401);
     assert_eq!(
         c.service
-            .post("/api/sign-in", json!({"password":support::PASSWORD}))
+            .post("/api/sign-in", json!({"password":support::test_password()}))
             .await
             .status(),
         401
@@ -296,7 +296,12 @@ async fn owner_reviews_later_effects_in_each_direction_before_resuming() {
         "recover-owner-required",
     );
     rejected(
-        cli("recover-owner", target.path(), &[], support::PASSWORD),
+        cli(
+            "recover-owner",
+            target.path(),
+            &[],
+            support::test_password(),
+        ),
         "choose-a-new-password",
     );
     checked(cli("recover-owner", target.path(), &[], &password));
@@ -344,7 +349,7 @@ async fn owner_reviews_later_effects_in_each_direction_before_resuming() {
     c.service.stop();
     let restored = c.service.directory.path();
     rejected(
-        reconcile(restored, &report, &proof, support::PASSWORD),
+        reconcile(restored, &report, &proof, support::test_password()),
         "owner-authentication-failed",
     );
     rejected(
@@ -384,16 +389,16 @@ async fn owner_reviews_later_effects_in_each_direction_before_resuming() {
     );
     let second = sha(&reverse_bytes);
     rejected(
-        reconcile(source.path(), &report, &proof, support::PASSWORD),
+        reconcile(source.path(), &report, &proof, support::test_password()),
         "stale-or-incomplete-source-report",
     );
     checked(reconcile(
         source.path(),
         &reverse,
         &second,
-        support::PASSWORD,
+        support::test_password(),
     ));
-    checked(resume(source.path(), &second, support::PASSWORD));
+    checked(resume(source.path(), &second, support::test_password()));
     assert_eq!(
         sha(&fs::read(snapshot.join("hive.sqlite3")).unwrap()),
         database_hash

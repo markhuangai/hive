@@ -1207,7 +1207,11 @@ impl TicketCaller {
 async fn catalog(c: TicketCaller) -> ApiResult {
     c.settings(providers::read(&c.pool, &c.principal).await, false)
 }
-async fn configure(c: TicketCaller, Json(input): Json<serde_json::Value>) -> ApiResult {
+async fn configure(
+    c: TicketCaller,
+    input: Result<Json<providers::Edit>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let Json(input) = input.map_err(|error| Failure::new(error.status(), "invalid-input"))?;
     c.settings(
         providers::write(&c.pool, &c.principal, &c.operation, input).await,
         true,

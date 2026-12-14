@@ -121,15 +121,53 @@ async fn owner_mcp_and_http_share_the_catalog_and_revision() {
     let before = c.mcp("Owner", "provider_settings", json!({})).await;
     assert_eq!(before["revision"], 0);
     let edit = json!({"operationId":Uuid::new_v4(),"kind":"off","agentId":c.ids["Ben"],"expectedRevision":0});
+    let mut malformed = edit.clone();
+    malformed["agentId"] = json!({"name":"Ben"});
+    let forbidden = json!({"operationId":Uuid::new_v4(),"kind":"revoke","id":Uuid::new_v4(),"expectedRevision":0});
+    for input in [malformed, forbidden] {
+        let error = c
+            .try_mcp("Owner", "provider_configure", input)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid-input"));
+    }
+    let ambiguous = format!(r#"{{"expectedRevision":1,{}"#, &edit.to_string()[1..]);
+    let rejected = c
+        .service
+        .client
+        .post(c.service.url("/api/providers"))
+        .header("Origin", &c.service.base)
+        .header("Content-Type", "application/json")
+        .body(ambiguous)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["code"],
+        "invalid-input"
+    );
+    assert_eq!(
+        c.mcp("Owner", "provider_settings", json!({})).await["revision"],
+        0
+    );
     let receipt = c.mcp("Owner", "provider_configure", edit.clone()).await;
     assert_eq!(receipt["revision"], 1);
     assert_eq!(
         c.service
-            .post("/api/providers", edit)
+            .post("/api/providers", edit.clone())
             .await
             .json::<Value>()
             .await
             .unwrap(),
         receipt
+    );
+    let mut changed = edit;
+    changed["agentId"] = json!(c.ids["Rowan"]);
+    let conflict = c.service.post("/api/providers", changed).await;
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["code"],
+        "operation-id-conflict"
     );
 }

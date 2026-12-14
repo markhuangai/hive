@@ -1,15 +1,18 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{PASSWORD, Service};
+use support::{Service, test_password};
 use uuid::Uuid;
 
 async fn company() -> (Service, Value) {
     let service = Service::start().await;
     let code = service.code(600);
     for (path, input) in [
-        ("/api/enroll", json!({"code":code,"password":PASSWORD})),
-        ("/api/sign-in", json!({"password":PASSWORD})),
+        (
+            "/api/enroll",
+            json!({"code":code,"password":test_password()}),
+        ),
+        ("/api/sign-in", json!({"password":test_password()})),
     ] {
         assert_eq!(service.post(path, input).await.status(), 200);
     }

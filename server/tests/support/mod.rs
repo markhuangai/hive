@@ -5,7 +5,11 @@ use std::{
     time::Duration,
 };
 
-pub const PASSWORD: &str = "Hive acceptance password 42!";
+pub fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+    &PASSWORD
+}
 
 pub struct Service {
     child: Option<Child>,

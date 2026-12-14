@@ -1,4 +1,4 @@
-use crate::support::{PASSWORD, Service};
+use crate::support::{Service, test_password};
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ClientConfig, ProtocolVersion},
@@ -24,9 +24,9 @@ impl Company {
         for (path, body) in [
             (
                 "/api/enroll",
-                json!({"code":service.code(600),"password":PASSWORD}),
+                json!({"code":service.code(600),"password":test_password()}),
             ),
-            ("/api/sign-in", json!({"password":PASSWORD})),
+            ("/api/sign-in", json!({"password":test_password()})),
         ] {
             assert_eq!(service.post(path, body).await.status(), 200);
         }
@@ -137,6 +137,14 @@ impl Company {
         self.revision += 1;
     }
     pub async fn mcp(&self, who: &str, name: &'static str, args: Value) -> Value {
+        self.try_mcp(who, name, args).await.unwrap()
+    }
+    pub async fn try_mcp(
+        &self,
+        who: &str,
+        name: &'static str,
+        args: Value,
+    ) -> Result<Value, rmcp::ServiceError> {
         let transport = StreamableHttpClientTransport::from_config(
             StreamableHttpClientTransportConfig::with_uri(self.service.url("/mcp"))
                 .auth_header(&self.tokens[who]),
@@ -150,12 +158,9 @@ impl Company {
             .call_tool(
                 CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
             )
-            .await
-            .unwrap()
-            .structured_content
-            .unwrap();
+            .await;
         client.cancel().await.unwrap();
-        r
+        Ok(r?.structured_content.unwrap())
     }
     pub async fn send(&self, who: &str, path: &str, mut body: Value) -> reqwest::Response {
         let url = self.service.url(&format!("/api/tickets{path}"));

@@ -84,7 +84,7 @@ struct Key {
     #[serde(skip)]
     recovery_key_id: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NewKey {
     id: Uuid,
@@ -94,7 +94,7 @@ struct NewKey {
     ciphertext: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -145,9 +145,9 @@ enum Change {
         agent_id: String,
     },
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Edit {
+pub struct Edit {
     operation_id: Uuid,
     expected_revision: i64,
     #[serde(flatten)]
@@ -759,15 +759,15 @@ pub async fn write(
     pool: &SqlitePool,
     p: &Principal,
     operation: &Operation,
-    input: Value,
+    input: Edit,
 ) -> Result<Value> {
     let owner_id = owner(p)?;
-    let intent = db::digest(&input.to_string());
+    let intent = db::digest(&json!(input).to_string());
     let Edit {
         operation_id,
         expected_revision,
         change,
-    } = serde_json::from_value(input).map_err(|_| Error("invalid-input"))?;
+    } = input;
     let op = operation_id.to_string();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let s = state(&mut tx).await?;
