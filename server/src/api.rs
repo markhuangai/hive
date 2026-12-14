@@ -149,16 +149,28 @@ pub fn routes() -> Router<AppState> {
             get(catalog).merge(post(configure).layer(DefaultBodyLimit::max(48 * 1024))),
         )
         .route("/api/providers/model", post(model))
+        .route("/api/providers/pricing", post(pricing))
         .route(
             "/api/providers/operations/{id}",
             get(provider_receipt).post(settle_write),
         )
+        .route(
+            "/api/tool-policy",
+            get(tool_permissions)
+                .merge(post(save_permissions).layer(DefaultBodyLimit::max(512 * 1024))),
+        )
         .route("/api/runtime", get(attempts).post(control))
+        .route("/api/runners", get(runners).post(manage_runner))
         .route("/api/teams/status", get(teams_status))
         .route("/api/tickets/work/{id}", get(ticket_work))
         .route("/api/tickets/{key}/{action}", post(ticket_action))
         .route("/api/tickets/{key}", get(ticket_read))
         .route("/api/tickets/{key}/messages", post(ticket_append))
+        .route("/api/tickets/{key}/attachments", get(attachment_list))
+        .route(
+            "/api/tickets/{key}/attachments/{id}",
+            get(attachment_download),
+        )
         .route("/api/session", get(session_state))
         .route("/api/enroll", post(enroll))
         .route("/api/sign-in", post(sign_in))
@@ -292,6 +304,8 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             .get::<axum::extract::MatchedPath>()
             .map(|p| p.as_str().to_owned())
             .unwrap_or_else(|| "/api".into())
+    } else if path.starts_with("/runner/") {
+        "/runner".into()
     } else if mcp {
         "/mcp".into()
     } else if path.starts_with("/assets/") {
@@ -1118,6 +1132,47 @@ async fn directory(caller: TicketCaller) -> ApiResult {
 async fn ticket_list(caller: TicketCaller) -> ApiResult {
     caller.run(Command::List {}).await
 }
+fn attachment_error(e: providers::Error) -> Failure {
+    Failure::new(crate::attachments::status(&e), e.0)
+}
+async fn attachment_list(c: TicketCaller, Path(key): Path<String>) -> ApiResult {
+    let files = crate::attachments::list(&c.pool, &key, &c.principal, None, &c.operation)
+        .await
+        .map_err(attachment_error)?;
+    Ok(success(
+        files,
+        c.browser.then(|| c.principal.owner_id().into()),
+        false,
+        "read",
+    ))
+}
+async fn attachment_download(c: TicketCaller, Path((key, id)): Path<(String, Uuid)>) -> ApiResult {
+    let file = crate::attachments::download(&c.pool, &key, id, &c.principal, None, &c.operation)
+        .await
+        .map_err(attachment_error)?;
+    let mut response = file.bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", file.name))
+            .map_err(|_| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "corrupt-attachment"))?,
+    );
+    response.extensions_mut().insert(Outcome {
+        code: "completed",
+        cause: "download".into(),
+        committed: false,
+        owner: c.browser.then(|| c.principal.owner_id().into()),
+    });
+    Ok(response)
+}
 async fn ticket_read(caller: TicketCaller, Path(ticket_key): Path<String>) -> ApiResult {
     caller.run(Command::Read { ticket_key }).await
 }
@@ -1230,8 +1285,36 @@ async fn model(c: TicketCaller, Json(input): Json<providers::Lookup>) -> ApiResu
         false,
     )
 }
+async fn pricing(c: TicketCaller, Json(input): Json<crate::pricing::Lookup>) -> ApiResult {
+    c.settings(
+        crate::pricing::lookup(&c.pool, &c.principal, input, &c.operation).await,
+        false,
+    )
+}
+async fn tool_permissions(c: TicketCaller) -> ApiResult {
+    c.settings(crate::tool_policy::read(&c.pool, &c.principal).await, false)
+}
+async fn save_permissions(
+    c: TicketCaller,
+    input: Result<Json<crate::tool_policy::Edit>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let Json(input) = input.map_err(|error| Failure::new(error.status(), "invalid-input"))?;
+    c.settings(
+        crate::tool_policy::write(&c.pool, &c.principal, &c.operation, input).await,
+        true,
+    )
+}
 async fn attempts(c: TicketCaller) -> ApiResult {
     c.settings(runtime::read(&c.pool, &c.principal).await, false)
+}
+async fn runners(c: TicketCaller) -> ApiResult {
+    c.settings(crate::workers::read(&c.pool, &c.principal).await, false)
+}
+async fn manage_runner(c: TicketCaller, Json(input): Json<crate::workers::Edit>) -> ApiResult {
+    c.settings(
+        crate::workers::edit(&c.pool, &c.principal, input, &c.operation).await,
+        true,
+    )
 }
 async fn control(c: TicketCaller, Json(input): Json<runtime::Control>) -> ApiResult {
     c.settings(

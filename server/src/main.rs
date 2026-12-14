@@ -1,15 +1,20 @@
 mod adapter;
 mod api;
 mod assets;
+mod attachments;
 mod config;
 mod db;
 mod diagnostics;
 mod mcp;
 mod organization;
+mod pricing;
 mod providers;
 mod recovery;
+mod relay;
 mod runtime;
 mod tickets;
+mod tool_policy;
+mod workers;
 
 #[cfg(test)]
 mod identity_tests;
@@ -159,7 +164,7 @@ async fn serve(
         Arc::new(
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
         ),
-        mcp_config,
+        mcp_config.clone(),
     );
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
@@ -175,6 +180,7 @@ async fn serve(
         .layer(sessions);
     let app = Router::new()
         .merge(browser)
+        .merge(workers::routes(state.clone(), mcp_config))
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
         .route("/owner/tickets/{key}", get(assets::index))

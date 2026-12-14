@@ -212,6 +212,28 @@ async fn validate(pool: &SqlitePool) -> Result<()> {
             .is_none(),
         "invalid-order-or-relationship",
     )?;
+    crate::pricing::validate_snapshot(pool)
+        .await
+        .map_err(|_| Error("invalid-model-pricing"))?;
+    for policy in sqlx::query_scalar::<_, sqlx::types::Json<crate::tool_policy::Policy>>(
+        "SELECT policy FROM tool_policies",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|_| Error("invalid-tool-policy"))?
+    {
+        policy
+            .validate()
+            .map_err(|_| Error("invalid-tool-policy"))?;
+    }
+    // Read one bounded file at a time, even when a snapshot contains many tickets.
+    let mut cursor = 0i64;
+    while let Some((row,name,bytes,digest))=sqlx::query_as::<_,(i64,String,Vec<u8>,String)>(
+        "SELECT rowid,name,data,digest FROM ticket_attachments WHERE rowid>? ORDER BY rowid LIMIT 1"
+    ).bind(cursor).fetch_optional(pool).await? {
+        require(crate::attachments::safe_name(&name) && db::sha256_hex(&bytes)==digest,"invalid-attachment")?;
+        cursor=row;
+    }
     for evidence in sqlx::query_scalar::<_, String>("SELECT evidence FROM revisions")
         .fetch_all(pool)
         .await?
@@ -229,7 +251,8 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE runtime_attempts SET status='uncertain',reason='recovery',token_digest=NULL
+        "UPDATE runtime_attempts SET status=CASE WHEN tool IS NULL THEN 'uncertain' ELSE 'completed' END,
+         reason=CASE WHEN tool IS NULL THEN 'recovery' ELSE 'tool-committed' END,token_digest=NULL
         WHERE status IN ('starting','running','cancelling')",
     )
     .execute(&mut *tx)
@@ -242,6 +265,7 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
         .await?;
     let mut invalidated = 0;
     for statement in [
+        "UPDATE remote_runners SET token_digest=NULL,instance=NULL,epoch=epoch+1,lease_until=0 WHERE token_digest IS NOT NULL",
         "DELETE FROM tower_sessions",
         "DELETE FROM enrollment_codes",
         "UPDATE credentials SET revoked_at=unixepoch() WHERE revoked_at IS NULL",

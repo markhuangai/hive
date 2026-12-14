@@ -12,7 +12,12 @@ type Step = {
   input?: unknown;
   text?: string;
   status?: number;
+  param?: string;
+  arguments?: string;
+  calls?: unknown[];
+  usage?: unknown;
   location?: string;
+  oversizedStream?: boolean;
   stall?: boolean;
   hold?: boolean;
   stopReason?: string;
@@ -25,6 +30,7 @@ const cert = join(dir, 'ca.pem');
 const key = join(dir, 'tls.pem');
 const requests = join(dir, 'requests.jsonl');
 const expected = join(dir, 'expected-key');
+const modelKeys = join(dir, 'expected-by-model.json');
 const scriptFile = join(dir, 'script.json');
 execFileSync(
   'openssl',
@@ -43,7 +49,7 @@ execFileSync(
     '-subj',
     '/CN=Hive controlled HTTPS provider',
     '-addext',
-    'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:' + name,
+    'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:models.dev,DNS:' + name,
   ],
   { stdio: 'ignore' },
 );
@@ -91,23 +97,72 @@ const server = createServer(
   { cert: readFileSync(cert), key: readFileSync(key) },
   async (req, res) => {
     const path = new URL(req.url!, 'https://fixture').pathname;
+    if (req.headers.host === 'models.dev') {
+      if (
+        req.method !== 'GET' ||
+        req.url !== '/api.json' ||
+        req.headers.authorization ||
+        req.headers['x-api-key']
+      ) {
+        res.writeHead(403).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          vendor: {
+            id: 'vendor',
+            models: {
+              legacy: {
+                id: 'legacy',
+                cost: { input: 1, output: 2, context_over_200k: { input: 3, output: 6 } },
+              },
+              'actual-model': {
+                id: 'actual-model',
+                cost: {
+                  input: 2,
+                  output: 15,
+                  cache_read: 0.3,
+                  context_over_200k: { input: 5, output: 23 },
+                  tiers: [{ tier: { type: 'context', size: 272000 }, input: 5, output: 23 }],
+                },
+              },
+            },
+          },
+        }),
+      );
+      return;
+    }
+    const chat = path.endsWith('/chat/completions');
     const lookup = req.method === 'GET' && path.includes('/v1/models/');
     let body = '';
     req.setEncoding('utf8');
     for await (const chunk of req) body += chunk;
     const data = body ? JSON.parse(body) : {};
     const model = lookup ? decodeURIComponent(path.split('/').at(-1)!) : data.model;
-    const keyMatched = existsSync(expected)
-      ? req.headers['x-api-key'] === readFileSync(expected, 'utf8').trim()
-      : Boolean(req.headers['x-api-key']);
+    const provided = chat
+      ? req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
+      : req.headers['x-api-key'];
+    const mapped = existsSync(modelKeys)
+      ? JSON.parse(readFileSync(modelKeys, 'utf8'))[model]
+      : undefined;
+    const keyMatched = mapped
+      ? provided === mapped
+      : existsSync(expected)
+        ? provided === readFileSync(expected, 'utf8').trim()
+        : Boolean(provided);
     appendFileSync(
       requests,
       JSON.stringify({
         path,
         model,
-        effort: data.output_config?.effort ?? null,
-        tools: (data.tools ?? []).map((tool: { name: string }) => tool.name),
+        effort: (chat ? data.reasoning_effort : data.output_config?.effort) ?? null,
+        tools: (data.tools ?? []).map((tool: { name: string; function?: { name: string } }) =>
+          chat ? tool.function?.name : tool.name,
+        ),
         keyMatched,
+        ...(chat && data.messages?.at(-1)?.content === 'invalid-input'
+          ? { rejectedCall: data.messages.at(-1).tool_call_id }
+          : {}),
       }) + '\n',
     );
     const current = step();
@@ -133,6 +188,7 @@ const server = createServer(
                   : status >= 500
                     ? 'api_error'
                     : 'invalid_request_error',
+            param: current.param,
             message: current.text ?? 'output_config.effort is not supported by this model',
           },
         }),
@@ -158,6 +214,39 @@ const server = createServer(
       return;
     }
     const tool = current.tool;
+    if (chat) {
+      const message = tool
+        ? {
+            role: 'assistant',
+            content: null,
+            tool_calls: current.calls ?? [
+              {
+                id: 'call_' + randomUUID(),
+                type: 'function',
+                function: {
+                  name: tool,
+                  arguments:
+                    current.arguments ?? JSON.stringify(fill(current.input ?? {}, data.messages)),
+                },
+              },
+            ],
+          }
+        : { role: 'assistant', content: current.text ?? 'Done.' };
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          id: 'chatcmpl-' + randomUUID(),
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message, finish_reason: tool ? 'tool_calls' : 'stop' }],
+          usage:
+            'usage' in current
+              ? current.usage
+              : { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
+        }),
+      );
+      return;
+    }
     const block = tool
       ? {
           type: 'tool_use',
@@ -192,6 +281,10 @@ const server = createServer(
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     function event(type: string, content: object = {}) {
       res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...content }) + '\n\n');
+    }
+    if (current.oversizedStream) {
+      for (let index = 0; index < 257; index++) res.write(': ' + 'x'.repeat(65536) + '\n\n');
+      return;
     }
     event('message_start', { message });
     event('content_block_start', {

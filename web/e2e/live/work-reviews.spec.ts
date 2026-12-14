@@ -26,7 +26,7 @@ test('owner reviews a persisted root submission', async ({ page, live }) => {
     { times: 1 },
   );
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Retry unconfirmed review' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'connection-failed' })).toBeVisible();
   await page.getByRole('button', { name: 'Retry unconfirmed review' }).click();
   await expect(page.getByRole('button', { name: 'Retry unconfirmed review' })).toHaveCount(0);
   expect(decisions).toHaveLength(2);

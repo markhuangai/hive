@@ -205,7 +205,9 @@ test('uncertain sends replay once after reload and intentional duplicates have s
   await expect(retry).toBeVisible();
   await page.reload();
   await page.getByRole('button', { name: 'Reconnect' }).click();
-  await expect(page.getByRole('status')).toContainText('State confirmed');
+  await expect(
+    page.getByRole('status').filter({ hasText: 'State confirmed by Hive.' }),
+  ).toBeVisible();
   await retry.click();
   await expect(retry).toHaveCount(0);
   expect(ids).toHaveLength(2);

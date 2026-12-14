@@ -19,7 +19,9 @@ import {
   setupCompany,
   type LiveSnapshot,
 } from './api';
+import { RemoteRunners } from './RemoteRunners';
 import { AgentAccess } from './AgentAccess';
+import { ToolPermissions } from '../features/agents/ToolPermissions';
 
 export function LiveWorkspace({
   ownerId,
@@ -181,7 +183,10 @@ export function LiveWorkspace({
         </button>
       </nav>
       {route.kind === 'settings' ? (
-        <ProviderSettings organization={organization} />
+        <>
+          <ProviderSettings organization={organization} />
+          <RemoteRunners />
+        </>
       ) : route.kind === 'reviews' ? (
         <section>
           <h1>Reviews</h1>
@@ -202,6 +207,7 @@ export function LiveWorkspace({
               />
               <RunHistory organization={organization} agentId={agent.id} />
               <ProviderSettings organization={organization} agent={agent} />
+              <ToolPermissions companyId={organization.companyId} agentId={agent.id} />
               <AgentAccess agentId={agent.id} />
             </>
           )}

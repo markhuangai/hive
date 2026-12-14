@@ -71,6 +71,9 @@ test(
     await request.fill('Forecast revenue.');
     await page.getByRole('button', { name: 'Send request' }).click();
     await page.getByRole('link', { name: 'Open NS-1' }).click();
+    const files = page.getByRole('region', { name: 'Handoff files' });
+    await expect.element(files.getByText('No files attached.')).toBeVisible();
+    await files.getByRole('button', { name: 'Refresh files' }).click();
     await page.getByRole('tab', { name: 'Conversation' }).click();
     await page.getByLabelText('Reply as Owner').fill('Use last quarter.');
     await page.getByRole('button', { name: 'Send reply' }).click();
@@ -119,6 +122,7 @@ test(
     expect((await readTicket('NS-1')).messages).toHaveLength(2);
     const settings = page.getByRole('link', { name: 'Settings' });
     await settings.click();
+    await exerciseRunnerSettings();
     await page.getByRole('button', { name: 'New connection' }).click();
     await page.getByLabelText('Connection name').fill('Company Claude');
     await page.getByLabelText('Base URL').fill('http://example.org');
@@ -138,15 +142,18 @@ test(
     await expect
       .element(page.getByRole('button', { name: 'Remove grant for Rowan' }))
       .toBeVisible();
+    await exerciseModelSettings();
     await page.getByRole('link', { name: 'Agents', exact: true }).click();
     await page.getByRole('link', { name: 'Rowan', exact: true }).click();
     await expect.element(page.getByText('Automation off', { exact: true })).toBeVisible();
+    await exerciseToolSettings();
     await page
       .getByRole('combobox', { name: 'Saved connection' })
       .selectOptions('Internal gateway');
+    await page
+      .getByRole('combobox', { name: 'Agent key' })
+      .selectOptions('Company key · Organization');
     await page.getByLabelText('Model ID').fill('model-a');
-    await page.getByText('Specify supported levels').click();
-    await page.getByLabelText('High', { exact: true }).click();
     await page.getByRole('combobox', { name: 'Thinking level' }).selectOptions('high');
     await page.getByRole('button', { name: 'Save provider settings' }).click();
     await expect.element(page.getByText(/Saved with Company key/)).toBeVisible();
@@ -238,6 +245,86 @@ test(
     await expect.element(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
   },
 );
+
+async function exerciseRunnerSettings() {
+  const runners = page.getByRole('region', { name: 'Remote runners' });
+  const button = (name: string) => runners.getByRole('button', { name, exact: true });
+  await expect.element(runners.getByText('No remote runners yet.')).toBeVisible();
+  await runners.getByLabelText('Runner name').fill('Workshop');
+  await button('Add runner').click();
+  await expect.element(button('Hide credential')).toBeVisible();
+  await expect.element(button('Add runner')).toBeDisabled();
+  await button('Hide credential').click();
+  await expect
+    .element(runners.getByRole('textbox', { name: 'Runner credential' }))
+    .not.toBeInTheDocument();
+  await expect.element(runners.getByText('Waiting for capabilities')).toBeVisible();
+  await button('Revoke Workshop').click();
+  await expect.element(runners.getByText('Revoked')).toBeVisible();
+}
+
+async function exerciseToolSettings() {
+  const area = page.getByRole('region', { name: 'Tool permissions' });
+  const modeFor = (name: string) => area.getByRole('combobox', { name, exact: true });
+  const modes = [modeFor('Files'), modeFor('Web'), modeFor('Shell')] as const;
+  const save = area.getByRole('button', { name: 'Save tool permissions' });
+  for (const mode of modes) await expect.element(mode).toHaveValue('off');
+  await modes[0].selectOptions('Read only');
+  await modes[1].selectOptions('Only listed hosts');
+  const hosts = area.getByRole('textbox', { name: /Allowed hosts/ });
+  const commands = area.getByRole('textbox', { name: /Allowed commands/ });
+  await hosts.fill('EXAMPLE.org');
+  await modes[2].selectOptions('Only listed commands');
+  await commands.fill('echo    report\nls');
+  await save.click();
+  await expect.element(area.getByText('Confirmed revision 1.')).toBeVisible();
+  await expect.element(hosts).toHaveValue('example.org');
+  await expect.element(commands).toHaveValue('echo report\nls');
+  for (const mode of modes) await mode.selectOptions('Off');
+  await save.click();
+  await expect.element(area.getByText('Confirmed revision 2.')).toBeVisible();
+  for (const mode of modes) await expect.element(mode).toHaveValue('off');
+}
+
+async function exerciseModelSettings() {
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const id = page.getByLabelText('Model ID or alias');
+  await button('Model support for Internal gateway').click();
+  await id.fill('model-a');
+  await page.getByLabelText('high', { exact: true }).click();
+  await button('Save model support').click();
+  await expect.element(id).not.toBeInTheDocument();
+  await button('New connection').click();
+  await page.getByLabelText('Connection name').fill('Pricing');
+  await page.getByRole('combobox', { name: 'Provider type' }).selectOptions('OpenAI-compatible');
+  await page.getByLabelText('Base URL').fill(inject('providerUrl') + '/v1');
+  await button('Save connection').click();
+  const open = async () => {
+    await button('Model pricing for Pricing').click();
+    await id.fill('budget-alias');
+  };
+  await open();
+  await page.getByLabelText('Catalog provider ID').fill('vendor');
+  await page.getByLabelText('Catalog model ID').fill('actual-model');
+  await button('Look up price').click();
+  await expect.element(page.getByText(/Preview · vendor/)).toBeVisible();
+  await button('Save catalog price').click();
+  await expect.element(page.getByText(/budget-alias · models.dev/)).toBeVisible();
+  await open();
+  await page.getByLabelText('Input price').fill('1.5');
+  await page.getByLabelText('Output price').fill('4');
+  await page.getByLabelText('Cache read price').fill('0');
+  await page.getByLabelText('Cache write price').fill('0.1');
+  await page.getByLabelText('Reasoning price').fill('5');
+  await button('Save custom price').click();
+  await expect.element(page.getByText(/budget-alias · override/)).toBeVisible();
+  await open();
+  await page.getByLabelText('Catalog model ID').fill('unknown');
+  await button('Look up price').click();
+  await expect.element(page.getByText(/No catalog price/)).toBeVisible();
+  await button('Restore catalog price').click();
+  await expect.element(page.getByText(/budget-alias · models.dev/)).toBeVisible();
+}
 
 async function exerciseRuntime(root: Agent) {
   const link = (name: string) => page.getByRole('link', { name, exact: true });

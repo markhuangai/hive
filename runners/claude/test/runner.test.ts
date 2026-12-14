@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createServer, request } from 'node:http';
 import { read } from '../src/http.ts';
@@ -235,6 +235,9 @@ test('a model lookup sends one HTTPS request with the approved prefix, rejects r
 
 function assignment(): Start {
   return {
+    provider: 'claude',
+    price: null,
+    toolPolicy: { files: 'off', web: 'off', hosts: [], shell: 'off', commands: [] },
     attemptId: randomUUID(),
     operationId: randomUUID(),
     installationId: randomUUID(),
@@ -259,6 +262,27 @@ function assignment(): Start {
     keyVersion: 1,
   };
 }
+
+for (const endpoint of ['/v1/start', '/v1/reserve']) {
+  test(endpoint + ' accepts a ticket prompt larger than one MiB', async (t) => {
+    const { call } = await setup(t);
+    const job = {
+      ...assignment(),
+      prompt: 'x'.repeat(1024 * 1024),
+      ...(endpoint === '/v1/reserve' ? { instance: randomUUID(), runnerId: randomUUID() } : {}),
+    };
+    assert.equal((await call(endpoint, job)).status, 200);
+  });
+}
+
+test('the host reserves remote inference once and refuses a changed assignment', async (t) => {
+  const { call } = await setup(t);
+  const job = { ...assignment(), instance: randomUUID(), runnerId: randomUUID() };
+  assert.equal((await call('/v1/reserve', job)).status, 200);
+  assert.equal((await call('/v1/reserve', job)).status, 200);
+  assert.equal((await call('/v1/reserve', { ...job, model: 'other' })).status, 409);
+  assert.equal((await call('/v1/status')).data.workspace, false);
+});
 
 test('runner health probe requires a live socket and matching service credential', async (t) => {
   const { dir } = await setup(t);
@@ -411,7 +435,7 @@ test(
   },
 );
 
-type Pause = 'before delivery' | 'after commit';
+type Pause = 'before delivery' | 'after commit' | 'lost receipt';
 
 async function pauseTool(t: TestContext, dir: string, when: Pause) {
   const core = mkdtempSync(join(dir, 'core-'));
@@ -421,6 +445,14 @@ async function pauseTool(t: TestContext, dir: string, when: Pause) {
   const received = Promise.withResolvers<number>();
   const relay = createServer(async (req, res) => {
     const body = await read(req);
+    if (
+      when === 'lost receipt' &&
+      req.url === '/v1/tool' &&
+      JSON.parse(body.toString()).stage === 'result'
+    ) {
+      res.writeHead(503).end();
+      return;
+    }
     const call =
       req.url === '/mcp' &&
       req.method === 'POST' &&
@@ -554,6 +586,7 @@ async function company(t: TestContext, noRetries = false, pause?: Pause) {
       ...fields,
     });
     revision = saved.revision;
+    return revision;
   }
   const ciphertext = await seal(key);
   async function replaceKey(id: string, privateOwner: string | null, version: number) {
@@ -583,6 +616,8 @@ async function company(t: TestContext, noRetries = false, pause?: Pause) {
   });
   await save({ kind: 'grant', id: keyId, agentId, grant: true });
   await save({ kind: 'approve', id: keyId, connectionId, destinationRevision: 1 });
+  for (const model of ['claude-sonnet-4-6', 'model-a', 'model-b'])
+    await save({ kind: 'support', connectionId, model, levels: ['high'] });
   const binding = {
     kind: 'binding',
     agentId,
@@ -595,6 +630,52 @@ async function company(t: TestContext, noRetries = false, pause?: Pause) {
     levels: ['high'],
     enabled: true,
   };
+  async function retry(attemptId: string) {
+    revision = (await api('runtime', { action: 'retry', operationId: randomUUID(), attemptId }))
+      .revision;
+  }
+  const modelKeys: Record<string, string> = {};
+  async function destination(
+    agentId: string,
+    model: string,
+    provider: 'claude' | 'openai',
+    prefix: string,
+    shared = false,
+  ) {
+    const keyId = shared ? binding.keyId : randomUUID();
+    const connectionId = randomUUID();
+    if (!shared) {
+      const operationId = randomUUID();
+      const value = randomBytes(32).toString('base64url');
+      const encrypted = await seal(value, { privateOwner: agentId, operationId, secretId: keyId });
+      await save({
+        kind: 'key',
+        id: keyId,
+        operationId,
+        privateOwner: agentId,
+        version: 1,
+        name: model,
+        ciphertext: encrypted,
+      });
+      modelKeys[model] = value;
+    }
+    const staging = join(dir, randomUUID());
+    writeFileSync(staging, JSON.stringify(modelKeys), { mode: 0o600, flag: 'wx' });
+    renameSync(staging, join(dir, 'expected-by-model.json'));
+    const destinationRevision = await save({
+      kind: 'connection',
+      id: connectionId,
+      name: model,
+      provider,
+      enabled: true,
+      baseUrl: baseUrl + prefix,
+    });
+    await save({ kind: 'approve', id: keyId, connectionId, destinationRevision });
+    await save({ kind: 'support', connectionId, model, levels: ['high'] });
+    if (provider === 'openai')
+      await save({ kind: 'price', connectionId, model, rates: { input: 1, output: 2 } });
+    return { ...binding, keyId, agentId, connectionId, model };
+  }
   async function waitForAttempt(index = 0) {
     let last;
     for (let i = 0; i < 250; i++) {
@@ -670,6 +751,8 @@ async function company(t: TestContext, noRetries = false, pause?: Pause) {
   return {
     relay,
     releaseProvider: () => writeFileSync(join(dir, 'release'), ''),
+    destination,
+    retry,
     api,
     call,
     binding,
@@ -691,7 +774,8 @@ test(
   'a native SDK assignment commits through scoped Hive MCP once with its exact model, effort and tool list',
   { timeout: 35000 },
   async (t) => {
-    const { api, call, binding, save, waitForAttempt, script, sends, reports } = await company(t);
+    const { api, call, binding, save, waitForAttempt, script, sends, reports, collect } =
+      await company(t);
     const answer = randomUUID();
     script([
       {
@@ -706,18 +790,22 @@ test(
     assert.equal(attempt.tool, 'ticket_message_append');
     const detail = await api('tickets/NS-1');
     assert.equal(detail.messages.filter((m: { body: string }) => m.body === answer).length, 1);
+    const permissions = collect([answer]).runner.filter((e) => e.event === 'runner.permission');
+    assert.equal(permissions.length, 1);
+    assert.equal(permissions[0]?.tool, 'ticket_message_append');
     const requests = sends();
     assert.equal(requests.length, 1);
     assert.equal(requests[0].model, binding.model);
     assert.equal(requests[0].effort, 'high');
     assert.equal(requests[0].path, '/prefix/v1/messages');
     assert.equal(requests[0].keyMatched, true);
-    assert.deepEqual(
-      requests[0].tools.sort(),
-      ['child', 'clarify', 'delegate', 'message_append', 'question', 'read', 'submit'].map(
+    assert.deepEqual(requests[0].tools.sort(), [
+      'mcp__hive__attachment_list',
+      'mcp__hive__attachment_read',
+      ...['child', 'clarify', 'delegate', 'message_append', 'question', 'read', 'submit'].map(
         (t) => 'mcp__hive__ticket_' + t,
       ),
-    );
+    ]);
     const resume = await call('/v1/status/' + attempt.id + '?after=1');
     assert.equal((resume.data.events as { kind: string }[])[0]?.kind, 'exit');
   },
@@ -829,63 +917,65 @@ test(
   },
 );
 
-for (const when of ['before delivery', 'after commit'] as const) {
-  test(
-    'native SDK assignment fences a ticket write when cancelled ' + when,
-    { timeout: 35000 },
-    async (t) => {
-      const { api, binding, save, script, relay, waitForAttempt, sends } = await company(
-        t,
-        false,
-        when,
-      );
-      assert.ok(relay);
-      const operationId = randomUUID();
-      script([
-        {
-          tool: 'ticket_message_append',
-          input: { operationId, ticketKey: '$ticketKey', body: randomUUID() },
-        },
-      ]);
-      await save({ ...binding, effort: 'high' });
-      await api('tickets', { body: randomUUID(), operationId: randomUUID() });
-      await relay.paused;
-      const committed = when === 'after commit';
-      const active = (await api('runtime')).attempts[0];
-      assert.equal(active.status, 'running');
-      assert.equal(active.tool, committed ? 'ticket_message_append' : null);
-      const initial = await api('tickets/NS-1');
-      assert.equal(initial.messages.length, committed ? 2 : 1);
-      await api('runtime', { action: 'cancel', operationId: randomUUID(), attemptId: active.id });
-      relay.resume();
-      assert.equal(await relay.received, committed ? 200 : 401);
-      const final = await waitForAttempt();
-      assert.equal(final.id, active.id);
-      assert.equal(final.status, committed ? 'completed' : 'cancelled');
-      assert.equal(final.tool, active.tool);
-      if (committed) {
-        assert.equal(final.reason, 'tool-committed');
-        const denied = await api(
-          'runtime',
-          { action: 'retry', operationId: randomUUID(), attemptId: active.id },
-          undefined,
-          409,
+for (const adapter of ['native SDK', 'OpenAI'])
+  for (const when of ['before delivery', 'after commit'] as const) {
+    test(
+      adapter + ' assignment fences a ticket write when cancelled ' + when,
+      { timeout: 35000 },
+      async (t) => {
+        const { api, binding, save, script, relay, waitForAttempt, sends, destination } =
+          await company(t, false, when);
+        assert.ok(relay);
+        const operationId = randomUUID();
+        script([
+          {
+            tool: 'ticket_message_append',
+            input: { operationId, ticketKey: '$ticketKey', body: randomUUID() },
+          },
+        ]);
+        const choice =
+          adapter === 'OpenAI'
+            ? await destination(binding.agentId, 'chat', 'openai', '/chat/v1')
+            : binding;
+        await save({ ...choice, effort: 'high' });
+        await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+        await relay.paused;
+        const committed = when === 'after commit';
+        const active = (await api('runtime')).attempts[0];
+        assert.equal(active.status, 'running');
+        assert.equal(active.tool, committed ? 'ticket_message_append' : null);
+        const initial = await api('tickets/NS-1');
+        assert.equal(initial.messages.length, committed ? 2 : 1);
+        await api('runtime', { action: 'cancel', operationId: randomUUID(), attemptId: active.id });
+        relay.resume();
+        assert.equal(await relay.received, committed ? 200 : 401);
+        const final = await waitForAttempt();
+        assert.equal(final.id, active.id);
+        assert.equal(final.status, committed ? 'completed' : 'cancelled');
+        assert.equal(final.tool, active.tool);
+        if (committed) {
+          assert.equal(final.reason, 'tool-committed');
+          const denied = await api(
+            'runtime',
+            { action: 'retry', operationId: randomUUID(), attemptId: active.id },
+            undefined,
+            409,
+          );
+          assert.equal(denied.code, 'stale-attempt');
+        }
+        const ticket = await api('tickets/NS-1');
+        assert.equal(ticket.ticket.activityCount, initial.ticket.activityCount);
+        assert.equal(ticket.messages.length, initial.messages.length);
+        assert.equal(
+          ticket.messages.filter((m: { operationId: string }) => m.operationId === operationId)
+            .length,
+          committed ? 1 : 0,
         );
-        assert.equal(denied.code, 'stale-attempt');
-      }
-      const ticket = await api('tickets/NS-1');
-      assert.equal(ticket.ticket.activityCount, initial.ticket.activityCount);
-      assert.equal(ticket.messages.length, initial.messages.length);
-      assert.equal(
-        ticket.messages.filter((m: { operationId: string }) => m.operationId === operationId)
-          .length,
-        committed ? 1 : 0,
-      );
-      assert.equal((await api('runtime')).attempts.length, 1);
-      assert.equal(sends().length, 1);
-    },
-  );
-}
+        assert.equal((await api('runtime')).attempts.length, 1);
+        assert.equal(sends().length, 1);
+      },
+    );
+  }
 
 test(
   'native SDK assignment replacement requires owner reconciliation before a fresh attempt and one effect',
@@ -934,8 +1024,68 @@ for (const [reason, step] of [
   ['provider-redirect', { status: 307, location: 'https://127.0.0.1:1/unapproved' }],
   ['provider-rejected', { status: 400 }],
   ['provider-rate-limit', { status: 429 }],
+  ['provider-response-too-large', { oversizedStream: true }],
   ['refusal', { stopReason: 'refusal', text: 'I cannot continue.' }],
 ] as const) {
+  test('remote Claude gateway reports ' + reason, async (t) => {
+    const { call, dir, key, context, seal, baseUrl } = await setup(t, true, true);
+    const job = {
+      ...assignment(),
+      instance: randomUUID(),
+      runnerId: randomUUID(),
+      keyId: context.secretId,
+    };
+    assert.equal((await call('/v1/reserve', job)).status, 200);
+    const ciphertext = await seal(key);
+    const socket = join(dir, 'hive.sock');
+    const service = readFileSync(join(dir, 'service'), 'utf8').trim();
+    const relay = createServer((req, res) => {
+      if (req.url === '/v1/authorize') {
+        res.end(JSON.stringify({ context, ciphertext, baseUrl }));
+        return;
+      }
+      const upstream = request(
+        {
+          socketPath: join(dir, 'runner.sock'),
+          path: '/v1/relay',
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer ' + service,
+            'x-hive-attempt': job.attemptId,
+            'content-type': 'application/json',
+          },
+        },
+        (response) => {
+          res.writeHead(response.statusCode!, response.headers);
+          response.on('error', () => res.destroy()).pipe(res);
+        },
+      );
+      upstream.on('error', () => res.destroy());
+      req.pipe(upstream);
+    });
+    relay.listen(socket);
+    await once(relay, 'listening');
+    t.after(() => {
+      relay.close();
+    });
+    writeFileSync(join(dir, 'script.json'), JSON.stringify([step]));
+    const bridge = await gateway(socket, job, undefined, new AbortController().signal);
+    t.after(bridge.close);
+    const response = await fetch(bridge.url + '/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': bridge.apiKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: job.model,
+        output_config: { effort: job.effort },
+        tools: [{ name: 'mcp__hive__ticket_read' }],
+        stream: true,
+      }),
+    });
+    if (reason === 'provider-response-too-large')
+      await response.arrayBuffer().catch((error) => assert.match(error.message, /terminated/));
+    else await response.arrayBuffer();
+    assert.equal(bridge.failure(), reason);
+  });
   test(
     'native SDK assignment reports ' + reason + ' without a retry, fallback or committed action',
     { timeout: 35000 },
@@ -956,48 +1106,54 @@ for (const [reason, step] of [
   );
 }
 
-async function concurrentAgents(t: TestContext, steps: unknown[]) {
-  const scenario = await company(t);
-  const { api, save, binding, script, sends, workers, reports } = scenario;
-  const agentId = 'agent-' + randomUUID();
-  await api('organization', {
-    expectedRevision: 0,
-    change: {
-      kind: 'sme',
-      name: 'Ben',
-      agentId,
-      managerId: binding.agentId,
-      role: '',
-      responsibilities: 'Forecast',
-      scale: 1,
-    },
-  });
+async function assignments({ api, binding }: Awaited<ReturnType<typeof company>>, names: string[]) {
   const { token } = await api('agent-credential', {
     agentId: binding.agentId,
     operationId: randomUUID(),
   });
+  const agents: string[] = [];
+  for (const [index, name] of names.entries()) {
+    const agentId = 'agent-' + randomUUID();
+    await api('organization', {
+      expectedRevision: index,
+      change: {
+        kind: 'sme',
+        name,
+        agentId,
+        managerId: binding.agentId,
+        role: '',
+        responsibilities: 'Forecast',
+        scale: 1,
+      },
+    });
+    agents.push(agentId);
+    const ticketKey = 'NS-' + (index + 1);
+    await api('tickets', { operationId: randomUUID(), body: randomUUID() });
+    const { ticket } = await api('tickets/claim', { operationId: randomUUID(), ticketKey }, token);
+    await api(
+      'tickets/' + ticketKey + '/delegate',
+      {
+        operationId: randomUUID(),
+        recipientId: agentId,
+        expectedRevision: index + 1,
+        expectedActivityCount: ticket.activityCount,
+        expectedMessageCount: ticket.messageCount,
+        expectedAttemptId: ticket.state.executionAttemptId,
+        title: 'Quote',
+        outcome: 'Calculate costs',
+        context: 'Forecast',
+      },
+      token,
+    );
+  }
   await api('tickets', { operationId: randomUUID(), body: randomUUID() });
-  const { ticket } = await api(
-    'tickets/claim',
-    { operationId: randomUUID(), ticketKey: 'NS-1' },
-    token,
-  );
-  await api(
-    'tickets/NS-1/delegate',
-    {
-      operationId: randomUUID(),
-      recipientId: agentId,
-      expectedRevision: 1,
-      expectedActivityCount: ticket.activityCount,
-      expectedMessageCount: ticket.messageCount,
-      expectedAttemptId: ticket.state.executionAttemptId,
-      title: 'Quote',
-      outcome: 'Calculate costs',
-      context: 'Forecast',
-    },
-    token,
-  );
-  await api('tickets', { operationId: randomUUID(), body: randomUUID() });
+  return [...agents, binding.agentId];
+}
+
+async function concurrentAgents(t: TestContext, steps: unknown[]) {
+  const scenario = await company(t);
+  const { save, binding, script, sends, workers, reports } = scenario;
+  const agentId = (await assignments(scenario, ['Ben']))[0]!;
   script(steps);
   await save({ kind: 'grant', id: binding.keyId, agentId, grant: true });
   await save({ ...binding, model: 'model-a', effort: 'high' });
@@ -1455,7 +1611,14 @@ test(
       connectionId,
       destinationRevision: second.destinationRevision,
     });
-    await save({ ...binding, model: 'model-b', effort: null, keyId: privateId, connectionId });
+    await save({
+      ...binding,
+      model: 'model-b',
+      effort: null,
+      levels: [],
+      keyId: privateId,
+      connectionId,
+    });
     await api('tickets/NS-1/messages', { operationId: randomUUID(), body: randomUUID() });
     assert.equal((await waitForAttempt(1)).status, 'completed', reports().join(', '));
     assert.deepEqual(
@@ -1534,5 +1697,349 @@ test(
       messages.filter((m: { operationId: string }) => m.operationId === operationId).length,
       1,
     );
+  },
+);
+
+for (const provider of ['claude', 'openai']) {
+  test(
+    provider + ' stops after an unconfirmed local tool receipt',
+    { timeout: 35000 },
+    async (t) => {
+      const { api, binding, save, destination, script, waitForAttempt, sends, reports } =
+        await company(t, false, 'lost receipt');
+      const chosen =
+        provider === 'claude'
+          ? binding
+          : await destination(binding.agentId, 'wire', 'openai', '/v1');
+      await api('tool-policy', {
+        operationId: randomUUID(),
+        expectedRevision: (await api('tool-policy')).revision,
+        agentId: binding.agentId,
+        files: 'off',
+        web: 'allowlist',
+        hosts: ['localhost'],
+        shell: 'off',
+        commands: [],
+      });
+      script([
+        { tool: 'web_read', input: { url: 'https://localhost/' } },
+        {
+          tool: 'ticket_message_append',
+          input: { operationId: randomUUID(), ticketKey: '$ticketKey', body: randomUUID() },
+        },
+      ]);
+      await save(chosen);
+      await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+      const result = await waitForAttempt();
+      assert.equal(result.reason, 'tool-unconfirmed', reports().join(', '));
+      assert.equal(sends().length, 1);
+      assert.equal(result.tool, null);
+      assert.equal((await api('runtime')).toolCalls[0].outcome, 'uncertain');
+    },
+  );
+}
+
+test(
+  'OpenAI assignment returns only confirmed invalid input with the original tool call ID',
+  { timeout: 35000 },
+  async (t) => {
+    const { api, binding, save, destination, script, waitForAttempt, sends, reports } =
+      await company(t);
+    const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1');
+    await api('tool-policy', {
+      operationId: randomUUID(),
+      expectedRevision: (await api('tool-policy')).revision,
+      agentId: binding.agentId,
+      files: 'off',
+      web: 'allowlist',
+      hosts: ['example.org'],
+      shell: 'off',
+      commands: [],
+    });
+    const id = randomUUID();
+    script([
+      {
+        tool: 'web_read',
+        calls: [{ id, type: 'function', function: { name: 'web_read', arguments: '{}' } }],
+      },
+      { tool: 'web_read', input: { url: 'https://denied.invalid/' } },
+    ]);
+    await save(chosen);
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    const result = await waitForAttempt();
+    assert.equal(sends().length, 2, reports().join(', '));
+    assert.equal(sends()[1].rejectedCall, id);
+    assert.equal(result.reason, 'tool-rejected');
+    assert.equal(result.costUsd, 62 / 1e6);
+  },
+);
+
+test(
+  'OpenAI assignment retains prior spend when the next send is denied',
+  { timeout: 35000 },
+  async (t) => {
+    const {
+      api,
+      binding,
+      save,
+      destination,
+      script,
+      waitForAttempt,
+      sends,
+      reports,
+      releaseProvider,
+    } = await company(t);
+    const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1', true);
+    script([
+      { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
+      { status: 503, hold: true },
+    ]);
+    await save(chosen);
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    for (let i = 0; i < 400 && sends().length < 2; i++) await delay(25);
+    assert.equal(sends().length, 2, reports().join(', '));
+    await save({ kind: 'grant', id: binding.keyId, agentId: binding.agentId, grant: false });
+    releaseProvider();
+    const result = await waitForAttempt();
+    assert.equal(result.reason, 'authorize-denied', reports().join(', '));
+    assert.equal(sends().length, 2);
+    assert.equal(result.costUsd, 31 / 1e6);
+  },
+);
+
+test(
+  'OpenAI assignment pins a price through a retry and stops at a terminal tool before another tool or send',
+  { timeout: 35000 },
+  async (t) => {
+    const {
+      api,
+      binding,
+      save,
+      destination,
+      script,
+      waitForSend,
+      waitForAttempt,
+      releaseProvider,
+      reports,
+      sends,
+      collect,
+    } = await company(t);
+    const chosen = await destination(binding.agentId, 'wire/alias', 'openai', '/gateway/v1');
+    const firstOperation = randomUUID();
+    script([
+      { status: 429, hold: true },
+      { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
+      {
+        tool: 'ticket_message_append',
+        calls: ['Answer', 'Must not execute'].map((body) => ({
+          id: randomUUID(),
+          type: 'function',
+          function: {
+            name: 'ticket_message_append',
+            arguments: JSON.stringify({
+              operationId: body === 'Answer' ? firstOperation : randomUUID(),
+              ticketKey: 'NS-1',
+              body,
+            }),
+          },
+        })),
+      },
+    ]);
+    await save({ ...chosen, effort: 'high' });
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    await waitForSend();
+    const updated = await save({
+      kind: 'price',
+      connectionId: chosen.connectionId,
+      model: chosen.model,
+      rates: { input: 0, output: 0 },
+    });
+    releaseProvider();
+    const first = await waitForAttempt();
+    assert.equal(first.status, 'completed', reports().join(', '));
+    assert.equal(first.costUsd, 62 / 1e6);
+    const { messages } = await api('tickets/NS-1');
+    assert.equal(messages.length, 2);
+    assert.equal(
+      messages.find((message: { operationId: string }) => message.operationId === firstOperation)
+        ?.body,
+      'Answer',
+    );
+    const tools = collect(['Answer', 'Must not execute']).runner.filter(
+      (entry) => entry.event === 'runner.tool' && entry.executionAttemptId === first.id,
+    );
+    assert.deepEqual(
+      tools.map((entry) => entry.tool),
+      ['ticket_read', 'ticket_message_append'],
+    );
+    assert.equal(tools[1]?.operationId, firstOperation);
+    assert.equal(first.price.rates.output, 2);
+    assert.equal(sends().length, 3);
+    assert.ok(
+      sends().every(
+        (r) =>
+          r.keyMatched &&
+          r.effort === 'high' &&
+          r.model === chosen.model &&
+          r.path === '/gateway/v1/chat/completions',
+      ),
+    );
+    await api('tickets/NS-1/messages', { body: randomUUID(), operationId: randomUUID() });
+    const second = await waitForAttempt(1);
+    assert.equal(second.reason, 'no-submission');
+    assert.equal(second.price.revision, updated);
+    assert.equal(second.costUsd, 0);
+    assert.equal(sends().length, 4);
+  },
+);
+
+for (const action of ['remove grant', 'disable automation'])
+  test(
+    'OpenAI assignment rechecks access after a transient failure without fallback · ' + action,
+    { timeout: 35000 },
+    async (t) => {
+      const {
+        api,
+        binding,
+        save,
+        destination,
+        script,
+        waitForSend,
+        waitForAttempt,
+        releaseProvider,
+        reports,
+        sends,
+        collect,
+      } = await company(t);
+      const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1', true);
+      script([{ status: 503, hold: true }]);
+      await save(chosen);
+      const marker = randomUUID();
+      await api('tickets', { body: marker, operationId: randomUUID() });
+      await waitForSend();
+      await save(
+        action === 'disable automation'
+          ? { kind: 'off', agentId: binding.agentId }
+          : { kind: 'grant', id: binding.keyId, agentId: binding.agentId, grant: false },
+      );
+      releaseProvider();
+      const result = await waitForAttempt();
+      assert.equal(result.reason, 'authorize-denied', reports().join(', '));
+      assert.equal(sends().length, 1);
+      assert.equal(sends()[0].path, '/v1/chat/completions');
+      assert.equal(sends()[0].keyMatched, true);
+      const { service, runner } = collect([marker]);
+      const outbound = runner.find((e) => e.event === 'provider.use' && e.providerStatus === 503);
+      assert.ok(outbound?.requestId && outbound.adapter === 'openai');
+      const events = service.filter((e) => e.executionAttemptId === outbound.executionAttemptId);
+      assert.equal(events.filter((e) => e.event === 'provider.use' && e.admitted).length, 1);
+      const denied = events.find((e) => e.event === 'provider.use' && e.outcome === 'denied');
+      assert.equal(denied?.level, 'WARN');
+      assert.equal(denied?.operationId, outbound.operationId);
+      assert.equal(
+        denied?.reason,
+        action === 'disable automation' ? 'automation-off' : 'key-access-denied',
+      );
+      assert.ok(events.some((e) => e.event === 'runtime.exit' && e.reason === 'authorize-denied'));
+    },
+  );
+
+test(
+  'OpenAI assignment stops on invalid tool calls, missing usage, budget, turns and timeout with no effect',
+  { timeout: 45000 },
+  async (t) => {
+    const { api, binding, save, destination, script, waitForAttempt, reports, sends, retry } =
+      await company(t);
+    const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1');
+    const read = { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } };
+    const duplicate = {
+      id: 'duplicate',
+      type: 'function',
+      function: { name: 'ticket_read', arguments: '{}' },
+    };
+    const cases = [
+      [{ tool: 'outside_scope' }, 'unexpected-tools', {}],
+      [{ ...read, arguments: '{bad' }, 'invalid-tool-arguments', {}],
+      [{ ...read, calls: [duplicate, duplicate] }, 'duplicate-tool-call', {}],
+      [{ ...read, usage: null }, 'missing-usage', {}],
+      [
+        { ...read, usage: { prompt_tokens: 1, completion_tokens: 10, total_tokens: 4 } },
+        'invalid-usage',
+        {},
+      ],
+      [read, 'budget-limit', { budget: 0.00001 }],
+      [read, 'turn-limit', { maxTurns: 1 }],
+      [{ stall: true }, 'timeout', { seconds: 2 }],
+    ] as const;
+    script(cases.map(([step]) => step));
+    let previous: string | undefined;
+    let count = 0;
+    for (const [, reason, limits] of cases) {
+      await save({ ...chosen, ...limits });
+      if (previous) await retry(previous);
+      else await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+      const result = await waitForAttempt(count++);
+      assert.equal(result.reason, reason, reports().slice(-7).join(', '));
+      assert.equal(result.tool, null);
+      if (reason === 'missing-usage' || reason === 'invalid-usage')
+        assert.equal(result.costUsd, null);
+      assert.equal(sends().length, count);
+      previous = result.id;
+    }
+    assert.equal((await api('tickets/NS-1')).messages.length, 1);
+  },
+);
+
+test(
+  'OpenAI assignments isolate mixed simultaneous Claude and compatible gateways including a shared endpoint',
+  { timeout: 40000 },
+  async (t) => {
+    const scenario = await company(t);
+    const { api, save, destination, script, reports, sends, releaseProvider } = scenario;
+    const agents = await assignments(scenario, ['Ben', 'Ada', 'Casey', 'Alex']);
+    const profiles = [
+      ['claude', 'model-east', '/east', 'high'],
+      ['claude', 'model-west', '/west', null],
+      ['openai', 'model-chat', '/chat/v1', 'high'],
+      ['openai', 'shared-left', '/shared/v1', 'high'],
+      ['openai', 'shared-right', '/shared/v1', null],
+    ] as const;
+    script(profiles.map(() => ({ hold: true })));
+    for (const [i, [provider, model, prefix, effort]] of profiles.entries()) {
+      const choice = await destination(agents[i]!, model, provider, prefix);
+      await save({ ...choice, effort });
+    }
+    for (let n = 0; n < 200 && sends().length < profiles.length; n++) await delay(100);
+    const requests = sends();
+    assert.equal(requests.length, profiles.length, reports().join(', '));
+    assert.ok(
+      (await api('runtime')).attempts.every((a: { status: string }) => a.status === 'running'),
+    );
+    for (const [provider, model, prefix, effort] of profiles) {
+      const sent = requests.find((r) => r.model === model);
+      assert.ok(sent?.keyMatched);
+      assert.equal(
+        sent.path,
+        prefix + (provider === 'claude' ? '/v1/messages' : '/chat/completions'),
+      );
+      assert.equal(sent.effort, effort);
+      assert.equal(
+        sent.tools.some((n: string) => n.endsWith('ticket_message_append')),
+        model === 'shared-right',
+      );
+    }
+    releaseProvider();
+    for (let n = 0; n < 100; n++) {
+      const { attempts } = await api('runtime');
+      if (attempts.every((a: { status: string }) => a.status === 'failed')) break;
+      await delay(100);
+    }
+    const { attempts } = await api('runtime');
+    assert.equal(attempts.length, profiles.length);
+    assert.ok(
+      attempts.every((a: { reason: string }) => a.reason === 'no-submission'),
+      reports().join(', '),
+    );
+    assert.equal(sends().length, profiles.length);
   },
 );

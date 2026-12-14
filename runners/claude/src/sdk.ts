@@ -73,7 +73,7 @@ async function outcome(session: Query): Promise<Result> {
 export async function execute(
   socket: string,
   job: Start,
-  vault: Vault,
+  vault: Vault | undefined,
   controller: AbortController,
 ): Promise<Result> {
   const { signal } = controller;
@@ -98,6 +98,12 @@ export async function execute(
     if (privileged) await chown(work, 10002, 10002);
     bridge = await gateway(socket, job, vault, signal);
     signal.throwIfAborted();
+    if (job.provider === 'openai') {
+      const { runOpenAI } = await import('./openai.ts');
+      return await runOpenAI(job, bridge, signal);
+    }
+    if (job.effort === 'none' || job.effort === 'minimal')
+      throw new RunFailure('unexpected-effort');
     const tools = new Set(job.tools.map((name) => 'mcp__hive__' + name));
     const env = {
       PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -134,10 +140,19 @@ export async function execute(
             alwaysLoad: true,
           },
         },
-        canUseTool: async (name) =>
-          tools.has(name)
+        canUseTool: async (name, input) => {
+          const tool = name.replace(/^mcp__hive__/, '');
+          const allowed = tools.has(name) && bridge?.authorize(tool, input);
+          log(
+            allowed ? 'info' : 'warn',
+            'runner.permission',
+            { tool: tools.has(name) ? tool : 'unknown', outcome: allowed ? 'allowed' : 'denied' },
+            job,
+          );
+          return allowed
             ? { behavior: 'allow' }
-            : { behavior: 'deny', message: 'Only assigned Hive tools are available.' },
+            : { behavior: 'deny', message: 'Only assigned Hive tools are available.' };
+        },
         model: job.model,
         ...(job.effort !== null ? { effort: job.effort } : {}),
         maxTurns: job.maxTurns,

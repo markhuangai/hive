@@ -101,6 +101,7 @@ const remote =
     '/provider.ts',
   ]).status !== 0;
 if (remote) source.push('-f', 'tests/self-host/remote-engine.yaml');
+if (!paid) source.push('-f', 'compose.tools.yaml');
 const restored = [...source, '-f', 'tests/self-host/recovered.yaml'];
 const proof = [];
 
@@ -323,6 +324,7 @@ async function configure(call, agentId, destination) {
     levels: paid ? [] : ['high'],
     effort: paid ? null : 'high',
   };
+  if (!paid) await save({ kind: 'support', connectionId, model: limits.model, levels: ['high'] });
   await save(profile);
   if (paid) return;
   const ben = 'agent-' + randomUUID(),
@@ -345,7 +347,14 @@ async function configure(call, agentId, destination) {
     });
   }
   await save({ kind: 'grant', id: keyId, agentId: ben, grant: true });
-  await save({ ...profile, agentId: ben, model: 'claude-haiku-4-5', effort: null, maxTurns: 2 });
+  await save({
+    ...profile,
+    agentId: ben,
+    model: 'claude-haiku-4-5',
+    levels: [],
+    effort: null,
+    maxTurns: 2,
+  });
   const personal = await encrypted('Private', ada);
   await save({ kind: 'key', operationId: personal.operationId, ...personal.key });
   await save({ kind: 'approve', id: personal.key.id, connectionId, destinationRevision });
@@ -361,11 +370,19 @@ const requests = () =>
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-function script(body, delayMs) {
+function script(body, delayMs, handoff) {
+  const steps = [];
+  if (handoff) {
+    steps.push(
+      { tool: 'file_write', delayMs, input: { path: handoff.name, content: handoff.text } },
+      { tool: 'attachment_publish', input: { path: handoff.name, operationId: '$operationId' } },
+    );
+  }
   const script = JSON.stringify([
+    ...steps,
     {
       tool: 'ticket_message_append',
-      delayMs,
+      delayMs: handoff ? 0 : delayMs,
       input: { operationId: '$operationId', ticketKey: '$ticketKey', body },
     },
   ]);
@@ -396,19 +413,60 @@ async function verifyEffect(call, token, answer, index) {
   assert.equal(ticket.messages.filter((m) => m.body === answer).length, 1);
   if (!paid) {
     const sends = requests();
-    assert.equal(sends.length, index + 1);
+    assert.equal(sends.length, index + 3);
     assert.ok(
       sends.every(
-        (send) =>
+        (send, i) =>
           send.keyMatched &&
           send.model === limits.model &&
           send.effort === 'high' &&
           send.path === '/prefix/v1/messages' &&
           send.tools.length &&
-          send.tools.every((name) => name.startsWith('mcp__hive__ticket_')),
+          send.tools.includes('mcp__hive__attachment_list') &&
+          send.tools.includes('mcp__hive__attachment_read') &&
+          send.tools.includes('mcp__hive__attachment_publish') === i < 3 &&
+          send.tools.every(
+            (name) =>
+              name.startsWith('mcp__hive__ticket_') ||
+              ['mcp__hive__attachment_list', 'mcp__hive__attachment_read'].includes(name) ||
+              (i < 3 &&
+                ['file_read', 'file_write', 'attachment_publish', 'attachment_copy'].some(
+                  (tool) => name === 'mcp__hive__' + tool,
+                )),
+          ),
       ),
     );
   }
+}
+
+async function setFiles(call, agentId, files) {
+  const { revision } = await call('tool-policy');
+  await call('tool-policy', {
+    operationId: randomUUID(),
+    expectedRevision: revision,
+    agentId,
+    files,
+    web: 'off',
+    hosts: [],
+    shell: 'off',
+    commands: [],
+  });
+}
+
+async function verifyHandoff(call, page, handoff) {
+  const path = 'tickets/NS-1/attachments';
+  const { attachments } = await call(path);
+  assert.equal(attachments.length, 1);
+  const [file] = attachments;
+  assert.ok(file.name === handoff.name && file.size === Buffer.byteLength(handoff.text));
+  assert.equal(file.digest, createHash('sha256').update(handoff.text).digest('hex'));
+  const response = await page.request.get(url + '/api/' + path + '/' + file.id);
+  assert.equal(response.status(), 200);
+  assert.ok((await response.body()).equals(Buffer.from(handoff.text)));
+  const { toolCalls } = await call('runtime');
+  assert.ok(toolCalls.some((row) => row.tool === 'file_write' && row.outcome === 'completed'));
+  assert.ok(toolCalls.some((row) => row.tool === 'file_read' && row.outcome === 'completed'));
+  return file.id;
 }
 
 async function install(browser) {
@@ -456,11 +514,11 @@ async function install(browser) {
   );
   checkLogs(base, 'hive', 'offline');
   console.log('Runner-off browser, REST, MCP, Host/Origin and volume restart passed');
-  return { call, token, agentId: setup.organization.rootAgentId };
+  return { page, call, token, agentId: setup.organization.rootAgentId };
 }
 
 async function runSource(browser) {
-  const { call, token, agentId } = await install(browser);
+  const { page, call, token, agentId } = await install(browser);
   let destination = 'https://api.anthropic.com';
   if (!paid) {
     service(source, 'up', '-d', 'provider');
@@ -501,7 +559,12 @@ async function runSource(browser) {
   );
   const config = await configure(call, agentId, destination);
   const answer = 'Confirmed ' + randomUUID();
-  if (!paid) script(answer, 2500);
+  if (!paid) {
+    await setFiles(call, agentId, 'read_write');
+    config.handoff = { name: randomUUID() + '.txt', text: randomUUID() };
+    hidden.push(config.handoff.name, config.handoff.text);
+    script(answer, 2500, config.handoff);
+  }
   await call('tickets', {
     operationId: randomUUID(),
     body:
@@ -541,11 +604,14 @@ async function runSource(browser) {
     return;
   }
   const before = await call('providers');
+  config.fileId = await verifyHandoff(call, page, config.handoff);
   const snapshot = JSON.parse(cli(source, ['backup', '--output', '/snapshots/company']));
+  await setFiles(call, agentId, 'off');
   await config.save({ kind: 'grant', id: config.keyId, agentId: config.ben, grant: false });
   service(source, 'stop', 'hive', 'runner');
   checkLogs(source, 'hive', 'before');
   checkLogs(source, 'runner', 'before');
+  checkLogs(source, 'tools', 'before');
   const input = ['--input', '/snapshots/company', '--manifest-sha256', snapshot.manifestSha256];
   const report = JSON.parse(
     cli(source, ['source-report', ...input, '--output', '/snapshots/source.json']),
@@ -593,6 +659,10 @@ async function recover(browser, config, input, report, before, oldToken) {
   );
   assert.deepEqual(after.keys, before.keys);
   assert.deepEqual(after.connections, before.connections);
+  const files = async () =>
+    (await call('tool-policy')).policies.find((policy) => policy.agentId === config.agentId).files;
+  assert.equal(await files(), 'read_write');
+  assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
   await call('tickets', { operationId: randomUUID(), body: 'paused' }, 409);
   service(restored, 'stop', 'hive');
   cli(restored, review, recoveredPassword, 'runner-offline');
@@ -605,11 +675,14 @@ async function recover(browser, config, input, report, before, oldToken) {
   service(restored, 'up', '-d', '--force-recreate', 'runner');
   await runnerReady(restored);
   cli(restored, review, recoveredPassword);
-  assert.equal(requests().length, 1);
+  assert.equal(requests().length, 3);
   cli(restored, resume, recoveredPassword);
   service(restored, 'up', '-d', '--wait', 'hive');
   const ready = await call('providers');
   assert.equal(ready.paused, false);
+  assert.equal(await files(), 'off');
+  assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
+  console.log('Work attachment bytes, digest, tool receipts and later Files withdrawal verified');
   assert.equal(ready.keys.find((k) => k.id === config.keyId).grants.includes(config.ben), false);
   assert.equal(ready.bindings.find((b) => b.agentId === config.ben).enabled, false);
   assert.equal(ready.bindings.find((b) => b.agentId === config.ada).keyId, config.personal);
@@ -655,7 +728,7 @@ async function recover(browser, config, input, report, before, oldToken) {
     (await call('providers')).keys.find((k) => k.id === config.keyId).grants.includes(config.ben),
     false,
   );
-  assert.equal(requests().length, 2);
+  assert.equal(requests().length, 4);
   assert.ok(proof.some((event) => event.reason === 'recovery-key-mismatch'));
   assert.ok(proof.some((event) => event.reason === 'later-access-denied'));
   const cliLogs = proof.map((event) => JSON.stringify(event)).join('\n');
@@ -720,7 +793,7 @@ try {
     try {
       service(cleanup, 'down', '--volumes', '--remove-orphans');
       if (cleanup === restored) service(source, 'down', '--volumes', '--remove-orphans');
-      for (const suffix of ['hive', 'runner']) {
+      for (const suffix of ['hive', 'runner', 'tools']) {
         const image = name + '-' + suffix;
         if (run('docker', ['image', 'inspect', image]).status === 0)
           invoke([], ['image', 'rm', image]);

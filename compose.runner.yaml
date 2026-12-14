@@ -3,6 +3,7 @@ services:
     environment:
       HIVE_SERVICE_KEY_FILE: /run/secrets/service
       HIVE_SOCKET_DIR: /run/hive
+      HIVE_LOCAL_CAPACITY: ${HIVE_LOCAL_CAPACITY:-4096}
       HIVE_RECOVERY_KEY_ID: ${HIVE_RECOVERY_KEY_ID:?provide the public key fingerprint}
     group_add: ["${HIVE_SERVICE_GID:-10001}"]
     secrets: [service]

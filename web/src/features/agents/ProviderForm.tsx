@@ -4,7 +4,6 @@ import { explain } from '../../live/controls';
 import {
   approved,
   eligible,
-  Levels,
   modelLevels,
   type Catalog,
   type Effort,
@@ -29,27 +28,32 @@ export function ProviderForm({
 }) {
   const binding = catalog.bindings.find((item) => item.agentId === agent.id);
   const [connectionId, setConnection] = useState(binding?.connectionId ?? '');
-  const [keyId, setKey] = useState(binding?.keyId ?? '');
   const [model, setModel] = useState(binding?.model ?? '');
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState('');
   const connection = catalog.connections.find((item) => item.id === connectionId);
   const current = connection?.destinationRevision === binding?.destinationRevision;
-  const [levels, setLevels] = useState<Effort[]>(current && binding ? binding.levels : []);
-  const [effort, setEffort] = useState<Effort | null>(current && binding ? binding.effort : null);
+  const [keyId, setKey] = useState(current && binding ? binding.keyId : '');
+  const matches = catalog.capabilities.filter((item) => item.connectionId === connectionId);
+  const prices = catalog.prices.filter((item) => item.connectionId === connectionId);
+  const price = prices.find((item) => item.model === model.trim())?.price;
+  const ids = new Set([...matches, ...prices].map((item) => item.model));
+  const [discovered, setDiscovered] = useState<Effort[]>();
+  const levels = discovered ?? matches.find((item) => item.model === model.trim())?.levels ?? [];
+  const [effort, setEffort] = useState<Effort | null>(current ? (binding?.effort ?? null) : null);
+  const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
   const chosen = keys.find((item) => item.id === keyId);
   const authorized = !!connection?.enabled && !!chosen && approved(chosen, connection);
   const original = catalog.keys.find((key) => key.id === binding?.keyId);
-  const shared = catalog.keys.find((key) => key.id === connection?.sharedKeyId);
 
   function clearSupport() {
     setEffort(null);
-    setLevels([]);
+    setDiscovered(undefined);
     setMessage('');
   }
   async function discover() {
-    clearSupport();
+    setMessage('');
     setChecking(true);
     try {
       const found = await modelLevels({
@@ -58,7 +62,7 @@ export function ProviderForm({
         connectionId,
         model: model.trim(),
       });
-      setLevels(found);
+      setDiscovered(found);
       setMessage(
         found.length ? 'Model metadata received.' : 'The provider reported no supported levels.',
       );
@@ -72,6 +76,7 @@ export function ProviderForm({
   }
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (unavailable) return;
     const data = new FormData(event.currentTarget);
     if (Number(data.get('budget')) <= 0) {
       setMessage('Estimated spend must be greater than zero.');
@@ -127,9 +132,9 @@ export function ProviderForm({
             required
             value={connectionId}
             onChange={(event) => {
-              const next = catalog.connections.find((item) => item.id === event.target.value);
               setConnection(event.target.value);
-              setKey(keys.find((key) => key.id === next?.sharedKeyId)?.id ?? '');
+              setModel('');
+              setKey('');
               clearSupport();
             }}
           >
@@ -151,17 +156,6 @@ export function ProviderForm({
               {connection.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} ·{' '}
               {connection.baseUrl}
             </small>
-            {connection.provider === 'openai' && <small>{explain('openai-unavailable')}</small>}
-            {shared && (
-              <small>
-                Shared key · {shared.name}
-                {eligible(shared, agent.id)
-                  ? ''
-                  : shared.revoked
-                    ? ' · Revoked'
-                    : ' · Grant access in Settings'}
-              </small>
-            )}
             <label className="field">
               Agent key
               <select
@@ -191,13 +185,28 @@ export function ProviderForm({
               Model ID
               <input
                 required
+                list="known-models"
                 value={model}
                 onChange={(event) => {
+                  if (event.target.value.trim() !== model.trim()) clearSupport();
                   setModel(event.target.value);
-                  clearSupport();
                 }}
               />
             </label>
+            <datalist id="known-models">
+              {Array.from(ids).map((id) => (
+                <option value={id} key={id} />
+              ))}
+            </datalist>
+            {connection.provider === 'openai' &&
+              (price ? (
+                <small>
+                  USD per million tokens · Input {price.rates.input} · Output {price.rates.output} ·{' '}
+                  {price.source}
+                </small>
+              ) : (
+                <small>{explain('price-required')}</small>
+              ))}
             {connection.provider === 'claude' && (
               <>
                 <small>
@@ -218,30 +227,6 @@ export function ProviderForm({
               </>
             )}
             {message && <small>{message}</small>}
-            <details>
-              <summary>Specify supported levels</summary>
-              <small>Select only the levels this exact model supports at this destination.</small>
-              <div className="provider-actions">
-                {Levels[connection.provider].map((level) => (
-                  <label key={level}>
-                    <input
-                      type="checkbox"
-                      checked={levels.includes(level)}
-                      onChange={(event) => {
-                        setMessage('');
-                        setLevels(
-                          event.target.checked
-                            ? [...levels, level]
-                            : levels.filter((item) => item !== level),
-                        );
-                        if (effort === level) setEffort(null);
-                      }}
-                    />{' '}
-                    {effortLabel(level)}
-                  </label>
-                ))}
-              </div>
-            </details>
             <label className="field">
               Thinking level
               <select
@@ -251,6 +236,11 @@ export function ProviderForm({
                 }}
               >
                 <option value="">Provider default</option>
+                {unavailable && (
+                  <option disabled value={effort}>
+                    {effortLabel(effort)} · Unavailable
+                  </option>
+                )}
                 {levels.map((level) => (
                   <option value={level} key={level}>
                     {effortLabel(level)}
@@ -258,8 +248,14 @@ export function ProviderForm({
                 ))}
               </select>
             </label>
+            {unavailable && (
+              <small>Choose another thinking level or Provider default before saving.</small>
+            )}
             {!levels.length && (
-              <small>Only Provider default is available until model support is known.</small>
+              <small>
+                Only Provider default is available. Set model support for this connection in
+                Settings.
+              </small>
             )}
             <div className="provider-row">
               <label className="field">
@@ -298,14 +294,14 @@ export function ProviderForm({
                 />
               </label>
             </div>
-            <small>Spend is an SDK estimate. The final request may exceed the limit.</small>
+            <small>Spend is estimated. The final request may exceed the limit.</small>
             <label>
               <input type="checkbox" name="automate" defaultChecked={binding?.enabled ?? false} />{' '}
               Enable automation
             </label>
             <button
               className="btn btn-primary"
-              disabled={!authorized || !model.trim() || catalog.paused}
+              disabled={unavailable || !authorized || !model.trim() || catalog.paused}
             >
               Save provider settings
             </button>

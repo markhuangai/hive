@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline';
 import { CompactEncrypt, importSPKI } from 'jose';
 import { startRunner } from './runner.ts';
 
-const runner = await startRunner();
+const runner = await startRunner(process.argv.includes('--workspace'));
 try {
   console.log(JSON.stringify({ env: runner.environment, url: runner.url }));
   const value = process.argv.includes('--max-key') ? runner.key.padEnd(8192, 'x') : runner.key;

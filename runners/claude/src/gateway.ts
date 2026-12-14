@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -11,10 +13,11 @@ import { authorization, send, ProviderFailure } from './provider.ts';
 import type { Vault } from './vault.ts';
 
 const toolCall = z.object({
+  id: z.union([z.string(), z.number()]),
   method: z.literal('tools/call'),
   params: z.object({
     name: z.string(),
-    arguments: z.object({ operationId: z.uuid().optional() }).optional(),
+    arguments: z.record(z.string(), z.unknown()).optional(),
   }),
 });
 const message = z.object({
@@ -58,13 +61,34 @@ async function mcp(
   signal: AbortSignal,
   req: IncomingMessage,
   res: ServerResponse,
+  approved: (name: string, input: unknown) => boolean,
 ) {
   const method = req.method!;
   if (!['POST', 'GET', 'DELETE'].includes(method)) return json(res, 405);
-  const body = method === 'POST' ? await read(req) : undefined;
-  const invocation = body ? toolCall.safeParse(JSON.parse(body.toString('utf8'))) : null;
-  const call = invocation?.success ? invocation.data.params : undefined;
-  if (call && !job.tools.includes(call.name)) return json(res, 403);
+  const body = method === 'POST' ? await read(req, 16 * 1024 * 1024) : undefined;
+  const raw = body ? JSON.parse(body.toString('utf8')) : undefined;
+  if (Array.isArray(raw)) return json(res, 400);
+  const invocation = raw?.method === 'tools/call' ? toolCall.parse(raw) : undefined;
+  const call = invocation?.params;
+  if (call && invocation) {
+    const args = call.arguments ?? {};
+    if (!job.tools.includes(call.name) || !approved(call.name, args)) return json(res, 403);
+    if (
+      !call.name.startsWith('ticket_') &&
+      !['attachment_list', 'attachment_read'].includes(call.name)
+    ) {
+      const { localTool } = await import('./local-tool.ts');
+      const result = await localTool(socket, job, signal, call.name, args);
+      json(res, 200, { jsonrpc: '2.0', id: invocation.id, result });
+      if (
+        'isError' in result &&
+        result.isError &&
+        result.structuredContent?.reason === 'tool-unconfirmed'
+      )
+        return 'tool-unconfirmed';
+      return;
+    }
+  }
   const requestId = randomUUID();
   const upstream = await hive(
     socket,
@@ -83,7 +107,7 @@ async function mcp(
         requestId,
         tool: call.name,
         status: upstream.statusCode,
-        operationId: call.arguments?.operationId ?? job.operationId,
+        operationId: z.uuid().safeParse(call.arguments?.operationId).data ?? job.operationId,
         parentOperationId: job.operationId,
         outcome: 'response',
       },
@@ -97,104 +121,228 @@ async function mcp(
   await pipeline(upstream, res);
 }
 
-export async function gateway(socket: string, job: Start, vault: Vault, parent: AbortSignal) {
-  const lifetime = new AbortController();
-  const signal = AbortSignal.any([parent, lifetime.signal]);
-  const apiKey = randomBytes(32).toString('base64url');
-  const mcpToken = randomBytes(32).toString('base64url');
+const relayError = z.object({
+  error: z.object({
+    type: z.literal('invalid_request_error'),
+    message: z.enum([
+      'authorize-denied',
+      'authorize-unconfirmed',
+      'envelope-mismatch',
+      'budget-limit',
+      'unexpected-retry',
+      'unexpected-model',
+      'unexpected-effort',
+      'unexpected-tools',
+      'unexpected-provider-response',
+      'provider-authentication',
+      'provider-redirect',
+      'provider-rejected',
+      'provider-rate-limit',
+      'provider-transport',
+      'gateway-failed',
+      'timeout',
+      'cancelled',
+    ]),
+  }),
+});
+
+// Observe stop reasons before the SDK can initiate an implicit refusal fallback.
+async function claudeStream(
+  upstream: IncomingMessage,
+  res: ServerResponse,
+  side: 'host' | 'local' | 'worker',
+  fail: (reason: string) => void,
+  stop?: (reason: string) => void,
+) {
+  const parser = createParser({
+    maxBufferSize: 1024 * 1024,
+    onComment(comment) {
+      if (side === 'worker' && comment === 'hive:provider-response-too-large') {
+        fail('provider-response-too-large');
+        throw new RunFailure('provider-response-too-large');
+      }
+    },
+    onEvent(event) {
+      const data = JSON.parse(event.data);
+      if (data.type === 'error') fail('provider-stream-error');
+      if (data.type === 'message_delta' && data.delta?.stop_reason) {
+        stop?.(data.delta.stop_reason);
+        if (data.delta.stop_reason === 'refusal') fail('refusal');
+      }
+    },
+    onError() {
+      throw new RunFailure('invalid-event-stream');
+    },
+  });
+  res.writeHead(upstream.statusCode!, headers(upstream, ['content-type']));
+  res.once('close', () => upstream.destroy());
+  let received = 0;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  await pipeline(
+    // Closing an oversized provider response must not abort the downstream failure notification.
+    async function* () {
+      for await (const chunk of upstream) {
+        received += chunk.length;
+        if (received > 16 * 1024 * 1024) {
+          fail('provider-response-too-large');
+          if (side !== 'host') throw new RunFailure('provider-response-too-large');
+          // A comment can signal the limit without dispatching a partially received event.
+          yield Buffer.from('\n: hive:provider-response-too-large\n');
+          return;
+        }
+        const text = decoder.decode(chunk, { stream: true });
+        parser.feed(text);
+        yield side === 'host' ? Buffer.from(text) : chunk;
+      }
+    },
+    res,
+  );
+}
+
+export function providerSession(socket: string, job: Start, vault: Vault, parent: AbortSignal) {
+  let spent = 0;
   let failure: string | undefined;
   let calls = 0;
   let turns = 0;
   let inFlight = false;
   let terminal = false;
   let retries = process.env.HIVE_PROVIDER_RETRIES === '0' ? 0 : 1;
-  const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
+  async function serve(req: IncomingMessage, res: ServerResponse) {
+    const closed = new AbortController();
+    const signal = AbortSignal.any([parent, closed.signal]);
+    res.once('close', () => closed.abort());
     const requestId = randomUUID();
     let submitting = false;
     try {
-      if (req.url === '/mcp') {
-        if (!matches(req.headers.authorization, 'Bearer ' + mcpToken)) return json(res, 401);
-        await mcp(socket, job, signal, req, res);
-        return;
-      }
-      if (!matches(req.headers['x-api-key']?.toString(), apiKey)) return json(res, 401);
-      const path = req.url?.replace(/\?beta=true$/, '');
-      if (req.method !== 'POST' || path !== '/v1/messages') return json(res, 404);
       const body = await read(req, 16 * 1024 * 1024);
       if (failure || signal.aborted) throw new RunFailure(failure ?? 'cancelled');
-      verify(job, body);
+      if (job.provider === 'claude') verify(job, body);
+      if (spent >= job.budget) throw new RunFailure('budget-limit');
       if (inFlight || terminal || turns >= job.maxTurns) throw new RunFailure('unexpected-retry');
       inFlight = true;
       submitting = true;
-      const access = authorization.parse(await decision(socket, job, signal, 'authorize'));
-      if (
-        access.context.secretId !== job.keyId ||
-        access.context.version !== job.keyVersion ||
-        (access.context.privateOwner !== null && access.context.privateOwner !== job.agentId)
-      )
-        throw new RunFailure('envelope-mismatch');
-      const key = await vault.open(access);
-      signal.throwIfAborted();
-      calls++;
-      const upstream = await send(
-        access,
-        key,
-        path,
-        signal,
-        body,
-        req.headers['anthropic-beta']?.toString(),
-      );
-      log(
-        'info',
-        'provider.use',
-        {
-          requestId,
-          attempt: calls,
-          providerStatus: upstream.statusCode,
-          effectiveEffort: job.effort ?? 'default',
-          companyId: access.context.companyId,
-          scope: access.context.privateOwner === null ? 'organization' : 'private',
-          admitted: true,
-          outcome: 'accepted',
-        },
-        job,
-      );
-      turns++;
-      if (!upstream.headers['content-type']?.startsWith('text/event-stream')) {
-        upstream.destroy();
-        throw new RunFailure('unexpected-provider-response');
+      for (;;) {
+        const access = authorization.parse(await decision(socket, job, signal, 'authorize'));
+        if (
+          access.context.secretId !== job.keyId ||
+          access.context.version !== job.keyVersion ||
+          (access.context.privateOwner !== null && access.context.privateOwner !== job.agentId)
+        )
+          throw new RunFailure('envelope-mismatch');
+        const key = await vault.open(access);
+        signal.throwIfAborted();
+        calls++;
+        if (job.provider === 'openai') {
+          const { chatCompletion } = await import('./openai.ts');
+          const started = performance.now();
+          try {
+            const { completion, usage, details } = await chatCompletion(
+              job,
+              access.baseUrl,
+              key,
+              JSON.parse(body.toString('utf8')),
+              signal,
+            );
+            turns++;
+            spent += usage.costUsd;
+            terminal = completion.choices[0]!.finish_reason !== 'tool_calls';
+            log(
+              'info',
+              'provider.use',
+              {
+                requestId,
+                attempt: calls,
+                providerStatus: 200,
+                durationMs: Math.round(performance.now() - started),
+                effectiveEffort: job.effort ?? 'default',
+                companyId: access.context.companyId,
+                scope: access.context.privateOwner === null ? 'organization' : 'private',
+                admitted: true,
+                outcome: 'accepted',
+                ...usage,
+                ...details,
+                budget: job.budget,
+                maxTurns: job.maxTurns,
+              },
+              job,
+            );
+            return json(res, 200, { completion, usage });
+          } catch (error) {
+            if (
+              !(error instanceof ProviderFailure) ||
+              retries === 0 ||
+              (error.status !== 429 && error.status < 500)
+            )
+              throw error;
+            retries--;
+            log(
+              'warn',
+              'provider.use',
+              {
+                requestId,
+                attempt: calls,
+                providerStatus: error.status,
+                effectiveEffort: job.effort ?? 'default',
+                durationMs: Math.round(performance.now() - started),
+                outcome: 'retryable',
+                reason: error.message,
+              },
+              job,
+            );
+            await delay(1000, undefined, { signal });
+            continue;
+          }
+        }
+        const upstream = await send(
+          access,
+          key,
+          '/v1/messages',
+          signal,
+          body,
+          req.headers['anthropic-beta']?.toString(),
+        );
+        log(
+          'info',
+          'provider.use',
+          {
+            requestId,
+            attempt: calls,
+            providerStatus: upstream.statusCode,
+            effectiveEffort: job.effort ?? 'default',
+            companyId: access.context.companyId,
+            scope: access.context.privateOwner === null ? 'organization' : 'private',
+            admitted: true,
+            outcome: 'accepted',
+          },
+          job,
+        );
+        turns++;
+        if (!upstream.headers['content-type']?.startsWith('text/event-stream')) {
+          upstream.destroy();
+          throw new RunFailure('unexpected-provider-response');
+        }
+        await claudeStream(
+          upstream,
+          res,
+          job.runnerId ? 'host' : 'local',
+          (reason) => {
+            failure ??= reason;
+          },
+          (stop) => {
+            terminal = stop !== 'tool_use';
+          },
+        );
+        break;
       }
-      // Observe the stop reason before the SDK can initiate an implicit refusal fallback.
-      const parser = createParser({
-        maxBufferSize: 1024 * 1024,
-        onEvent(event) {
-          const data = JSON.parse(event.data);
-          if (data.type === 'error') failure = 'provider-stream-error';
-          if (data.type === 'message_delta' && data.delta?.stop_reason) {
-            terminal = data.delta.stop_reason !== 'tool_use';
-            if (data.delta.stop_reason === 'refusal') failure = 'refusal';
-          }
-        },
-        onError() {
-          throw new RunFailure('invalid-event-stream');
-        },
-      });
-      res.writeHead(upstream.statusCode!, headers(upstream, ['content-type']));
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      await pipeline(
-        upstream,
-        async function* (stream) {
-          for await (const chunk of stream) {
-            parser.feed(decoder.decode(chunk, { stream: true }));
-            yield chunk;
-          }
-        },
-        res,
-      );
     } catch (error) {
-      if (req.url === '/mcp') {
-        if (!res.headersSent) json(res, 502);
-        else res.destroy();
+      if (closed.signal.aborted && !parent.aborted && !(error instanceof RunFailure)) {
+        terminal = true;
+        log(
+          'warn',
+          'provider.use',
+          { requestId, attempt: calls, outcome: 'interrupted', reason: 'client-disconnected' },
+          job,
+        );
         return;
       }
       const reason =
@@ -202,7 +350,7 @@ export async function gateway(socket: string, job: Start, vault: Vault, parent: 
           ? error.message
           : 'gateway-failed';
       const status = error instanceof ProviderFailure ? error.status : 0;
-      if (retries > 0 && (status === 429 || status >= 500)) {
+      if (job.provider === 'claude' && retries > 0 && (status === 429 || status >= 500)) {
         retries--;
         log(
           'warn',
@@ -220,9 +368,21 @@ export async function gateway(socket: string, job: Start, vault: Vault, parent: 
       log(
         reason === 'authorize-denied' ? 'warn' : 'error',
         'provider.use',
-        { requestId, attempt: calls, providerStatus: status, outcome: 'denied', reason },
+        {
+          requestId,
+          attempt: calls,
+          providerStatus: status,
+          outcome: 'denied',
+          reason,
+          effectiveEffort: job.effort ?? 'default',
+          priceSource: job.price?.source,
+          priceRevision: job.price?.revision,
+          budget: job.budget,
+          maxTurns: job.maxTurns,
+        },
         job,
       );
+      if (job.provider === 'openai' && !res.headersSent) return json(res, 400, { reason });
       if (!res.headersSent)
         json(res, status === 401 ? 401 : 400, {
           type: 'error',
@@ -231,6 +391,88 @@ export async function gateway(socket: string, job: Start, vault: Vault, parent: 
       else res.destroy();
     } finally {
       if (submitting) inFlight = false;
+    }
+  }
+  return { serve, failure: () => failure };
+}
+
+export async function gateway(
+  socket: string,
+  job: Start,
+  vault: Vault | undefined,
+  parent: AbortSignal,
+) {
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([parent, lifetime.signal]);
+  const apiKey = randomBytes(32).toString('base64url');
+  const mcpToken = randomBytes(32).toString('base64url');
+  const local = vault ? providerSession(socket, job, vault, signal) : undefined;
+  let failure: string | undefined;
+  const pending: { name: string; input: unknown }[] = [];
+  function approved(name: string, input: unknown) {
+    if (failure) return false;
+    if (job.provider === 'openai') return true;
+    const index = pending.findIndex(
+      (item) => item.name === name && isDeepStrictEqual(input, item.input),
+    );
+    if (index < 0) return false;
+    pending.splice(index, 1);
+    return true;
+  }
+  const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
+    try {
+      if (req.url === '/mcp') {
+        if (!matches(req.headers.authorization, 'Bearer ' + mcpToken)) return json(res, 401);
+        const reason = await mcp(socket, job, signal, req, res, approved);
+        if (reason) failure ??= reason;
+        return;
+      }
+      if (!matches(req.headers['x-api-key']?.toString(), apiKey)) return json(res, 401);
+      const path = job.provider === 'openai' ? '/chat/completions' : '/v1/messages';
+      if (req.method !== 'POST' || req.url?.replace(/\?beta=true$/, '') !== path)
+        return json(res, 404);
+      if (failure)
+        return json(res, 400, {
+          type: 'error',
+          error: { type: 'invalid_request_error', message: failure },
+        });
+      if (local) return await local.serve(req, res);
+      const body = await read(req, 16 * 1024 * 1024);
+      const response = await hive(
+        socket,
+        job.token,
+        signal,
+        'POST',
+        '/v1/relay',
+        body,
+        headers(req, ['anthropic-beta']),
+      );
+      if (job.provider === 'claude') {
+        if (response.headers['content-type']?.startsWith('text/event-stream')) {
+          return await claudeStream(response, res, 'worker', (reason) => {
+            failure ??= reason;
+          });
+        }
+        if (!response.headers['retry-after']) {
+          const body = await read(response);
+          const status = response.statusCode!;
+          const error = relayError.safeParse(
+            body.length ? JSON.parse(body.toString('utf8')) : null,
+          );
+          failure = error.success
+            ? error.data.error.message
+            : !body.length && (status === 401 || status === 403)
+              ? 'authorize-denied'
+              : 'relay-unavailable';
+          res.writeHead(status, headers(response, ['content-type'])).end(body);
+          return;
+        }
+      }
+      res.writeHead(response.statusCode!, headers(response, ['content-type', 'retry-after']));
+      await pipeline(response, res);
+    } catch {
+      if (!res.headersSent) json(res, 502, { reason: 'relay-unavailable' });
+      else res.destroy();
     }
   });
   server.listen(0, '127.0.0.1');
@@ -241,7 +483,12 @@ export async function gateway(socket: string, job: Start, vault: Vault, parent: 
     apiKey,
     mcpToken,
     url: 'http://127.0.0.1:' + address.port,
-    failure: () => failure,
+    authorize(name: string, input: unknown) {
+      if (!job.tools.includes(name) || pending.length >= 128) return false;
+      pending.push({ name, input: structuredClone(input) });
+      return true;
+    },
+    failure: () => failure ?? local?.failure(),
     close: () => {
       lifetime.abort();
       server.close();

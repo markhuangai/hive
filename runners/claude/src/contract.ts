@@ -2,11 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { model, effort } from './provider.ts';
 import { id } from './vault.ts';
+import { priceSchema } from './pricing.ts';
+import { off, toolPolicy } from './tool-policy.ts';
 import manifest from '../package.json' with { type: 'json' };
 
 export const sdkVersion = manifest.dependencies['@anthropic-ai/claude-agent-sdk'];
 export const instanceId = randomUUID();
 export const start = z.object({
+  provider: z.enum(['claude', 'openai']).default('claude'),
+  price: priceSchema.nullable().default(null),
+  toolPolicy: toolPolicy.default(off),
+  instance: z.uuid().optional(),
+  runnerId: z.uuid().optional(),
+  runnerEpoch: z.int().positive().optional(),
+  leaseUntil: z.int().positive().optional(),
+  connectionRevision: z.int().positive().optional(),
   attemptId: id,
   operationId: z.uuid(),
   installationId: id,
@@ -16,14 +26,20 @@ export const start = z.object({
   actionKind: id,
   claimId: id,
   model,
-  effort: effort.nullable(),
+  effort: z.enum([...effort.options, 'none', 'minimal']).nullable(),
   slot: z.int().positive(),
   generation: z.int().positive(),
   maxTurns: z.int().positive().max(10000),
   seconds: z.int().positive().max(86400),
   budget: z.number().positive(),
   tools: z
-    .array(z.string().regex(/^ticket_[a-z_]+$/))
+    .array(
+      z
+        .string()
+        .regex(
+          /^(?:ticket_[a-z_]+|attachment_(?:list|read|copy|publish)|file_(?:read|write)|shell_run|web_read)$/,
+        ),
+    )
     .min(1)
     .max(64),
   prompt: z.string().min(1),
@@ -38,6 +54,16 @@ export const start = z.object({
   keyVersion: z.int().positive(),
 });
 export type Start = z.infer<typeof start>;
+export const assignment = start.refine(
+  (job) =>
+    new Set(job.tools).size === job.tools.length &&
+    (job.provider === 'claude'
+      ? job.effort === null || effort.safeParse(job.effort).success
+      : job.price !== null && job.effort !== 'max'),
+);
+export function adapterVersion(job?: Start) {
+  return job?.provider === 'openai' ? manifest.dependencies.openai : sdkVersion;
+}
 export const cancel = start.pick({ attemptId: true });
 export type Result = {
   kind: 'result' | 'failure';
@@ -77,6 +103,9 @@ export function log(
         actionId: job.actionId,
         expectedAttemptId: job.claimId,
         connectionId: job.connectionId,
+        connectionRevision: job.connectionRevision,
+        runnerId: job.runnerId,
+        runnerEpoch: job.runnerEpoch,
         destinationRevision: job.destinationRevision,
         keyId: job.keyId,
         keyVersion: job.keyVersion,
@@ -94,9 +123,9 @@ export function log(
       elapsedMs: Math.round(performance.now()),
       event,
       stage: event.split('.').at(-1),
-      adapter: 'claude',
+      adapter: job?.provider ?? 'hive',
       appVersion: manifest.version,
-      sdkVersion,
+      sdkVersion: adapterVersion(job),
       ...ids,
       ...fields,
     }) + '\n',

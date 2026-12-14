@@ -46,7 +46,9 @@ export async function decision(
       AbortSignal.any([signal, AbortSignal.timeout(5000)]),
       'POST',
       '/v1/' + action,
-      Buffer.from(JSON.stringify({ attemptId: job.attemptId, instanceId })),
+      Buffer.from(
+        JSON.stringify({ attemptId: job.attemptId, instanceId: job.instance ?? instanceId }),
+      ),
     );
     if (response.statusCode === 200) return await parse(response);
     response.destroy();

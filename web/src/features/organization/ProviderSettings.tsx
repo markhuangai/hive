@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { z } from 'zod';
 import type { Agent, AgentId } from '../agents/agent';
+import { ModelSettings } from './ModelSettings';
 import { ProviderForm } from '../agents/ProviderForm';
 import type { Organization } from './reporting';
 import { ControlFeedback } from '../../live/ControlFeedback';
@@ -140,7 +141,9 @@ function ConnectionForm({
           {explain('invalid-url')}
         </p>
       )}
-      {provider === 'openai' && <small>{explain('openai-unavailable')}</small>}
+      {provider === 'openai' && (
+        <small>Enter the Chat Completions base URL, including any prefix such as /v1.</small>
+      )}
       {connection && (
         <small>
           Changing the type or URL requires fresh destination approval and model settings.
@@ -250,6 +253,7 @@ function Connections({ catalog, save }: EditorProps) {
                 Remove {connection.name}
               </button>
             </div>
+            <ModelSettings connection={connection} catalog={catalog} save={save} />
           </article>
         );
       })}

@@ -61,6 +61,7 @@ runtimeTest(
     await grant(page, 'Rowan');
     await profile(page, 'Rowan');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('model-a');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
@@ -68,6 +69,8 @@ runtimeTest(
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
     await button('Refresh runs').click();
     await expect(history).toContainText('running');
+    await expect(history).toContainText('Claude · model-a');
+    await expect(history).toContainText('Local runner');
     await dropResponse(page, 'runtime');
     await button('Cancel attempt').click();
     await expect(button('Check operation')).toBeVisible();
@@ -118,6 +121,7 @@ runtimeTest(
     await grant(page, 'Rowan');
     await profile(page, 'Rowan');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('model-a');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();

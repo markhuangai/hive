@@ -13,3 +13,5 @@ assert port["host_ip"]=="127.0.0.1" and int(port["published"])==4183 and port["t
 assert not hive.get("secrets") and "healthcheck" in hive
 '
 node tests/self-host/drill.mjs
+bash tests/self-host/remote-smoke.sh
+bash tests/self-host/tool-smoke.sh
