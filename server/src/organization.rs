@@ -203,6 +203,7 @@ pub struct Colleague {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
+    org_revision: i64,
     company_id: CompanyId,
     colleagues: Vec<Colleague>,
 }
@@ -643,6 +644,20 @@ pub async fn edit(
         .bind(&snapshot.company.id.0)
         .execute(&mut *tx)
         .await?;
+    if !is_new {
+        crate::tickets::reporting_changed(
+            &mut tx,
+            &snapshot.organization,
+            principal,
+            operation,
+            &agent.id,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::tickets::Error::Storage(e) => Error::Storage(e),
+            _ => Error::Internal("ticket-routing"),
+        })?;
+    }
     tx.commit().await?;
     let mut details = fields(principal);
     details.company_id = &snapshot.company.id.0;
@@ -886,6 +901,7 @@ pub async fn directory(
         &details,
     );
     Ok(Directory {
+        org_revision: snapshot.organization.org_revision,
         company_id: snapshot.company.id,
         colleagues,
     })

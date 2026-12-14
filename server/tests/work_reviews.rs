@@ -1,0 +1,145 @@
+mod support;
+#[path = "support/workflow.rs"]
+pub mod workflow;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use workflow::Company;
+
+fn submission(a: &Value) -> Value {
+    json!({
+        "expectedAttemptId": a["executionAttemptId"],
+        "result": "Quote calculated",
+        "evidence": [{"kind":"note",
+        "body": "# total 17"},{"kind":"link",
+        "url": "https://example.com",
+        "label": "Forecast"}]
+    })
+}
+fn target(a: &Value) -> Value {
+    json!({
+        "expectedRevisionId": a["revisionId"],
+        "expectedRevisionNumber": a["revisionNumber"]
+    })
+}
+fn approve(a: &Value) -> Value {
+    let mut t = target(a);
+    t["expectedReviewAttemptId"] = a["executionAttemptId"].clone();
+    t["decision"] = json!("approve");
+    t["operationId"] = json!(Uuid::new_v4());
+    t
+}
+
+#[tokio::test]
+async fn ordered_revisions_and_current_manager_only() {
+    let mut c = Company::new().await;
+    let k = c.assign("Ben").await;
+    c.create().await;
+    c.handoff("Rowan", "NS-2", "Maya").await;
+    let a = c.claim("Ben", &k).await;
+    for (result, evidence) in [
+        (" ", json!([{"kind":"note","body":"proof"}])),
+        ("done", json!([])),
+        ("done", json!([{"kind":"note","body":" "}])),
+        (
+            "done",
+            json!([{"kind":"link","label":"bad","url":"file:///tmp"}]),
+        ),
+        (
+            "done",
+            json!([{"kind":"link","label":"bad","url":"https://user@example.com"}]),
+        ),
+        (
+            "done",
+            json!([{"kind":"link","label":" ","url":"https://example.com"}]),
+        ),
+    ] {
+        c.call("Ben","/NS-1/submit",json!({"expectedAttemptId":a["executionAttemptId"],"result":result,"evidence":evidence}),422).await;
+    }
+    let one = c.act("Ben", &k, "submit", submission(&a)).await;
+    c.create().await;
+    c.handoff("Rowan", "NS-3", "Maya").await;
+    c.call("Maya", "/NS-1/review_start", target(&one), 409)
+        .await;
+    c.handoff("Maya", "NS-2", "Ben").await;
+    c.service.restart().await;
+    assert_eq!(c.work("Maya").await["next"]["revisions"], one["revisions"]);
+    let active = c.act("Maya", &k, "review_start", target(&one)).await;
+    let mut change = approve(&active);
+    change["decision"] = json!("request-changes");
+    c.call("Maya", "/NS-1/review_decide", change.clone(), 422)
+        .await;
+    change["feedback"] = json!("Add margin");
+    let returned = c.act("Maya", &k, "review_decide", change).await;
+    assert_eq!(returned["messages"][1]["body"], "Add margin");
+    c.call("Ben", "/claim", json!({"ticketKey":"NS-2"}), 409)
+        .await;
+    assert_eq!(c.work("Ben").await["next"]["key"], k);
+    c.handoff("Maya", "NS-3", "Bea").await;
+    let two = c
+        .act("Ben", &k, "submit", submission(&c.claim("Ben", &k).await))
+        .await;
+    c.call("Maya", "/NS-1/review_decide", approve(&active), 409)
+        .await;
+    let started = c.act("Maya", &k, "review_start", target(&two)).await;
+    c.edit_ben("Avery", 2).await;
+    c.call("Maya", "/NS-1/review_decide", approve(&started), 403)
+        .await;
+    assert_eq!(c.work("Maya").await["active"], 0);
+    let last = c.act("Avery", &k, "review_start", target(&two)).await;
+    let input = approve(&last);
+    let response = c.send("Avery", "/NS-1/review_decide", input.clone()).await;
+    assert_eq!(response.status(), 200);
+    drop(response);
+    c.service.restart().await;
+    let done = c.act("Avery", &k, "review_decide", input).await;
+    assert_eq!(done["outcome"], "replayed");
+    assert_eq!(done["ticket"]["state"]["approvedRevisionNumber"], 2);
+    assert_eq!(done["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(c.work("Rowan").await["next"], Value::Null);
+}
+#[tokio::test]
+async fn scale_drains_until_below_target() {
+    let mut c = Company::new().await;
+    for _ in 0..3 {
+        c.assign("Ben").await;
+    }
+    let a = c.claim("Ben", "NS-1").await;
+    let b = c.claim("Ben", "NS-2").await;
+    c.edit_ben("Maya", 1).await;
+    c.service.restart().await;
+    c.act("Ben", "NS-1", "submit", submission(&a)).await;
+    c.call("Ben", "/claim", json!({"ticketKey":"NS-3"}), 409)
+        .await;
+    c.act("Ben", "NS-2", "submit", submission(&b)).await;
+    c.claim("Ben", "NS-3").await;
+}
+
+#[tokio::test]
+async fn child_approval_leaves_root_parent_active_until_owner_review() {
+    let c = Company::new().await;
+    c.create().await;
+    let root = c.claim("Rowan", "NS-1").await;
+    c.act("Rowan", "NS-1", "child", c.brief(&root, "Maya"))
+        .await;
+    let maya = c.claim("Maya", "FIN-1").await;
+    let r = c.act("Maya", "FIN-1", "submit", submission(&maya)).await;
+    c.call("Rowan", "/FIN-1/review_start", target(&r), 409)
+        .await;
+    let parent = c.act("Rowan", "NS-1", "submit", submission(&root)).await;
+    c.call("Maya", "/NS-1/review_start", target(&parent), 403)
+        .await;
+    let claim = c.act("Rowan", "FIN-1", "review_start", target(&r)).await;
+    c.act("Rowan", "FIN-1", "review_decide", approve(&claim))
+        .await;
+    assert_eq!(
+        c.get("Owner", "NS-1").await["ticket"]["state"]["status"],
+        "in-review"
+    );
+    let owner = c
+        .act("Owner", "NS-1", "review_start", target(&parent))
+        .await;
+    c.call("Rowan", "/NS-1/review_decide", approve(&owner), 403)
+        .await;
+    c.act("Owner", "NS-1", "review_decide", approve(&owner))
+        .await;
+}

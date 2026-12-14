@@ -26,3 +26,5 @@ Scope each write UUID to the owner and authenticated principal kind and ID. Comp
 ## Consequences
 
 Refresh to see a separate client’s changes. A generic reconnect cannot settle an uncertain send. Keep the exact pending input in the owner's tab until confirmation or sign-out. Logs correlate decisions by ID without recording prose. See [client recovery](../../web/README.md) and [service operations](../../server/README.md). Team routing, escalations, completion and reviews remain separate work.
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

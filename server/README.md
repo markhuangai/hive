@@ -23,17 +23,25 @@ Open the UI, enter that code and a password of 12 to 256 bytes, then sign in. A 
 
 Create an MCP credential in the UI and store the secret securely. Configure your MCP client for Streamable HTTP at `http://127.0.0.1:4183/mcp` with that bearer token. Use `identity` to check the caller and company. An owner can instead call `company_setup` with `companyName`, `rootManagerName` and a fresh UUID as `operationId`. Reuse that UUID and the same inputs on retry. Read the current revision with `organization_read` before calling `organization_edit`. Refresh after a stale revision. Use `agent_credential_mint` and `agent_credential_revoke` or the agent profile to manage access. Agents can call `identity` and `directory`. Revoking a credential denies the next request, including inside an existing MCP session. The browser session uses a separate cookie.
 
-## Work with the root manager
+## Work with tickets
 
 Use the owner session or one bearer credential on the ticket API. Every HTTP write, including bearer requests, needs an `Origin` matching the configured service origin. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
 
 | HTTP | MCP | Caller and input |
 | --- | --- | --- |
 | GET /api/tickets | `ticket_list` | Owner or root, in issue order |
-| GET /api/tickets/{key} | `ticket_read` | Owner or root, with messages and activity |
+| GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity |
 | POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |
-| POST /api/tickets/claim | `ticket_claim` | Root takes the oldest ready ticket. Optional `ticketKey` must match |
-| POST /api/tickets/{key}/messages | `ticket_message_append` | Owner anytime or root after claim sends `body` |
+| POST /api/tickets/claim | `ticket_claim` | Agent takes the oldest eligible assignment. Optional `ticketKey` must match |
+| POST /api/tickets/{key}/messages | `ticket_message_append` | Owner or active root sends `body` on an open root thread |
+| GET /api/tickets/board/{boardId} | `ticket_board` | Visible tickets on the current board |
+| GET /api/tickets/work/{agentId} | `ticket_work` | Your ordered actions, or any agent as owner. Use `owner` for root reviews |
+| POST /api/tickets/{key}/delegate or /child | `ticket_delegate`, `ticket_child` | Keep the key or open separate Work |
+| POST /api/tickets/{key}/clarify | `ticket_clarify` | Request a brief clarification or escalation |
+| POST /api/tickets/{key}/clarification_claim or /direction | `ticket_clarification_claim`, `ticket_direction` | Claim and resolve or forward one clarification |
+| POST /api/tickets/{key}/question or /dispatch | `ticket_question`, `ticket_dispatch` | Request advice or dispatch a specialist’s request |
+| POST /api/tickets/{key}/submit | `ticket_submit` | Submit a result and evidence |
+| POST /api/tickets/{key}/review_start or /review_decide | `ticket_review_start`, `ticket_review_decide` | Claim a revision, then approve or request changes |
 
 For example, to open a ticket with an owner bearer credential on the default local listener, send the following request with a fresh UUID and replace the placeholder locally.
 
@@ -48,9 +56,13 @@ x-operation-id: 7b61a4a9-5300-46b3-b352-c6011effe882
 {"operationId":"7b61a4a9-5300-46b3-b352-c6011effe882","body":"Forecast revenue."}
 ```
 
-Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID, target and text. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. This release has no completion or automated execution.
+Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID, target and text. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. A blocking request or submission releases the slot. There is no automated execution.
 
-Back up the stopped data directory before upgrading. Schema 4 adds ticket storage. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
+Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GET /api/directory` to compare direct reports’ responsibilities and read `orgRevision`. Read the ticket before delegation. Pass `expectedRevision`, `expectedActivityCount`, `expectedMessageCount`, `expectedAttemptId`, `recipientId`, `title` and `outcome`. Use `context` to explain the choice. Read `ticket_work` before claiming a review or clarification. Use its action ID and the returned execution attempt when acting. Reviews require the exact revision ID and number.
+
+Follow [the live workflow](../docs/adr/0011-ticket-workflow.md) for dispatch and visibility. For delayed decisions, compare `respondentId` or `reviewerId` with the caller, then check `activeCount` against `targetCapacity`. Follow `originTicketId`, `blockerId`, `beforeCount`, `afterCount` and `deliveryId` to verify which wait cleared.
+
+Back up the stopped data directory before upgrading. Schema 5 migrates existing claims, threads and receipts and separates the issuing board from the current board. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
 
 ## Remote access and recovery
 

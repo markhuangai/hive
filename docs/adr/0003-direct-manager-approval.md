@@ -9,3 +9,5 @@ Every completed ticket goes to the direct manager of the agent who performed the
 If an agent in Team 1 asks an agent in Team 2 a question, the Team 2 agent’s manager reviews the answer. Approval releases the answer to the requester and clears that wait on the originating ticket.
 
 A busy manager can hold up both teams after the answering agent has finished. Showing the pending reviewer on the originating ticket tells the owner who can move it forward.
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

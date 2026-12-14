@@ -1,0 +1,384 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, sqlx::Type)]
+#[sqlx(type_name = "TEXT", rename_all = "kebab-case")]
+pub(super) enum Status {
+    Todo,
+    InProgress,
+    Waiting,
+    InReview,
+    Done,
+}
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in-progress",
+            Self::Waiting => "waiting",
+            Self::InReview => "in-review",
+            Self::Done => "done",
+        }
+    }
+}
+#[derive(sqlx::FromRow)]
+pub(super) struct Row {
+    pub id: TicketId,
+    pub ticket_key: String,
+    number: i64,
+    issuer_id: String,
+    pub board_id: String,
+    pub requester_id: String,
+    pub assignee_id: String,
+    pub parent_id: Option<TicketId>,
+    pub kind: String,
+    pub status: Status,
+    pub ready_ms: i64,
+    updated_ms: i64,
+    pub brief: Option<String>,
+    pub attempt_id: Option<String>,
+    claimed_ms: Option<i64>,
+    opening_id: String,
+    opening_body: String,
+    pub message_count: i64,
+    latest_ms: i64,
+    latest_agent: Option<String>,
+    pub activity_count: i64,
+}
+impl Row {
+    pub fn active(&self) -> bool {
+        self.status == Status::InProgress
+    }
+    pub fn thread(&self, org: &Organization) -> bool {
+        self.issuer_id == org.board_id.0 && self.parent_id.is_none()
+    }
+}
+#[derive(sqlx::FromRow)]
+struct Message {
+    id: String,
+    position: i64,
+    owner_id: Option<String>,
+    agent_id: Option<String>,
+    body: String,
+    sent_ms: i64,
+    operation_id: String,
+}
+#[derive(sqlx::FromRow)]
+struct History {
+    id: String,
+    position: i64,
+    actor: String,
+    at_ms: i64,
+    operation_id: String,
+    detail: String,
+}
+
+impl Context<'_> {
+    pub(super) async fn find(&mut self, key: &str) -> Result<Row> {
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT * FROM ticket_rows WHERE company_id=? AND ticket_key=?",
+        )
+        .bind(&self.org.company_id.0)
+        .bind(key)
+        .fetch_optional(&mut *self.db)
+        .await?
+        .ok_or(Error::Missing)?;
+        self.observe(&row);
+        Ok(row)
+    }
+    fn observe(&mut self, row: &Row) {
+        self.f.ticket.clone_from(&row.id.0);
+        self.f.key.clone_from(&row.ticket_key);
+        self.f.board.clone_from(&row.board_id);
+        self.f.assignee.clone_from(&row.assignee_id);
+        self.f.after = row.status.label();
+        self.f.ready_ms = row.ready_ms;
+        self.f.messages = row.message_count;
+        self.f.activities = row.activity_count;
+        if let Some(attempt) = &row.attempt_id {
+            self.f.attempt.clone_from(attempt);
+        }
+    }
+    async fn allowed(&mut self, row: &Row) -> Result<bool> {
+        if self.owner()
+            || self.actor() == row.requester_id
+            || self.actor() == row.assignee_id
+            || self.root() && row.thread(self.org)
+            || self
+                .agent(&row.assignee_id)?
+                .manager_id
+                .as_ref()
+                .is_some_and(|a| a.0 == self.actor())
+        {
+            return Ok(true);
+        }
+        let who = self.actor().to_owned();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ticket_activity WHERE ticket_id=? AND actor=? AND
+             json_extract(detail,'$.kind') IN ('ticket-created','ticket-delegated',
+             'ticket-clarification-advanced','ticket-clarification-resolved') UNION ALL
+             SELECT 1 FROM ticket_actions WHERE ticket_id=? AND actor=?)",
+        )
+        .bind(&row.id)
+        .bind(&who)
+        .bind(&row.id)
+        .bind(&who)
+        .fetch_one(&mut *self.db)
+        .await?)
+    }
+    async fn summary(&mut self, row: &Row) -> Result<Value> {
+        let issuer = self
+            .org
+            .boards
+            .iter()
+            .find(|b| b.id.0 == row.issuer_id)
+            .ok_or(Error::Corrupt)?;
+        if row.ticket_key != format!("{}-{}", issuer.prefix, row.number)
+            || !valid_id(&row.id.0, "ticket-")
+            || !valid_id(&row.opening_id, "msg-")
+            || row.activity_count < 1
+            || row.message_count < 1
+            || message_text(&row.opening_body).is_empty()
+            || !self.org.boards.iter().any(|b| b.id.0 == row.board_id)
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut next = self.identity(&row.assignee_id)?;
+        let state = match row.status {
+            Status::Todo => json!({"status":"todo"}),
+            Status::InProgress => {
+                let attempt = row
+                    .attempt_id
+                    .as_ref()
+                    .filter(|id| valid_id(id, "activity-"))
+                    .ok_or(Error::Corrupt)?;
+                if row.thread(self.org)
+                    && row.assignee_id == self.org.root_agent_id.0
+                    && row.latest_agent.as_ref() == Some(&row.assignee_id)
+                {
+                    next = Actor::Owner
+                }
+                json!({
+                    "status": "in-progress",
+                    "claimedAt": utc(row.claimed_ms.ok_or(Error::Corrupt)?)?,
+                    "claimedByAgentId": row.assignee_id,
+                    "executionAttemptId": attempt
+                })
+            }
+            Status::Waiting => {
+                let (s, a) = self.waiting(row).await?;
+                next = a;
+                s
+            }
+            Status::Done | Status::InReview => {
+                self.review_state(row, &mut next, row.updated_ms).await?
+            }
+        };
+        let created = utc(row.ready_ms)?;
+        let mut data = json!({"id":row.id,"key":row.ticket_key,"number":row.number,"companyId":self.org.company_id,"boardId":row.board_id,
+ "kind":row.kind,"state":state,"requester":self.identity(&row.requester_id)?,"assigneeAgentId":row.assignee_id,"nextActor":next,
+ "openingMessage":row.opening_body,"openingMessageId":row.opening_id,"messageCount":row.message_count,"activityCount":row.activity_count,
+ "originalReadyAt":created,"createdAt":created,"updatedAt":utc(row.updated_ms.max(row.latest_ms))?});
+        let link: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT t.id,t.ticket_key,c.id FROM clarifications c JOIN tickets t ON
+             t.id=c.ticket_id WHERE c.owner_key=?",
+        )
+        .bind(&row.ticket_key)
+        .fetch_optional(&mut *self.db)
+        .await?;
+        if let Some((id, key, cid)) = link {
+            data["escalationLink"] = json!({"ticketId":id,"ticketKey":key,"clarificationId":cid});
+        }
+        if let Some(brief) = &row.brief {
+            data["brief"] = parse(brief)?;
+        }
+        Ok(data)
+    }
+
+    pub(super) async fn list(&mut self, board: Option<&BoardId>) -> Result<Value> {
+        let rows = if let Some(board) = board {
+            if !self.org.boards.iter().any(|b| b.id == *board) {
+                return Err(Error::Missing);
+            }
+            sqlx::query_as::<_, Row>(
+                "SELECT * FROM ticket_rows WHERE company_id=? AND board_id=? ORDER BY ready_ms,
+             number,ticket_key,id",
+            )
+            .bind(&self.org.company_id.0)
+            .bind(&board.0)
+            .fetch_all(&mut *self.db)
+            .await?
+        } else {
+            sqlx::query_as::<_, Row>(
+                "SELECT * FROM ticket_rows WHERE company_id=? AND issuer_id=? AND parent_id IS
+             NULL ORDER BY number",
+            )
+            .bind(&self.org.company_id.0)
+            .bind(&self.org.board_id.0)
+            .fetch_all(&mut *self.db)
+            .await?
+        };
+        let mut tickets = vec![];
+        let mut selected = vec![];
+        for row in rows {
+            if self.allowed(&row).await? {
+                tickets.push(self.summary(&row).await?);
+                selected.push(row);
+            }
+        }
+        self.f.parts = tickets.len();
+        for (n, row) in selected.iter().enumerate() {
+            self.f.part = n + 1;
+            self.observe(row);
+            if board.is_some() {
+                self.selected("ticket.board", "ready-order")
+            } else {
+                self.selected("ticket.list", "issued-order")
+            }
+        }
+        Ok(json!({"tickets":tickets}))
+    }
+    pub(super) async fn work(&mut self, agent: &str) -> Result<Value> {
+        let actor = if agent == "owner" {
+            self.principal.owner_id().to_owned()
+        } else {
+            agent.into()
+        };
+        if !self.owner() && actor != self.actor() {
+            return Err(Error::Forbidden);
+        }
+        let target = self.capacity(&actor)?;
+        let mut now = vec![];
+        let mut ready = vec![];
+        let mut waiting = vec![];
+        let queue = self.queue(&actor).await?;
+        self.f.parts = queue.len();
+        self.f.capacity = target;
+        self.f.occupied = queue.iter().filter(|a| a.slot.is_some()).count() as i64;
+        for (n, a) in queue.iter().enumerate() {
+            let row = self.find(&a.ticket_key).await?;
+            let mut item = self.summary(&row).await?;
+            if a.kind == "review" {
+                self.revisions(&row, &mut item).await?;
+            }
+            item["actionKind"] = json!(a.kind);
+            item["actionId"] = json!(a.id);
+            item["readyAt"] = json!(utc(a.ready_ms)?);
+            if let Some(attempt) = &a.attempt_id {
+                item["attemptId"] = json!(attempt);
+            }
+            if a.paused {
+                waiting.push(item)
+            } else if a.slot.is_some() {
+                now.push(item)
+            } else {
+                ready.push(item)
+            }
+            self.f.part = n + 1;
+            self.f.ready_ms = a.ready_ms;
+            self.f.action = a.id.clone();
+            self.f.slot = a.slot.unwrap_or_default();
+            self.selected("ticket.work", "action-order");
+        }
+        let active = now.len() as i64;
+        self.f.occupied = active;
+        Ok(json!({
+            "now":now,
+            "next":ready.first(),
+            "queue":ready,
+            "waiting":waiting,
+            "active":active,
+            "target":target,
+            "draining":active>target
+        }))
+    }
+    pub(super) async fn detail(&mut self, row: &Row) -> Result<Value> {
+        if !self.allowed(row).await? {
+            return Err(Error::Forbidden);
+        }
+        let ticket = self.summary(row).await?;
+        let mut messages = vec![];
+        for m in sqlx::query_as::<_, Message>(
+            "SELECT * FROM ticket_messages WHERE ticket_id=? ORDER BY position",
+        )
+        .bind(&row.id)
+        .fetch_all(&mut *self.db)
+        .await?
+        {
+            if m.position != messages.len() as i64 + 1
+                || !valid_id(&m.id, "msg-")
+                || Uuid::parse_str(&m.operation_id).is_err()
+                || message_text(&m.body).is_empty()
+            {
+                return Err(Error::Corrupt);
+            }
+            let actor =
+                self.identity(m.owner_id.or(m.agent_id).as_deref().ok_or(Error::Corrupt)?)?;
+            messages.push(json!({
+                "id":m.id,
+                "sequence":m.position,
+                "ticketId":row.id,
+                "actor":actor,
+                "operationId":m.operation_id,
+                "body":m.body,
+                "createdAt":utc(m.sent_ms)?
+            }));
+        }
+        let mut activities = vec![];
+        for h in sqlx::query_as::<_, History>(
+            "SELECT * FROM ticket_activity WHERE ticket_id=? ORDER BY position",
+        )
+        .bind(&row.id)
+        .fetch_all(&mut *self.db)
+        .await?
+        {
+            if h.position != activities.len() as i64 + 1
+                || !valid_id(&h.id, "activity-")
+                || Uuid::parse_str(&h.operation_id).is_err()
+            {
+                return Err(Error::Corrupt);
+            }
+            let mut detail = parse(&h.detail)?;
+            detail.as_object_mut().ok_or(Error::Corrupt)?;
+            detail["id"] = json!(h.id);
+            detail["ticketId"] = json!(row.id);
+            detail["sequence"] = json!(h.position);
+            detail["actor"] = json!(self.identity(&h.actor)?);
+            detail["at"] = json!(utc(h.at_ms)?);
+            detail["operationId"] = json!(h.operation_id);
+            activities.push(detail);
+        }
+        let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        let relations = sqlx::query_as::<_, Row>(
+            "SELECT * FROM ticket_rows WHERE company_id=? AND (id=? OR parent_id=?) ORDER
+             BY ready_ms,number,ticket_key",
+        )
+        .bind(&self.org.company_id.0)
+        .bind(&row.parent_id)
+        .bind(&row.id)
+        .fetch_all(&mut *self.db)
+        .await?;
+        let mut children = vec![];
+        for link in relations {
+            if Some(&link.id) == row.parent_id.as_ref() {
+                if self.allowed(&link).await? {
+                    data["parent"] = self.summary(&link).await?;
+                }
+            } else if self.allowed(&link).await? {
+                let detail: String = sqlx::query_scalar(
+                    "SELECT detail FROM ticket_activity WHERE ticket_id=? AND position=1",
+                )
+                .bind(&link.id)
+                .fetch_one(&mut *self.db)
+                .await?;
+                children.push(
+                    json!({"ticket":self.summary(&link).await?,"origin":parse(&detail)?["origin"]}),
+                );
+            }
+        }
+        self.revisions(row, &mut data).await?;
+        self.directions(row, &mut data).await?;
+        self.assistance(row, &mut data).await?;
+        data["children"] = json!(children);
+        Ok(data)
+    }
+}

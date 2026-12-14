@@ -23,3 +23,5 @@ Schema v5 adds original ready timestamps and links active states to existing cla
 This refines the single-ticket wording in [conversation tickets](0002-conversation-tickets.md) to one ticket per replica. It preserves [manager-routed assistance](0005-manager-routed-assistance.md) and [direct-manager approval](0003-direct-manager-approval.md). Work submission, review and blocking conversations are subsequent slices. Until then, acceptance tests simulate their completed state transitions in isolated browser storage and use real pickup operations afterward.
 
 [Browser setup and diagnostics](../../web/README.md) · [Source issue #15](https://github.com/markhuangai/hive/issues/15)
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

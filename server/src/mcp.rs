@@ -69,6 +69,56 @@ impl ServerHandler for Identity {
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
             tools: vec![
+                typed_tool::<crate::tickets::Dispatch>(
+                    "ticket_dispatch",
+                    "Dispatch your next pending Question to its receiving manager",
+                ),
+                typed_tool::<crate::tickets::Question>(
+                    "ticket_question",
+                    "Request advice from active work or review",
+                ),
+                typed_tool::<crate::tickets::ReviewDecide>(
+                    "ticket_review_decide",
+                    "Approve or return the claimed revision with guidance",
+                ),
+                typed_tool::<crate::tickets::ReviewStart>(
+                    "ticket_review_start",
+                    "Claim the next submitted revision",
+                ),
+                typed_tool::<crate::tickets::Submit>(
+                    "ticket_submit",
+                    "Submit the active result with supporting evidence",
+                ),
+                typed_tool::<crate::tickets::Direction>(
+                    "ticket_direction",
+                    "Resolve or forward your claimed clarification one step",
+                ),
+                typed_tool::<crate::tickets::ClarificationClaim>(
+                    "ticket_clarification_claim",
+                    "Claim the next clarification by ID before acting",
+                ),
+                typed_tool::<crate::tickets::Clarify>(
+                    "ticket_clarify",
+                    "Ask for direction on a claimed assignment or escalate a review",
+                ),
+                tool(
+                    "ticket_board",
+                    "Read accessible tickets on a board",
+                    serde_json::json!({"type":"object","properties":{"boardId":{"type":"string"}},"required":["boardId"],"additionalProperties":false}),
+                ),
+                tool(
+                    "ticket_work",
+                    "Read worklist and active capacity by agentId. Use owner for human reviews",
+                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"}},"required":["agentId"],"additionalProperties":false}),
+                ),
+                typed_tool::<crate::tickets::Handoff>(
+                    "ticket_delegate",
+                    "Hand the claimed ticket to a direct report, preserving its key",
+                ),
+                typed_tool::<crate::tickets::Handoff>(
+                    "ticket_child",
+                    "Open separate Work for a sibling manager or direct report",
+                ),
                 ticket_tool(
                     "ticket_list",
                     "List root requests in issued order",
@@ -89,7 +139,7 @@ impl ServerHandler for Identity {
                 ),
                 ticket_tool(
                     "ticket_claim",
-                    "Claim the oldest root request, optionally checking the expected key",
+                    "Claim the oldest eligible assignment in your worklist, optionally checking the expected key",
                     &["operationId"],
                     true,
                 ),
@@ -165,6 +215,18 @@ impl ServerHandler for Identity {
             | "directory"
             | "agent_credential_mint"
             | "agent_credential_revoke"
+            | "ticket_board"
+            | "ticket_work"
+            | "ticket_delegate"
+            | "ticket_clarify"
+            | "ticket_clarification_claim"
+            | "ticket_direction"
+            | "ticket_submit"
+            | "ticket_review_start"
+            | "ticket_review_decide"
+            | "ticket_question"
+            | "ticket_dispatch"
+            | "ticket_child"
             | "ticket_list"
             | "ticket_read"
             | "ticket_create"
@@ -185,7 +247,9 @@ impl ServerHandler for Identity {
                 .await
                 .map_err(|e| match e {
                     Error::Storage(_) | Error::Corrupt => ErrorData::internal_error(e.code(), None),
-                    Error::Forbidden => ErrorData::invalid_request(e.code(), None),
+                    Error::Forbidden | Error::Denied(_) => {
+                        ErrorData::invalid_request(e.code(), None)
+                    }
                     _ => ErrorData::invalid_params(e.code(), None),
                 })?;
             return Ok(CallToolResult::structured(response.data).into());
@@ -384,4 +448,12 @@ fn ticket_tool(
         description,
         json!({"type":"object","properties":fields,"required":required,"additionalProperties":false}),
     )
+}
+
+fn typed_tool<T: rmcp::schemars::JsonSchema>(
+    name: &'static str,
+    description: &'static str,
+) -> Tool {
+    let schema = rmcp::schemars::schema_for!(T);
+    tool(name, description, schema.to_value())
 }

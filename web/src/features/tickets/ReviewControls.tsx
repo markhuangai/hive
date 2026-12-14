@@ -14,15 +14,16 @@ import {
   type TicketRevision,
 } from './ticket';
 
-interface ReviewControlsProps {
+export type LiveResult = { status: 'saved' } | { status: 'error'; message: string };
+export interface ReviewControlsProps {
   ticket: Ticket;
   revisions?: readonly TicketRevision[];
   publicReview?: PublicReviewSummary;
   organization: Organization;
   activeActor: Actor;
   idPrefix: string;
-  onStartReview: (input: StartReviewInput) => Promise<StartReviewResult>;
-  onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult>;
+  onStartReview: (input: StartReviewInput) => Promise<StartReviewResult | LiveResult>;
+  onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult | LiveResult>;
 }
 
 function sameActor(left: Actor, right: Actor): boolean {
@@ -122,6 +123,11 @@ export function ReviewControls({
       expectedRevisionNumber: inReview.revisionNumber,
     });
     setBusy(false);
+    if (result.status === 'error') {
+      setError(result.message);
+      return;
+    }
+    if (result.status === 'saved') return;
     if (result.status !== 'review-started' && result.status !== 'replayed') {
       setError(describeStartError(result));
     }
@@ -143,6 +149,7 @@ export function ReviewControls({
     });
     setBusy(false);
     if (
+      result.status === 'saved' ||
       result.status === 'approved' ||
       result.status === 'changes-requested' ||
       result.status === 'replayed'
@@ -150,7 +157,7 @@ export function ReviewControls({
       setFeedback('');
       return;
     }
-    setError(describeDecisionError(result));
+    setError(result.status === 'error' ? result.message : describeDecisionError(result));
   }
 
   if (!publicReview && (!revisions || revisions.length === 0)) {

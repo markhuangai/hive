@@ -139,8 +139,12 @@ fn success(body: impl Serialize, owner: Option<String>, committed: bool, reason:
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/directory", get(directory))
         .route("/api/tickets", get(ticket_list).post(ticket_create))
         .route("/api/tickets/claim", post(ticket_claim))
+        .route("/api/tickets/board/{id}", get(ticket_board))
+        .route("/api/tickets/work/{id}", get(ticket_work))
+        .route("/api/tickets/{key}/{action}", post(ticket_action))
         .route("/api/tickets/{key}", get(ticket_read))
         .route("/api/tickets/{key}/messages", post(ticket_append))
         .route("/api/session", get(session_state))
@@ -1058,7 +1062,7 @@ impl TicketCaller {
                 use tickets::Error;
                 let status = match error {
                     Error::Missing => StatusCode::NOT_FOUND,
-                    Error::Forbidden => StatusCode::FORBIDDEN,
+                    Error::Forbidden | Error::Denied(_) => StatusCode::FORBIDDEN,
                     Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Corrupt | Error::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1085,6 +1089,17 @@ struct MessageInput {
 struct ClaimInput {
     operation_id: Uuid,
     ticket_key: Option<String>,
+}
+
+async fn directory(caller: TicketCaller) -> ApiResult {
+    let data =
+        crate::organization::directory(&caller.pool, &caller.principal, &caller.operation).await?;
+    Ok(success(
+        data,
+        caller.browser.then(|| caller.principal.owner_id().into()),
+        false,
+        "directory-read",
+    ))
 }
 
 async fn ticket_list(caller: TicketCaller) -> ApiResult {
@@ -1121,4 +1136,42 @@ async fn ticket_append(
             body: input.body,
         })
         .await
+}
+
+async fn ticket_board(
+    caller: TicketCaller,
+    Path(board_id): Path<crate::organization::BoardId>,
+) -> ApiResult {
+    caller.run(Command::Board { board_id }).await
+}
+async fn ticket_work(caller: TicketCaller, Path(agent_id): Path<String>) -> ApiResult {
+    caller.run(Command::Work { agent_id }).await
+}
+async fn ticket_action(
+    caller: TicketCaller,
+    Path((key, action)): Path<(String, String)>,
+    Json(mut args): Json<serde_json::Map<String, serde_json::Value>>,
+) -> ApiResult {
+    let name = match action.as_str() {
+        "delegate" => "ticket_delegate",
+        "clarify" => "ticket_clarify",
+        "clarification_claim" => "ticket_clarification_claim",
+        "direction" => "ticket_direction",
+        "submit" => "ticket_submit",
+        "review_start" => "ticket_review_start",
+        "review_decide" => "ticket_review_decide",
+        "question" => "ticket_question",
+        "dispatch" => "ticket_dispatch",
+        "child" => "ticket_child",
+        _ => return Err(Failure::new(StatusCode::NOT_FOUND, "unknown-action")),
+    };
+    if args
+        .insert("ticketKey".into(), serde_json::Value::String(key))
+        .is_some()
+    {
+        return Err(Failure::new(StatusCode::BAD_REQUEST, "ambiguous-ticket"));
+    }
+    let cmd = serde_json::from_value(serde_json::json!({(name):args}))
+        .map_err(|_| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"))?;
+    caller.run(cmd).await
 }

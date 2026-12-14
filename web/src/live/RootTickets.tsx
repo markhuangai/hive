@@ -11,10 +11,17 @@ import {
 import type { Route } from '../routing';
 import type { Workspace } from '../workspace/store';
 import { AccessFailure } from './api';
-import { listTickets, type useTicketDelivery, readTicket, type PendingTicket } from './tickets';
+import {
+  useReview,
+  listTickets,
+  type useTicketDelivery,
+  readTicket,
+  type PendingTicket,
+} from './tickets';
 
 type Drawer = { kind: 'chat'; key: TicketKey | null } | { kind: 'preview'; key: TicketKey };
 interface Props {
+  selectedBoard: Workspace['board'];
   delivery: ReturnType<typeof useTicketDelivery>;
   workspace: Workspace;
   organization: Organization;
@@ -27,9 +34,16 @@ function showDrawer(dialog: HTMLDialogElement | null) {
   dialog?.showModal();
 }
 
-export function RootTickets({ delivery, workspace, organization, route, navigate }: Props) {
+export function RootTickets({
+  selectedBoard,
+  delivery,
+  workspace,
+  organization,
+  route,
+  navigate,
+}: Props) {
   const { rootAgent, board } = workspace;
-  const selection = { board, manager: rootAgent };
+  const rootView = board.id === selectedBoard.id;
   const {
     pending,
     sending,
@@ -53,6 +67,13 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
   const key = page ? route.ticketKey : (drawer?.key ?? null);
   const active = detail?.ticket.key === key ? detail : null;
   const selected = active?.ticket ?? tickets.find((t) => t.key === key) ?? null;
+  const currentBoard =
+    page && active
+      ? organization.boards.find((b) => b.id === active.ticket.boardId)
+      : selectedBoard;
+  const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
+  const review = useReview(organization.companyId, key, refresh);
+  const [rootItems, setRootItems] = useState<Detail['ticket'][]>([]);
   const close = useCallback(() => {
     view.current++;
     if (drawer?.kind === 'preview') setFocus(drawer.key);
@@ -81,12 +102,14 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
     let current = true;
     const load = async () => {
       try {
-        const [list, record] = await Promise.all([
-          listTickets(),
+        const [list, record, rootBoard] = await Promise.all([
+          listTickets(rootView ? undefined : selectedBoard.id),
           key !== null ? readTicket(key) : null,
+          rootView ? listTickets(selectedBoard.id) : [],
         ]);
         if (!current || revision !== savedRevision.current) return;
         setTickets(list);
+        setRootItems(rootBoard.filter((t) => !list.some((item) => item.id === t.id)));
         setDetail(record);
         setFailure('');
       } catch (error) {
@@ -102,7 +125,7 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
     return () => {
       current = false;
     };
-  }, [key, refreshId, route, drawer, savedRevision, setTickets]);
+  }, [rootView, selectedBoard.id, key, refreshId, route, drawer, savedRevision, setTickets]);
 
   function openTicket(ticketKey: TicketKey) {
     view.current++;
@@ -112,7 +135,11 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
   function back(ticketKey?: TicketKey) {
     view.current++;
     setFocus(ticketKey ?? null);
-    navigate({ kind: 'board', workspace: 'owner' });
+    navigate(
+      currentBoard && currentBoard.id !== board.id
+        ? { kind: 'team', workspace: 'owner', boardId: currentBoard.id }
+        : { kind: 'board', workspace: 'owner' },
+    );
   }
   function select(next: Drawer) {
     view.current++;
@@ -175,11 +202,22 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
       </div>
     </form>
   );
+  const boardTickets = rootView ? [...tickets, ...rootItems] : tickets;
   const feedback = (
     <>
       <button type="button" className="btn btn-sm" onClick={refresh}>
         Refresh tickets
       </button>
+      {review.pending && (
+        <button
+          className="btn"
+          onClick={() => {
+            void review.save(review.pending);
+          }}
+        >
+          Retry unconfirmed review
+        </button>
+      )}
       {failure && <p role="alert">{failure}</p>}
       {sendError && <p role="alert">{sendError}</p>}
       {pending.temporary && (
@@ -204,6 +242,9 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
       )}
     </>
   );
+  if (!currentBoard || !currentManager)
+    return <p role="alert">Board unavailable. Reconnect to refresh the organization.</p>;
+  const selection = { board: currentBoard, manager: currentManager };
   const shared = {
     workspace,
     selection,
@@ -214,9 +255,17 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
   };
   const detailProps = {
     ...shared,
+    onStartReview: review.save,
+    onDecideReview: review.save,
     organization,
     mode: 'live' as const,
-    composer,
+    composer:
+      active?.ticket.state.status !== 'done' &&
+      (active?.ticket.requester.kind === 'owner' || active?.ticket.escalationLink) ? (
+        composer
+      ) : (
+        <></>
+      ),
     onOpenLinkedTicket: openTicket,
   };
   if (page)
@@ -253,18 +302,20 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
         <RootBoard
           {...shared}
           notice={null}
-          tickets={[...tickets].sort(compareTicketOrder)}
+          tickets={boardTickets
+            .filter((t) => t.boardId === selectedBoard.id)
+            .sort(compareTicketOrder)}
           agents={organization.agents}
           selectedDrawerTicketId={drawer?.kind === 'preview' ? (selected?.id ?? null) : null}
           chatOpen={drawer?.kind === 'chat'}
           chatTriggerRef={trigger}
-          restoreFocusTicketKey={tickets.some((t) => t.key === focus) ? focus : null}
+          restoreFocusTicketKey={boardTickets.some((t) => t.key === focus) ? focus : null}
           onFocusRestored={() => {
             setFocus(null);
           }}
           onOpenTicket={openTicket}
           onSelectTicketDrawer={(id) => {
-            const ticket = tickets.find((t) => t.id === id);
+            const ticket = boardTickets.find((t) => t.id === id);
             if (ticket) select({ kind: 'preview', key: ticket.key });
           }}
           onOpenChatDrawer={() => {
@@ -287,7 +338,7 @@ export function RootTickets({ delivery, workspace, organization, route, navigate
               <RootChatPanel
                 {...shared}
                 mode="live"
-                composer={composer}
+                composer={selected?.state.status === 'done' ? <></> : composer}
                 tickets={tickets}
                 threadError={null}
                 selectedTicket={selected}

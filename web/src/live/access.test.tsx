@@ -80,6 +80,36 @@ test('React owner access uses real HTTP sessions and credential persistence', as
   const create = page.getByRole('button', { name: 'Create agent credential', exact: true });
   await create.click();
   await expect.element(page.getByLabelText('Agent MCP credential')).toBeVisible();
+  const agentToken = document.querySelector<HTMLTextAreaElement>('#agent-mcp-credential')?.value;
+  if (!agentToken) throw new Error('Missing agent credential');
+  const authorization = 'Bearer ' + agentToken;
+  async function act(path: string, input: Record<string, unknown>) {
+    const operationId = crypto.randomUUID();
+    const response = await fetch('/api/tickets/' + path, {
+      method: 'POST',
+      credentials: 'omit',
+      headers: {
+        authorization,
+        'content-type': 'application/json',
+        'x-operation-id': operationId,
+      },
+      body: JSON.stringify({ ...input, operationId }),
+    });
+    expect(response.status).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+  const claim = await act('claim', { ticketKey: 'NS-1' });
+  await act('NS-1/submit', {
+    expectedAttemptId: claim.executionAttemptId,
+    result: 'Revenue forecast',
+    evidence: [{ kind: 'note', body: 'Revenue from prior quarter' }],
+  });
+  await page.getByRole('link', { name: 'Reviews' }).click();
+  await expect.element(page.getByText('Revenue forecast')).toBeVisible();
+  await page.getByRole('link', { name: 'NS-1' }).click();
+  await page.getByRole('button', { name: 'Start review' }).click();
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect.element(page.getByTestId('ticket-state')).toHaveTextContent('Done');
   const active = await readAgentCredential(root.id);
   if (!active) throw new Error('Missing active agent credential');
   await page.getByRole('link', { name: 'Teams', exact: true }).click();

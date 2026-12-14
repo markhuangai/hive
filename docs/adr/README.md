@@ -14,4 +14,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0009 · Persist one company and recover interrupted access](0009-company-directory.md)
 - [0010 · Keep root conversations with their Work tickets](0010-root-conversations.md)
 
+- [0011 · Schedule and review live tickets in SQLite](0011-ticket-workflow.md)
+
 When a decision changes, link the earlier record to its replacement so readers can follow the history.
