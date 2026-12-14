@@ -2094,3 +2094,31 @@ test('Claude stream preserves multiline data, incomplete EOF and both size limit
     message: 'invalid-event-stream',
   });
 });
+
+for (const coalesced of ['', '\n', '\r', '\r\n']) {
+  test(`Claude stream recognizes a split marker at the parser limit (coalesced: ${JSON.stringify(coalesced)})`, async () => {
+    const data = 'data: {' + ' '.repeat(1024 * 1024 - 1) + (coalesced || '\n');
+    const source = async function* () {
+      if (!coalesced) yield Buffer.from(data);
+      yield Buffer.from((coalesced ? data : '') + ': hive:prov');
+      yield Buffer.from('ider-response-too-');
+      yield Buffer.from('large\n');
+    };
+    const failures: string[] = [];
+    const worker = claudeChunks(source(), 'worker', (reason) => failures.push(reason));
+    await assert.rejects(buffer(worker), { message: 'provider-response-too-large' });
+    assert.deepEqual(failures, ['provider-response-too-large']);
+  });
+}
+
+test('Claude stream preserves ordinary split comments and enforces the limit on mismatches', async () => {
+  const source = async function* (padding: number) {
+    yield Buffer.from('data: {' + ' '.repeat(padding) + '\n: hive:prov');
+    yield Buffer.from('ider-other');
+    yield Buffer.from('\ndata: "type":"ping"}\n\n');
+  };
+  assert.deepEqual(await buffer(claudeChunks(source(0), 'worker', assert.fail)), await buffer(source(0)));
+  await assert.rejects(buffer(claudeChunks(source(1024 * 1024 - 1), 'worker', assert.fail)), {
+    message: 'invalid-event-stream',
+  });
+});

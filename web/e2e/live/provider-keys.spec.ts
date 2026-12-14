@@ -210,7 +210,17 @@ runtimeTest(
     await page.getByLabel('Model ID or alias').fill('declared');
     await button('Save model support').click();
     await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
+    await button('New connection').click();
+    await page.getByLabel('Connection name').fill('Other Claude');
+    await page.getByLabel('Base URL').fill(runner.url + '/other');
+    await button('Save connection').click();
+    await expect(button('Edit Other Claude')).toBeVisible();
     await profile(page, 'Rowan');
+    await button('Add private key').click();
+    await page.getByLabel('Key name').fill('Private');
+    await page.getByLabel('Provider key value').fill(randomUUID());
+    await button('Save key').click();
+    await expect(button('Rotate Private')).toBeVisible();
     const model = page.getByLabel('Model ID', { exact: true });
     const settingsHint = page.getByText(/Set model support for this connection in Settings/);
     const lookupHint = page.getByText(/Use Look up model support to refresh/);
@@ -234,13 +244,48 @@ runtimeTest(
     ]);
     await model.fill('unknown');
     await expect(settingsHint).toBeVisible();
+    await model.fill('model-a');
+    await expect(lookupHint).toBeVisible();
+    await page.getByLabel('Agent key').selectOption({ label: 'Private · Private' });
+    await expect(lookupHint).toBeVisible();
+    await page.getByLabel('Saved connection').selectOption({ label: 'Other Claude' });
+    await model.fill('model-a');
+    await expect(settingsHint).toBeVisible();
+    await selectModel();
+    await expect(lookupHint).toBeVisible();
     await page.reload();
     await selectModel();
     await expect(lookupHint).toBeVisible();
     await expect(settingsHint).toHaveCount(0);
+    await runner.script([]);
     await button('Look up model support').click();
     await expect(page.getByText('Model metadata received.')).toBeVisible();
+    await model.fill('unknown');
+    await model.fill('model-a');
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(6);
+    await page.reload();
+    await selectModel();
     await expect(lookupHint).toHaveCount(0);
     await expect(settingsHint).toHaveCount(0);
+    const level = page.getByLabel('Thinking level');
+    await level.selectOption('high');
+    await runner.script([{ capabilities: null }]);
+    await button('Look up model support').click();
+    await expect(lookupHint).toBeVisible();
+    await expect(button('Save provider settings')).toBeDisabled();
+    await level.selectOption('');
+    await page.getByLabel('Agent key').selectOption({ label: 'Private · Private' });
+    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
+    await expect(level.locator('option')).toHaveText(['Provider default']);
+    const saved = page.waitForResponse(
+      (r) => r.url() === live.url + '/api/providers' && r.request().method() === 'POST',
+    );
+    await button('Save provider settings').click();
+    expect((await saved).status()).toBe(200);
+    expect((await settings(page, live)).bindings[0]).toMatchObject({
+      model: 'model-a',
+      effort: null,
+    });
+    expect(await runner.calls()).toHaveLength(3);
   },
 );

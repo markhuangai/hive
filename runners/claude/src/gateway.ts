@@ -147,6 +147,8 @@ const relayError = z.object({
 });
 
 const responseLimit = 16 * 1024 * 1024;
+const limitComment = 'hive:provider-response-too-large';
+const limitMarker = ': ' + limitComment + '\n';
 
 async function claudeStream(
   job: Start,
@@ -182,7 +184,7 @@ export async function* claudeChunks(
   const parser = createParser({
     maxBufferSize: 1024 * 1024,
     onComment(comment) {
-      if (side === 'worker' && comment === 'hive:provider-response-too-large') {
+      if (side === 'worker' && comment === limitComment) {
         fail('provider-response-too-large');
         throw new RunFailure('provider-response-too-large');
       }
@@ -201,6 +203,8 @@ export async function* claudeChunks(
   });
   let received = 0;
   let fragment = '';
+  // A partial relay comment would count against the worker's buffered event until its LF arrives.
+  let markerPrefix: string | null = '';
   const decoder = new TextDecoder('utf-8', { fatal: true });
   for await (const chunk of upstream) {
     received += chunk.length;
@@ -208,11 +212,31 @@ export async function* claudeChunks(
       fail('provider-response-too-large', received);
       if (side !== 'host') throw new RunFailure('provider-response-too-large');
       // An extra blank line would dispatch any incomplete multiline event before the marker.
-      yield Buffer.from(': hive:provider-response-too-large\n');
+      yield Buffer.from(limitMarker);
       return;
     }
     const text = decoder.decode(chunk, { stream: true });
-    parser.feed(text);
+    if (side === 'worker') {
+      let input: string = (markerPrefix ?? '') + text;
+      if (markerPrefix && !limitMarker.startsWith(input) && !input.startsWith(limitMarker)) {
+        parser.feed(markerPrefix);
+        markerPrefix = null;
+        input = text;
+      }
+      const start = Math.max(input.lastIndexOf('\n'), input.lastIndexOf('\r')) + 1;
+      const tail = input.slice(start);
+      const atLineStart: boolean = start > 0 || markerPrefix !== null;
+      markerPrefix = atLineStart && limitMarker.startsWith(tail) ? tail : null;
+      if (markerPrefix) {
+        // The following colon disambiguates a bare CR even though the parser cannot see it yet.
+        const complete = input.slice(0, start);
+        if (complete) parser.feed(complete.endsWith('\r') ? complete + '\n' : complete);
+      } else {
+        parser.feed(input);
+      }
+    } else {
+      parser.feed(text);
+    }
     if (side !== 'host') {
       yield chunk;
       continue;
@@ -225,6 +249,7 @@ export async function* claudeChunks(
       fragment += text;
     }
   }
+  if (markerPrefix) parser.feed(markerPrefix);
   if (fragment) yield Buffer.from(fragment);
 }
 
