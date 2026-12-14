@@ -136,9 +136,10 @@ test('the owner and authenticated root share one conversation across restart', a
   const address = page.url();
   await page.getByRole('link', { name: 'Agents', exact: true }).click();
   await page.getByRole('link', { name: 'Rowan', exact: true }).click();
+  expect(await read(root)).toEqual(saved);
   await page.getByRole('button', { name: 'Revoke agent credential' }).click();
   await expect(page.getByRole('button', { name: 'Create agent credential' })).toBeEnabled();
-  await expect(root.callTool(question)).rejects.toThrow();
+  await expect(root.callTool(question)).rejects.toThrow(/credential-revoked|401/);
   await root.close();
   await owner.close();
   await live.stop();
@@ -148,7 +149,7 @@ test('the owner and authenticated root share one conversation across restart', a
   await again.close();
   const fresh = await browser.newPage({ viewport: { width: 390, height: 844 } });
   try {
-    await fresh.goto(address);
+    await fresh.goto(address + '/');
     await fresh.getByLabel('Password', { exact: true }).fill(password);
     await fresh.getByRole('button', { name: 'Sign in', exact: true }).click();
     await fresh.getByRole('tab', { name: 'Conversation' }).click();
@@ -237,7 +238,14 @@ test('uncertain sends replay once after reload and intentional duplicates have s
     { times: 1 },
   );
   await page.getByRole('button', { name: 'Send reply' }).click();
+  await expect(retry).toBeVisible();
+  await page.getByRole('button', { name: /NS-1/ }).click();
+  await expect(page.locator('ol.message-list > li')).toHaveCount(1);
+  await page.route('**/api/tickets/NS-1', (route) => route.abort('connectionreset'), { times: 1 });
   await retry.click();
+  await expect(page.getByText(/Previously loaded data may be stale/).first()).toBeVisible();
+  await expect(page.locator('ol.message-list > li')).toHaveCount(1);
+  await page.getByRole('button', { name: /NS-2/ }).click();
   await expect(page.locator('ol.message-list > li')).toHaveCount(2);
   await page.getByRole('button', { name: /NS-1/ }).click();
   await expect(page.locator('ol.message-list > li')).toHaveCount(1);
@@ -317,11 +325,31 @@ test('switching threads ignores a late read and keeps a new edit in the right co
   );
   await page.getByRole('button', { name: /NS-1/ }).click();
   await waiting;
+  const processed = (path: string) =>
+    page.waitForEvent(
+      'console',
+      (msg) =>
+        msg.text().startsWith('Hive access') &&
+        msg.text().includes('"routeFamily":"' + path + '"') &&
+        msg.text().includes('"outcome":"completed"'),
+    );
+  const current = Promise.all([processed('/api/tickets/NS-2'), processed('/api/tickets')]);
   await page.getByRole('button', { name: /NS-2/ }).click();
+  await current;
   await page.getByLabel('Reply as Owner').fill('For the second thread.');
-  const delivered = page.waitForResponse('**/api/tickets/NS-1');
+  const delivered = processed('/api/tickets/NS-1');
   release();
   await delivered;
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        }),
+      ),
+  );
   await expect(page.locator('.message-list')).toContainText('Second request');
   await expect(page.getByLabel('Reply as Owner')).toHaveValue('For the second thread.');
   await page.getByRole('link', { name: 'Open NS-2' }).click();
@@ -335,4 +363,76 @@ test('switching threads ignores a late read and keeps a new edit in the right co
   await expect(page.getByText('This ticket is unavailable.')).toBeVisible();
   await page.getByRole('button', { name: 'Back to Rowan’s board' }).click();
   await expect(page.getByRole('link', { name: /Preview NS-1/ })).toBeVisible();
+});
+
+test('a send settles across workspace navigation and keeps the drawer modal', async ({
+  page,
+  live,
+}) => {
+  await openCompany(page, live);
+  let held!: () => void;
+  const submitted = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/tickets', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const response = await route.fetch();
+    held();
+    await ready;
+    await route.fulfill({ response });
+  });
+  await send(page);
+  await submitted;
+  await page.keyboard.press('Escape');
+  for (const name of ['Agents', 'Board'])
+    await page.getByRole('link', { name, exact: true }).click();
+  await expect(page.getByRole('link', { name: /Preview NS-1/ })).toBeVisible();
+  release();
+  await expect(page.getByRole('button', { name: 'Retry send' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await page.getByRole('button', { name: 'Refresh tickets' }).focus();
+  await page.keyboard.press('Shift+Tab');
+  expect(
+    await page.evaluate(
+      () => document.activeElement === document.body || !!document.activeElement?.closest('dialog'),
+    ),
+  ).toBe(true);
+  await page.getByLabel('Message to Rowan').fill('\u0085Hi');
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await expect(page.getByRole('link', { name: 'Open NS-2' })).toBeVisible();
+});
+
+test('session expiry on retry preserves the original operation through sign-in', async ({
+  page,
+  live,
+}) => {
+  const password = await openCompany(page, live);
+  const ids: string[] = [];
+  await page.route('**/api/tickets', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    ids.push(z.uuid().parse(route.request().headers()['x-operation-id']));
+    if (ids.length === 1) {
+      expect((await route.fetch()).status()).toBe(200);
+      return route.abort('connectionreset');
+    }
+    return route.continue();
+  });
+  await send(page);
+  const retry = page.getByRole('button', { name: 'Retry send' });
+  await expect(retry).toBeVisible();
+  await page.context().clearCookies();
+  await retry.click();
+  await expect(page.getByText(/Sign in again to retry/)).toBeVisible();
+  await page.reload();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByRole('link', { name: /Preview NS-/ })).toHaveCount(1);
+  expect(ids).toHaveLength(3);
+  expect(new Set(ids).size).toBe(1);
 });

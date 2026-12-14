@@ -1,3 +1,5 @@
+import { useCallback, useRef, useState } from 'react';
+import type { Ticket } from '../features/tickets/ticket';
 import { z } from 'zod';
 import {
   TicketActivitySchema,
@@ -5,7 +7,7 @@ import {
   TicketMessageSchema,
   TicketSchema,
 } from '../features/tickets/ticket';
-import { request } from './api';
+import { request, AccessFailure, unconfirmedWrite } from './api';
 
 const summary = TicketSchema.refine(
   (ticket) =>
@@ -46,7 +48,7 @@ export function readTicket(key: string) {
   );
 }
 
-export function submitTicket(input: PendingTicket) {
+function submitTicket(input: PendingTicket) {
   const { ticketKey, operationId, body } = input;
   const result = detail
     .safeExtend({ outcome: z.enum(['committed', 'replayed']), messageId: z.string() })
@@ -72,7 +74,7 @@ function pendingKey(owner: string, company: string) {
   return 'hive.pending-ticket:' + owner + ':' + company;
 }
 
-export function pendingTicket(owner: string, company: string) {
+function pendingTicket(owner: string, company: string) {
   const key = pendingKey(owner, company);
   const memory = inMemory.get(key);
   if (memory) return { input: memory, temporary: true };
@@ -87,7 +89,7 @@ export function pendingTicket(owner: string, company: string) {
   }
 }
 
-export function savePendingTicket(owner: string, company: string, input: PendingTicket) {
+function savePendingTicket(owner: string, company: string, input: PendingTicket) {
   const key = pendingKey(owner, company);
   try {
     sessionStorage.setItem(key, JSON.stringify(input));
@@ -108,4 +110,68 @@ export function clearPendingTicket(owner: string, company: string, operationId?:
   } catch {
     console.warn('Hive could not clear ticket recovery storage.');
   }
+}
+
+export function useTicketDelivery(ownerId: string, companyId: string | undefined) {
+  const [pending, setPending] = useState(() =>
+    companyId ? pendingTicket(ownerId, companyId) : { input: null, temporary: false },
+  );
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const savedRevision = useRef(0);
+  const [refreshId, setRefreshId] = useState(0);
+  const refresh = useCallback(() => {
+    setRefreshId((n) => n + 1);
+  }, []);
+  async function deliver(input: PendingTicket) {
+    if (sending || !companyId) return;
+    if (unconfirmedWrite()) {
+      setSendError('Reconnect to resolve the earlier operation first.');
+      return;
+    }
+    const temporary = savePendingTicket(ownerId, companyId, input);
+    setPending({ input, temporary });
+    setSending(true);
+    setSendError('');
+    try {
+      const saved = await submitTicket(input);
+      savedRevision.current++;
+      clearPendingTicket(ownerId, companyId, input.operationId);
+      setPending({ input: null, temporary });
+      setTickets((previous) =>
+        [...previous.filter((t) => t.id !== saved.ticket.id), saved.ticket].sort(
+          (a, b) => a.number - b.number,
+        ),
+      );
+      refresh();
+      return saved;
+    } catch (error) {
+      if (error instanceof AccessFailure && error.code === 'unauthenticated') {
+        setSendError('Sign in again to retry the original message. Reload this page to sign in.');
+      } else if (error instanceof AccessFailure && !error.unconfirmed) {
+        clearPendingTicket(ownerId, companyId, input.operationId);
+        setPending({ input: null, temporary });
+        setSendError(
+          error.code === 'operation-id-conflict'
+            ? 'The operation was already used. Check the conversation before sending again.'
+            : 'Hive rejected this message. Check your access and message size.',
+        );
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return {
+    pending,
+    sending,
+    sendError,
+    tickets,
+    setTickets,
+    savedRevision,
+    refreshId,
+    refresh,
+    deliver,
+  };
 }

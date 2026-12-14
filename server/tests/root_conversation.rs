@@ -414,6 +414,7 @@ async fn malformed_sends_and_unknown_tickets_leave_the_board_empty() {
     let (service, _) = company().await;
     for input in [
         json!({"operationId":Uuid::new_v4(),"body":"  "}),
+        json!({"operationId":Uuid::new_v4(),"body":" \u{feff} "}),
         json!({"operationId":Uuid::new_v4(),"body":"hi","actor":"owner"}),
         json!({"operationId":Uuid::new_v4(),"body":"a".repeat(8193)}),
     ] {
@@ -445,4 +446,32 @@ async fn malformed_sends_and_unknown_tickets_leave_the_board_empty() {
         404
     );
     assert_eq!(read(&service, "/api/tickets").await["tickets"], json!([]));
+}
+
+#[tokio::test]
+async fn browser_and_service_agree_on_message_boundaries() {
+    let (service, _) = company().await;
+    let input = json!({"operationId":Uuid::new_v4(),"body":"\u{feff} hello \u{feff}"});
+    let saved = write(&service, "/api/tickets", &input)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["messages"][0]["body"], "hello");
+    let retry = json!({"operationId":input["operationId"],"body":"hello"});
+    assert_eq!(
+        write(&service, "/api/tickets", &retry)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["outcome"],
+        "replayed"
+    );
+    let reply = json!({"operationId":Uuid::new_v4(),"body":"\u{85}Hi"});
+    let appended = write(&service, "/api/tickets/NS-1/messages", &reply)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(appended["messages"][1]["body"], reply["body"]);
 }

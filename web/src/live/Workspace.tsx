@@ -4,6 +4,7 @@ import type { Company } from '../features/organization/company';
 import { OrganizationView } from '../features/organization/OrganizationView';
 import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
+import { useTicketDelivery } from './tickets';
 import { RootTickets } from './RootTickets';
 import { RootBoard } from '../features/tickets/RootBoard';
 import { formatRoute, parseRoute, type Route } from '../routing';
@@ -26,6 +27,7 @@ export function LiveWorkspace({
   company: Company | null;
   onCompany: (company: Company) => void;
 }) {
+  const delivery = useTicketDelivery(ownerId, company?.id);
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [fields, setFields] = useState<SetupField[]>([]);
   const [error, setError] = useState('');
@@ -178,7 +180,7 @@ export function LiveWorkspace({
       ) : route.kind === 'ticket' || board?.id === rootBoard.id ? (
         <RootTickets
           key={ownerId + company.id}
-          ownerId={ownerId}
+          delivery={delivery}
           workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
           organization={organization}
           route={route}

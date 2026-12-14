@@ -149,6 +149,7 @@ async fn serve(
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
         .route("/owner/tickets/{key}", get(assets::index))
+        .route("/owner/tickets/{key}/", get(assets::index))
         .route("/owner/teams", get(assets::index))
         .route("/owner/teams/{id}", get(assets::index))
         .route("/owner/agents", get(assets::index))

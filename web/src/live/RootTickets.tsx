@@ -5,56 +5,54 @@ import { RootChatPanel } from '../features/tickets/RootChatPanel';
 import { TicketDetail } from '../features/tickets/TicketDetail';
 import {
   compareTicketOrder,
-  type Ticket,
   type TicketDetail as Detail,
   type TicketKey,
 } from '../features/tickets/ticket';
 import type { Route } from '../routing';
 import type { Workspace } from '../workspace/store';
-import { AccessFailure, unconfirmedWrite } from './api';
-import {
-  clearPendingTicket,
-  listTickets,
-  pendingTicket,
-  readTicket,
-  savePendingTicket,
-  submitTicket,
-  type PendingTicket,
-} from './tickets';
+import { AccessFailure } from './api';
+import { listTickets, type useTicketDelivery, readTicket, type PendingTicket } from './tickets';
 
 type Drawer = { kind: 'chat'; key: TicketKey | null } | { kind: 'preview'; key: TicketKey };
 interface Props {
+  delivery: ReturnType<typeof useTicketDelivery>;
   workspace: Workspace;
-  ownerId: string;
   organization: Organization;
   route: Route;
   navigate: (route: Route) => void;
 }
 
 const owner = { kind: 'owner' } as const;
-export function RootTickets({ workspace, ownerId, organization, route, navigate }: Props) {
-  const { company, rootAgent, board } = workspace;
+function showDrawer(dialog: HTMLDialogElement | null) {
+  dialog?.showModal();
+}
+
+export function RootTickets({ delivery, workspace, organization, route, navigate }: Props) {
+  const { rootAgent, board } = workspace;
   const selection = { board, manager: rootAgent };
-  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const {
+    pending,
+    sending,
+    sendError,
+    tickets,
+    setTickets,
+    savedRevision,
+    refreshId,
+    refresh,
+    deliver,
+  } = delivery;
   const [detail, setDetail] = useState<Detail | null>(null);
   const [drawer, setDrawer] = useState<Drawer | null>(null);
   const [failure, setFailure] = useState('');
-  const [refreshId, setRefreshId] = useState(0);
   const [focus, setFocus] = useState<TicketKey | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const restoreChatFocus = useRef(false);
   const view = useRef(0);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [pending, setPending] = useState(() => pendingTicket(ownerId, company.id));
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState('');
   const page = route.kind === 'ticket';
   const key = page ? route.ticketKey : (drawer?.key ?? null);
   const active = detail?.ticket.key === key ? detail : null;
   const selected = active?.ticket ?? tickets.find((t) => t.key === key) ?? null;
-  const refresh = useCallback(() => {
-    setRefreshId((n) => n + 1);
-  }, []);
   const close = useCallback(() => {
     view.current++;
     if (drawer?.kind === 'preview') setFocus(drawer.key);
@@ -79,6 +77,7 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
   }, [drawer, close, refresh]);
 
   useEffect(() => {
+    const revision = savedRevision.current;
     let current = true;
     const load = async () => {
       try {
@@ -86,12 +85,12 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
           listTickets(),
           key !== null ? readTicket(key) : null,
         ]);
-        if (!current) return;
+        if (!current || revision !== savedRevision.current) return;
         setTickets(list);
         setDetail(record);
         setFailure('');
       } catch (error) {
-        if (current)
+        if (current && revision === savedRevision.current)
           setFailure(
             error instanceof AccessFailure && error.code === 'unauthenticated'
               ? 'Sign in again to see tickets. Use Reconnect to continue.'
@@ -103,7 +102,7 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
     return () => {
       current = false;
     };
-  }, [key, refreshId, route, drawer]);
+  }, [key, refreshId, route, drawer, savedRevision, setTickets]);
 
   function openTicket(ticketKey: TicketKey) {
     view.current++;
@@ -121,47 +120,17 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
   }
 
   async function send(input: PendingTicket) {
-    if (sending) return;
-    if (unconfirmedWrite()) {
-      setSendError('Reconnect to resolve the earlier operation first.');
-      return;
-    }
     const session = view.current;
-    const temporary = savePendingTicket(ownerId, company.id, input);
-    setPending({ input, temporary });
-    setSending(true);
-    setSendError('');
-    try {
-      const saved = await submitTicket(input);
-      clearPendingTicket(ownerId, company.id, input.operationId);
-      setPending({ input: null, temporary });
-      const draftKey = input.ticketKey ?? 'new';
-      setDrafts((previous) =>
-        previous[draftKey]?.trim() === input.body ? { ...previous, [draftKey]: '' } : previous,
-      );
-      setTickets((previous) =>
-        [...previous.filter((t) => t.id !== saved.ticket.id), saved.ticket].sort(
-          (a, b) => a.number - b.number,
-        ),
-      );
-      if (session === view.current) {
-        setDetail(saved);
-        if (!input.ticketKey && drawer?.kind === 'chat')
-          select({ kind: 'chat', key: saved.ticket.key });
-      }
-      refresh();
-    } catch (error) {
-      if (error instanceof AccessFailure && !error.unconfirmed) {
-        clearPendingTicket(ownerId, company.id, input.operationId);
-        setPending({ input: null, temporary });
-        setSendError(
-          error.code === 'operation-id-conflict'
-            ? 'The operation was already used. Check the conversation before sending again.'
-            : 'Hive rejected this message. Check your access and message size.',
-        );
-      }
-    } finally {
-      setSending(false);
+    const saved = await deliver(input);
+    if (!saved) return;
+    const draftKey = input.ticketKey ?? 'new';
+    setDrafts((previous) =>
+      previous[draftKey]?.trim() === input.body ? { ...previous, [draftKey]: '' } : previous,
+    );
+    if (session === view.current && key === input.ticketKey) {
+      setDetail(saved);
+      if (!input.ticketKey && drawer?.kind === 'chat')
+        select({ kind: 'chat', key: saved.ticket.key });
     }
   }
 
@@ -305,7 +274,12 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
         />
       </div>
       {drawer && (
-        <>
+        <dialog
+          className="live-drawer"
+          ref={showDrawer}
+          aria-label={drawer.kind === 'chat' ? 'Root conversation' : 'Ticket preview'}
+          onCancel={close}
+        >
           <div className="drawer-backdrop" aria-hidden="true" onClick={close} />
           <aside className="right-drawer is-open">
             <div className="live-ticket-tools">{feedback}</div>
@@ -343,7 +317,7 @@ export function RootTickets({ workspace, ownerId, organization, route, navigate 
               </button>
             )}
           </aside>
-        </>
+        </dialog>
       )}
     </section>
   );

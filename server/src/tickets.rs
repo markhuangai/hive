@@ -35,6 +35,11 @@ pub enum Command {
     },
 }
 
+// ECMAScript trim includes the byte order mark and excludes NEXT LINE.
+fn message_text(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
 impl Command {
     fn event(&self) -> &'static str {
         match self {
@@ -62,7 +67,9 @@ impl Command {
     }
     fn body(&self) -> Option<&str> {
         match self {
-            Self::Create { body, .. } | Self::MessageAppend { body, .. } => Some(body.trim()),
+            Self::Create { body, .. } | Self::MessageAppend { body, .. } => {
+                Some(message_text(body))
+            }
             _ => None,
         }
     }
@@ -181,7 +188,7 @@ impl Row {
         if !valid_id(&self.id.0, "ticket-")
             || !valid_id(&self.creation_id, "activity-")
             || !valid_id(&self.opening_id, "msg-")
-            || self.opening_body.trim().is_empty()
+            || message_text(&self.opening_body).is_empty()
             || self.ticket_key != format!("{}-{}", root.prefix, self.number)
             || self.requester_id != root.owner
             || self.opening_owner != root.owner
@@ -240,7 +247,7 @@ impl Row {
             if m.position != messages.len() as i64 + 1
                 || !valid_id(&m.id, "msg-")
                 || Uuid::parse_str(&m.operation_id).is_err()
-                || m.body.trim().is_empty()
+                || message_text(&m.body).is_empty()
             {
                 return Err(Error::Corrupt);
             }

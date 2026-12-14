@@ -25,7 +25,7 @@ Create an MCP credential in the UI and store the secret securely. Configure your
 
 ## Work with the root manager
 
-Use the owner session or one bearer credential on the ticket API. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
+Use the owner session or one bearer credential on the ticket API. Every HTTP write, including bearer requests, needs an `Origin` matching the configured service origin. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
 
 | HTTP | MCP | Caller and input |
 | --- | --- | --- |
@@ -34,6 +34,19 @@ Use the owner session or one bearer credential on the ticket API. Send a matchin
 | POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |
 | POST /api/tickets/claim | `ticket_claim` | Root takes the oldest ready ticket. Optional `ticketKey` must match |
 | POST /api/tickets/{key}/messages | `ticket_message_append` | Owner anytime or root after claim sends `body` |
+
+For example, to open a ticket with an owner bearer credential on the default local listener, send the following request with a fresh UUID and replace the placeholder locally.
+
+```http
+POST /api/tickets HTTP/1.1
+Host: 127.0.0.1:4183
+Origin: http://127.0.0.1:4183
+Authorization: Bearer <owner-credential>
+Content-Type: application/json
+x-operation-id: 7b61a4a9-5300-46b3-b352-c6011effe882
+
+{"operationId":"7b61a4a9-5300-46b3-b352-c6011effe882","body":"Forecast revenue."}
+```
 
 Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID, target and text. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. This release has no completion or automated execution.
 

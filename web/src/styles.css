@@ -2592,6 +2592,21 @@ button.primary:hover:not(:disabled),
   overflow-wrap: anywhere;
 }
 
+.live-drawer {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.live-drawer::backdrop {
+  background: transparent;
+}
+
 .live-tickets .drawer-backdrop,
 .live-tickets .right-drawer {
   position: fixed;
