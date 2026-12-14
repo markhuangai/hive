@@ -103,6 +103,11 @@ export function ProviderForm({
           </p>
         )}
         {binding?.reason && binding.reason !== 'automation-off' && <p>{explain(binding.reason)}</p>}
+        {binding && (
+          <p>
+            Turning automation off prevents new attempts. Cancel an active attempt in Run history.
+          </p>
+        )}
         {binding?.enabled && (
           <button
             type="button"

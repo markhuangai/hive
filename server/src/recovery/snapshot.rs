@@ -143,6 +143,7 @@ pub(super) async fn backup(path: &Path, output: &Path, op: &Operation) -> Result
     File::open(stage.path())?.sync_all()?;
     fs::DirBuilder::new().mode(0o700).create(output)?;
     fs::rename(stage.path(), output)?;
+    let _ = stage.keep();
     File::open(parent)?.sync_all()?;
     log_stage!(op,tracing::Level::INFO,"backup","snapshot-complete",true,
         snapshotId=%m.snapshot_id,sourceInstallationId=%m.source_installation_id,
@@ -313,6 +314,9 @@ pub(super) async fn restore(path: &Path, input: &Snapshot, op: &Operation) -> Re
     destination
         .persist_noclobber(path.join(DATABASE))
         .map_err(|e| Error::from(e.error))?;
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Error("restore-durability-unconfirmed"))?;
     log_stage!(op,tracing::Level::INFO,"restore","recover-owner-required",true,
         snapshotId=%m.snapshot_id,sourceInstallationId=%m.source_installation_id,installationId=%installation,
         companyId=%m.company_id,vaultId=%m.vault_id,cutoff=m.cutoff,credentialCount=invalidated,

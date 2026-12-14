@@ -58,6 +58,7 @@ export function useControls<T>(
   }
   useEffect(() => {
     let active = true;
+    window.addEventListener('hive:reconnected', refresh);
     void request(path, schema)
       .then((value) => {
         if (active) setData(value);
@@ -67,6 +68,7 @@ export function useControls<T>(
       });
     return () => {
       active = false;
+      window.removeEventListener('hive:reconnected', refresh);
     };
   }, [path, schema, generation]);
 
@@ -93,12 +95,20 @@ export function useControls<T>(
       setPending(null);
       setData(undefined);
       setNotice('Confirmed revision ' + String(receipt.revision) + '.');
+      if (path === '/api/runtime') {
+        window.dispatchEvent(
+          new CustomEvent('hive:runtime-confirmed', {
+            detail: { companyId, revision: receipt.revision },
+          }),
+        );
+      }
       refresh();
       return true;
     } catch (error) {
       if (
         error instanceof AccessFailure &&
         (error.code === 'cancelled-write' ||
+          (payload && path === '/api/providers' && error.code === 'runner-offline') ||
           (payload && !error.unconfirmed && error.code !== 'pending-write'))
       ) {
         sessionStorage.removeItem(key);
@@ -106,7 +116,12 @@ export function useControls<T>(
         setError(explain(error.code));
       } else {
         setPending(operation);
-        setError('Change unconfirmed. Check the original operation before trying again.');
+        setError(
+          error instanceof AccessFailure &&
+            (error.code === 'pending-write' || error.code === 'unauthenticated')
+            ? explain(error.code)
+            : 'Change unconfirmed. Check the original operation before trying again.',
+        );
       }
       return false;
     }
@@ -141,6 +156,8 @@ export function useControls<T>(
   async function check(cancel = false) {
     if (!pending || pending === 'unavailable' || busy) return;
     setBusy(true);
+    setError('');
+    setNotice('');
     try {
       await run(pending, undefined, cancel);
     } finally {

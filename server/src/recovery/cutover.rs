@@ -100,7 +100,10 @@ pub(super) async fn report(
     output: &Path,
     op: &Operation,
 ) -> Result<()> {
-    require(!output.try_exists()?, "destination-occupied")?;
+    require(
+        !output.try_exists()? && !output.is_symlink(),
+        "destination-occupied",
+    )?;
     let m = manifest(snapshot)?;
     let current = state(pool).await?;
     let old = record(pool).await?;
@@ -121,47 +124,57 @@ pub(super) async fn report(
                 })),
         "source-lineage-mismatch",
     )?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let directory = File::open(parent)?;
     let mut tx = pool.begin().await?;
     let invalidated = snapshot::pause(&mut tx).await?;
-    // Keep the pause and its lineage together so an interrupted export can be repeated.
-    sqlx::query("INSERT OR REPLACE INTO recovery(singleton,snapshot_id,manifest_sha256,source_installation_id,cutoff,
-            issued_report_sha256,peer_report_sha256) VALUES(1,?,?,?,?,'',?)")
-        .bind(m.snapshot_id.to_string()).bind(&snapshot.manifest_sha256).bind(&m.source_installation_id)
-        .bind(m.cutoff).bind(&previous).execute(&mut *tx).await?;
-    tx.commit().await?;
-    let saved = state(pool).await?;
+    let last_sequence = sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM change_log")
+        .fetch_one(&mut *tx)
+        .await?;
     let report=Report{
         version:FORMAT,snapshot_id:m.snapshot_id,manifest_sha256:snapshot.manifest_sha256.clone(),
-        company_id:saved.company_id,vault_id:saved.vault_id,installation_id:saved.installation_id,
-        previous_report_sha256:previous,cutoff:m.cutoff,last_sequence:saved.seq,
-        changes:sqlx::query_as("SELECT * FROM change_log WHERE seq>? ORDER BY seq").bind(m.cutoff).fetch_all(pool).await?,
-        attempts:sqlx::query_as("SELECT id,agent_id,ticket_key,claim_id,status,tool FROM runtime_attempts ORDER BY id").fetch_all(pool).await?,
+        company_id:current.company_id,vault_id:current.vault_id,installation_id:current.installation_id,
+        previous_report_sha256:previous,cutoff:m.cutoff,last_sequence,
+        changes:sqlx::query_as("SELECT * FROM change_log WHERE seq>? ORDER BY seq").bind(m.cutoff).fetch_all(&mut *tx).await?,
+        attempts:sqlx::query_as("SELECT id,agent_id,ticket_key,claim_id,status,tool FROM runtime_attempts ORDER BY id").fetch_all(&mut *tx).await?,
         receipts:sqlx::query_as("SELECT operation_id,action,ticket_id FROM ticket_receipts WHERE operation_id IN
             (SELECT subject FROM change_log WHERE kind='ticket_receipts.insert' AND seq>?) ORDER BY operation_id")
-            .bind(m.cutoff).fetch_all(pool).await?,
+            .bind(m.cutoff).fetch_all(&mut *tx).await?,
         events:sqlx::query_as("SELECT attempt_id,kind,at FROM runtime_events WHERE attempt_id IN
             (SELECT subject FROM change_log WHERE kind='runtime_events.insert' AND seq>?) ORDER BY id")
-            .bind(m.cutoff).fetch_all(pool).await?,
-        keys:sqlx::query_as("SELECT id,version,revoked,private_owner,operation_id,recovery_key_id FROM provider_keys ORDER BY id").fetch_all(pool).await?,
-        grants:sqlx::query_as("SELECT key_id,agent_id FROM provider_grants ORDER BY key_id,agent_id").fetch_all(pool).await?,
-        destinations:sqlx::query_as("SELECT id,destination_revision,enabled FROM provider_connections ORDER BY id").fetch_all(pool).await?,
-        approvals:sqlx::query_as("SELECT key_id,connection_id,destination_revision FROM provider_approvals ORDER BY key_id,connection_id").fetch_all(pool).await?,
+            .bind(m.cutoff).fetch_all(&mut *tx).await?,
+        keys:sqlx::query_as("SELECT id,version,revoked,private_owner,operation_id,recovery_key_id FROM provider_keys ORDER BY id").fetch_all(&mut *tx).await?,
+        grants:sqlx::query_as("SELECT key_id,agent_id FROM provider_grants ORDER BY key_id,agent_id").fetch_all(&mut *tx).await?,
+        destinations:sqlx::query_as("SELECT id,destination_revision,enabled FROM provider_connections ORDER BY id").fetch_all(&mut *tx).await?,
+        approvals:sqlx::query_as("SELECT key_id,connection_id,destination_revision FROM provider_approvals ORDER BY key_id,connection_id").fetch_all(&mut *tx).await?,
     };
     require(report.complete(), "incomplete-source-history")?;
     let bytes = serde_json::to_vec_pretty(&report)?;
     let digest = sha(&bytes);
-    sqlx::query("UPDATE recovery SET issued_report_sha256=?")
-        .bind(&digest)
-        .execute(pool)
-        .await?;
-    protected_write(output, &bytes)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    // Never publish a report that would let the peer resume before this source is paused.
+    sqlx::query("INSERT OR REPLACE INTO recovery(singleton,snapshot_id,manifest_sha256,source_installation_id,cutoff,
+            issued_report_sha256,peer_report_sha256) VALUES(1,?,?,?,?,?,?)")
+        .bind(m.snapshot_id.to_string()).bind(&snapshot.manifest_sha256).bind(&m.source_installation_id)
+        .bind(m.cutoff).bind(&digest).bind(&report.previous_report_sha256).execute(&mut *tx).await?;
+    tx.commit().await?;
+    staged
+        .persist_noclobber(output)
+        .map_err(|e| e.error)
+        .and_then(|_| directory.sync_all())
+        .map_err(|_| Error("source-paused-report-unconfirmed"))?;
     let pending = outstanding(pool).await?;
     log_stage!(op,tracing::Level::INFO,"source-report","isolated",true,
-        snapshotId=%m.snapshot_id,installationId=%report.installation_id,cutoff=m.cutoff,lastSequence=saved.seq,
+        snapshotId=%m.snapshot_id,installationId=%report.installation_id,cutoff=m.cutoff,lastSequence=last_sequence,
         credentialCount=invalidated,reportSha256=%digest,outstandingCount=pending.len(),paused=true);
     println!(
         "{}",
-        json!({"reportSha256":digest,"cutoff":m.cutoff,"lastSequence":saved.seq,"pendingAttempts":pending})
+        json!({"reportSha256":digest,"cutoff":m.cutoff,"lastSequence":last_sequence,"pendingAttempts":pending})
     );
     Ok(())
 }
@@ -181,11 +194,8 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
                 && k.recovery_key_id == key.recovery_key_id
                 && k.private_owner == key.private_owner
         }) {
-            count += sqlx::query("UPDATE provider_keys SET revoked=1,ciphertext=NULL WHERE id=?")
-                .bind(key.id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            providers::retire_key(&mut tx, &key.id).await?;
+            count += 1;
         }
     }
     let destinations: Vec<Destination> =

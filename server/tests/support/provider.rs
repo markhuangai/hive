@@ -9,8 +9,12 @@ use uuid::Uuid;
 pub struct Runner(Child, BufReader<ChildStdout>);
 impl Runner {
     pub fn start() -> Self {
+        Self::with_args(&[])
+    }
+    pub fn with_args(args: &[&str]) -> Self {
         let mut child = Command::new("node")
             .arg("../web/e2e/live/key-fixture.mjs")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

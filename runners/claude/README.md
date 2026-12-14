@@ -8,7 +8,7 @@ Use the [Linux installation and recovery guide](../../docs/self-hosting.md#add-c
 
 The trusted Node 24 service reads the recovery key and service credential from separate files. Hive verifies the configured SHA-256 fingerprint of the SPKI DER public key. Keep an independent offline copy of the private key for every retained backup. Read the [authority and recovery decision](../../docs/adr/0012-live-runtime.md) before changing credentials.
 
-The Compose image runs the trusted parent as UID 0 and GID 10001. Each SDK process runs as UID and GID 10002 in a fresh private directory under the temporary filesystem. Reserve this identity for the worker. It must have no access to the socket directory, service credential or recovery key. Mount no workspace or database in the runner. Local developer tests under a normal user share that user's permissions and use synthetic credentials only.
+The Compose image runs the trusted parent as UID 0 and GID 10001. Each SDK process runs as UID and GID 10002 in a fresh private directory under the temporary filesystem. Reserve this identity for the worker. It must have no access to the socket directory, service credential or recovery key. Compose waits for an authenticated response from the private status socket. The parent keeps only the capabilities to read mounted credentials, manage worker directories, change user and group, and terminate workers across user IDs. Mount no workspace or database in the runner. Local developer tests under a normal user share that user's permissions and use synthetic credentials only.
 
 ```mermaid
 sequenceDiagram
@@ -45,13 +45,13 @@ The services share only the restricted `HIVE_SOCKET_DIR`. Send JSON over HTTP/1.
 | `GET /v1/status` | Process instance ID, SPKI PEM and recovery key fingerprint. |
 | `POST /v1/validate` | Validate the encrypted candidate locally and return its SHA-256 digest, operation ID and installation ID. |
 | `POST /v1/model` | Read one exact model and return the intersection of supported SDK and provider effort levels. No pagination or retry. |
-| `POST /v1/start` | Return `running` or `exited`. Repeating the same attempt returns existing status. A conflicting start returns 409. |
+| `POST /v1/start` | Return `running` or `exited`. Repeating the same attempt returns existing status. A conflicting start returns 409. If all 4,096 slots are active, new starts return 503. |
 | `GET /v1/status/{attemptId}?after=N` | Return `running`, `exited` or `unknown` with events following sequence N. Omit the cursor for the entire report. |
 | `POST /v1/cancel` | Abort by attempt ID and return the current status. Poll until exit. |
 
 On `hive.sock`, the runner sends the attempt token as a bearer credential. Each `POST /v1/launch` or `POST /v1/authorize` includes the attempt and runner instance IDs. Hive consumes a launch once and reevaluates current access for every provider send. The loopback bridge passes only Streamable HTTP MCP traffic to `/mcp`.
 
-Each finished report contains a result or failure at sequence 1 and an exit at sequence 2. Reports include the SDK version and, when available, result subtype and usage. The runner retains up to 4,096 attempts in memory. A restart loses these reports. Rust owns durable claims, tool receipts and reconciliation. Collect each service's JSON stderr independently with [the bounded collector](../../scripts/collect-logs.py). Match `executionAttemptId`, `operationId` and `parentOperationId` across processes.
+Each finished report contains a result or failure at sequence 1 and an exit at sequence 2. Reports include the SDK version and, when available, result subtype and usage. The runner retains up to 4,096 attempts in memory and evicts the oldest finished report first. A restart loses these reports. Rust owns durable claims, tool receipts and reconciliation. Collect each service's JSON stderr independently with [the bounded collector](../../scripts/collect-logs.py). Match `executionAttemptId`, `operationId` and `parentOperationId` across processes.
 
 ## Local verification
 

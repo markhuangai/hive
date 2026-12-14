@@ -293,16 +293,15 @@ async function exerciseRuntime(root: Agent) {
   };
   await expect.poll(status, { timeout: 15000 }).toBe('running');
   await button('Refresh runs').click();
+  await page.getByLabelText('Model ID').fill('draft-model');
   await button('Cancel attempt').click();
   await expect.poll(status, { timeout: 15000 }).toBe('cancelled');
   await button('Refresh runs').click();
   await expect.element(button('Retry work')).toBeVisible();
-  await button('Turn automation off').click();
-  await expect.element(page.getByText(/Settings changed elsewhere/)).toBeVisible();
-  await button('Refresh settings').click();
-  await expect.element(page.getByText(/Settings changed elsewhere/)).not.toBeInTheDocument();
+  await expect.element(page.getByLabelText('Model ID')).toHaveValue('draft-model');
   await button('Turn automation off').click();
   await expect.element(page.getByText('Automation off', { exact: true })).toBeVisible();
+  await expect.element(page.getByText(/Settings changed elsewhere/)).not.toBeInTheDocument();
 }
 
 async function ownerWorkflow(authorization: string) {

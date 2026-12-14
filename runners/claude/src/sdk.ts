@@ -63,6 +63,13 @@ function receipt(message: SDKResultMessage): Result {
   return { kind: 'result', reason: 'sdk-completed', subtype, usage };
 }
 
+async function outcome(session: Query): Promise<Result> {
+  for await (const message of session) {
+    if (message.type === 'result') return receipt(message);
+  }
+  throw new RunFailure('sdk-no-result');
+}
+
 export async function execute(
   socket: string,
   job: Start,
@@ -85,6 +92,8 @@ export async function execute(
   let session: Query | undefined;
   let bridge: Awaited<ReturnType<typeof gateway>> | undefined;
   let timer: NodeJS.Timeout | undefined;
+  const cancelled = Promise.withResolvers<never>();
+  const onAbort = () => cancelled.reject(new RunFailure('cancelled'));
   try {
     if (privileged) await chown(work, 10002, 10002);
     bridge = await gateway(socket, job, vault, signal);
@@ -146,27 +155,29 @@ export async function execute(
         },
       },
     });
-    await ready(session, job, signal);
+    // A stuck SDK initialization or event iterator must not postpone worker termination.
+    signal.throwIfAborted();
+    signal.addEventListener('abort', onAbort, { once: true });
+    await Promise.race([ready(session, job, signal), cancelled.promise]);
     clearTimeout(timer);
     log('info', 'runner.mcp', { outcome: 'ready', activeCount: tools.size }, job);
     gate.resolve(true);
-    for await (const message of session) {
-      if (message.type === 'result') {
-        const result = receipt(message);
-        const failure = bridge.failure();
-        return failure ? { ...result, kind: 'failure', reason: failure } : result;
-      }
-    }
-    throw new RunFailure('sdk-no-result');
+    const result = await Promise.race([outcome(session), cancelled.promise]);
+    const failure = bridge.failure();
+    return failure ? { ...result, kind: 'failure', reason: failure } : result;
   } catch (error) {
     if (error instanceof RunFailure) throw error;
     throw new RunFailure(bridge?.failure() ?? 'sdk-process-failed');
   } finally {
+    signal.removeEventListener('abort', onAbort);
     clearTimeout(timer);
     gate.resolve(false);
-    session?.close();
-    bridge?.close();
-    if (child) await reap(child);
-    await rm(work, { recursive: true });
+    try {
+      session?.close();
+    } finally {
+      bridge?.close();
+      if (child) await reap(child);
+      await rm(work, { recursive: true, force: true });
+    }
   }
 }

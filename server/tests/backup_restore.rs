@@ -274,6 +274,28 @@ async fn database(dir: &Path) -> sqlx::SqlitePool {
 }
 
 #[tokio::test]
+async fn failed_report_staging_preserves_source_access() {
+    let mut c = Company::new().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let snapshot = tmp.path().join("before");
+    let digest = backup(c.service.directory.path(), &snapshot);
+    c.service.stop();
+    rejected(
+        source_report(
+            c.service.directory.path(),
+            &snapshot,
+            &digest,
+            &tmp.path().join("missing/report.json"),
+        ),
+        "missing-input",
+    );
+    c.service.restart().await;
+    assert_eq!(state(&c).await["paused"], false);
+    c.create().await;
+    c.claim("Rowan", "NS-1").await;
+}
+
+#[tokio::test]
 async fn owner_reviews_later_effects_in_each_direction_before_resuming() {
     let mut c = Company::new().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -346,6 +368,42 @@ async fn owner_reviews_later_effects_in_each_direction_before_resuming() {
             .await["code"],
         "paused"
     );
+    let mut results = Vec::new();
+    for (path, input) in [
+        (
+            "/api/organization",
+            json!({"expectedRevision":c.revision,
+            "change":{"kind":"profile","agentId":c.ids["Ben"],"managerId":c.ids["Maya"],
+            "role":"","responsibilities":"Forecasts","scale":3}}),
+        ),
+        ("/api/credential", json!({"operationId":Uuid::new_v4()})),
+        (
+            "/api/agent-credential",
+            json!({"agentId":c.ids["Ada"],"operationId":Uuid::new_v4()}),
+        ),
+    ] {
+        let response = c
+            .service
+            .client
+            .post(c.service.url(path))
+            .header("Origin", &c.service.base)
+            .header(
+                "x-operation-id",
+                input["operationId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            )
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        results.push((
+            response.status().as_u16(),
+            response.json::<Value>().await.unwrap()["code"].clone(),
+        ));
+    }
+    assert_eq!(results, vec![(409, json!("paused")); 3]);
     c.service.stop();
     let restored = c.service.directory.path();
     rejected(
@@ -712,7 +770,9 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     edit(&c, r.envelope(&start, private, Some(&c.ids["Ada"]), 1), 200).await;
     let url = fixture["url"].as_str().unwrap();
     let connection = |id, base: &str| json!({"kind":"connection","id":id,"provider":"claude","baseUrl":base,"enabled":true,"name":"Gateway","sharedKeyId":active});
-    edit(&c, connection(normal, url), 200).await;
+    let mut shared = connection(normal, url);
+    shared["sharedKeyId"] = json!(rotated);
+    edit(&c, shared, 200).await;
     edit(&c, connection(changed, url), 200).await;
     for (key, dest, revision) in [
         (active, normal, 5),
@@ -843,14 +903,23 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         );
     }
     for key in [rotated, revoked] {
-        assert!(
-            saved["keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|k| k["id"] == key.to_string() && k["revoked"] == true)
-        );
+        let retired = saved["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == key.to_string())
+            .unwrap();
+        assert_eq!(retired["revoked"], true);
+        assert_eq!(retired["grants"], json!([]));
+        assert_eq!(retired["approved"], json!([]));
     }
+    let shared = saved["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == normal.to_string())
+        .unwrap();
+    assert!(shared["sharedKeyId"].is_null());
     assert_eq!(
         fs::metadata(Path::new(&env["HIVE_SOCKET_DIR"]).join("requests.jsonl"))
             .unwrap()
@@ -888,6 +957,8 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
     .await;
     edit(&c,json!({"kind":"binding","agentId":rowan,"keyId":key,"connectionId":connection,
         "enabled":true,"maxTurns":3,"seconds":60,"budget":1,"model":"claude-sonnet-4-6","levels":["high"],"effort":"high"}),200).await;
+    let second = Uuid::new_v4();
+    edit(&c, runner.envelope(&initial, second, None, 1), 200).await;
     c.create().await;
     let sends = || {
         fs::read_to_string(dir.join("requests.jsonl"))
@@ -1003,5 +1074,38 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
     let settings = state(&c).await;
     assert_eq!(settings["bindings"][0]["enabled"], false);
     assert_eq!(settings["keys"][0]["approved"], json!([]));
+    assert_eq!(settings["recoveryKeyId"], initial["recoveryKeyId"]);
+    assert!(
+        settings["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["revoked"] == false)
+    );
+    let mut replacement = Runner::start();
+    let other = replacement.read();
+    let new_env: HashMap<String, String> = serde_json::from_value(other["env"].clone()).unwrap();
+    c.service.restart_with(&new_env).await;
+    assert_eq!(state(&c).await["runnerAvailable"], false);
+    edit(&c, json!({"kind":"revoke","id":key}), 200).await;
+    assert_eq!(state(&c).await["runnerAvailable"], false);
+    edit(&c, json!({"kind":"revoke","id":second}), 200).await;
+    let unpinned = state(&c).await;
+    assert_eq!(unpinned["runnerAvailable"], true);
+    assert_ne!(unpinned["recoveryKeyId"], initial["recoveryKeyId"]);
+    edit(
+        &c,
+        replacement.envelope(&unpinned, Uuid::new_v4(), None, 1),
+        200,
+    )
+    .await;
+    c.service.restart_with(&env).await;
+    assert_eq!(state(&c).await["runnerAvailable"], false);
+    assert_eq!(
+        fs::metadata(Path::new(&new_env["HIVE_SOCKET_DIR"]).join("requests.jsonl"))
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(sends(), 1);
 }

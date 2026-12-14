@@ -277,10 +277,10 @@ pub async fn run(command: Command, op: &Operation) -> RuntimeResult {
             level,
             diagnostics::Event {
                 name: stage,
-                outcome: if stage == "restore" {
-                    "target-unchanged"
-                } else {
-                    "blocked"
+                outcome: match (stage, reason) {
+                    ("restore", "restore-durability-unconfirmed") => "target-unconfirmed",
+                    ("restore", _) => "target-unchanged",
+                    _ => "blocked",
                 },
             },
             reason,

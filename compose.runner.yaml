@@ -22,6 +22,17 @@ services:
       - sockets:/run/hive
     networks: [hive]
     read_only: true
+    init: true
+    cap_drop: [ALL]
+    # Change worker identity, manage private temporary files, and stop children across UIDs.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+    healthcheck:
+      test: ["CMD", "node", "src/health.ts"]
+      interval: 10s
+      timeout: 4s
+      start_period: 10s
+      start_interval: 1s
+      retries: 3
     tmpfs:
       - /tmp:mode=1777
     security_opt: [no-new-privileges:true]

@@ -308,3 +308,32 @@ async fn revoked_key_rejects_delayed_rotation_even_with_a_fresh_revision() {
         .join("requests.jsonl");
     assert_eq!(std::fs::metadata(log).unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn max_key_envelope_fits_only_the_provider_write_route() {
+    let mut runner = Runner::with_args(&["--max-key"]);
+    let ready = runner.read();
+    let mut c = Company::new().await;
+    c.service
+        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
+        .await;
+    let start = state(&c).await;
+    let key = Uuid::new_v4();
+    let mut input = runner.envelope(&start, key, None, 1);
+    input["expectedRevision"] = json!(0);
+    assert!(input["ciphertext"].as_str().unwrap().len() > 8192);
+    assert_eq!(c.service.post("/api/providers", input).await.status(), 200);
+    edit(&c, runner.envelope(&start, key, None, 2), 200).await;
+    assert_eq!(state(&c).await["keys"][0]["version"], 2);
+    assert_eq!(
+        c.service
+            .post(
+                "/api/tickets",
+                json!({"operationId":Uuid::new_v4(),"body":"x".repeat(8192)})
+            )
+            .await
+            .status(),
+        413
+    );
+    assert_eq!(c.service.post("/api/providers",json!({"kind":"off","agentId":"x".repeat(48*1024),"operationId":Uuid::new_v4(),"expectedRevision":2})).await.status(),413);
+}

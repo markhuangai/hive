@@ -1,3 +1,4 @@
+import { attempts } from '../src/attempts.ts';
 import { execute } from '../src/sdk.ts';
 import { gateway } from '../src/gateway.ts';
 import { loadVault } from '../src/vault.ts';
@@ -258,6 +259,50 @@ function assignment(): Start {
     keyVersion: 1,
   };
 }
+
+test('runner health probe requires a live socket and matching service credential', async (t) => {
+  const { dir } = await setup(t);
+  const probe = (socket: string, file: string) =>
+    spawnSync(process.execPath, ['src/health.ts'], {
+      env: { HIVE_SOCKET_DIR: socket, HIVE_SERVICE_KEY_FILE: join(dir, file) },
+      timeout: 5000,
+      stdio: 'ignore',
+    }).status;
+  assert.equal(probe(dir, 'service'), 0);
+  assert.equal(probe(dir, 'expected-key'), 1);
+  assert.equal(probe(join(dir, 'offline'), 'service'), 1);
+});
+
+test('runner evicts the oldest exit even when the oldest launch finishes last', async (t) => {
+  const { dir } = await setup(t);
+  const socket = join(dir, 'hive.sock');
+  const listener = createServer();
+  listener.listen(socket);
+  await once(listener, 'listening');
+  const jobs = attempts(socket, loadVault(join(dir, 'recovery.pem')), 2);
+  t.after(() => {
+    jobs.close();
+    listener.close();
+    listener.closeAllConnections();
+  });
+  const first = assignment();
+  const second = assignment();
+  const third = assignment();
+  for (const job of [first, second]) {
+    const received = once(listener, 'request');
+    assert.equal(jobs.begin(job), 'running');
+    await received;
+  }
+  assert.equal(jobs.begin(third), 'full');
+  for (const job of [second, first]) {
+    jobs.stop(job.attemptId);
+    for (let i = 0; i < 100 && jobs.status(job.attemptId).status !== 'exited'; i++) await delay(10);
+    assert.equal(jobs.status(job.attemptId).status, 'exited');
+  }
+  assert.equal(jobs.begin(third), 'running');
+  assert.equal(jobs.status(first.attemptId).status, 'exited');
+  assert.equal(jobs.status(second.attemptId).status, 'unknown');
+});
 
 test('a missing launch decision never starts the SDK or creates a second execution', async (t) => {
   const { call, dir } = await setup(t, true);
@@ -758,6 +803,29 @@ test(
     assert.equal(attempt.tool, null);
     assert.equal(sends().length, 1);
     assert.deepEqual(workers(), []);
+  },
+);
+
+test(
+  'native SDK assignment bounds cancellation when the worker is suspended',
+  { timeout: 35000 },
+  async (t) => {
+    const { api, save, binding, script, waitForSend, waitForAttempt, workers } = await company(t);
+    script([{ stall: true }]);
+    await save({ ...binding, effort: null });
+    await api('tickets', { operationId: randomUUID(), body: randomUUID() });
+    const attemptId = await waitForSend();
+    const pid = workers()[0];
+    assert.ok(pid);
+    process.kill(Number(pid), 'SIGSTOP');
+    try {
+      await api('runtime', { operationId: randomUUID(), action: 'cancel', attemptId });
+      for (let i = 0; i < 80 && workers().includes(pid); i++) await delay(50);
+      assert.deepEqual(workers(), []);
+      assert.equal((await waitForAttempt()).status, 'cancelled');
+    } finally {
+      if (workers().includes(pid)) process.kill(Number(pid), 'SIGKILL');
+    }
   },
 );
 
@@ -1429,6 +1497,42 @@ test(
     assert.deepEqual(
       sends().map((r) => r.keyMatched),
       [true, true],
+    );
+  },
+);
+
+test(
+  'native SDK assignment keeps a committed reply when the runner disconnects before exit',
+  { timeout: 35000 },
+  async (t) => {
+    const { api, binding, save, script, relay, waitForAttempt, replace, sends } = await company(
+      t,
+      false,
+      'after commit',
+    );
+    assert.ok(relay);
+    const operationId = randomUUID();
+    script([
+      {
+        tool: 'ticket_message_append',
+        input: { operationId, ticketKey: '$ticketKey', body: randomUUID() },
+      },
+    ]);
+    await save({ ...binding, seconds: 8 });
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    await relay.paused;
+    assert.equal(await relay.received, 200);
+    rmSync(join(relay.core, 'runner.sock'));
+    await replace(true);
+    relay.resume();
+    const result = await waitForAttempt();
+    assert.equal(result.status, 'completed');
+    assert.equal(result.reason, 'tool-committed');
+    assert.equal(sends().length, 1);
+    const { messages } = await api('tickets/NS-1');
+    assert.equal(
+      messages.filter((m: { operationId: string }) => m.operationId === operationId).length,
+      1,
     );
   },
 );

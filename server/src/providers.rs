@@ -219,6 +219,38 @@ async fn key(db: &mut SqliteConnection, id: &str) -> Result<Key> {
         .await?
         .ok_or(Error("key-access-denied"))
 }
+pub(crate) async fn retire_key(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("UPDATE provider_keys SET revoked=1,ciphertext=NULL WHERE id=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM provider_grants WHERE key_id=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM provider_approvals WHERE key_id=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "UPDATE provider_connections SET shared_key_id=NULL,
+        revision=(SELECT revision+1 FROM hive_runtime) WHERE shared_key_id=?",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "UPDATE hive_runtime SET recovery_key_id=NULL
+        WHERE NOT EXISTS (SELECT 1 FROM provider_keys WHERE NOT revoked)",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn binding(db: &mut SqliteConnection, agent: &str) -> Result<Binding> {
     sqlx::query_as("SELECT * FROM agent_bindings WHERE agent_id=?")
         .bind(agent)
@@ -666,19 +698,7 @@ async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Resul
         Change::Revoke { id } => {
             let id = id.to_string();
             key(db, &id).await?;
-            sqlx::query("UPDATE provider_keys SET revoked=1,ciphertext=NULL WHERE id=?")
-                .bind(&id)
-                .execute(&mut *db)
-                .await?;
-            sqlx::query("DELETE FROM provider_grants WHERE key_id=?")
-                .bind(&id)
-                .execute(&mut *db)
-                .await?;
-            sqlx::query("DELETE FROM provider_approvals WHERE key_id=?")
-                .bind(&id)
-                .execute(&mut *db)
-                .await?;
-            sqlx::query("UPDATE provider_connections SET shared_key_id=NULL,revision=? WHERE shared_key_id=?").bind(revision).bind(id).execute(db).await?;
+            retire_key(db, &id).await?;
         }
         Change::Binding {
             agent_id,

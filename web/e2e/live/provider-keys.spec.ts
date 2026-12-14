@@ -167,3 +167,30 @@ runtimeTest(
     expect((await settings(page, live)).keys).toHaveLength(0);
   },
 );
+
+runtimeTest(
+  'offline validation rejects a key without locking settings and Reconnect reloads both panels',
+  async ({ page, live, runner }) => {
+    const c = await company(page, live);
+    await page.goto(live.url + '/owner/agents/' + c.ids.Ben);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const panel = page.getByRole('region', { name: 'Provider settings' });
+    const runs = page.getByRole('region', { name: 'Run history' });
+    await button('Add private key').click();
+    await page.getByLabel('Key name').fill('Private');
+    await page.getByLabel('Provider key value').fill(runner.key);
+    await runner.pause();
+    await button('Save key').click();
+    await expect(panel.getByRole('alert')).toContainText('The Claude runner is offline');
+    await expect(button('Check operation')).toHaveCount(0);
+    await expect(page.getByLabel('Provider key value')).toHaveValue('');
+    await button('Reconnect').click();
+    await expect(panel).toContainText('Claude runner · Offline');
+    await expect(runs).toContainText('Claude runner offline');
+    await runner.start();
+    await button('Reconnect').click();
+    await expect(panel).toContainText('Claude runner · Online');
+    await expect(runs).not.toContainText('Claude runner offline');
+    expect((await settings(page, live)).keys).toHaveLength(0);
+  },
+);

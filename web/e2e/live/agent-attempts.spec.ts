@@ -1,7 +1,7 @@
 import { test, expect } from './service';
 import { company } from './workflow';
 import { z } from 'zod';
-import { createShared, dropResponse, grant, profile, runtimeTest } from './providers';
+import { createShared, dropResponse, grant, profile, runtimeTest, settings } from './providers';
 
 test('an unconfigured runtime leaves ready work visible and manual pickup available', async ({
   page,
@@ -108,7 +108,7 @@ runtimeTest(
   'runner replacement requires an owner resolution before a fresh attempt',
   async ({ page, live, runner }) => {
     runtimeTest.setTimeout(60_000);
-    await company(page, live);
+    const c = await company(page, live);
     await page.goto(live.url);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const history = page.getByRole('region', { name: 'Run history' });
@@ -139,10 +139,20 @@ runtimeTest(
     await page.getByLabel('Reconciliation note').fill('Reviewed the ticket. No changes were made.');
     await button('Record resolution').click();
     await expect(history).toContainText('resolved');
+    await c.post('providers', {
+      kind: 'off',
+      agentId: c.ids.Ben,
+      expectedRevision: (await settings(page, live)).revision,
+    });
     await button('Retry work').click();
     await expect.poll(latest, { timeout: 20_000 }).toBe('failed');
     await button('Refresh runs').click();
     await expect(history).toContainText('no submission');
     expect(await runner.calls()).toHaveLength(2);
+    await button('Turn automation off').click();
+    await expect(page.getByRole('alert')).toContainText('Settings changed elsewhere');
+    await button('Refresh settings').click();
+    await button('Turn automation off').click();
+    await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
   },
 );

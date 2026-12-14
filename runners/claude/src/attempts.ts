@@ -12,7 +12,7 @@ type Job = {
   abort?: AbortController;
 };
 
-export function attempts(socket: string, vault: Vault) {
+export function attempts(socket: string, vault: Vault, capacity = 4096) {
   const jobs = new Map<string, Job>();
   function status(attemptId: string, after = 0) {
     const job = jobs.get(attemptId);
@@ -47,6 +47,9 @@ export function attempts(socket: string, vault: Vault) {
     );
     job.status = 'exited';
     delete job.abort;
+    // Map order determines eviction, so a long-running attempt gets a fresh place on exit.
+    jobs.delete(input.attemptId);
+    jobs.set(input.attemptId, job);
     const { kind, ...detail } = result;
     log(
       kind === 'result' ? 'info' : result.reason === 'cancelled' ? 'warn' : 'error',
@@ -64,13 +67,13 @@ export function attempts(socket: string, vault: Vault) {
       log('warn', 'runner.start', { outcome: duplicate ? 'replayed' : 'conflict' }, input);
       return duplicate ? prior.status : null;
     }
-    if (jobs.size >= 4096) {
+    if (jobs.size >= capacity) {
       for (const [id, job] of jobs)
         if (job.status === 'exited') {
           jobs.delete(id);
           break;
         }
-      if (jobs.size >= 4096) return null;
+      if (jobs.size >= capacity) return 'full';
     }
     const abort = new AbortController();
     const job: Job = { digest, status: 'running', events: [], abort };

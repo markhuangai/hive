@@ -417,9 +417,25 @@ export function ProviderSettings({
 }) {
   const controls = useControls(organization.companyId, '/api/providers', CatalogSchema);
   const catalog = controls.data;
+  const revision = useRef(catalog?.revision);
+  useEffect(() => {
+    revision.current = catalog?.revision;
+    function advance(event: Event) {
+      if (!(event instanceof CustomEvent) || revision.current === undefined) return;
+      // Skip only the known runtime write. A gap can include another tab's settings change.
+      const next = z
+        .object({ companyId: z.literal(organization.companyId), revision: z.int() })
+        .safeParse(event.detail);
+      if (next.success && next.data.revision === revision.current + 1) revision.current++;
+    }
+    window.addEventListener('hive:runtime-confirmed', advance);
+    return () => {
+      window.removeEventListener('hive:runtime-confirmed', advance);
+    };
+  }, [catalog?.revision, organization.companyId]);
   const save: SaveProvider = async (change) => {
-    if (!catalog) return false;
-    return controls.save((operation) => encodeChange(catalog, change, operation), catalog.revision);
+    if (!catalog || revision.current === undefined) return false;
+    return controls.save((operation) => encodeChange(catalog, change, operation), revision.current);
   };
   return (
     <section className="provider-area" aria-label={agent ? 'Provider settings' : 'Settings'}>

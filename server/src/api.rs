@@ -144,7 +144,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tickets", get(ticket_list).post(ticket_create))
         .route("/api/tickets/claim", post(ticket_claim))
         .route("/api/tickets/board/{id}", get(ticket_board))
-        .route("/api/providers", get(catalog).post(configure))
+        .route(
+            "/api/providers",
+            get(catalog).merge(post(configure).layer(DefaultBodyLimit::max(48 * 1024))),
+        )
         .route("/api/providers/model", post(model))
         .route(
             "/api/providers/operations/{id}",
@@ -839,6 +842,7 @@ async fn mint(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(Failure::storage)?;
+    crate::organization::require_active(&mut tx).await?;
     let cancelled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM credential_mint_cancellations WHERE owner_id=? AND subject_id=? AND operation_id=?)")
         .bind(&owner).bind(&owner).bind(input.operation_id.to_string())
         .fetch_one(&mut *tx).await.map_err(Failure::storage)?;

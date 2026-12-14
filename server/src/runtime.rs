@@ -104,9 +104,12 @@ pub async fn control(
     };
     sqlx::query(
         "UPDATE runtime_attempts SET status=?, reason='owner-decision', token_digest=NULL,
+         lease_until=CASE WHEN ?='cancelling' THEN min(lease_until,?) ELSE lease_until END,
          cancel_generation=cancel_generation+1 WHERE id=?",
     )
     .bind(next)
+    .bind(next)
+    .bind(db::now())
     .bind(&id)
     .execute(&mut *tx)
     .await?;
@@ -241,7 +244,17 @@ impl Scope {
         db: &mut SqliteConnection,
         op: &Operation,
     ) -> std::result::Result<(), sqlx::Error> {
-        sqlx::query("UPDATE runtime_attempts SET tool=?,token_digest=NULL,reason='tool-committed' WHERE id=?").bind(&op.route).bind(&self.id).execute(&mut *db).await?;
+        // A root reply ends the turn even though the owner conversation keeps its claim.
+        sqlx::query(
+            "UPDATE runtime_attempts AS r SET tool=?1,token_digest=NULL,reason='tool-committed'
+             WHERE r.id=?2 AND (?1='ticket_message_append' OR NOT EXISTS(
+                SELECT 1 FROM ticket_actions a WHERE a.id=r.action_id AND a.attempt_id=r.claim_id
+                AND a.actor=r.agent_id AND a.slot=r.slot AND a.paused=0))",
+        )
+        .bind(&op.route)
+        .bind(&self.id)
+        .execute(&mut *db)
+        .await?;
         event(
             db,
             &self.id,
@@ -381,12 +394,7 @@ pub async fn start(app: AppState) -> crate::RuntimeResult {
         if std::env::var_os("HIVE_SOCKET_DIR").is_some() {
             tracing::warn!(target:"hive",event="runtime.socket",reason="invalid-runner-configuration");
         }
-        sqlx::query(
-            "UPDATE runtime_attempts SET status='uncertain', reason='runner-offline',
-             token_digest=NULL WHERE status IN ('starting','running','cancelling')",
-        )
-        .execute(&app.pool)
-        .await?;
+        settle_unconfirmed(&app.pool, None, i64::MAX, "runner-offline").await?;
         return Ok(());
     };
     let path = adapter.directory.join("hive.sock");
@@ -511,13 +519,32 @@ async fn tick(app: &AppState, adapter: &Adapter) -> Result<()> {
     }
     Ok(())
 }
+async fn settle_unconfirmed(
+    pool: &SqlitePool,
+    id: Option<&str>,
+    cutoff: i64,
+    reason: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE runtime_attempts SET status=CASE WHEN tool IS NULL THEN 'uncertain' ELSE 'completed' END,
+         reason=CASE WHEN tool IS NULL THEN ?1 ELSE 'tool-committed' END, token_digest=NULL
+         WHERE (?2 IS NULL OR id=?2) AND lease_until<=?3 AND status IN ('starting','running','cancelling')",
+    )
+    .bind(reason)
+    .bind(id)
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn reconcile(app: &AppState, adapter: &Adapter, id: &str) -> Result<()> {
     let pool = &app.pool;
     let op = Operation::new(app.instance_id.clone(), None, "runtime", "status");
     let changed = sqlx::query(
         "UPDATE runtime_attempts SET status='cancelling', reason='expired', token_digest=NULL,
          cancel_generation=cancel_generation+1 WHERE id=? AND lease_until<=? AND status IN
-         ('starting','running') AND tool IS NULL",
+         ('starting','running')",
     )
     .bind(id)
     .bind(db::now())
@@ -535,17 +562,20 @@ async fn reconcile(app: &AppState, adapter: &Adapter, id: &str) -> Result<()> {
     {
         tracing::warn!(target:"hive",event="runtime.cancel",executionAttemptId=id,reason=e,committed=changed.rows_affected()>0);
     }
-    let report: Report = match adapter.call(&format!("status/{id}"), None).await {
+    let report = match adapter.call::<Report>(&format!("status/{id}"), None).await {
+        Ok(r) if r.status == "running" => {
+            if cancelling {
+                // Give the runner time to stop its child and publish the exit receipt.
+                settle_unconfirmed(pool, Some(id), db::now() - 5, "cancel-timeout").await?;
+            }
+            return Ok(());
+        }
         Ok(r) => r,
         Err(reason) => {
-            sqlx::query("UPDATE runtime_attempts SET status='uncertain', reason=?, token_digest=NULL WHERE id=?
-                 AND lease_until<=? AND status IN ('starting','running','cancelling')").bind(reason).bind(id).bind(db::now()).execute(pool).await?;
+            settle_unconfirmed(pool, Some(id), db::now(), reason).await?;
             return Err(Error(reason));
         }
     };
-    if report.status == "running" {
-        return Ok(());
-    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let (prior, tool, instance, operation): (String, Option<String>, Option<String>, String) =
         sqlx::query_as(
@@ -586,7 +616,8 @@ async fn reconcile(app: &AppState, adapter: &Adapter, id: &str) -> Result<()> {
                 ("failed", result.reason.as_str())
             }
         }
-        _ => return Err(Error("invalid-runner-response")),
+        _ if tool.is_some() => ("completed", "tool-committed"),
+        _ => ("uncertain", "invalid-runner-response"),
     };
     sqlx::query(
         "UPDATE runtime_attempts SET status=?,reason=?,token_digest=NULL,sequence=? WHERE id=?",

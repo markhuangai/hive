@@ -60,6 +60,7 @@ async function listen() {
         switch (req.url) {
           case '/v1/start': {
             const state = jobs.begin(start.parse(data));
+            if (state === 'full') return json(res, 503);
             return state ? json(res, 200, { status: state }) : json(res, 409);
           }
           case '/v1/cancel':

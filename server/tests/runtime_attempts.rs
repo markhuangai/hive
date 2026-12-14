@@ -145,39 +145,36 @@ async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
 #[path = "support/provider.rs"]
 mod provider;
 
-#[tokio::test]
-async fn manual_claim_races_enabled_scheduler_for_one_slot() {
-    use provider::{Runner, edit, state};
-    use serde_json::Value;
-    use tokio::time::{Duration, sleep, timeout};
-    use uuid::Uuid;
+use provider::{Runner, edit, state};
+use serde_json::Value;
+use tokio::time::{Duration, sleep, timeout};
+use uuid::Uuid;
+
+async fn automation(
+    c: &mut Company,
+    who: &str,
+    steps: Value,
+) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
     let mut runner = Runner::start();
     let ready = runner.read();
-    let dir = std::path::Path::new(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
-    std::fs::write(dir.join("script.json"), r#"[{"stall":true}]"#).unwrap();
-    let sends = || {
-        std::fs::read_to_string(dir.join("requests.jsonl"))
-            .unwrap()
-            .lines()
-            .count()
-    };
-    let mut c = Company::new().await;
+    let dir = std::path::PathBuf::from(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
+    std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
     c.service
         .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
         .await;
-    let initial = state(&c).await;
+    let initial = state(c).await;
     assert_eq!(initial["runnerAvailable"], true);
     let key = Uuid::new_v4();
     let connection = Uuid::new_v4();
-    let rowan = &c.ids["Rowan"];
+    let agent = &c.ids[who];
     for change in [
         runner.envelope(&initial, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":"claude","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
-        json!({"kind":"grant","id":key,"agentId":rowan,"grant":true}),
-        json!({"kind":"binding","agentId":rowan,"connectionId":connection,"keyId":key,"model":"model-a","maxTurns":2,"seconds":30,"budget":0.1,"enabled":true}),
+        json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
+        json!({"kind":"binding","agentId":agent,"connectionId":connection,"keyId":key,"model":"model-a","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
     ] {
-        edit(&c, change, 200).await;
+        edit(c, change, 200).await;
     }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
@@ -186,6 +183,149 @@ async fn manual_claim_races_enabled_scheduler_for_one_slot() {
         )
         .await
         .unwrap();
+    (runner, pool, dir)
+}
+
+async fn settled(c: &Company) -> Value {
+    timeout(Duration::from_secs(25), async {
+        loop {
+            let history = c
+                .service
+                .client
+                .get(c.service.url("/api/runtime"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let attempt = &history["attempts"][0];
+            if matches!(
+                attempt["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "uncertain")
+            ) {
+                return attempt.clone();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("attempt should settle")
+}
+
+#[tokio::test]
+async fn intermediate_tools_preserve_the_claim_until_submission() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Avery").await;
+    let steps = json!([
+        {"tool":"ticket_child","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","recipientId":c.ids["Ada"],"expectedRevision":"$orgRevision","expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount","title":"Quote","outcome":"Check costs","context":"Forecast"}},
+        {"tool":"ticket_clarify","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","routeKind":"brief","blocking":false,"question":"When?"}},
+        {"tool":"ticket_question","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","targetAgentId":c.ids["Ben"],"blocking":false,"questionPrompt":"Total?"}},
+        {"tool":"ticket_submit","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","result":"Quote","evidence":[{"kind":"note","body":"Checked costs"}]}}
+    ]);
+    let (_runner, pool, _) = automation(&mut c, "Avery", steps).await;
+    let result = settled(&c).await;
+    let tools: Vec<String> = sqlx::query_scalar(
+        "SELECT detail->>'$.tool' FROM runtime_events WHERE attempt_id=? AND kind='tool' ORDER BY id",
+    )
+    .bind(result["id"].as_str().unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tools,
+        [
+            "ticket_child",
+            "ticket_clarify",
+            "ticket_question",
+            "ticket_submit"
+        ]
+    );
+    assert_eq!(result["tool"], "ticket_submit");
+    assert_eq!(result["status"], "completed");
+}
+
+#[tokio::test]
+async fn failed_dispatch_can_be_completed_manually() {
+    dispatch_after_settlement(false).await;
+}
+
+#[tokio::test]
+async fn active_dispatch_requires_confirmed_cancellation_before_manual_completion() {
+    dispatch_after_settlement(true).await;
+}
+
+async fn dispatch_after_settlement(cancel: bool) {
+    let mut c = Company::new().await;
+    let key = c.assign("Ada").await;
+    let claim = c.claim("Ada", &key).await;
+    let req=c.act("Ada",&key,"question",json!({"expectedAttemptId":claim["executionAttemptId"],"targetAgentId":c.ids["Ben"],"blocking":true,"questionPrompt":"Total?"})).await;
+    let step = if cancel {
+        json!({"stall":true})
+    } else {
+        json!({"status":401})
+    };
+    let (_runner, pool, dir) = automation(&mut c, "Avery", json!([step])).await;
+    if cancel {
+        timeout(Duration::from_secs(20), async {
+            while std::fs::metadata(dir.join("requests.jsonl")).unwrap().len() == 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM runtime_attempts WHERE status='running'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        c.call(
+            "Avery",
+            &format!("/{key}/dispatch"),
+            json!({"assistanceRequestId":req["assistanceRequestId"]}),
+            409,
+        )
+        .await;
+        let response = c
+            .service
+            .post(
+                "/api/runtime",
+                json!({"operationId":Uuid::new_v4(),"attemptId":id,"action":"cancel"}),
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+    }
+    let attempt = settled(&c).await;
+    assert_eq!(attempt["actionKind"], "dispatch");
+    assert_eq!(
+        attempt["status"],
+        if cancel { "cancelled" } else { "failed" }
+    );
+    let answer = c
+        .act(
+            "Avery",
+            &key,
+            "dispatch",
+            json!({"assistanceRequestId":req["assistanceRequestId"]}),
+        )
+        .await;
+    assert_eq!(answer["ticket"]["key"], "FIN-1");
+    assert_eq!(c.work("Avery").await["active"], 0);
+}
+
+#[tokio::test]
+async fn manual_claim_races_enabled_scheduler_for_one_slot() {
+    let mut c = Company::new().await;
+    let (_runner, pool, dir) = automation(&mut c, "Rowan", json!([{"stall":true}])).await;
+    let sends = || {
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count()
+    };
     c.create().await;
     // Queue both writers across two scheduler ticks before allowing either to commit.
     let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();

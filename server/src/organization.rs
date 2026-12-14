@@ -399,6 +399,16 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) async fn require_active(db: &mut SqliteConnection) -> Result<(), Error> {
+    if sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+        .fetch_one(db)
+        .await?
+    {
+        return Err(Error::Conflict("paused"));
+    }
+    Ok(())
+}
+
 pub async fn edit(
     pool: &SqlitePool,
     principal: &Principal,
@@ -409,6 +419,7 @@ pub async fn edit(
         return Err(Error::OwnerRequired);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_active(&mut tx).await?;
     let mut snapshot = read_from(&mut tx, principal.owner_id())
         .await?
         .ok_or(Error::Conflict("company-uninitialized"))?;
@@ -877,6 +888,7 @@ pub async fn mint_agent_credential(
         return Err(Error::Invalid("invalid-agent"));
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_active(&mut tx).await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents JOIN companies ON companies.id=agents.company_id WHERE agents.id=? AND companies.owner_id=?)")
         .bind(&input.agent_id.0).bind(principal.owner_id()).fetch_one(&mut *tx).await?;
     if !exists {

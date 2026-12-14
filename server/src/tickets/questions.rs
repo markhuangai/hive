@@ -176,8 +176,21 @@ impl Context<'_> {
                 return Err(Error::Forbidden);
             }
         } else {
-            self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
-                .await?;
+            let settled: bool = sqlx::query_scalar(
+                "SELECT coalesce((SELECT r.status IN ('failed','cancelled','resolved')
+                 FROM ticket_actions a JOIN runtime_attempts r ON r.action_id=a.id
+                 AND r.claim_id=a.attempt_id AND r.agent_id=a.actor AND r.slot=a.slot
+                 WHERE a.id=? AND a.actor=? AND a.kind='dispatch' AND a.paused=0
+                 ORDER BY r.generation DESC LIMIT 1),0)",
+            )
+            .bind(&req.id)
+            .bind(&req.router)
+            .fetch_one(&mut *self.db)
+            .await?;
+            if !settled {
+                self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
+                    .await?;
+            }
         }
         sqlx::query("DELETE FROM ticket_actions WHERE id=?")
             .bind(&req.id)

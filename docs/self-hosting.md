@@ -114,7 +114,7 @@ report="$snapshot-source.json"
   --output "/snapshots/$report"
 ```
 
-Keep the printed `reportSha256` separately. Review the report in private.
+Hive stages and syncs the report before committing the pause. If `source-paused-report-unconfirmed` appears, keep the source isolated and rerun the same command with a fresh output filename. Use only a successfully published report. Keep the printed `reportSha256` separately. Review the report in private.
 
 ```bash
 "${hive_source[@]}" run --rm -T --no-deps --entrypoint cat -v "$archive:/snapshots:ro" hive "/snapshots/$report"
@@ -164,6 +164,8 @@ unset owner_password
 
 For a company without provider keys, skip `up -d runner`. If the recovery key is missing, wrong or an envelope fails verification, keep provider use blocked. To continue manually after reviewing the evidence, replace `--confirm-access` with `--disable-providers`. This removes destination approvals and disables automated profiles. It leaves saved configuration available for review.
 
+**Permanent loss of the recovery key.** Resume manually first. If every copy is lost, revoke the affected credentials at the provider. In Hive, explicitly revoke each remaining organization and private key. Revocation permanently removes that encrypted value from the live company. Hive releases its recovery fingerprint only after the last active key is revoked. Follow [Add Claude execution](#add-claude-execution) with a fresh key pair and recreate both services using the new fingerprint and secret files. The first new provider key saved in Hive pins the new fingerprint. Reapprove destinations, restore grants and save the affected agent profiles before enabling automation. Older snapshots still require their original recovery key.
+
 ### Resume one installation
 
 Only after reconciliation succeeds and the original remains isolated, confirm the same report again. A changed review state requires fresh reconciliation.
@@ -193,4 +195,4 @@ python3 scripts/collect-logs.py --read "$capture" | jq -c --arg op "$operation_i
   'select(.operationId == $op or .parentOperationId == $op)'
 ```
 
-For a failed restore, check the `restore` outcome and last validated stage. Recheck the independently stored digest, application and schema versions and available space. For a blocked cutover, inspect `unresolved-attempts`, `recovery-key-mismatch` or `later-access-denied`. See [service diagnostics](../server/README.md#diagnose-an-operation) for request correlation.
+For a failed restore, check the `restore` outcome and last validated stage. If `restore-durability-unconfirmed` appears, the database was published but the filesystem did not confirm the directory update. Keep that target offline and repeat the restore in a fresh empty directory. Recheck the independently stored digest, application and schema versions and available space. For a blocked cutover, inspect `unresolved-attempts`, `recovery-key-mismatch` or `later-access-denied`. See [service diagnostics](../server/README.md#diagnose-an-operation) for request correlation.
