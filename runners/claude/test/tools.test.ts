@@ -218,6 +218,20 @@ test('local tools report transfer failures and uncertain write receipts separate
     keyId: randomUUID(),
     keyVersion: 1,
   });
+  // Each of six intersecting policies permits echo and adds 31 distinct narrow prefixes.
+  const policy = {
+    ...write,
+    shell: 'allowlisted',
+    commands: [
+      ['echo'],
+      ...Array.from({ length: 6 * 31 }, (_, i) => [
+        'echo',
+        String(i),
+        ...Array(14).fill('"'.repeat(256)),
+      ]),
+    ],
+  };
+  assert.ok(JSON.stringify(policy).length > 1024 * 1024);
   let status = 403;
   const host = createServer(async (req, res) => {
     const body = await parse(req);
@@ -229,7 +243,7 @@ test('local tools report transfer failures and uncertain write receipts separate
       body.stage === 'start' &&
       status === 503
     )
-      return res.end(JSON.stringify({ decision: 'allow', reason: 'authorized', policy: write }));
+      return res.end(JSON.stringify({ decision: 'allow', reason: 'authorized', policy }));
     res.writeHead(status).end();
   });
   host.listen(socket);

@@ -52,21 +52,6 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       result = { kind: 'failure', reason };
     }
     clearTimeout(timer);
-    if (
-      process.env.HIVE_TOOL_SOCKET &&
-      (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
-    ) {
-      try {
-        await (await import('./tools.ts')).releaseWorkspace(input);
-      } catch {
-        log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
-        result = {
-          ...result,
-          kind: 'failure',
-          reason: 'workspace-cleanup-failed',
-        };
-      }
-    }
     const sdkVersion = adapterVersion(input);
     job.events.push(
       { ...result, sequence: 1, sdkVersion },
@@ -84,6 +69,17 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       { outcome: kind, ...detail },
       input,
     );
+    // Publish usage before cleanup can outlast the host's exit-report grace period.
+    if (
+      process.env.HIVE_TOOL_SOCKET &&
+      (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
+    ) {
+      try {
+        await (await import('./tools.ts')).releaseWorkspace(input);
+      } catch {
+        log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
+      }
+    }
     log('info', 'runner.exit', { outcome: 'exited' }, input);
   }
   function begin(input: Start, remaining?: number) {

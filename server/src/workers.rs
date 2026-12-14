@@ -327,6 +327,8 @@ async fn heartbeat(
     op: &Operation,
     input: Heartbeat,
 ) -> Result<Value> {
+    // The worker deducts the whole poll round trip, including relay reservation.
+    let poll_started_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     if !(0..=256).contains(&input.capacity)
         || input.active.len() > 256
         || input.reports.len() > 256
@@ -440,7 +442,7 @@ async fn heartbeat(
     {
         let op = Operation::new(app.instance_id.clone(), None, "runner", "claim");
         // A failed dispatch must not discard the committed lease, reports or cancellation list.
-        match assign(app, worker, &adapter, &op).await {
+        match assign(app, worker, &adapter, &op, poll_started_ms).await {
             Ok(assignment) => job = assignment,
             Err(error) => {
                 runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,reason=error.0,outcome="failed")
@@ -457,6 +459,7 @@ async fn assign(
     worker: &Worker,
     adapter: &Adapter,
     op: &Operation,
+    poll_started_ms: i128,
 ) -> Result<Option<Value>> {
     let Some(mut assignment) =
         tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), op).await?
@@ -505,8 +508,7 @@ async fn assign(
         return Ok(None);
     }
     tx.commit().await?;
-    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    assignment["remainingMs"] = json!((i128::from(deadline) * 1000 - now_ms).max(0));
+    assignment["remainingMs"] = json!((i128::from(deadline) * 1000 - poll_started_ms).max(0));
     Ok(Some(assignment))
 }
 

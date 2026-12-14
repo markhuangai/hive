@@ -221,7 +221,10 @@ async function audited(
         '/v1/tool',
         Buffer.from(JSON.stringify({ callId, ...body })),
       );
-      if (response.statusCode === 200) return await parse(response);
+      if (response.statusCode === 200) {
+        // Six intersecting command lists can exceed one MiB after JSON escaping.
+        return await parse(response, body.stage === 'start' ? 2 * 1024 * 1024 : undefined);
+      }
       response.destroy();
       if (body.stage === 'result') throw new RunFailure('tool-unconfirmed');
     } catch {

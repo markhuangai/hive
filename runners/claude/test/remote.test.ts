@@ -34,6 +34,7 @@ type Attempt = {
   id: string;
   runnerId: string;
   agentId: string;
+  costUsd: number | null;
   status: string;
   reason: string;
   tool: string | null;
@@ -104,7 +105,19 @@ test(
     const workers = new Map<string, string>();
     const sockets = new Map<string, string>();
     let openStream: IncomingMessage | undefined;
-    let cleanupCost: number | undefined;
+    let releasePending = false;
+    let reservationStarted = 0;
+    let sampledAt = 0;
+    const delayedCleanup = createProxy((req, res) => {
+      if (req.url !== '/release') return json(res, 200, { files: true, shell: false });
+      releasePending = true;
+      req.resume();
+      setTimeout(() => res.destroy(), 7000).unref();
+    });
+    t.after(() => {
+      delayedCleanup.close();
+      delayedCleanup.closeAllConnections();
+    });
     let offline: string | undefined;
     let draining = true;
     let incompatible = false;
@@ -450,14 +463,8 @@ test(
       if (mode === 'local' && body?.params?.name === 'ticket_review_decide') {
         const socket = sockets.get(id)!;
         await rename(socket, socket + '.offline');
-      }
-      for (const report of body?.reports ?? []) {
-        const result = report.events[0];
-        if (result?.reason === 'workspace-cleanup-failed') {
-          cleanupCost = result.usage?.costUsd;
-          const socket = sockets.get(id)!;
-          await rename(socket + '.offline', socket);
-        }
+        delayedCleanup.listen(socket);
+        await once(delayedCleanup, 'listening');
       }
       const response =
         (draining || incompatible) && req.url === '/runner/v1/poll'
@@ -518,6 +525,7 @@ test(
         const reply = JSON.parse(wire.toString());
         if (reply.job?.ticketKey === 'NS-5') {
           // Simulate a worker clock ahead of the host by ten minutes.
+          sampledAt = reply.job.leaseUntil * 1000 - reply.job.remainingMs;
           reply.job.leaseUntil -= 600;
           return json(res, 200, reply);
         }
@@ -917,10 +925,21 @@ test(
     const final = await attempts();
     assert.equal(final.length, 4);
     if (mode === 'local') {
+      const approval = final.find((row) => row.tool === 'ticket_review_decide')!;
+      assert.ok(releasePending);
       assert.ok(
-        cleanupCost !== undefined && Math.abs(cleanupCost - 0.000093) < 1e-12,
-        'Workspace cleanup failure preserves all three inference charges',
+        Math.abs((approval.costUsd ?? 0) - 0.000093) < 1e-12,
+        'Hive stored all three inference charges',
       );
+      const beforeCleanup = !diagnostics.includes('runner.workspace cleanup-failed');
+      delayedCleanup.close();
+      delayedCleanup.closeAllConnections();
+      const socket = sockets.get(approval.runnerId)!;
+      await rename(socket + '.offline', socket);
+      await until('Cleanup failure logged', async () =>
+        diagnostics.includes('runner.workspace cleanup-failed'),
+      );
+      assert.ok(beforeCleanup, 'Slow cleanup must not hold the usage report');
     }
     assert.equal(final[0]?.runnerId, handoff.runnerId);
     assert.equal(sends, mode === 'compose' ? 11 : 10);
@@ -1085,6 +1104,43 @@ test(
       shell: 'off',
       commands: [],
     });
+    // Delay the first reservation acknowledgement and drop the next one after acceptance.
+    const socket = join(dir, 'runner.sock');
+    const upstream = socket + '.actual';
+    await rename(socket, upstream);
+    let lostReservation = false;
+    let dropReservation = false;
+    const fault = createProxy((req, res) => {
+      if (req.url === '/v1/reserve') reservationStarted = Date.now();
+      const forward = request(
+        {
+          socketPath: upstream,
+          method: req.method,
+          path: req.url,
+          headers: req.headers,
+          agent: false,
+        },
+        (reply) => {
+          if (dropReservation && req.url === '/v1/reserve' && reply.statusCode === 200) {
+            lostReservation = true;
+            reply.resume();
+            res.destroy();
+          } else if (req.url === '/v1/reserve') {
+            setTimeout(() => reply.pipe(res.writeHead(reply.statusCode!, reply.headers)), 100);
+          } else reply.pipe(res.writeHead(reply.statusCode!, reply.headers));
+        },
+      );
+      forward.on('error', () => res.destroy());
+      req.pipe(forward);
+    });
+    t.after(() => {
+      if (fault.listening) {
+        fault.close();
+        fault.closeAllConnections();
+      }
+    });
+    fault.listen(socket);
+    await once(fault, 'listening');
     await api('organization', {
       expectedRevision: 2,
       change: {
@@ -1099,6 +1155,12 @@ test(
     await until('Files-only worker can skip a shell-only retry despite clock skew', async () =>
       pending.has('NS-5'),
     );
+    if (mode === 'local') {
+      assert.ok(
+        sampledAt > 0 && sampledAt <= reservationStarted,
+        'Worker deducts poll duration from a pre-reservation sample',
+      );
+    }
     pending.get('NS-5')!();
     await until('Oldest compatible ticket submitted', submitted('NS-5'));
     await until('Previous relay released', async () => (await relayCount()) === 0);
@@ -1147,33 +1209,7 @@ test(
     duplicate.resume();
     assert.equal(duplicate.statusCode, 409);
 
-    // Lose the acknowledgement only after the real relay accepts the shell-capable worker's reservation.
-    const socket = join(dir, 'runner.sock');
-    const upstream = socket + '.actual';
-    await rename(socket, upstream);
-    let lostReservation = false;
-    const fault = createProxy((req, res) => {
-      const forward = request(
-        {
-          socketPath: upstream,
-          method: req.method,
-          path: req.url,
-          headers: req.headers,
-          agent: false,
-        },
-        (reply) => {
-          if (req.url === '/v1/reserve' && reply.statusCode === 200) {
-            lostReservation = true;
-            reply.resume();
-            res.destroy();
-          } else reply.pipe(res.writeHead(reply.statusCode!, reply.headers));
-        },
-      );
-      forward.on('error', () => res.destroy());
-      req.pipe(forward);
-    });
-    fault.listen(socket);
-    await once(fault, 'listening');
+    dropReservation = true;
     try {
       await until('Shell-capable worker reserved the retry', async () => {
         const heartbeat = await poll(epoch, 2);
