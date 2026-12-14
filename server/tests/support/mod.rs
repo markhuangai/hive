@@ -13,16 +13,12 @@ pub struct Service {
     pub client: reqwest::Client,
     pub base: String,
     pub directory: tempfile::TempDir,
-    log: PathBuf,
+    logs: Vec<PathBuf>,
 }
 
 impl Service {
     pub async fn start() -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
         let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("logs");
         let mut service = Self {
             child: None,
             collector: None,
@@ -30,8 +26,8 @@ impl Service {
                 .cookie_store(true)
                 .build()
                 .unwrap(),
-            base: format!("http://{address}"),
-            log,
+            base: String::new(),
+            logs: Vec::new(),
             directory,
         };
         service.restart().await;
@@ -63,49 +59,112 @@ impl Service {
     }
     pub async fn restart(&mut self) {
         self.stop();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hive"))
-            .arg("serve")
-            .arg("--data-dir")
-            .arg(self.directory.path())
-            .arg("--listen")
-            .arg(self.base.strip_prefix("http://").unwrap())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let log = self
+            .directory
+            .path()
+            .join(format!("logs-{}", self.logs.len()));
+        self.logs.push(log.clone());
+        let listen = self.base.strip_prefix("http://").unwrap_or("127.0.0.1:0");
+        self.child = Some(
+            Command::new(env!("CARGO_BIN_EXE_hive"))
+                .arg("serve")
+                .arg("--data-dir")
+                .arg(self.directory.path())
+                .arg("--listen")
+                .arg(listen)
+                .env("HIVE_LOG", "info")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stderr = self.child.as_mut().unwrap().stderr.take().unwrap();
         self.collector = Some(
             Command::new("python3")
                 .arg(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../scripts/collect-logs.py"
                 ))
-                .arg(&self.log)
-                .stdin(child.stderr.take().unwrap())
+                .arg(&log)
+                .stdin(stderr)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        self.child = Some(child);
+        let mut reported = false;
         for _ in 0..250 {
-            if self.client.get(&self.base).send().await.is_ok() {
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                self.cleanup();
+                let captured = std::fs::read_to_string(log.join("service.jsonl"));
+                let cause = match captured {
+                    Ok(lines) => lines
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find(|event| event["event"] == "startup" && event["level"] == "ERROR")
+                        .and_then(|event| event["reason"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "no startup error captured".into()),
+                    Err(error) => format!("capture unavailable: {error}"),
+                };
+                panic!("service exited before readiness: {status}; startup: {cause}");
+            }
+            if let Some(status) = self.collector.as_mut().unwrap().try_wait().unwrap() {
+                panic!("collector exited before readiness: {status}");
+            }
+            let capture = match std::fs::read_to_string(log.join("service.jsonl")) {
+                Ok(capture) => capture,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => panic!("cannot read startup diagnostics: {error}"),
+            };
+            for line in capture
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+            {
+                let event: Value = serde_json::from_str(line).expect("valid service diagnostic");
+                if event["event"] == "listening" {
+                    let address: std::net::SocketAddr = event["address"]
+                        .as_str()
+                        .expect("listening address")
+                        .parse()
+                        .expect("socket address");
+                    assert!(address.ip().is_loopback() && address.port() != 0);
+                    let base = format!("http://{address}");
+                    assert!(self.base.is_empty() || self.base == base);
+                    self.base = base;
+                    reported = true;
+                    break;
+                }
+            }
+            if reported
+                && tokio::time::timeout(Duration::from_secs(1), self.client.get(&self.base).send())
+                    .await
+                    .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()))
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("service did not start; safe startup log {}", self.logs());
     }
+    pub fn log_dir(&self) -> &std::path::Path {
+        self.logs.last().expect("service has been started")
+    }
     pub fn logs(&self) -> String {
-        let output = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../scripts/collect-logs.py"
-            ))
-            .arg("--read")
-            .arg(&self.log)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+        self.logs
+            .iter()
+            .map(|log| {
+                let output = Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../scripts/collect-logs.py"
+                    ))
+                    .arg("--read")
+                    .arg(log)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                String::from_utf8(output.stdout).unwrap()
+            })
+            .collect()
     }
     fn cleanup(&mut self) -> bool {
         fn finish(mut child: Child, terminate: bool) -> bool {

@@ -45,8 +45,17 @@ pub fn public_origin(value: &str) -> Result<String, String> {
 pub fn origins(address: SocketAddr, public: &[String]) -> Vec<String> {
     let mut allowed = public.to_vec();
     if address.ip().is_loopback() {
-        allowed.push(format!("http://{address}"));
-        allowed.push(format!("http://localhost:{}", address.port()));
+        for origin in [
+            format!("http://{address}"),
+            format!("http://localhost:{}", address.port()),
+        ] {
+            allowed.push(
+                Url::parse(&origin)
+                    .expect("loopback origin")
+                    .origin()
+                    .ascii_serialization(),
+            );
+        }
     }
     allowed
 }
@@ -61,7 +70,13 @@ pub fn allowed_request(
         let Some(authority) = allowed.split_once("://").map(|(_, v)| v) else {
             return false;
         };
-        authority == host
+        let default_port = allowed.starts_with("http://")
+            && host.strip_suffix(":80") == Some(authority)
+            && (matches!(authority, "localhost" | "[::1]")
+                || authority
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback()));
+        (authority == host || default_port)
             && match origin {
                 Some(value) => value == allowed,
                 None => !mutation,

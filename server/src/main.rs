@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod diagnostics;
 mod mcp;
+mod organization;
 
 #[cfg(test)]
 mod identity_tests;
@@ -14,6 +15,8 @@ use diagnostics::{Event, Operation};
 use std::{path::Path, sync::Arc};
 use tower_sessions::{Expiry, SessionManagerLayer, cookie::SameSite};
 use tower_sessions_sqlx_store::SqliteStore;
+
+const INACTIVITY: time::Duration = time::Duration::days(7);
 
 #[tokio::main]
 async fn main() {
@@ -102,10 +105,11 @@ async fn serve(
         .iter()
         .map(|v| v.split_once("://").unwrap().1.to_string())
         .collect::<Vec<_>>();
-    let secure = !public.is_empty();
+    let loopback_http = bound.ip().is_loopback() && public.is_empty();
     let state = api::AppState {
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
+        loopback_http,
         instance_id: instance,
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -115,8 +119,13 @@ async fn serve(
         .enforce_origin_validation()
         .with_json_response(true);
     let cancellation = mcp_config.cancellation_token.clone();
+    let mcp_pool = pool.clone();
     let mcp = rmcp::transport::streamable_http_server::StreamableHttpService::new(
-        || Ok(mcp::Identity),
+        move || {
+            Ok(mcp::Identity {
+                pool: mcp_pool.clone(),
+            })
+        },
         Arc::new(
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
         ),
@@ -125,17 +134,26 @@ async fn serve(
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
         .with_http_only(true)
-        .with_secure(secure)
+        .with_secure(!loopback_http)
         .with_same_site(SameSite::Strict)
-        .with_expiry(Expiry::OnInactivity(time::Duration::hours(12)));
-    let browser = api::routes().layer(sessions);
+        .with_expiry(Expiry::OnInactivity(INACTIVITY));
+    let browser = api::routes()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::renew_session,
+        ))
+        .layer(sessions);
     let app = Router::new()
         .merge(browser)
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
+        .route("/owner/teams", get(assets::index))
+        .route("/owner/teams/{id}", get(assets::index))
+        .route("/owner/agents", get(assets::index))
+        .route("/owner/agents/{id}", get(assets::index))
         .route("/assets/{*path}", get(assets::asset))
         .route_service("/mcp", mcp);
-    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),allowedOrigins=?origins,secureCookie=secure);
+    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),allowedOrigins=?origins,secureCookie=!loopback_http);
     operation.emit(
         tracing::Level::INFO,
         Event {

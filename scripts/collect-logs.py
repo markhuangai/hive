@@ -12,7 +12,12 @@ FIELDS = {
     "timestamp", "level", "target", "event", "outcome", "reason", "operationId",
     "requestId", "parentOperationId", "sessionPresent", "instanceId", "sequence", "elapsedMs", "transport", "routeFamily",
     "ownerId", "status", "committed", "attempt", "appVersion", "schemaVersion",
-    "uiBuild", "address", "allowedOrigins", "secureCookie",
+    "uiBuild", "address", "allowedOrigins", "secureCookie", "inactivitySeconds",
+    "previousExpiryUnix", "resultingExpiryUnix", "rowsMatched",
+    "principalKind", "principalId", "companyId", "agentId", "boardId", "prefix",
+    "credentialId", "previousManagerId", "resultingManagerId", "expectedRevision",
+    "observedRevision", "resultingRevision", "previousScale", "resultingScale",
+    "pathPart", "decisionPart", "decisionParts",
 }
 
 
@@ -32,6 +37,11 @@ def main():
             file = args.directory / name
             if file.exists():
                 events.extend(json.loads(line) for line in file.read_text().splitlines())
+        for event in events:
+            if not isinstance(event, dict) or set(event) - FIELDS or not all(
+                isinstance(event.get(key), str) for key in ("timestamp", "event", "level")
+            ):
+                raise ValueError("Invalid diagnostic record")
         instances = {}
         for event in events:
             if "sequence" in event:

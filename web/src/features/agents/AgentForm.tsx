@@ -12,7 +12,8 @@ import { newAgentId, type Agent } from './agent';
 interface AgentFormProps {
   target: 'team' | 'sme' | Agent;
   organization: Organization;
-  store: WorkspaceStore;
+  store: Pick<WorkspaceStore, 'saveOrganization'>;
+  service?: boolean;
   owner: OwnerActor;
   onSaved: (organization: Organization) => void;
   onCancel?: () => void;
@@ -38,6 +39,7 @@ export function AgentForm({
   owner,
   onSaved,
   onCancel,
+  service = false,
 }: AgentFormProps) {
   const agent = typeof target === 'string' ? null : target;
   const managers = organization.agents.filter(
@@ -112,7 +114,7 @@ export function AgentForm({
       onSaved(result.organization);
     } else if (result.status === 'failed') {
       setError({
-        message: `Hive couldn’t save this profile (${result.failure.errorType}). Check browser storage and reload.`,
+        message: `Hive couldn’t save this profile (${result.failure.errorType}). ${service ? 'Reconnect and try again.' : 'Check browser storage and reload.'}`,
       });
     } else if (result.reason === 'stale-revision') {
       setError({ message: rejectionMessages[result.reason], stale: true });

@@ -42,6 +42,231 @@ fn origin_policy_matches_scheme_host_port_and_requires_browser_origin() {
     }
 }
 
+#[tokio::test]
+async fn default_loopback_port_is_accepted_by_the_request_handler() {
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    use tower_sessions::SessionManagerLayer;
+    use tower_sessions_sqlx_store::SqliteStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let pool = db::open(directory.path()).await.unwrap();
+    let store = SqliteStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let origins = config::origins("127.0.0.1:80".parse().unwrap(), &[]);
+    let state = crate::api::AppState {
+        pool: pool.clone(),
+        origins: Arc::new(origins),
+        loopback_http: true,
+        instance_id: "test".into(),
+        passwords: Arc::new(tokio::sync::Semaphore::new(4)),
+    };
+    let app = crate::api::observed(
+        crate::api::routes().layer(SessionManagerLayer::new(store)),
+        state,
+    );
+    for (host, origin, expected) in [
+        ("127.0.0.1", "http://127.0.0.1", 200),
+        ("localhost", "http://localhost", 200),
+        ("localhost:80", "http://localhost", 200),
+        ("127.0.0.1:80", "http://127.0.0.1", 200),
+        ("127.0.0.1:81", "http://127.0.0.1", 403),
+        ("127.0.0.1:81", "http://127.0.0.1:81", 403),
+    ] {
+        let request = Request::get("/api/session")
+            .header("Host", host)
+            .header("Origin", origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+    assert!(config::allowed_request(
+        "[::1]:80",
+        None,
+        false,
+        &config::origins("[::1]:80".parse().unwrap(), &[])
+    ));
+    assert_eq!(
+        config::origins("[::1]:80".parse().unwrap(), &[])[0],
+        "http://[::1]"
+    );
+    assert_eq!(
+        config::origins("127.0.0.1:4183".parse().unwrap(), &[])[0],
+        "http://127.0.0.1:4183"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
+    use axum::{body::Body, http::Request};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tower::ServiceExt;
+    use tower_sessions::{
+        Expiry, SessionManagerLayer, SessionStore,
+        session::{Id, Record},
+        session_store,
+    };
+    use tower_sessions_sqlx_store::SqliteStore;
+
+    #[derive(Debug, Default)]
+    struct Gate {
+        armed: AtomicBool,
+        loaded: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[derive(Clone, Debug)]
+    struct PausingStore {
+        inner: SqliteStore,
+        gate: Arc<Gate>,
+    }
+    #[async_trait::async_trait]
+    impl SessionStore for PausingStore {
+        async fn create(&self, record: &mut Record) -> session_store::Result<()> {
+            self.inner.create(record).await
+        }
+        async fn save(&self, record: &Record) -> session_store::Result<()> {
+            self.inner.save(record).await
+        }
+        async fn delete(&self, id: &Id) -> session_store::Result<()> {
+            self.inner.delete(id).await
+        }
+        async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
+            let record = self.inner.load(id).await?;
+            if self.gate.armed.swap(false, Ordering::SeqCst) {
+                self.gate.loaded.notify_one();
+                self.gate.release.notified().await;
+            }
+            Ok(record)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let pool = db::open(directory.path()).await.unwrap();
+    let password = db::secret().unwrap();
+    sqlx::query("INSERT INTO owners(owner_id,password_hash,created_at) VALUES(?,?,?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(db::hash_password(&password).unwrap())
+        .bind(db::now())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let inner = SqliteStore::new(pool.clone());
+    inner.migrate().await.unwrap();
+    let gate = Arc::new(Gate::default());
+    let state = crate::api::AppState {
+        pool: pool.clone(),
+        origins: Arc::new(vec![
+            "http://localhost".into(),
+            "https://hive.example".into(),
+        ]),
+        loopback_http: false,
+        instance_id: "test".into(),
+        passwords: Arc::new(tokio::sync::Semaphore::new(4)),
+    };
+    let app = crate::api::observed(
+        crate::api::routes()
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::api::renew_session,
+            ))
+            .layer(
+                SessionManagerLayer::new(PausingStore {
+                    inner,
+                    gate: gate.clone(),
+                })
+                .with_expiry(Expiry::OnInactivity(time::Duration::days(7))),
+            ),
+        state,
+    );
+    for logout_first in [false, true] {
+        let login = Request::post("/api/sign-in")
+            .header("Host", "localhost")
+            .header("Origin", "http://localhost")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"password":password.as_str()}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(login).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        gate.armed.store(true, Ordering::SeqCst);
+        let read = Request::get("/api/identity")
+            .header("Host", "localhost")
+            .header("Cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let logout = Request::post("/api/sign-out")
+            .header("Host", "localhost")
+            .header("Origin", "http://localhost")
+            .header("Cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (first, second) = if logout_first {
+            (logout, read)
+        } else {
+            (read, logout)
+        };
+        let pending = tokio::spawn(app.clone().oneshot(first));
+        tokio::time::timeout(std::time::Duration::from_secs(3), gate.loaded.notified())
+            .await
+            .unwrap();
+        let completed = app.clone().oneshot(second).await.unwrap();
+        assert_eq!(completed.status(), 200);
+        if logout_first {
+            let attributes = completed.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split("; ")
+                .skip(1)
+                .collect::<Vec<_>>();
+            for required in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+                assert!(attributes.contains(&required));
+            }
+            assert!(
+                completed.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=604800")
+            );
+        }
+        gate.release.notify_one();
+        let old_read = pending.await.unwrap().unwrap();
+        assert_eq!(old_read.status(), 200);
+        if !logout_first {
+            assert!(old_read.headers().get("set-cookie").is_none());
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tower_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let read = Request::get("/api/identity")
+            .header("Host", "localhost")
+            .header("Cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(read).await.unwrap().status(), 401);
+    }
+    pool.close().await;
+}
+
 #[test]
 fn random_credentials_are_independent_and_passwords_verify_with_argon2id() {
     let a = db::secret().unwrap();
@@ -96,6 +321,7 @@ fn cancelled_password_requests_retain_the_worker_permit() {
             let state = api::AppState {
                 pool: pool.clone(),
                 origins: Arc::new(vec!["http://localhost".into()]),
+                loopback_http: true,
                 instance_id: "test".into(),
                 passwords: permits.clone(),
             };
@@ -206,4 +432,17 @@ async fn session_store_diagnostics_are_safe_and_isolated() {
     pool.close().await;
     let (_, cause) = session_response(store.load(&record.id)).await;
     assert_eq!(cause.as_deref(), Some("session-load-backend"));
+}
+
+#[test]
+fn company_prefix_matches_the_browser() {
+    for (name, expected) in [
+        ("Northstar Studio", "NS"),
+        ("Éclair", "ECL"),
+        ("東京", "HQ"),
+        ("A B C D E", "ABCD"),
+        ("42 Labs", "4L"),
+    ] {
+        assert_eq!(crate::organization::derive_prefix(name), expected);
+    }
 }

@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { LiveWorkspace } from './Workspace';
 import {
   AccessFailure,
   confirmReconciliation,
   enroll,
   unconfirmedWrite,
   mintCredential,
+  pendingMintOperation,
+  pendingMintSubject,
   readCredential,
   readSession,
+  recoveryUnavailable,
   revokeCredential,
+  settleCredentialMint,
   signIn,
   signOut,
   type Credential,
@@ -27,6 +32,8 @@ const messages: Readonly<Record<string, string>> = {
   'reconciliation-required': 'Reconnect to confirm the previous write before another action.',
   unauthenticated: 'Your session has ended. Sign in again.',
   'connection-failed': 'Cannot connect to Hive. Reconnect to check the latest state.',
+  'recovery-storage': 'Hive cannot save credential recovery information in this tab.',
+  'reconciliation-sign-in-required': 'Sign in before reconnecting to settle credential creation.',
 };
 
 export function Access() {
@@ -39,16 +46,44 @@ export function Access() {
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
   const revision = useRef(0);
+  const [, updatePending] = useState(0);
 
-  const refresh = useCallback(async () => {
+  useEffect(() => {
+    const changed = () => {
+      updatePending((value) => value + 1);
+    };
+    window.addEventListener('hive:pending-mint', changed);
+    return () => {
+      window.removeEventListener('hive:pending-mint', changed);
+    };
+  }, []);
+
+  const refresh = useCallback(async (settle = false) => {
     const current = ++revision.current;
     const pending = unconfirmedWrite();
     try {
       const next = await readSession();
-      const active = next.status === 'authenticated' ? await readCredential() : null;
+      let active = next.status === 'authenticated' ? await readCredential() : null;
       if (revision.current !== current) return;
-      confirmReconciliation(pending);
       setSession(next);
+      if (settle && pending && pendingMintOperation() === pending) {
+        if (next.status !== 'authenticated')
+          throw new AccessFailure('reconciliation-sign-in-required', true);
+        const subject = pendingMintSubject();
+        const settled = await settleCredentialMint(pending);
+        if (revision.current !== current) return;
+        confirmReconciliation(pending, true);
+        setNotice(
+          {
+            committed: 'Credential creation was confirmed. The secret cannot be shown again.',
+            cancelled: 'Credential creation was cancelled.',
+            revoked: 'The requested credential was already revoked.',
+          }[settled.outcome],
+        );
+        if (subject === 'owner') active = settled.credential;
+      } else confirmReconciliation(pending);
+      if (settle && next.status === 'authenticated')
+        window.dispatchEvent(new Event('hive:reconnected'));
       setCredential(active);
       setIssued((issued) => (issued?.id === active?.id ? issued : null));
     } catch (error) {
@@ -88,8 +123,10 @@ export function Access() {
     setNotice('');
     try {
       await work();
-      setNotice(success);
-      await refresh();
+      if (success) {
+        setNotice(success);
+        await refresh();
+      }
     } catch (error) {
       showFailure(error);
     } finally {
@@ -123,19 +160,27 @@ export function Access() {
     );
   }
 
-  const cannotWrite = busy || Boolean(unconfirmedWrite());
+  const AccessHeading = session?.status === 'authenticated' ? 'h2' : 'h1';
+  const cannotWrite = busy || recoveryUnavailable() || Boolean(unconfirmedWrite());
+  const cannotSignIn = busy || (Boolean(unconfirmedWrite()) && !pendingMintOperation());
 
   return (
     <main className="app-shell">
       <section className="setup" aria-label="Owner access">
         <p className="eyebrow">HIVE</p>
-        <h1>
+        <AccessHeading>
           {session?.status === 'enrollment-required'
             ? 'Enroll owner'
             : session?.status === 'authenticated'
               ? 'Your Hive'
               : 'Sign in to Hive'}
-        </h1>
+        </AccessHeading>
+        {recoveryUnavailable() && (
+          <p role="alert">
+            Hive cannot read credential recovery information. Check active credentials before
+            replacing any lost secret.
+          </p>
+        )}
         {failure && <p role="alert">{failure}</p>}
         {notice && <p role="status">{notice}</p>}
         {!session && !failure && <p role="status">Connecting to Hive…</p>}
@@ -153,7 +198,7 @@ export function Access() {
                       setCode(e.target.value);
                     }}
                     required
-                    disabled={cannotWrite}
+                    disabled={cannotSignIn}
                   />
                 </label>
               </>
@@ -170,17 +215,21 @@ export function Access() {
                   setPassword(e.target.value);
                 }}
                 required
-                disabled={cannotWrite}
+                disabled={cannotSignIn}
               />
             </label>
-            <button type="submit" disabled={cannotWrite}>
+            <button type="submit" disabled={cannotSignIn}>
               {session.status === 'enrollment-required' ? 'Enroll owner' : 'Sign in'}
             </button>
           </form>
         )}
         {session?.status === 'authenticated' && (
           <>
-            <p>You are signed in. This company has not been initialized.</p>
+            <p>
+              {session.company
+                ? 'You are signed in.'
+                : 'You are signed in. This company has not been initialized.'}
+            </p>
             <p>
               Owner <span data-testid="owner-id">{session.ownerId}</span>
             </p>
@@ -229,7 +278,7 @@ export function Access() {
               </button>
             )}
             <button
-              disabled={cannotWrite}
+              disabled={busy || Boolean(unconfirmedWrite())}
               onClick={() => {
                 setIssued(null);
                 void act(async () => {
@@ -243,17 +292,35 @@ export function Access() {
             </button>
           </>
         )}
+        {pendingMintOperation() && (
+          <p>
+            Reconnect confirms a completed credential creation or cancels it if it has not
+            completed. A lost secret must be replaced.
+          </p>
+        )}
         <button
           disabled={busy}
           onClick={() =>
             void act(async () => {
-              await refresh();
-            }, 'State confirmed by Hive.')
+              const settling = pendingMintOperation();
+              await refresh(true);
+              if (!settling) setNotice('State confirmed by Hive.');
+            }, '')
           }
         >
           Reconnect
         </button>
       </section>
+      {session?.status === 'authenticated' && (
+        <LiveWorkspace
+          company={session.company}
+          onCompany={(company) => {
+            setSession((current) =>
+              current?.status === 'authenticated' ? { ...current, company } : current,
+            );
+          }}
+        />
+      )}
     </main>
   );
 }

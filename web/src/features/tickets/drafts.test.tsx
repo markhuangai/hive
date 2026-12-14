@@ -16,6 +16,8 @@ afterEach(() => {
 test('native storage quota preserves the current tab draft and protects a later saved edit', () => {
   const key = draftStorageKey('owner', newCompanyId());
   const saved = saveDraftBody(key, loadDraft(key), 'Original request');
+  const rawSaved = window.localStorage.getItem(key);
+  expect(rawSaved).not.toBeNull();
   const block = 'x'.repeat(256 * 1024);
   let full = false;
   for (let index = 0; index < 100; index += 1) {
@@ -30,9 +32,11 @@ test('native storage quota preserves the current tab draft and protects a later 
   expect(full).toBe(true);
   const unsaved = saveDraftBody(key, saved, 'Updated request'.repeat(100_000));
   expect(loadDraft(key)).toEqual(unsaved);
+  expect(window.localStorage.getItem(key)).toBe(rawSaved);
   const rotated = rotateDraftOperationId(key, unsaved);
   expect(rotated.operationId).not.toBe(unsaved.operationId);
   expect(loadDraft(key)).toEqual(rotated);
+  expect(window.localStorage.getItem(key)).toBe(rawSaved);
   window.localStorage.clear();
   const newer = {
     body: 'Another tab’s newer request',

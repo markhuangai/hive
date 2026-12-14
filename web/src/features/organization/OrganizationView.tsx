@@ -55,8 +55,7 @@ function revealParents(ids: ReadonlySet<AgentId>, organization: Organization, id
   return expanded;
 }
 
-interface OrganizationViewProps {
-  store: WorkspaceStore;
+interface OrganizationViewCommonProps {
   route: Extract<Route, { kind: 'teams' | 'agents' | 'agent' }>;
   organization: Organization;
   workRefresh: readonly Ticket[];
@@ -64,16 +63,19 @@ interface OrganizationViewProps {
   navigate: (route: Route) => void;
   onSaved: (organization: Organization) => void;
 }
+type OrganizationViewProps = OrganizationViewCommonProps &
+  (
+    | {
+        mode: 'live';
+        store: Pick<WorkspaceStore, 'saveOrganization'>;
+        agentPanel?: (agent: Agent) => ReactNode;
+      }
+    | { mode?: 'prototype'; store: WorkspaceStore }
+  );
 
-export function OrganizationView({
-  store,
-  organization,
-  workRefresh,
-  route,
-  actor,
-  navigate,
-  onSaved,
-}: OrganizationViewProps) {
+export function OrganizationView(props: OrganizationViewProps) {
+  const { store, organization, workRefresh, route, actor, navigate, onSaved } = props;
+  const statusStore = props.mode === 'live' ? null : props.store;
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
   const [showList, setShowList] = useState(returned?.showList ?? false);
@@ -93,7 +95,8 @@ export function OrganizationView({
     setSnapshot(result);
   });
   useEffect(() => {
-    if (!displayTeams) return;
+    if (!displayTeams || !statusStore) return;
+    const activeStore = statusStore;
     let generation = 0;
     function refresh(source?: string | null) {
       if (source === null) {
@@ -101,17 +104,17 @@ export function OrganizationView({
         return;
       }
       const read = ++generation;
-      void store.loadOrganizationStatus(source).then((result) => {
+      void activeStore.loadOrganizationStatus(source).then((result) => {
         if (read === generation) acceptSnapshot(result);
       });
     }
-    const unsubscribe = store.onWorkChanged(refresh);
+    const unsubscribe = activeStore.onWorkChanged(refresh);
     refresh();
     return () => {
       generation++;
       unsubscribe();
     };
-  }, [store, displayTeams]);
+  }, [statusStore, displayTeams]);
   const statuses =
     snapshot?.status === 'loaded' && snapshot.organization.orgRevision === organization.orgRevision
       ? snapshot.agents
@@ -271,9 +274,9 @@ export function OrganizationView({
           {(showList || !agent.managerId) && <span>Reports to {managerName(agent)}</span>}
           {work ? (
             statusLine(agent, work)
-          ) : (
+          ) : statusStore ? (
             <span>{snapshot?.status === 'failed' ? 'Status unavailable' : 'Loading status…'}</span>
-          )}
+          ) : null}
           {boardLink(agent.id)}
           {!showList && children && (
             <button
@@ -315,14 +318,16 @@ export function OrganizationView({
           </div>
           {boardLink(agent.kind === 'manager' ? agent.id : agent.managerId)}
         </header>
-        <AgentWork
-          agent={agent}
-          store={store}
-          workspace={workspace}
-          navigate={navigate}
-          revision={organization.orgRevision}
-          refresh={workRefresh}
-        />
+        {statusStore && (
+          <AgentWork
+            agent={agent}
+            store={statusStore}
+            workspace={workspace}
+            navigate={navigate}
+            revision={organization.orgRevision}
+            refresh={workRefresh}
+          />
+        )}
         {actor.kind === 'owner' ? (
           <AgentForm
             target={agent}
@@ -330,6 +335,7 @@ export function OrganizationView({
             store={store}
             organization={organization}
             onSaved={onSaved}
+            service={props.mode === 'live'}
           />
         ) : (
           <dl className="agent-facts">
@@ -347,6 +353,7 @@ export function OrganizationView({
             )}
           </dl>
         )}
+        {props.mode === 'live' && props.agentPanel?.(agent)}
       </section>
     );
   }
@@ -398,6 +405,7 @@ export function OrganizationView({
             onSaved(org);
             setAdding(null);
           }}
+          service={props.mode === 'live'}
         />
       ) : route.kind === 'agents' ? (
         <Agents workspace={workspace} navigate={navigate} organization={organization} />
