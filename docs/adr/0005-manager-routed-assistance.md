@@ -40,3 +40,5 @@ Routing through managers can delay work when a manager is busy. Arrival-ordered 
 The browser UI first implements sibling-manager Work creation from a parent claimed by its assigned manager, links and same-ticket delegation under [#5](https://github.com/markhuangai/hive/issues/5). SME participation, manager requests on SME-held parents, Work reviews, manager-routed Questions, same-ticket clarifications, and waiting are refined and completed in [ticket handoffs](0007-ticket-handoffs.md). Backend clarification parity belongs to #10 after the owner approves the running React UI.
 
 Approving a child completes only that child. Its parent still needs its own result and evidence under [direct-manager approval](0003-direct-manager-approval.md).
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

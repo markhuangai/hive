@@ -1,6 +1,6 @@
 # Hive web UI
 
-The browser-only React UI. Records stay in this browser's IndexedDB: your company in `hive-owner` and the Northstar Studio sample in `hive-sample`.
+The live UI uses the [Hive service](../server/README.md). In the standalone prototype, records stay in this browser's IndexedDB: your company in `hive-owner` and the Northstar Studio sample in `hive-sample`.
 
 ## Run it
 
@@ -29,7 +29,7 @@ npm run test:e2e
 
 ## Live owner access and coverage
 
-Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Use Teams to add a team and its manager or a specialist. Use Agents to edit reporting lines, responsibilities, private instructions and specialist Scale. On the root board, choose **Talk to** your manager. Send a request to create a ticket or select an existing thread to add context. Open a card for a preview or use **Full page** to bookmark it. **Refresh tickets** and **Reconnect** fetch changes without idle polling. Team ticket workflows remain in the prototype.
+Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Use Teams to add a team and its manager or a specialist. Use Agents to edit reporting lines, responsibilities, private instructions and specialist Scale. On the root board, choose **Talk to** your manager. Send a request to create a ticket or select an existing thread to add context. Open a card for a preview or use **Full page** to bookmark it. **Refresh tickets** and **Reconnect** fetch changes without idle polling. Open a team board to follow delegated work. Each profile shows Now, Next, Waiting and capacity. In **Reviews**, open a root submission, start review, then approve or return it with guidance. If the response is lost, reopen the ticket in the same tab and choose **Retry unconfirmed review**. The live browser always acts as the owner. Use separate agent credentials for the [live workflow](../docs/adr/0011-ticket-workflow.md).
 
 If delivery is uncertain, keep the tab open and choose **Retry send**. The tab retains only the unresolved submission for this owner and company in session storage. If storage fails, recovery lasts only in memory. Reconnect alone cannot confirm delivery. Sign-out clears pending ticket data. Check the board before resending after losing a tab. See [root conversation recovery](../docs/adr/0010-root-conversations.md).
 

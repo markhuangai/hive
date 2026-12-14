@@ -260,9 +260,11 @@ impl Operation {
     }
 }
 
+static LOG_LEVEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 pub fn initialize() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let level = std::env::var("HIVE_LOG").unwrap_or_else(|_| "info".into());
     let parsed = level.parse::<tracing::Level>()?;
+    LOG_LEVEL.get_or_init(|| parsed.as_str());
     let filter = tracing_subscriber::filter::Targets::new().with_target("hive", parsed);
     tracing_subscriber::fmt()
         .json()
@@ -279,6 +281,33 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Default)]
 pub struct TicketFields {
+    pub action: String,
+    pub candidate: String,
+    pub recipient: String,
+    pub expected_attempt: String,
+    pub expected_activity: i64,
+    pub expected_messages: i64,
+    pub messages: i64,
+    pub activities: i64,
+    pub delivery: String,
+    pub evidence: usize,
+    pub has_result: bool,
+    pub revision: String,
+    pub reviewer: String,
+    pub before_count: i64,
+    pub after_count: i64,
+    pub blocker: String,
+    pub clarification: String,
+    pub respondent: String,
+    pub source: String,
+    pub origin: String,
+    pub assignee: String,
+    pub capacity: i64,
+    pub occupied: i64,
+    pub slot: i64,
+    pub ready_ms: i64,
+    pub expected: i64,
+    pub observed: i64,
     pub company: String,
     pub board: String,
     pub stage: &'static str,
@@ -317,8 +346,10 @@ impl Operation {
                 ownerId=principal.owner_id(),principalKind=actor.principal_kind,principalId=actor.principal_id,
                 companyId=%f.company,boardId=%f.board,ticketId=%f.ticket,ticketKey=%f.key,
                 requestedKey=%f.requested,eligibleTicketId=%f.eligible,activeTicketId=%f.active,
-                attempt=1,executionAttemptId=%f.attempt,targetCapacity=1,messageId=%f.message,messageSequence=f.position,
-                beforeState=f.before,afterState=f.after,decisionPart=f.part,decisionParts=f.parts,
+                attempt=1,executionAttemptId=%f.attempt,targetCapacity=f.capacity,activeCount=f.occupied,slot=f.slot,readyMs=f.ready_ms,originTicketId=%f.origin,assigneeId=%f.assignee,expectedRevision=f.expected,observedRevision=f.observed,messageId=%f.message,messageSequence=f.position,
+                candidateId=%f.candidate,actionId=%f.action,recipientId=%f.recipient,expectedAttemptId=%f.expected_attempt,
+expectedActivityCount=f.expected_activity,expectedMessageCount=f.expected_messages,activityCount=f.activities,messageCount=f.messages,
+effectiveLevel=LOG_LEVEL.get().copied().unwrap_or("INFO"),deliveryId=%f.delivery,evidenceCount=f.evidence,resultPresent=f.has_result,revisionId=%f.revision,reviewerId=%f.reviewer,beforeCount=f.before_count,afterCount=f.after_count,blockerId=%f.blocker,clarificationId=%f.clarification,respondentId=%f.respondent,sourceMessageId=%f.source,beforeState=f.before,afterState=f.after,decisionPart=f.part,decisionParts=f.parts,
                 committed=event.outcome=="committed",replayed=event.outcome=="replayed") }
         }
         match event.outcome {

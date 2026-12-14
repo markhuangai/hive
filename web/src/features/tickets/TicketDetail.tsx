@@ -63,7 +63,7 @@ import {
 import { ChildDeliverableForm } from './ChildDeliverableForm';
 import { ClarificationPanel } from './ClarificationPanel';
 import { QuestionAssistanceForm } from './QuestionAssistanceForm';
-import { EvidenceList, ReviewControls } from './ReviewControls';
+import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
 import { WorkSubmissionForm } from './WorkSubmissionForm';
 
 type DetailTab = 'overview' | 'conversation' | 'history';
@@ -122,7 +122,10 @@ type DetailContent =
       | 'onOpenLinkedTicket'
       | 'actionError'
       | 'claiming'
-    > & { mode: 'live'; composer: ReactElement });
+    > & { mode: 'live'; composer: ReactElement } & Pick<
+        ReviewControlsProps,
+        'onStartReview' | 'onDecideReview'
+      >);
 
 type TicketDetailProps =
   | (DetailContent & {
@@ -717,6 +720,55 @@ export function TicketDetail(props: TicketDetailProps) {
                 {organization.boards.find((item) => item.id === origin.receivingBoardId)?.teamName}
               </p>
             )}
+            {props.mode === 'live' && (
+              <>
+                {ticket.escalationLink && (
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      if (ticket.escalationLink)
+                        props.onOpenLinkedTicket(ticket.escalationLink.ticketKey, ticket.key);
+                    }}
+                  >
+                    Return to {ticket.escalationLink.ticketKey}
+                  </button>
+                )}
+                {detail.clarifications?.map((c) => (
+                  <section key={c.id} className="handoff-section">
+                    <h2>{c.question}</h2>
+                    {c.status === 'open' && (
+                      <p>Awaiting {formatActorName(c.currentRespondent, organization.agents)}</p>
+                    )}
+                    {c.status === 'cancelled' && <p>Cancelled after a reporting change</p>}
+                    {c.hops.map((hop, i) => (
+                      <p key={i}>
+                        {formatActorName(hop.actor, organization.agents)} · {hop.action} · {hop.at}
+                      </p>
+                    ))}
+                    {c.ownerThreadTicketKey && (
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          if (c.ownerThreadTicketKey)
+                            props.onOpenLinkedTicket(c.ownerThreadTicketKey, ticket.key);
+                        }}
+                      >
+                        Owner thread {c.ownerThreadTicketKey}
+                      </button>
+                    )}
+                    {c.resolution && (
+                      <>
+                        <p>{c.resolution.decision}</p>
+                        <small>
+                          {formatActorName(c.resolution.decidedBy, organization.agents)} ·{' '}
+                          {c.resolution.sourceDecision} · {c.resolution.decidedAt}
+                        </small>
+                      </>
+                    )}
+                  </section>
+                ))}
+              </>
+            )}
             {openBlockers.length > 0 && (
               <section className="handoff-section" aria-label="Waiting on blockers">
                 <h2>Waiting on ({openBlockers.length})</h2>
@@ -907,6 +959,16 @@ export function TicketDetail(props: TicketDetailProps) {
                 </ul>
               </section>
             )}
+            <ReviewControls
+              ticket={ticket}
+              {...(detail.revisions ? { revisions: detail.revisions } : {})}
+              {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
+              organization={organization}
+              activeActor={activeActor}
+              idPrefix={idPrefix}
+              onStartReview={props.onStartReview}
+              onDecideReview={props.onDecideReview}
+            />
             {props.mode !== 'live' && (
               <>
                 {activeAssignee && (
@@ -922,16 +984,6 @@ export function TicketDetail(props: TicketDetailProps) {
                     onSubmit={submitWork}
                   />
                 )}
-                <ReviewControls
-                  ticket={ticket}
-                  {...(detail.revisions ? { revisions: detail.revisions } : {})}
-                  {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
-                  organization={organization}
-                  activeActor={activeActor}
-                  idPrefix={idPrefix}
-                  onStartReview={props.onStartReview}
-                  onDecideReview={props.onDecideReview}
-                />
                 {canAskQuestion && (
                   <QuestionAssistanceForm
                     key={`${ticket.id}:ask`}

@@ -22,3 +22,5 @@ flowchart LR
 ```
 
 [How ticket approval works](0003-direct-manager-approval.md)
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

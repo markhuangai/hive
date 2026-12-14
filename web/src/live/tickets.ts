@@ -2,22 +2,42 @@ import { useCallback, useRef, useState } from 'react';
 import type { Ticket } from '../features/tickets/ticket';
 import { z } from 'zod';
 import {
+  AssistanceRequestSchema,
+  DeliveredAnswerSchema,
+  ActorSchema,
+  TicketRevisionSchema,
+  ReviewDecisionInputSchema,
+  StartReviewInputSchema,
   TicketActivitySchema,
+  TicketBlockerSchema,
+  TicketClarificationSchema,
   TicketKeySchema,
+  TicketOriginSchema,
   TicketMessageSchema,
   TicketSchema,
 } from '../features/tickets/ticket';
 import { request, AccessFailure, unconfirmedWrite } from './api';
 
-const summary = TicketSchema.refine(
-  (ticket) =>
-    ticket.kind === 'work' &&
-    ticket.requester.kind === 'owner' &&
-    (ticket.state.status === 'todo' || ticket.state.status === 'in-progress'),
-);
+const summary = TicketSchema;
 const detail = z
   .object({
     ticket: summary,
+    assistanceRequests: z.array(AssistanceRequestSchema),
+    deliveries: z.array(DeliveredAnswerSchema),
+    revisions: z.array(TicketRevisionSchema),
+    publicReview: z
+      .object({
+        revisionNumber: z.number(),
+        reviewStatus: TicketRevisionSchema.shape.reviewStatus,
+        reviewer: ActorSchema,
+        submittedAt: z.iso.datetime(),
+        queuePosition: z.number().exactOptional(),
+      })
+      .exactOptional(),
+    blockers: z.array(TicketBlockerSchema),
+    clarifications: z.array(TicketClarificationSchema),
+    parent: TicketSchema.exactOptional(),
+    children: z.array(z.object({ ticket: TicketSchema, origin: TicketOriginSchema })),
     messages: z.array(TicketMessageSchema),
     activities: z.array(TicketActivitySchema),
   })
@@ -36,8 +56,13 @@ const pendingSchema = z.strictObject({
 });
 export type PendingTicket = z.infer<typeof pendingSchema>;
 
-export async function listTickets() {
-  return (await request('/api/tickets', z.object({ tickets: z.array(summary) }))).tickets;
+export async function listTickets(boardId?: string) {
+  return (
+    await request(
+      boardId ? '/api/tickets/board/' + encodeURIComponent(boardId) : '/api/tickets',
+      z.object({ tickets: z.array(summary) }),
+    )
+  ).tickets;
 }
 
 export function readTicket(key: string) {
@@ -106,6 +131,9 @@ export function clearPendingTicket(owner: string, company: string, operationId?:
   if (operationId && pendingTicket(owner, company).input?.operationId !== operationId) return;
   inMemory.delete(key);
   try {
+    if (!operationId)
+      for (const entry of Object.keys(sessionStorage))
+        if (entry.startsWith('hive.review:' + company + ':')) sessionStorage.removeItem(entry);
     sessionStorage.removeItem(key);
   } catch {
     console.warn('Hive could not clear ticket recovery storage.');
@@ -116,6 +144,7 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   const [pending, setPending] = useState(() =>
     companyId ? pendingTicket(ownerId, companyId) : { input: null, temporary: false },
   );
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -164,6 +193,8 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   }
 
   return {
+    drafts,
+    setDrafts,
     pending,
     sending,
     sendError,
@@ -174,4 +205,81 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
     refresh,
     deliver,
   };
+}
+
+const reviewInput = z.union([StartReviewInputSchema, ReviewDecisionInputSchema]);
+type ReviewInput = z.infer<typeof reviewInput>;
+export function useReview(company: string, key: string | null, refresh: () => void) {
+  const storage = 'hive.review:' + company + ':' + (key ?? '');
+  const [failure, setFailure] = useState<{ storage: string; message: string }>();
+  const running = useRef(new Set<string>());
+  const [, update] = useState(0);
+  function load() {
+    try {
+      const raw = sessionStorage.getItem(storage);
+      return raw ? reviewInput.parse(JSON.parse(raw) as unknown) : null;
+    } catch {
+      return null;
+    }
+  }
+  async function save(
+    input: ReviewInput | null,
+  ): Promise<import('../features/tickets/ReviewControls').LiveResult> {
+    function reject(message: string) {
+      setFailure({ storage, message });
+      return { status: 'error' } as const;
+    }
+    if (!input || !key) return reject('Open the ticket to review it.');
+    if (running.current.has(storage)) return reject('Review already in progress.');
+    const pending = load();
+    if (pending && pending.operationId !== input.operationId)
+      return reject('Retry the unconfirmed review first.');
+    running.current.add(storage);
+    setFailure(undefined);
+    update((n) => n + 1);
+    function clear() {
+      if (load()?.operationId === input?.operationId) sessionStorage.removeItem(storage);
+    }
+    try {
+      sessionStorage.setItem(storage, JSON.stringify(input));
+      const { operationId, expectedRevisionId, expectedRevisionNumber } = input;
+      const body = {
+        operationId: operationId.replace(/^op-/, ''),
+        expectedRevisionId,
+        expectedRevisionNumber,
+        ...('decision' in input
+          ? {
+              decision: input.decision,
+              feedback: input.feedback,
+              expectedReviewAttemptId: input.expectedReviewAttemptId,
+            }
+          : {}),
+      };
+      await request(
+        '/api/tickets/' + key + ('decision' in input ? '/review_decide' : '/review_start'),
+        detail,
+        body,
+      );
+      clear();
+      refresh();
+      return { status: 'saved' };
+    } catch (error) {
+      if (error instanceof AccessFailure) {
+        if (!error.unconfirmed) {
+          clear();
+          refresh();
+        }
+        return reject(
+          error.code === 'stale-revision'
+            ? 'Another session changed this review (stale-revision). The ticket has been refreshed.'
+            : error.code,
+        );
+      }
+      return reject('Review recovery storage unavailable.');
+    } finally {
+      running.current.delete(storage);
+      update((n) => n + 1);
+    }
+  }
+  return { pending: load(), save, error: failure?.storage === storage ? failure.message : null };
 }

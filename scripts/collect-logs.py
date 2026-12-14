@@ -20,6 +20,9 @@ FIELDS = {
     "pathPart", "decisionPart", "decisionParts",
     "stage", "ticketId", "ticketKey", "requestedKey", "eligibleTicketId", "activeTicketId",
     "executionAttemptId", "targetCapacity", "messageId", "messageSequence",
+    "activeCount", "slot", "readyMs", "candidateId", "recipientId", "actionId", "expectedAttemptId",
+    "expectedActivityCount", "expectedMessageCount", "activityCount", "messageCount", "effectiveLevel",
+    "deliveryId","evidenceCount","resultPresent","revisionId","reviewerId","beforeCount","afterCount","blockerId","clarificationId","respondentId","sourceMessageId","originTicketId", "assigneeId",
     "beforeState", "afterState", "replayed",
 }
 

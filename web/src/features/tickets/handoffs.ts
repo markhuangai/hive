@@ -277,7 +277,7 @@ export const TicketClarificationSchema = z.object({
   blocking: z.boolean(),
   blockerId: BlockerIdSchema.optional(),
   question: z.string().trim().min(1),
-  status: z.enum(['open', 'resolved']),
+  status: z.enum(['open', 'resolved', 'cancelled']),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   hops: z.array(ClarificationHopSchema).min(1),

@@ -32,3 +32,5 @@ This decision refines [manager-routed assistance](0005-manager-routed-assistance
 
 - IndexedDB schema v6 adds `ticketRevisions`, `ticketBlockers`, `assistanceRequests`, `ticketDeliveries`, and `ticketClarifications` while retaining v1–v5 migrations and preserving existing records.
 - `ticket.submit`, `ticket.review`, `ticket.question`, `ticket.clarification`, and `organization.edit` emit structured INFO/WARN/ERROR events using stored identifiers, counts, states, and codes only, excluding user-typed prose, drafts, evidence contents, and URLs.
+
+See [ADR 0011](0011-ticket-workflow.md) for live scheduling, review and visibility.

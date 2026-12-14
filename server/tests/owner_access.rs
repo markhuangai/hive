@@ -986,11 +986,23 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
             "identity",
             "organization_edit",
             "organization_read",
+            "ticket_board",
+            "ticket_child",
             "ticket_claim",
+            "ticket_clarification_claim",
+            "ticket_clarify",
             "ticket_create",
+            "ticket_delegate",
+            "ticket_direction",
+            "ticket_dispatch",
             "ticket_list",
             "ticket_message_append",
-            "ticket_read"
+            "ticket_question",
+            "ticket_read",
+            "ticket_review_decide",
+            "ticket_review_start",
+            "ticket_submit",
+            "ticket_work"
         ]
     );
     let result = client
@@ -1082,7 +1094,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .unwrap();
     assert_eq!(start["requestId"], rejected["requestId"]);
     assert_eq!(start["instanceId"], rejected["instanceId"]);
-    assert_eq!(rejected["schemaVersion"], 4);
+    assert_eq!(rejected["schemaVersion"], 5);
     assert_eq!(rejected["uiBuild"].as_str().unwrap().len(), 64);
     assert!(rejected["timestamp"].as_str().unwrap().contains('T'));
     assert!(events.iter().any(|event| event["event"] == "identity"

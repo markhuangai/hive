@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { OrganizationView } from '../features/organization/OrganizationView';
@@ -6,7 +6,7 @@ import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
 import { useTicketDelivery } from './tickets';
 import { RootTickets } from './RootTickets';
-import { RootBoard } from '../features/tickets/RootBoard';
+import { Worklist } from './Worklist';
 import { formatRoute, parseRoute, type Route } from '../routing';
 import type { SetupField, SetupInput, WorkspaceStore } from '../workspace/store';
 import {
@@ -33,7 +33,7 @@ export function LiveWorkspace({
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
-  const chatRef = useRef<HTMLButtonElement>(null);
+
   const store = useMemo<Pick<WorkspaceStore, 'saveOrganization'>>(
     () => ({
       async saveOrganization(input) {
@@ -155,8 +155,17 @@ export function LiveWorkspace({
         <WorkspaceLink to={{ kind: 'agents', workspace: 'owner' }} navigate={navigate}>
           Agents
         </WorkspaceLink>
+        {' · '}
+        <WorkspaceLink to={{ kind: 'reviews', workspace: 'owner' }} navigate={navigate}>
+          Reviews
+        </WorkspaceLink>
       </nav>
-      {route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
+      {route.kind === 'reviews' ? (
+        <section>
+          <h1>Reviews</h1>
+          <Worklist agentId="owner" navigate={navigate} />
+        </section>
+      ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
         <OrganizationView
           key={formatRoute(route)}
           mode="live"
@@ -164,7 +173,16 @@ export function LiveWorkspace({
           route={route}
           organization={organization}
           workRefresh={[]}
-          agentPanel={(agent) => <AgentAccess agentId={agent.id} />}
+          agentPanel={(agent) => (
+            <>
+              <Worklist
+                key={agent.id + String(organization.orgRevision)}
+                agentId={agent.id}
+                navigate={navigate}
+              />
+              <AgentAccess agentId={agent.id} />
+            </>
+          )}
           actor={{ kind: 'owner' }}
           navigate={navigate}
           onSaved={(updated) => {
@@ -177,36 +195,15 @@ export function LiveWorkspace({
             );
           }}
         />
-      ) : route.kind === 'ticket' || board?.id === rootBoard.id ? (
+      ) : board && manager ? (
         <RootTickets
-          key={ownerId + company.id}
+          key={ownerId + company.id + board.id}
+          selectedBoard={board}
           delivery={delivery}
           workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
           organization={organization}
           route={route}
           navigate={navigate}
-        />
-      ) : board && manager ? (
-        <RootBoard
-          workspaceKind="owner"
-          workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
-          selection={{ board, manager }}
-          tickets={[]}
-          agents={organization.agents}
-          activeActor={{ kind: 'owner' }}
-          notice={null}
-          actionError={null}
-          claiming={false}
-          selectedDrawerTicketId={null}
-          chatOpen={false}
-          chatTriggerRef={chatRef}
-          restoreFocusTicketKey={null}
-          onFocusRestored={() => {}}
-          onOpenTicket={() => {}}
-          onSelectTicketDrawer={() => {}}
-          onOpenChatDrawer={() => {}}
-          onClaimTicket={() => {}}
-          liveEmpty
         />
       ) : (
         <p role="alert">The selected board is unavailable.</p>
