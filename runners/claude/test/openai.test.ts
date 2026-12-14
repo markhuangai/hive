@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment } from '../src/contract.ts';
-import { chatCompletion } from '../src/openai.ts';
+import { createServer } from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { read, json } from '../src/http.ts';
+import { runOpenAI, chatCompletion } from '../src/openai.ts';
 import { estimate, priceSchema } from '../src/pricing.ts';
 
 const price = priceSchema.parse({
@@ -134,6 +138,48 @@ const request = {
   messages: [{ role: 'user', content: job.prompt }],
   tools: [{ type: 'function', function: { name: 'ticket_read', parameters: { type: 'object' } } }],
 };
+
+test('empty relay denial preserves previous OpenAI usage', async (t) => {
+  const provider = await endpoint(t);
+  await provider.script([{ tool: 'ticket_read' }]);
+  const mcp = new McpServer({ name: 'tickets', version: '1' });
+  mcp.registerTool('ticket_read', {}, async () => ({
+    content: [{ type: 'text', text: 'ticket' }],
+  }));
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: randomUUID,
+    enableJsonResponse: true,
+  });
+  await mcp.connect(transport);
+  let turns = 0;
+  const signal = AbortSignal.timeout(10000);
+  const server = createServer(async (req, res) => {
+    if (req.url === '/mcp') return transport.handleRequest(req, res);
+    const body = JSON.parse((await read(req)).toString());
+    if (++turns === 2) {
+      res.writeHead(403).end();
+      return;
+    }
+    json(res, 200, await chatCompletion(job, provider.origin, provider.key, body, signal));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await mcp.close();
+    server.close();
+    server.closeAllConnections();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const result = await runOpenAI(
+    job,
+    { url: 'http://127.0.0.1:' + address.port, apiKey: randomUUID(), mcpToken: randomUUID() },
+    signal,
+  );
+  assert.equal(result.reason, 'authorize-denied');
+  assert.equal(turns, 2);
+  assert.deepEqual(result.usage, { inputTokens: 15, outputTokens: 8, costUsd: 62 / 1e6 });
+});
 
 test('a normalized HTTPS destination retains its routing prefix', async (t) => {
   const provider = await endpoint(t);

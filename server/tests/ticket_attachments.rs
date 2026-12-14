@@ -12,6 +12,18 @@ async fn only_current_work_handlers_and_owner_can_read_handoffs() {
     let empty = json!({"attachments":[]});
     assert_eq!(c.call("Owner", list, Value::Null, 200).await, empty);
     assert_eq!(c.send("Rowan", list, Value::Null).await.status(), 403);
+    assert_eq!(
+        c.send("Rowan", "/NS-99/attachments", Value::Null)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        c.send("Owner", "/NS-99/attachments", Value::Null)
+            .await
+            .status(),
+        404
+    );
     let claim = c.claim("Rowan", "NS-1").await;
     assert_eq!(c.call("Rowan", list, Value::Null, 200).await, empty);
     let args = json!({"ticketKey":"NS-1"});

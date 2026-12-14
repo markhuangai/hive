@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
-import { request } from './api';
+import { AccessFailure, request } from './api';
+import { explain } from './controls';
 
 const Runner = z.object({
   id: z.uuid(),
@@ -76,10 +77,23 @@ export function RemoteRunners() {
         operationId: crypto.randomUUID(),
       });
       if (edit.action === 'enroll') setIssued(receipt);
-    } catch {
-      setProblem(
-        'Hive could not confirm this change. Check the list and revoke any runner whose credential you did not receive.',
-      );
+    } catch (error) {
+      if (error instanceof AccessFailure && !error.unconfirmed) {
+        const action = edit.action === 'enroll' ? 'enrollment' : 'revocation';
+        const reason =
+          error.code === 'unauthenticated'
+            ? 'Sign in again to manage runners.'
+            : explain(error.code);
+        setProblem('Hive rejected runner ' + action + '. ' + reason);
+      } else if (edit.action === 'revoke') {
+        setProblem(
+          'Hive could not confirm revocation. Check the runner status and retry if needed.',
+        );
+      } else {
+        setProblem(
+          'Hive could not confirm enrollment. Check the list and revoke any runner whose credential you did not receive.',
+        );
+      }
     } finally {
       await refresh();
       setBusy(false);

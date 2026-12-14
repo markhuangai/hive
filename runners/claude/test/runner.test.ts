@@ -263,6 +263,18 @@ function assignment(): Start {
   };
 }
 
+for (const endpoint of ['/v1/start', '/v1/reserve']) {
+  test(endpoint + ' accepts a ticket prompt larger than one MiB', async (t) => {
+    const { call } = await setup(t);
+    const job = {
+      ...assignment(),
+      prompt: 'x'.repeat(1024 * 1024),
+      ...(endpoint === '/v1/reserve' ? { instance: randomUUID(), runnerId: randomUUID() } : {}),
+    };
+    assert.equal((await call(endpoint, job)).status, 200);
+  });
+}
+
 test('the host reserves remote inference once and refuses a changed assignment', async (t) => {
   const { call } = await setup(t);
   const job = { ...assignment(), instance: randomUUID(), runnerId: randomUUID() };
@@ -423,7 +435,7 @@ test(
   },
 );
 
-type Pause = 'before delivery' | 'after commit';
+type Pause = 'before delivery' | 'after commit' | 'lost receipt';
 
 async function pauseTool(t: TestContext, dir: string, when: Pause) {
   const core = mkdtempSync(join(dir, 'core-'));
@@ -433,6 +445,14 @@ async function pauseTool(t: TestContext, dir: string, when: Pause) {
   const received = Promise.withResolvers<number>();
   const relay = createServer(async (req, res) => {
     const body = await read(req);
+    if (
+      when === 'lost receipt' &&
+      req.url === '/v1/tool' &&
+      JSON.parse(body.toString()).stage === 'result'
+    ) {
+      res.writeHead(503).end();
+      return;
+    }
     const call =
       req.url === '/mcp' &&
       req.method === 'POST' &&
@@ -1007,6 +1027,65 @@ for (const [reason, step] of [
   ['provider-response-too-large', { oversizedStream: true }],
   ['refusal', { stopReason: 'refusal', text: 'I cannot continue.' }],
 ] as const) {
+  test('remote Claude gateway reports ' + reason, async (t) => {
+    const { call, dir, key, context, seal, baseUrl } = await setup(t, true, true);
+    const job = {
+      ...assignment(),
+      instance: randomUUID(),
+      runnerId: randomUUID(),
+      keyId: context.secretId,
+    };
+    assert.equal((await call('/v1/reserve', job)).status, 200);
+    const ciphertext = await seal(key);
+    const socket = join(dir, 'hive.sock');
+    const service = readFileSync(join(dir, 'service'), 'utf8').trim();
+    const relay = createServer((req, res) => {
+      if (req.url === '/v1/authorize') {
+        res.end(JSON.stringify({ context, ciphertext, baseUrl }));
+        return;
+      }
+      const upstream = request(
+        {
+          socketPath: join(dir, 'runner.sock'),
+          path: '/v1/relay',
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer ' + service,
+            'x-hive-attempt': job.attemptId,
+            'content-type': 'application/json',
+          },
+        },
+        (response) => {
+          res.writeHead(response.statusCode!, response.headers);
+          response.on('error', () => res.destroy()).pipe(res);
+        },
+      );
+      upstream.on('error', () => res.destroy());
+      req.pipe(upstream);
+    });
+    relay.listen(socket);
+    await once(relay, 'listening');
+    t.after(() => {
+      relay.close();
+    });
+    writeFileSync(join(dir, 'script.json'), JSON.stringify([step]));
+    const bridge = await gateway(socket, job, undefined, new AbortController().signal);
+    t.after(bridge.close);
+    const response = await fetch(bridge.url + '/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': bridge.apiKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: job.model,
+        output_config: { effort: job.effort },
+        tools: [{ name: 'mcp__hive__ticket_read' }],
+        stream: true,
+      }),
+    });
+    if (reason === 'provider-response-too-large')
+      await response.arrayBuffer().catch((error) => assert.match(error.message, /terminated/));
+    else await response.arrayBuffer();
+    assert.equal(bridge.failure(), reason);
+  });
   test(
     'native SDK assignment reports ' + reason + ' without a retry, fallback or committed action',
     { timeout: 35000 },
@@ -1620,6 +1699,45 @@ test(
     );
   },
 );
+
+for (const provider of ['claude', 'openai']) {
+  test(
+    provider + ' stops after an unconfirmed local tool receipt',
+    { timeout: 35000 },
+    async (t) => {
+      const { api, binding, save, destination, script, waitForAttempt, sends, reports } =
+        await company(t, false, 'lost receipt');
+      const chosen =
+        provider === 'claude'
+          ? binding
+          : await destination(binding.agentId, 'wire', 'openai', '/v1');
+      await api('tool-policy', {
+        operationId: randomUUID(),
+        expectedRevision: (await api('tool-policy')).revision,
+        agentId: binding.agentId,
+        files: 'off',
+        web: 'allowlist',
+        hosts: ['localhost'],
+        shell: 'off',
+        commands: [],
+      });
+      script([
+        { tool: 'web_read', input: { url: 'https://localhost/' } },
+        {
+          tool: 'ticket_message_append',
+          input: { operationId: randomUUID(), ticketKey: '$ticketKey', body: randomUUID() },
+        },
+      ]);
+      await save(chosen);
+      await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+      const result = await waitForAttempt();
+      assert.equal(result.reason, 'tool-unconfirmed', reports().join(', '));
+      assert.equal(sends().length, 1);
+      assert.equal(result.tool, null);
+      assert.equal((await api('runtime')).toolCalls[0].outcome, 'uncertain');
+    },
+  );
+}
 
 test(
   'OpenAI assignment returns only confirmed invalid input with the original tool call ID',

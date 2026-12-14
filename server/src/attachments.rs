@@ -77,11 +77,17 @@ async fn access(
     scope: Option<&Scope>,
     op: &Operation,
 ) -> Result<()> {
+    if scope.is_some_and(|s| s.ticket_key != key) {
+        return Err(Error("attachment-denied"));
+    }
     let row=sqlx::query_as::<_,(String,Option<String>,Option<String>)>(
         "SELECT t.kind,a.actor,a.attempt_id FROM tickets t LEFT JOIN ticket_actions a ON
          a.ticket_id=t.id AND a.kind IN ('assignment','review') AND a.paused=0 AND a.slot IS NOT NULL
          WHERE t.ticket_key=?"
-    ).bind(key).fetch_optional(&mut *db).await?.ok_or(Error("not-found"))?;
+    ).bind(key).fetch_optional(&mut *db).await?.ok_or(match principal {
+        Principal::Owner { .. } => Error("not-found"),
+        Principal::Agent { .. } => Error("attachment-denied"),
+    })?;
     let (kind, actor, claim) = row;
     let allowed = kind == "work"
         && match principal {
@@ -90,9 +96,7 @@ async fn access(
                 actor.as_ref() == Some(agent_id)
                     && claim.is_some()
                     && scope.is_none_or(|s| {
-                        s.ticket_key == key
-                            && &s.agent_id == agent_id
-                            && claim.as_ref() == Some(&s.claim_id)
+                        &s.agent_id == agent_id && claim.as_ref() == Some(&s.claim_id)
                     })
             }
         };

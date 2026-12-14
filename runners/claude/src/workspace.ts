@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
@@ -21,6 +21,7 @@ import {
 import { createServer, request } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import { checkSocket, json, read } from './http.ts';
 import {
@@ -59,8 +60,15 @@ function failed(error: unknown): WorkspaceResult {
 async function release(id: string) {
   const timer = leases.get(id);
   if (!timer) return;
+  const base = join(root, id);
+  try {
+    await rm(base, { recursive: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENAMETOOLONG') throw error;
+    // GNU rm walks relative to directory descriptors when a shell-created path exceeds PATH_MAX.
+    await promisify(execFile)('/bin/rm', ['-r', '--', base], { env: {} });
+  }
   clearTimeout(timer);
-  await rm(join(root, id), { recursive: true });
   leases.delete(id);
 }
 
@@ -68,18 +76,23 @@ async function acquire({ id, seconds }: Work) {
   const base = join(root, id);
   if (!leases.has(id)) {
     await mkdir(base, { mode: 0o755 });
-    leases.set(id, setTimeout(() => enqueue(() => release(id)), seconds * 1000).unref());
-    await mkdir(join(base, 'work'), { mode: 0o700 });
-    if (shell) {
-      // BusyBox opens /dev/null for background stdin. Supply an empty file without exposing devices.
-      await mkdir(join(base, 'dev'));
-      await (await open(join(base, 'dev', 'null'), 'wx', 0o444)).close();
-      await mkdir(join(base, 'bin'));
-      await copyFile('/bin/busybox', join(base, 'bin', 'busybox'));
-      await chmod(join(base, 'bin', 'busybox'), 0o555);
-      for (const name of [...executableNames, 'sh'])
-        await symlink('busybox', join(base, 'bin', name));
+    try {
+      await mkdir(join(base, 'work'), { mode: 0o700 });
+      if (shell) {
+        // BusyBox opens /dev/null for background stdin. Supply an empty file without exposing devices.
+        await mkdir(join(base, 'dev'));
+        await (await open(join(base, 'dev', 'null'), 'wx', 0o444)).close();
+        await mkdir(join(base, 'bin'));
+        await copyFile('/bin/busybox', join(base, 'bin', 'busybox'));
+        await chmod(join(base, 'bin', 'busybox'), 0o555);
+        for (const name of [...executableNames, 'sh'])
+          await symlink('busybox', join(base, 'bin', name));
+      }
+    } catch (error) {
+      await rm(base, { recursive: true });
+      throw error;
     }
+    leases.set(id, setTimeout(() => enqueue(() => release(id)), seconds * 1000).unref());
   }
   return base;
 }

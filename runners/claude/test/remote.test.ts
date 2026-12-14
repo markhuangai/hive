@@ -3,7 +3,12 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtempDisposable, readFile, rename, writeFile } from 'node:fs/promises';
-import { request, type IncomingMessage, type ServerResponse } from 'node:http';
+import {
+  createServer as createProxy,
+  request,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -142,6 +147,16 @@ test(
         path + ' ' + response.status + ' ' + (data?.error?.code ?? ''),
       );
       return data;
+    }
+    async function relayCount() {
+      const status = await hive(
+        join(dir, 'runner.sock'),
+        service,
+        AbortSignal.timeout(2000),
+        'GET',
+        '/v1/status',
+      );
+      return JSON.parse((await read(status)).toString()).relaySessions as number;
     }
     const inventory = async (): Promise<Runner[]> => (await api('runners')).runners;
     const attempts = async (): Promise<Attempt[]> => (await api('runtime')).attempts;
@@ -1010,7 +1025,14 @@ test(
     await until('Last ticket admitted', async () => pending.has('NS-4'));
     const last = (await attempts()).find((row) => row.ticketKey === 'NS-4');
     assert.ok(last);
+    offline = last.runnerId;
     await api('runtime', { action: 'cancel', operationId: randomUUID(), attemptId: last.id });
+    await until(
+      'Offline cancellation released its relay',
+      async () => (await relayCount()) === 0,
+      5000,
+    );
+    offline = undefined;
     await until('Cancellation before completion', async () =>
       (await attempts()).some((row) => row.id === last.id && row.status === 'cancelled'),
     );
@@ -1036,15 +1058,11 @@ test(
     assert.equal(cancelled.length, 1);
     assert.equal(cancelled[0]?.status, 'cancelled');
     assert.equal(cancelled[0]?.tool, null);
-    const status = await hive(
-      join(dir, 'runner.sock'),
-      service,
-      AbortSignal.timeout(2000),
-      'GET',
-      '/v1/status',
+    assert.equal(
+      await relayCount(),
+      0,
+      'All completed, fenced and cancelled attempts released their relays',
     );
-    const relays = JSON.parse((await read(status)).toString()).relaySessions;
-    assert.equal(relays, 0, 'All completed, fenced and cancelled attempts released their relays');
     const base = { files: 'off', web: 'off', hosts: [] };
     await api('tool-policy', {
       ...base,
@@ -1083,6 +1101,99 @@ test(
     );
     pending.get('NS-5')!();
     await until('Oldest compatible ticket submitted', submitted('NS-5'));
+    await until('Previous relay released', async () => (await relayCount()) === 0);
+    const probe: Registration = await api('runners', {
+      action: 'enroll',
+      operationId: randomUUID(),
+      name: 'Reservation probe',
+    });
+    hidden.push(probe.token);
+    const instance = randomUUID();
+    const unknown = randomUUID();
+    const poll = (epoch: number, capacity: number) =>
+      new Promise<IncomingMessage>((resolve, reject) => {
+        const req = request(
+          address + '/runner/v1/poll',
+          {
+            method: 'POST',
+            headers: {
+              origin,
+              host: new URL(origin).host,
+              'content-type': 'application/json',
+              'x-hive-runner': probe.token,
+              'x-hive-instance': instance,
+              'x-hive-epoch': String(epoch),
+            },
+          },
+          resolve,
+        );
+        req.on('error', reject);
+        req.end(
+          JSON.stringify({
+            capacity,
+            openai: true,
+            claude: false,
+            workspace: true,
+            shell: true,
+            active: capacity ? [unknown] : [],
+            reports: [],
+          }),
+        );
+      });
+    const joined = await poll(0, 0);
+    assert.equal(joined.statusCode, 200);
+    const { epoch } = JSON.parse((await read(joined)).toString());
+    const duplicate = await poll(0, 0);
+    duplicate.resume();
+    assert.equal(duplicate.statusCode, 409);
+
+    // Lose the acknowledgement only after the real relay accepts the shell-capable worker's reservation.
+    const socket = join(dir, 'runner.sock');
+    const upstream = socket + '.actual';
+    await rename(socket, upstream);
+    let lostReservation = false;
+    const fault = createProxy((req, res) => {
+      const forward = request(
+        {
+          socketPath: upstream,
+          method: req.method,
+          path: req.url,
+          headers: req.headers,
+          agent: false,
+        },
+        (reply) => {
+          if (req.url === '/v1/reserve' && reply.statusCode === 200) {
+            lostReservation = true;
+            reply.resume();
+            res.destroy();
+          } else reply.pipe(res.writeHead(reply.statusCode!, reply.headers));
+        },
+      );
+      forward.on('error', () => res.destroy());
+      req.pipe(forward);
+    });
+    fault.listen(socket);
+    await once(fault, 'listening');
+    try {
+      await until('Shell-capable worker reserved the retry', async () => {
+        const heartbeat = await poll(epoch, 2);
+        assert.equal(heartbeat.statusCode, 200);
+        const receipt = JSON.parse((await read(heartbeat)).toString());
+        assert.equal(receipt.epoch, epoch);
+        assert.deepEqual(receipt.cancel, [unknown]);
+        assert.equal(receipt.job, null);
+        return lostReservation;
+      });
+      const unsent = (await attempts()).find((row) => row.runnerId === probe.id);
+      assert.equal(unsent?.ticketKey, 'NS-4');
+      assert.equal(unsent.status, 'failed');
+      assert.equal(unsent.reason, 'not-started');
+      await until('Lost reservation released', async () => (await relayCount()) === 0);
+    } finally {
+      fault.close();
+      fault.closeAllConnections();
+      await rename(upstream, socket);
+    }
     assert.ok(!failure);
     t.diagnostic(
       'Two slots drained to one, cancellation fenced a late submission and restart required a new epoch',

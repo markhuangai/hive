@@ -134,3 +134,18 @@ async fn owner_mcp_and_http_share_one_revision_for_ticket_and_instance_bounds() 
     assert_eq!(after["policies"][0]["ticketKey"], "NS-1");
     assert_eq!(after["instance"]["commands"], body["commands"]);
 }
+
+#[tokio::test]
+async fn owner_can_save_a_large_valid_policy_over_http() {
+    let c = Company::new().await;
+    let commands: Vec<_> = (0..32)
+        .map(|i| json!(["echo", "a".repeat(256), i.to_string()]))
+        .collect();
+    let body = json!({"agentId":c.ids["Ben"],"expectedRevision":0,"operationId":Uuid::new_v4(),
+        "files":"off","web":"off","hosts":[],"shell":"allowlisted","commands":commands});
+    assert_eq!(c.service.post(PATH, body).await.status(), 200);
+    assert_eq!(
+        permissions(&c).await["policies"][0]["commands"],
+        json!(commands)
+    );
+}

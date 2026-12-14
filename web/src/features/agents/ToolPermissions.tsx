@@ -11,7 +11,7 @@ const Policy = z.object({
   web: z.enum(['off', 'allowlist', 'public_web']),
   shell: z.enum(['off', 'allowlisted', 'sandboxed']),
   hosts: z.array(z.string()),
-  commands: z.array(z.array(z.string())),
+  commands: z.array(z.array(z.string().min(1)).min(1).max(16)).max(32),
 });
 const Settings = z.object({
   revision: z.int().nonnegative(),
@@ -51,12 +51,13 @@ export function ToolPermissions({
 
 function commandPrefixes(text: string) {
   try {
-    return Policy.shape.commands.parse(
+    return Policy.shape.commands.min(1).parse(
       text
         .trim()
         .split(/\n+/)
-        .map((value) => {
-          const line = value.trim();
+        .map((value) => value.trim())
+        .filter(Boolean)
+        .map((line) => {
           return line.startsWith('[') ? (JSON.parse(line) as unknown) : line.split(/\s+/);
         }),
     );
@@ -178,7 +179,10 @@ function PolicyForm({
             <code>{'["grep","hello world"]'}</code>.
           </small>
           {!prefixes && (
-            <small role="alert">Enter a JSON array of strings for each line starting with [.</small>
+            <small role="alert">
+              Enter at least one command. Each line must contain 1 to 16 nonempty words or a JSON
+              array of nonempty strings.
+            </small>
           )}
         </label>
       )}

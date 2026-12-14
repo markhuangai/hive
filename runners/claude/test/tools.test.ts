@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { link, mkdir, mkdtempDisposable, readdir, symlink, writeFile } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  mkdtempDisposable,
+  readdir,
+  rename,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer, request, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { gateway } from '../src/gateway.ts';
 import { start } from '../src/contract.ts';
 import { localTool } from '../src/local-tool.ts';
 import { parse } from '../src/http.ts';
@@ -119,11 +128,17 @@ test('effective command policies accept intersections across six bounded grants'
   }
 });
 
-async function fileService(t: TestContext, limited = false) {
+async function fileService(t: TestContext, option?: 'short-write' | 'short-root-space') {
+  const limited = option === 'short-write';
   const dir = await mkdtempDisposable(join(tmpdir(), 'hive-files-'));
-  const root = join(dir.path, 'scratch');
+  let root = join(dir.path, 'scratch');
+  if (option === 'short-root-space') {
+    // Leave room for the attempt UUID but not its work subdirectory on Linux.
+    while (Buffer.byteLength(root) < 4055)
+      root = join(root, 'd'.repeat(Math.min(200, 4057 - Buffer.byteLength(root))));
+  }
   const socketPath = join(dir.path, 'tools.sock');
-  await mkdir(root, { mode: 0o700 });
+  await mkdir(root, { mode: 0o700, recursive: true });
   const child = spawn(
     limited ? '/bin/bash' : process.execPath,
     limited
@@ -158,7 +173,7 @@ async function fileService(t: TestContext, limited = false) {
       req.end(JSON.stringify(body));
     });
     assert.equal(response.statusCode, 200);
-    return workspaceResult.parse(await parse(response));
+    return workspaceResult.parse(await parse(response, 12 * 1024 * 1024));
   }
   const run = (task: Task, policy = write, attempt = id) =>
     call('/run', { id: attempt, task, policy, seconds: 20 });
@@ -232,6 +247,24 @@ test('local tools report transfer failures and uncertain write receipts separate
     (await run({ tool: 'file_read', path: input.path })).data,
     Buffer.from(input.content).toString('base64'),
   );
+  const bridge = await gateway(socket, job, undefined, AbortSignal.timeout(10000));
+  t.after(() => bridge.close());
+  const large = { path: 'large', content: 'a'.repeat(1024 * 1024) };
+  assert.ok(bridge.authorize('file_write', large));
+  const response = await fetch(bridge.url + '/mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + bridge.mcpToken },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'file_write', arguments: large },
+    }),
+  });
+  assert.equal(response.status, 200);
+  await response.text();
+  const saved = await run({ tool: 'file_read', path: large.path });
+  assert.ok(saved.data === Buffer.from(large.content).toString('base64'));
   const statuses = [401, 403, 404, 409, 413, 422, 500];
   const reasons = [];
   for (status of statuses)
@@ -260,7 +293,7 @@ test('discovery withdraws capabilities while the workspace is unavailable and re
 });
 
 test('failed writes preserve the old file and leave no partial copies', async (t) => {
-  const { root, id, run } = await fileService(t, true);
+  const { root, id, run } = await fileService(t, 'short-write');
   const save = {
     tool: 'file_write',
     path: 'report',
@@ -273,6 +306,36 @@ test('failed writes preserve the old file and leave no partial copies', async (t
   assert.notEqual((await run({ ...save, path: 'copy', data, fresh: true })).reason, 'ok');
   assert.equal((await run({ tool: 'file_read', path: save.path })).data, save.data);
   assert.deepEqual(await readdir(join(root, id, 'work')), ['report']);
+});
+
+test('an incomplete workspace setup leaves no attempt directory', async (t) => {
+  const { root, run } = await fileService(t, 'short-root-space');
+  assert.equal((await run({ tool: 'file_read', path: 'missing' })).reason, 'workspace-unavailable');
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('releasing a long directory tree preserves other active workspaces', async (t) => {
+  const { root, id, other, write, run, call } = await fileService(t);
+  const data = Buffer.from('other').toString('base64');
+  assert.equal(
+    (await run({ tool: 'file_write', path: 'keep', data, fresh: true }, write, other)).reason,
+    'ok',
+  );
+  assert.equal((await run({ tool: 'file_read', path: 'missing' })).reason, 'not-found');
+  const work = join(root, id, 'work');
+  const parent = join(work, ...Array(12).fill('a'.repeat(200)));
+  const branch = join(parent, 'branch');
+  const source = join(work, 'source');
+  await mkdir(parent, { recursive: true });
+  await mkdir(join(source, ...Array(9).fill('b'.repeat(200))), { recursive: true });
+  await rename(source, branch);
+  try {
+    assert.equal((await call('/release', { id })).reason, 'ok');
+  } finally {
+    if ((await readdir(root)).includes(id)) await rename(branch, source);
+  }
+  assert.deepEqual(await readdir(root), [other]);
+  assert.equal((await run({ tool: 'file_read', path: 'keep' }, write, other)).data, data);
 });
 
 test('a disconnected caller still releases its workspace after queued work', async (t) => {

@@ -284,6 +284,7 @@ const server = createServer(
     }
     if (current.oversizedStream) {
       for (let index = 0; index < 257; index++) res.write(': ' + 'x'.repeat(65536) + '\n\n');
+      return;
     }
     event('message_start', { message });
     event('content_block_start', {

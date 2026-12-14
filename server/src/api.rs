@@ -156,7 +156,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/tool-policy",
-            get(tool_permissions).post(save_permissions),
+            get(tool_permissions)
+                .merge(post(save_permissions).layer(DefaultBodyLimit::max(512 * 1024))),
         )
         .route("/api/runtime", get(attempts).post(control))
         .route("/api/runners", get(runners).post(manage_runner))

@@ -397,6 +397,16 @@ async fn restore_preserves_admission_and_execution_denials_as_distinct_tool_outc
             .await
             .unwrap()
     );
+    sqlx::query("UPDATE OR IGNORE tool_calls SET call_id=NULL")
+        .execute(&restored)
+        .await
+        .unwrap();
+    let missing_ids: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tool_calls WHERE call_id IS NULL")
+            .fetch_one(&restored)
+            .await
+            .unwrap();
+    assert_eq!(missing_ids, 0);
     restored.close().await;
     sqlx::query("UPDATE tool_calls SET outcome='completed' WHERE decision='deny'")
         .execute(&db)

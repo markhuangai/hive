@@ -88,6 +88,10 @@ export async function localTool(
     return await runTool(socket, job, signal, name, input);
   } catch (error) {
     const reason = error instanceof RunFailure ? error.message : 'tool-unconfirmed';
-    return { isError: true, content: [{ type: 'text', text: reason }] };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: reason }],
+      ...(reason === 'tool-unconfirmed' ? { structuredContent: { reason } } : {}),
+    };
   }
 }

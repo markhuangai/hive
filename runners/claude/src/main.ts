@@ -66,7 +66,8 @@ async function listen() {
           if (!entry) return json(res, 403, { reason: 'relay-unavailable' });
           return await entry.session.serve(req, res);
         }
-        const data = await parse(req);
+        const assignmentRequest = req.url === '/v1/start' || req.url === '/v1/reserve';
+        const data = await parse(req, assignmentRequest ? 16 * 1024 * 1024 : undefined);
         switch (req.url) {
           case '/v1/reserve': {
             const job = assignment.parse(data);

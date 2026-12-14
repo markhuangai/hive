@@ -247,7 +247,10 @@ export async function runOpenAI(
         redirect: 'error',
         headers: { 'content-type': 'application/json', 'x-api-key': bridge.apiKey },
       });
-      if (response.status === 401 || response.status === 403) stage = 'authorize-denied';
+      if (response.status === 401 || response.status === 403) {
+        stage = 'authorize-denied';
+        completeUsage = priorUsage;
+      }
       const raw: unknown = await response.json();
       if (!response.ok) {
         const error = z.object({ reason: z.string().regex(/^[a-z0-9_-]{1,80}$/) }).safeParse(raw);
@@ -286,12 +289,11 @@ export async function runOpenAI(
         signal.throwIfAborted();
         const output = await mcp.callTool({ name, arguments: args }, undefined, { signal });
         if (output.isError) {
-          if (
-            !z
-              .strictObject({ reason: z.literal('invalid-input') })
-              .safeParse(output.structuredContent).success
-          )
-            throw new RunFailure('tool-rejected');
+          const error = z
+            .strictObject({ reason: z.enum(['invalid-input', 'tool-unconfirmed']) })
+            .safeParse(output.structuredContent);
+          if (!error.success) throw new RunFailure('tool-rejected');
+          if (error.data.reason === 'tool-unconfirmed') throw new RunFailure(error.data.reason);
           messages.push({ role: 'tool', tool_call_id: id, content: 'invalid-input' });
           continue;
         }

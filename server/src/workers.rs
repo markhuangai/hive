@@ -155,7 +155,7 @@ fn finish_relays(receipts: Vec<runtime::ExitReceipt>, op: &Operation) {
     release_relays(ids);
 }
 
-fn release_relays(ids: Vec<String>) {
+pub(super) fn release_relays(ids: Vec<String>) {
     // A slow adapter must not hold up lease expiry or the next heartbeat.
     tokio::spawn(async move {
         let Some(adapter) = Adapter::configured() else {
@@ -349,14 +349,10 @@ async fn heartbeat(
         }
         receipts = fence(&mut tx, &worker.id, "heartbeat-lost").await?;
         worker.epoch = saved.1 + 1;
-    } else if saved.0.as_ref() != Some(&worker.instance)
-        || (worker.epoch != saved.1 && worker.epoch != 0)
-    {
+    } else if saved.0.as_ref() != Some(&worker.instance) || worker.epoch != saved.1 {
         runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%worker.id,
             expectedGeneration=saved.1,observedGeneration=worker.epoch,reason="stale-worker",outcome="denied");
         return Err(Error("stale-worker"));
-    } else {
-        worker.epoch = saved.1;
     }
     let until = now + LEASE;
     sqlx::query(
@@ -443,40 +439,75 @@ async fn heartbeat(
         && adapter.status().await.is_ok()
     {
         let op = Operation::new(app.instance_id.clone(), None, "runner", "claim");
-        if let Some(mut assignment) =
-            tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), &op).await?
-        {
-            if !matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true)
-            {
-                runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,executionAttemptId=%assignment["attemptId"],reason="relay-unconfirmed");
-                if let Some(id) = assignment["attemptId"].as_str() {
-                    release_relays(vec![id.to_owned()]);
-                }
-                return Err(Error("runner-offline"));
-            }
-            let mut tx = app.pool.begin().await?;
-            let scope =
-                sqlx::query_as::<_, runtime::Scope>("SELECT * FROM runtime_attempts WHERE id=?")
-                    .bind(assignment["attemptId"].as_str())
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if let Err(error) = scope.check(&mut tx).await {
-                runtime_event!(op,tracing::Level::WARN,event="runtime.start",runnerId=%worker.id,executionAttemptId=%scope.id,reason=error.0,outcome="denied");
-                drop(tx);
-                release_relays(vec![scope.id]);
-            } else {
-                let deadline = assignment["leaseUntil"]
-                    .as_i64()
-                    .ok_or(Error("invalid-assignment"))?;
-                let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-                assignment["remainingMs"] = json!((i128::from(deadline) * 1000 - now_ms).max(0));
-                job = Some(assignment);
+        // A failed dispatch must not discard the committed lease, reports or cancellation list.
+        match assign(app, worker, &adapter, &op).await {
+            Ok(assignment) => job = assignment,
+            Err(error) => {
+                runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,reason=error.0,outcome="failed")
             }
         }
     }
     Ok(
         json!({"runnerId":worker.id,"epoch":worker.epoch,"leaseSeconds":LEASE,"cancel":cancel,"job":job}),
     )
+}
+
+async fn assign(
+    app: &AppState,
+    worker: &Worker,
+    adapter: &Adapter,
+    op: &Operation,
+) -> Result<Option<Value>> {
+    let Some(mut assignment) =
+        tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), op).await?
+    else {
+        return Ok(None);
+    };
+    let id = assignment["attemptId"]
+        .as_str()
+        .ok_or(Error("invalid-assignment"))?;
+    let deadline = assignment["leaseUntil"]
+        .as_i64()
+        .ok_or(Error("invalid-assignment"))?;
+    let reserved =
+        matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true);
+    let mut tx = app.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let admission = if reserved {
+        let scope =
+            sqlx::query_as::<_, runtime::Scope>("SELECT * FROM runtime_attempts WHERE id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        scope.check(&mut tx).await.map(|_| ())
+    } else {
+        Err(Error("relay-unconfirmed"))
+    };
+    if let Err(error) = admission {
+        let receipt = runtime::finish(
+            &mut tx,
+            id,
+            runtime::Report {
+                status: "unknown".into(),
+                events: vec![],
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        release_relays(vec![id.to_owned()]);
+        if let Some(receipt) = receipt {
+            receipt.log(op);
+        }
+        if reserved {
+            runtime_event!(op,tracing::Level::WARN,event="runtime.start",runnerId=%worker.id,executionAttemptId=id,reason=error.0,outcome="denied");
+        } else {
+            runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,executionAttemptId=id,reason=error.0,outcome="failed");
+        }
+        return Ok(None);
+    }
+    tx.commit().await?;
+    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    assignment["remainingMs"] = json!((i128::from(deadline) * 1000 - now_ms).max(0));
+    Ok(Some(assignment))
 }
 
 impl Worker {

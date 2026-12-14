@@ -86,11 +86,12 @@ pub async fn control(
         return Ok(json!({"operationId":op,"revision":revision}));
     }
     let s = providers::state(&mut tx).await?;
-    let status: String = sqlx::query_scalar("SELECT status FROM runtime_attempts WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error("not-found"))?;
+    let (status, remote): (String, bool) =
+        sqlx::query_as("SELECT status,runner_id IS NOT NULL FROM runtime_attempts WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error("not-found"))?;
     if input.action == "retry" {
         let eligible: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM runtime_attempts r JOIN ticket_actions a ON
@@ -143,6 +144,9 @@ pub async fn control(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if remote && next == "cancelling" {
+        workers::release_relays(vec![id.clone()]);
+    }
     runtime_event!(operation,tracing::Level::INFO,event="runtime.control",stage=%input.action,executionAttemptId=%id,operationId=%op,outcome=next,committed=true);
     Ok(json!({"operationId":op,"revision":revision}))
 }

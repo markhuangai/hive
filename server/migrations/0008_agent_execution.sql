@@ -59,7 +59,7 @@ END;
 CREATE INDEX runtime_events_by_attempt ON runtime_events(attempt_id);
 
 CREATE TABLE tool_calls (
-    call_id TEXT PRIMARY KEY,
+    call_id TEXT PRIMARY KEY NOT NULL,
     attempt_id TEXT NOT NULL REFERENCES runtime_attempts(id),
     tool TEXT NOT NULL, target TEXT NOT NULL, mode TEXT NOT NULL,
     decision TEXT NOT NULL CHECK(decision IN ('allow','deny')),

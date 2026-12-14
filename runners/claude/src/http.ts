@@ -24,8 +24,8 @@ export async function read(message: IncomingMessage, max = 1024 * 1024) {
   }
   return Buffer.concat(chunks);
 }
-export async function parse(message: IncomingMessage): Promise<unknown> {
-  return JSON.parse((await read(message)).toString('utf8'));
+export async function parse(message: IncomingMessage, max?: number): Promise<unknown> {
+  return JSON.parse((await read(message, max)).toString('utf8'));
 }
 
 export async function checkSocket(socket: string) {

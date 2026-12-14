@@ -19,8 +19,14 @@ test('an owner grants and withdraws bounded tools independently for each agent',
   await web.selectOption('allowlist');
   await policy.getByLabel('Allowed hosts').fill('example.com');
   await shell.selectOption('allowlisted');
+  const input = policy.getByLabel('Allowed commands');
+  for (const invalid of ['   ', '[]', '["echo",""]']) {
+    await input.fill(invalid);
+    await expect(save).toBeDisabled();
+    await expect(policy.getByRole('alert')).toBeVisible();
+  }
   const commands = 'echo\nls\n["grep","hello world"]';
-  await policy.getByLabel('Allowed commands').fill(commands);
+  await input.fill(commands.replace('echo\n', 'echo\n  \n'));
   await save.click();
   await expect(policy.getByText(/Confirmed revision/)).toBeVisible();
   await page.reload();
