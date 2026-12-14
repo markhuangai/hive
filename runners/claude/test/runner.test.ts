@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createServer, request } from 'node:http';
 import { read } from '../src/http.ts';
@@ -639,7 +639,9 @@ async function company(t: TestContext, noRetries = false, pause?: Pause) {
       });
       modelKeys[model] = value;
     }
-    writeFileSync(join(dir, 'expected-by-model.json'), JSON.stringify(modelKeys), { mode: 0o600 });
+    const staging = join(dir, randomUUID());
+    writeFileSync(staging, JSON.stringify(modelKeys), { mode: 0o600, flag: 'wx' });
+    renameSync(staging, join(dir, 'expected-by-model.json'));
     const destinationRevision = await save({
       kind: 'connection',
       id: connectionId,
@@ -1002,6 +1004,7 @@ for (const [reason, step] of [
   ['provider-redirect', { status: 307, location: 'https://127.0.0.1:1/unapproved' }],
   ['provider-rejected', { status: 400 }],
   ['provider-rate-limit', { status: 429 }],
+  ['provider-response-too-large', { oversizedStream: true }],
   ['refusal', { stopReason: 'refusal', text: 'I cannot continue.' }],
 ] as const) {
   test(
@@ -1619,6 +1622,74 @@ test(
 );
 
 test(
+  'OpenAI assignment returns only confirmed invalid input with the original tool call ID',
+  { timeout: 35000 },
+  async (t) => {
+    const { api, binding, save, destination, script, waitForAttempt, sends, reports } =
+      await company(t);
+    const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1');
+    await api('tool-policy', {
+      operationId: randomUUID(),
+      expectedRevision: (await api('tool-policy')).revision,
+      agentId: binding.agentId,
+      files: 'off',
+      web: 'allowlist',
+      hosts: ['example.org'],
+      shell: 'off',
+      commands: [],
+    });
+    const id = randomUUID();
+    script([
+      {
+        tool: 'web_read',
+        calls: [{ id, type: 'function', function: { name: 'web_read', arguments: '{}' } }],
+      },
+      { tool: 'web_read', input: { url: 'https://denied.invalid/' } },
+    ]);
+    await save(chosen);
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    const result = await waitForAttempt();
+    assert.equal(sends().length, 2, reports().join(', '));
+    assert.equal(sends()[1].rejectedCall, id);
+    assert.equal(result.reason, 'tool-rejected');
+    assert.equal(result.costUsd, 62 / 1e6);
+  },
+);
+
+test(
+  'OpenAI assignment retains prior spend when the next send is denied',
+  { timeout: 35000 },
+  async (t) => {
+    const {
+      api,
+      binding,
+      save,
+      destination,
+      script,
+      waitForAttempt,
+      sends,
+      reports,
+      releaseProvider,
+    } = await company(t);
+    const chosen = await destination(binding.agentId, 'wire', 'openai', '/v1', true);
+    script([
+      { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
+      { status: 503, hold: true },
+    ]);
+    await save(chosen);
+    await api('tickets', { body: randomUUID(), operationId: randomUUID() });
+    for (let i = 0; i < 400 && sends().length < 2; i++) await delay(25);
+    assert.equal(sends().length, 2, reports().join(', '));
+    await save({ kind: 'grant', id: binding.keyId, agentId: binding.agentId, grant: false });
+    releaseProvider();
+    const result = await waitForAttempt();
+    assert.equal(result.reason, 'authorize-denied', reports().join(', '));
+    assert.equal(sends().length, 2);
+    assert.equal(result.costUsd, 31 / 1e6);
+  },
+);
+
+test(
   'OpenAI assignment pins a price through a retry and stops at a terminal tool before another tool or send',
   { timeout: 35000 },
   async (t) => {
@@ -1633,8 +1704,10 @@ test(
       releaseProvider,
       reports,
       sends,
+      collect,
     } = await company(t);
     const chosen = await destination(binding.agentId, 'wire/alias', 'openai', '/gateway/v1');
+    const firstOperation = randomUUID();
     script([
       { status: 429, hold: true },
       { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
@@ -1645,7 +1718,11 @@ test(
           type: 'function',
           function: {
             name: 'ticket_message_append',
-            arguments: JSON.stringify({ operationId: randomUUID(), ticketKey: 'NS-1', body }),
+            arguments: JSON.stringify({
+              operationId: body === 'Answer' ? firstOperation : randomUUID(),
+              ticketKey: 'NS-1',
+              body,
+            }),
           },
         })),
       },
@@ -1663,7 +1740,21 @@ test(
     const first = await waitForAttempt();
     assert.equal(first.status, 'completed', reports().join(', '));
     assert.equal(first.costUsd, 62 / 1e6);
-    assert.equal((await api('tickets/NS-1')).messages.length, 2);
+    const { messages } = await api('tickets/NS-1');
+    assert.equal(messages.length, 2);
+    assert.equal(
+      messages.find((message: { operationId: string }) => message.operationId === firstOperation)
+        ?.body,
+      'Answer',
+    );
+    const tools = collect(['Answer', 'Must not execute']).runner.filter(
+      (entry) => entry.event === 'runner.tool' && entry.executionAttemptId === first.id,
+    );
+    assert.deepEqual(
+      tools.map((entry) => entry.tool),
+      ['ticket_read', 'ticket_message_append'],
+    );
+    assert.equal(tools[1]?.operationId, firstOperation);
     assert.equal(first.price.rates.output, 2);
     assert.equal(sends().length, 3);
     assert.ok(

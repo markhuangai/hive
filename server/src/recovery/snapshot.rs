@@ -215,11 +215,16 @@ async fn validate(pool: &SqlitePool) -> Result<()> {
     crate::pricing::validate_snapshot(pool)
         .await
         .map_err(|_| Error("invalid-model-pricing"))?;
-    for policy in sqlx::query_scalar::<_, serde_json::Value>("SELECT policy FROM tool_policies")
-        .fetch_all(pool)
-        .await?
+    for policy in sqlx::query_scalar::<_, sqlx::types::Json<crate::tool_policy::Policy>>(
+        "SELECT policy FROM tool_policies",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|_| Error("invalid-tool-policy"))?
     {
-        crate::tool_policy::Policy::decode(policy).map_err(|_| Error("invalid-tool-policy"))?;
+        policy
+            .validate()
+            .map_err(|_| Error("invalid-tool-policy"))?;
     }
     // Read one bounded file at a time, even when a snapshot contains many tickets.
     let mut cursor = 0i64;

@@ -6,12 +6,14 @@ import {
   chmod,
   chown,
   copyFile,
+  link,
   lstat,
   mkdir,
   open,
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   statfs,
   symlink,
@@ -82,8 +84,37 @@ async function acquire({ id, seconds }: Work) {
   return base;
 }
 
+async function existing(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function publish(base: string, target: string, data: Buffer, fresh: boolean) {
+  const temporary = join(base, randomUUID());
+  const handle = await open(temporary, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(data);
+    } finally {
+      await handle.close();
+    }
+    if (fresh) await link(temporary, target);
+    else await rename(temporary, target);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 // The sidecar is the only writer. File operations and whole shell process groups share one queue.
-async function file(work: Work, base: string): Promise<WorkspaceResult> {
+async function file(
+  work: Work,
+  base: string,
+  usage: { count: number; size: number },
+): Promise<WorkspaceResult> {
   const { policy, task } = work;
   if (task.tool === 'shell_run') throw new Error('invalid-input');
   const write = task.tool === 'file_write';
@@ -100,39 +131,48 @@ async function file(work: Work, base: string): Promise<WorkspaceResult> {
     return { reason: 'path-escape' };
   let parent = join(base, 'work');
   const name = parts.pop()!;
+  const missing: string[] = [];
   for (const part of parts) {
     parent = join(parent, part);
-    if (write) {
-      try {
-        await mkdir(parent, { mode: 0o700 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-    }
-    if (!(await lstat(parent)).isDirectory()) return { reason: 'unsafe-file' };
+    const info = await existing(parent);
+    if (!info && write) missing.push(parent);
+    else if (!info) return { reason: 'not-found' };
+    else if (!info.isDirectory()) return { reason: 'unsafe-file' };
+  }
+  const target = join(parent, name);
+  if (write) {
+    const old = await existing(target);
+    if (old && (!old.isFile() || old.nlink !== 1)) return { reason: 'unsafe-file' };
+    if (old && task.fresh) return { reason: 'file-exists' };
+    const data = Buffer.from(task.data, 'base64');
+    if (
+      data.length > MAX_FILE ||
+      usage.size - (old?.size ?? 0) + data.length > MAX_BYTES ||
+      usage.count + missing.length + (old ? 0 : 1) > MAX_ENTRIES
+    )
+      return { reason: 'size-limit' };
+    for (const dir of missing) await mkdir(dir, { mode: 0o700 });
+    if ((await realpath(parent)) !== parent) return { reason: 'path-escape' };
+    await publish(base, target, data, task.fresh);
+    return { reason: 'ok' };
   }
   if ((await realpath(parent)) !== parent) return { reason: 'path-escape' };
-  const data = write ? Buffer.from(task.data, 'base64') : undefined;
-  if (data && data.length > MAX_FILE) return { reason: 'size-limit' };
-  const target = join(parent, name);
-  const flags = write
-    ? constants.O_WRONLY | constants.O_CREAT | (task.fresh ? constants.O_EXCL : 0)
-    : constants.O_RDONLY;
-  const handle = await open(target, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  const handle = await open(
+    target,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.nlink !== 1) return { reason: 'unsafe-file' };
-    if (data) {
-      await handle.truncate(0);
-      await handle.writeFile(data);
-      return { reason: 'ok' };
-    }
     if (info.size > MAX_FILE) return { reason: 'size-limit' };
     return { reason: 'ok', data: (await handle.readFile()).toString('base64') };
   } finally {
     await handle.close();
   }
 }
+
+const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_ENTRIES = 1024;
 
 async function enforceTree(dir: string, mode: Work['policy']['files']) {
   let size = 0;
@@ -141,12 +181,12 @@ async function enforceTree(dir: string, mode: Work['policy']['files']) {
     const info = await lstat(path);
     if (
       depth > 32 ||
-      ++count > 1024 ||
+      ++count > MAX_ENTRIES ||
       (!info.isDirectory() && (!info.isFile() || info.nlink !== 1))
     )
       return false;
     if (info.isFile()) size += info.size;
-    if (info.size > MAX_FILE || size > 32 * 1024 * 1024) return false;
+    if (info.size > MAX_FILE || size > MAX_BYTES) return false;
     if (shell) {
       const owner = mode === 'read_write' ? uid : 0;
       await chown(path, owner, owner);
@@ -162,7 +202,7 @@ async function enforceTree(dir: string, mode: Work['policy']['files']) {
     }
     return true;
   }
-  return visit(dir, 0);
+  return (await visit(dir, 0)) ? { size, count } : undefined;
 }
 
 async function command(work: Work, base: string, signal: AbortSignal): Promise<WorkspaceResult> {
@@ -225,10 +265,13 @@ async function run(work: Work, signal: AbortSignal): Promise<WorkspaceResult> {
   signal.throwIfAborted();
   const base = await acquire(work);
   const dir = join(base, 'work');
-  if (!(await enforceTree(dir, work.policy.files))) return { reason: 'unsafe-file' };
+  const usage = await enforceTree(dir, work.policy.files);
+  if (!usage) return { reason: 'unsafe-file' };
   signal.throwIfAborted();
   const result =
-    work.task.tool === 'shell_run' ? await command(work, base, signal) : await file(work, base);
+    work.task.tool === 'shell_run'
+      ? await command(work, base, signal)
+      : await file(work, base, usage);
   if (!(await enforceTree(dir, work.policy.files))) {
     await release(work.id);
     return { reason: 'size-limit' };
@@ -333,6 +376,20 @@ async function serve() {
       return json(res, 200, { files: true, shell });
     if (req.method !== 'POST' || !['/run', '/release'].includes(req.url ?? ''))
       return json(res, 404);
+    if (req.url === '/release') {
+      try {
+        const { id } = z
+          .strictObject({ id: z.uuid() })
+          .parse(JSON.parse((await read(req, 256)).toString('utf8')));
+        enqueue(async () => {
+          await release(id);
+          if (!res.destroyed) json(res, 200, { reason: 'ok' });
+        });
+      } catch {
+        json(res, 422, { reason: 'invalid-input' });
+      }
+      return;
+    }
     const abort = new AbortController();
     res.once('close', () => abort.abort());
     enqueue(async () => {
@@ -342,12 +399,6 @@ async function serve() {
         body = JSON.parse((await read(req, 12 * 1024 * 1024)).toString('utf8'));
       } catch {
         return json(res, 422, { reason: 'invalid-input' });
-      }
-      if (req.url === '/release') {
-        const releaseRequest = z.strictObject({ id: z.uuid() }).safeParse(body);
-        if (!releaseRequest.success) return json(res, 422, { reason: 'invalid-input' });
-        await release(releaseRequest.data.id);
-        return json(res, 200, { reason: 'ok' });
       }
       const work = workspaceRequest.safeParse(body);
       if (!work.success) return json(res, 422, { reason: 'invalid-input' });

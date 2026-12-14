@@ -1,7 +1,7 @@
 ALTER TABLE model_capabilities ADD COLUMN verified INTEGER NOT NULL DEFAULT 1 CHECK(verified IN (0,1));
 -- Unverified legacy declarations may disagree across agents. Retain only their intersection.
 INSERT INTO model_capabilities(connection_id,destination_revision,model,levels,verified)
-SELECT DISTINCT b.connection_id,b.destination_revision,b.model,
+SELECT b.connection_id,b.destination_revision,b.model,
        (SELECT json_group_array(DISTINCT l.value) FROM json_each(b.levels) l
           WHERE NOT EXISTS (
              SELECT 1 FROM agent_bindings peer WHERE peer.connection_id=b.connection_id
@@ -10,7 +10,8 @@ SELECT DISTINCT b.connection_id,b.destination_revision,b.model,
           )),0
 FROM agent_bindings b
 WHERE NOT EXISTS (SELECT 1 FROM model_capabilities m WHERE m.connection_id=b.connection_id
-                   AND m.destination_revision=b.destination_revision AND m.model=b.model);
+                   AND m.destination_revision=b.destination_revision AND m.model=b.model)
+GROUP BY b.connection_id,b.destination_revision,b.model;
 -- These bindings could never run before this release. Activation now incurs provider charges.
 UPDATE agent_bindings SET enabled=0 WHERE enabled AND connection_id IN (
     SELECT id FROM provider_connections WHERE provider='openai'
@@ -50,8 +51,12 @@ CREATE TRIGGER log_tool_policy_insert AFTER INSERT ON tool_policies BEGIN
     INSERT INTO change_log(kind,subject) VALUES('tool_policy.insert',NEW.id);
 END;
 CREATE TRIGGER log_tool_policy_update AFTER UPDATE ON tool_policies BEGIN
-    INSERT INTO change_log(kind,subject) VALUES('tool_policy.update',NEW.id);
+    INSERT INTO change_log(kind,subject) VALUES(
+        CASE WHEN OLD.policy=NEW.policy THEN 'tool_policy.saved' ELSE 'tool_policy.update' END,NEW.id
+    );
 END;
+
+CREATE INDEX runtime_events_by_attempt ON runtime_events(attempt_id);
 
 CREATE TABLE tool_calls (
     call_id TEXT PRIMARY KEY,

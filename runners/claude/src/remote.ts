@@ -32,7 +32,7 @@ const reply = z.object({
   epoch: z.int().positive(),
   leaseSeconds: z.int().positive().max(60),
   cancel: z.array(z.uuid()).max(256),
-  job: assignment.nullable(),
+  job: assignment.safeExtend({ remainingMs: z.int().nonnegative() }).nullable(),
 });
 const callbacks = new Set(['/mcp', '/v1/launch', '/v1/relay', '/v1/tool', '/v1/attachments']);
 const headers = (message: IncomingMessage, names: string[]) =>
@@ -198,7 +198,8 @@ async function remote() {
         const data = reply.parse(
           JSON.parse((await read(response, 16 * 1024 * 1024)).toString('utf8')),
         );
-        const remaining = data.leaseSeconds * 1000 - (performance.now() - started) - 1000;
+        const elapsed = performance.now() - started;
+        const remaining = data.leaseSeconds * 1000 - elapsed - 1000;
         if (
           expected !== epoch ||
           (epoch !== 0 && data.epoch !== epoch) ||
@@ -234,7 +235,8 @@ async function remote() {
           ) {
             throw new Error('invalid-assignment');
           }
-          const state = jobs.begin(job);
+          // Deduct the full round trip so network delay cannot extend the host lease.
+          const state = jobs.begin(job, job.remainingMs - elapsed);
           if (state !== 'running' && state !== 'exited') throw new Error('runner-full');
           running.set(job.attemptId, job.generation);
         }

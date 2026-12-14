@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtempDisposable, readFile, rename, writeFile } from 'node:fs/promises';
 import { request, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CompactEncrypt, importSPKI } from 'jose';
+import { hive } from '../src/hive.ts';
 import { json, read } from '../src/http.ts';
 import { loadVault } from '../src/vault.ts';
 
@@ -96,6 +97,9 @@ test(
     const workerHost =
       mode === 'compose' ? 'host.docker.internal' : mode === 'guest' ? 'hive.test' : '127.0.0.1';
     const workers = new Map<string, string>();
+    const sockets = new Map<string, string>();
+    let openStream: IncomingMessage | undefined;
+    let cleanupCost: number | undefined;
     let offline: string | undefined;
     let draining = true;
     let incompatible = false;
@@ -269,6 +273,7 @@ test(
         ],
       });
     }
+    let withdrawalChecked = false;
     async function proxy(req: IncomingMessage, res: ServerResponse) {
       if (req.url === '/fixture/v1/chat/completions') return provider(req, res);
       if (!req.url?.startsWith('/runner/')) return json(res, 404);
@@ -294,6 +299,24 @@ test(
           upstream.once('error', reject);
           upstream.end(bytes);
         });
+      }
+      const withdrawing =
+        req.url === '/runner/v1/tool' && body?.stage === 'result' && !withdrawalChecked;
+      if (withdrawing) {
+        await bind(root, false);
+        const blocked = await forward(
+          req.url,
+          Buffer.from(
+            JSON.stringify({
+              stage: 'start',
+              tool: 'file_read',
+              path: 'draft',
+              callId: randomUUID(),
+            }),
+          ),
+        );
+        blocked.resume();
+        assert.equal(blocked.statusCode, 403);
       }
       if (req.url === '/runner/v1/launch' && !mismatched) {
         const denied = await forward(req.url, raw, { 'x-hive-instance': randomUUID() });
@@ -339,7 +362,14 @@ test(
       if (req.url === '/runner/v1/tool' && body?.tool === 'shell_run' && body.stage === 'start') {
         const refused = await forward(
           req.url,
-          Buffer.from(JSON.stringify({ ...body, callId: randomUUID(), command: 'cat', args: [] })),
+          Buffer.from(
+            JSON.stringify({
+              ...body,
+              callId: randomUUID(),
+              command: 'cat',
+              args: [],
+            }),
+          ),
         );
         assert.equal(refused.statusCode, 200);
         assert.equal(JSON.parse((await read(refused)).toString()).decision, 'deny');
@@ -402,6 +432,18 @@ test(
         assert.equal(refused.statusCode, 403);
         copyDenied = true;
       }
+      if (mode === 'local' && body?.params?.name === 'ticket_review_decide') {
+        const socket = sockets.get(id)!;
+        await rename(socket, socket + '.offline');
+      }
+      for (const report of body?.reports ?? []) {
+        const result = report.events[0];
+        if (result?.reason === 'workspace-cleanup-failed') {
+          cleanupCost = result.usage?.costUsd;
+          const socket = sockets.get(id)!;
+          await rename(socket + '.offline', socket);
+        }
+      }
       const response =
         (draining || incompatible) && req.url === '/runner/v1/poll'
           ? await forward(
@@ -415,6 +457,15 @@ test(
             )
           : await forward();
       const status = response.statusCode!;
+      if (withdrawing) {
+        await bind(root);
+        assert.equal(
+          status,
+          200,
+          'An admitted call can report its result after automation is disabled',
+        );
+        withdrawalChecked = true;
+      }
       if (status >= 400) diagnostics.push(req.url + ' ' + status);
       if (revoke) {
         assert.equal(status, 401);
@@ -425,7 +476,9 @@ test(
         replayChecked = true;
       }
       if (req.method === 'GET') {
-        res.once('close', () => response.destroy());
+        if (mode === 'local' && pending.size === 2 && status === 200) {
+          openStream = response;
+        } else res.once('close', () => response.destroy());
         response.pipe(res.writeHead(status, response.headers));
         return;
       }
@@ -445,6 +498,14 @@ test(
         lost = true;
         res.destroy();
         return;
+      }
+      if (mode === 'local' && req.url === '/runner/v1/poll' && status === 200) {
+        const reply = JSON.parse(wire.toString());
+        if (reply.job?.ticketKey === 'NS-5') {
+          // Simulate a worker clock ahead of the host by ten minutes.
+          reply.job.leaseUntil -= 600;
+          return json(res, 200, reply);
+        }
       }
       res.writeHead(status, response.headers).end(wire);
     }
@@ -477,20 +538,28 @@ test(
       });
     });
     t.after(async () => {
-      await Promise.all(projects.map((stop) => stop()));
-      await Promise.all(
-        children.map(async (child) => {
+      const stopped = await Promise.allSettled([
+        ...projects.map((stop) => stop()),
+        ...children.map(async (child) => {
           if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
           const ended = once(child, 'exit');
           child.kill();
           const timer = setTimeout(() => child.kill('SIGKILL'), 6000);
-          await ended;
-          clearTimeout(timer);
+          try {
+            await ended;
+          } finally {
+            clearTimeout(timer);
+          }
         }),
-      );
+      ]);
+      openStream?.destroy();
       tls.close();
       tls.closeAllConnections();
       await directory.remove();
+      const errors = stopped.flatMap((result) =>
+        result.status === 'rejected' ? [result.reason] : [],
+      );
+      if (errors.length) throw new AggregateError(errors, 'Remote fixture teardown failed');
       assert.ok(!leaked, 'Sensitive marker in process logs');
     });
     tls.listen(0, mode === 'compose' ? '0.0.0.0' : '127.0.0.1');
@@ -607,7 +676,7 @@ test(
       connectionId,
       destinationRevision: 1,
     });
-    const bind = (agentId: string) =>
+    const bind = (agentId: string, enabled = true) =>
       save({
         kind: 'binding',
         agentId,
@@ -617,7 +686,7 @@ test(
         maxTurns: 6,
         seconds: 180,
         budget: 1,
-        enabled: true,
+        enabled,
         effort: null,
       });
     for (const agentId of [root, second]) {
@@ -646,6 +715,7 @@ test(
       await mkdir(folder, { mode: 0o700 });
       const file = join(folder, 'runner.key');
       const socket = join(folder, 'tools.sock');
+      sockets.set(id, socket);
       await writeFile(file, token, { mode: 0o600 });
       const env = {
         HIVE_RUNNER_URL: origin,
@@ -724,13 +794,23 @@ test(
           NODE_EXTRA_CA_CERTS: ca,
         });
       }
+      return id;
     }
-    await worker('alpha');
-    await worker('bravo');
+    const alpha = await worker('alpha');
+    const bravo = await worker('bravo');
+    function matchesPair(rows: Runner[], pair: string[], check: (row: Runner) => boolean) {
+      return (
+        rows.length === 2 && pair.every((id) => rows.some((row) => row.id === id && check(row)))
+      );
+    }
     await until(
       'Both workers available',
       async () =>
-        (await inventory()).every((row) => row.available && row.workspace && row.capacity === 0),
+        matchesPair(
+          await inventory(),
+          [alpha, bravo],
+          (row) => row.available && row.workspace && row.capacity === 0,
+        ),
       mode === 'local' ? 15000 : 240000,
     );
     if (mode === 'guest') {
@@ -747,7 +827,11 @@ test(
     draining = false;
     if (incompatible) {
       await until('No compatible workspaces', async () =>
-        (await inventory()).every((row) => row.available && row.capacity === 1 && !row.workspace),
+        matchesPair(
+          await inventory(),
+          [alpha, bravo],
+          (row) => row.available && row.capacity === 1 && !row.workspace,
+        ),
       );
       assert.equal((await attempts()).length, 0);
       incompatible = false;
@@ -775,6 +859,7 @@ test(
     assert.equal(rows.length, 3);
     const [review, submission, handoff] = rows;
     assert.ok(review && submission && handoff);
+    assert.ok(withdrawalChecked);
     assert.equal(handoff.status, 'completed');
     assert.equal(handoff.reason, 'tool-committed');
     assert.equal(submission.tool, 'ticket_submit');
@@ -816,6 +901,12 @@ test(
     );
     const final = await attempts();
     assert.equal(final.length, 4);
+    if (mode === 'local') {
+      assert.ok(
+        cleanupCost !== undefined && Math.abs(cleanupCost - 0.000093) < 1e-12,
+        'Workspace cleanup failure preserves all three inference charges',
+      );
+    }
     assert.equal(final[0]?.runnerId, handoff.runnerId);
     assert.equal(sends, mode === 'compose' ? 11 : 10);
     if (mode === 'compose') {
@@ -853,13 +944,20 @@ test(
       .token;
     hidden.push(actor);
     await api('tickets/NS-1/attachments', undefined, 403, actor);
-    await worker('charlie');
-    await until(
-      'Replacement worker',
-      async () => (await inventory()).filter((row) => row.available).length === 2,
+    const charlie = await worker('charlie');
+    const pair = [handoff.runnerId, charlie];
+    await until('Replacement worker', async () =>
+      matchesPair(
+        (await inventory()).filter((row) => row.available),
+        pair,
+        (row) => row.workspace,
+      ),
     );
-    for (const ticketKey of ['NS-2', 'NS-3', 'NS-4']) {
-      await api('tickets', { operationId: randomUUID(), body: 'Check capacity' });
+    for (const ticketKey of ['NS-2', 'NS-3', 'NS-4', 'NS-5']) {
+      await api('tickets', {
+        operationId: randomUUID(),
+        body: 'Check capacity',
+      });
       const { ticket } = await api(
         'tickets/claim',
         { operationId: randomUUID(), ticketKey },
@@ -918,22 +1016,73 @@ test(
     );
     pending.get('NS-4')!();
     const previous = (await inventory()).filter((row) => row.available);
+    assert.deepEqual(previous.map((row) => row.id).sort(), pair.toSorted());
     address = '';
     const exited = once(backend, 'exit');
+    assert.ok(openStream && !openStream.destroyed, 'Remote MCP stream remains open');
     backend.kill();
+    const clean = await Promise.race([exited.then(() => true), delay(3000).then(() => false)]);
+    assert.ok(clean, 'SIGTERM should end the open remote MCP stream');
     await exited;
     serve();
     await until('Hive restart', async () => Boolean(address));
     await until('Both workers reconnect with new epochs', async () => {
-      const current = await inventory();
-      return previous.every((prior) =>
-        current.some((row) => row.id === prior.id && row.epoch > prior.epoch && row.available),
+      const current = (await inventory()).filter((row) => row.available);
+      return matchesPair(current, pair, (row) =>
+        previous.some((prior) => row.id === prior.id && row.epoch > prior.epoch),
       );
     });
     const cancelled = (await attempts()).filter((row) => row.ticketKey === 'NS-4');
     assert.equal(cancelled.length, 1);
     assert.equal(cancelled[0]?.status, 'cancelled');
     assert.equal(cancelled[0]?.tool, null);
+    const status = await hive(
+      join(dir, 'runner.sock'),
+      service,
+      AbortSignal.timeout(2000),
+      'GET',
+      '/v1/status',
+    );
+    const relays = JSON.parse((await read(status)).toString()).relaySessions;
+    assert.equal(relays, 0, 'All completed, fenced and cancelled attempts released their relays');
+    const base = { files: 'off', web: 'off', hosts: [] };
+    await api('tool-policy', {
+      ...base,
+      operationId: randomUUID(),
+      expectedRevision: 1,
+      agentId: second,
+      shell: 'allowlisted',
+      commands: [['echo']],
+    });
+    await api('runtime', {
+      operationId: randomUUID(),
+      attemptId: last.id,
+      action: 'retry',
+    });
+    await api('tool-policy', {
+      ...base,
+      operationId: randomUUID(),
+      expectedRevision: 2,
+      ticketKey: 'NS-5',
+      shell: 'off',
+      commands: [],
+    });
+    await api('organization', {
+      expectedRevision: 2,
+      change: {
+        kind: 'profile',
+        agentId: second,
+        managerId: root,
+        role: '',
+        responsibilities: 'Forecast',
+        scale: 2,
+      },
+    });
+    await until('Files-only worker can skip a shell-only retry despite clock skew', async () =>
+      pending.has('NS-5'),
+    );
+    pending.get('NS-5')!();
+    await until('Oldest compatible ticket submitted', submitted('NS-5'));
     assert.ok(!failure);
     t.diagnostic(
       'Two slots drained to one, cancellation fenced a late submission and restart required a new epoch',

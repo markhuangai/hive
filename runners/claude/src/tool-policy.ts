@@ -18,7 +18,8 @@ export const toolPolicy = z
     web: z.enum(['off', 'allowlist', 'public_web']),
     hosts: z.array(z.string().min(1).max(253)).max(32),
     shell: z.enum(['off', 'allowlisted', 'sandboxed']),
-    commands: z.array(z.array(z.string().min(1).max(256)).min(1).max(16)).max(32),
+    // An effective grant can retain prefixes from each of six bounded policies.
+    commands: z.array(z.array(z.string().min(1).max(256)).min(1).max(16)).max(6 * 32),
   })
   .refine(
     (policy) =>

@@ -10,4 +10,14 @@ cleanup() {
 trap cleanup EXIT
 "${stack[@]}" build runner tools
 "${stack[@]}" up --wait --wait-timeout 45 tools
+"${stack[@]}" exec -T -d tools sh -c '
+  for i in $(seq 1 1200); do
+    if grep -qx started /scratch/*/work/started 2>/dev/null; then
+      touch /run/hive-tools/started
+      exit 0
+    fi
+    sleep 0.05
+  done
+  exit 1
+'
 "${stack[@]}" run -T --rm --no-deps runner node --input-type=module - < tests/self-host/tool-smoke.mjs

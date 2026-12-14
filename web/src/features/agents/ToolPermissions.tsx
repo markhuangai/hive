@@ -49,6 +49,22 @@ export function ToolPermissions({
   );
 }
 
+function commandPrefixes(text: string) {
+  try {
+    return Policy.shape.commands.parse(
+      text
+        .trim()
+        .split(/\n+/)
+        .map((value) => {
+          const line = value.trim();
+          return line.startsWith('[') ? (JSON.parse(line) as unknown) : line.split(/\s+/);
+        }),
+    );
+  } catch {
+    return null;
+  }
+}
+
 function PolicyForm({
   current,
   ceiling,
@@ -65,25 +81,25 @@ function PolicyForm({
   const [shell, setShell] = useState<Policy['shell']>(current?.shell ?? 'off');
   const [hosts, setHosts] = useState(current?.hosts.join('\n') ?? '');
   const [commands, setCommands] = useState(
-    current?.commands.map((words) => words.join(' ')).join('\n') ?? '',
+    current?.commands
+      .map((words) =>
+        words.some((word) => /\s/.test(word)) ? JSON.stringify(words) : words.join(' '),
+      )
+      .join('\n') ?? '',
   );
+  const prefixes = shell === 'allowlisted' ? commandPrefixes(commands) : [];
   return (
     <form
       className="agent-form"
       onSubmit={(event) => {
         event.preventDefault();
+        if (!prefixes) return;
         save({
           files,
           web,
           shell,
           hosts: web === 'allowlist' ? hosts.trim().toLowerCase().split(/\s+/) : [],
-          commands:
-            shell === 'allowlisted'
-              ? commands
-                  .trim()
-                  .split(/\n+/)
-                  .map((line) => line.trim().split(/\s+/))
-              : [],
+          commands: prefixes,
         });
       }}
     >
@@ -158,8 +174,12 @@ function PolicyForm({
           />
           <small>
             One command per line with optional leading arguments. Choose echo, ls, cat, wc, pwd,
-            head, tail, grep, sha256sum or sleep.
+            head, tail, grep, sha256sum or sleep. For arguments with spaces, use a JSON array like{' '}
+            <code>{'["grep","hello world"]'}</code>.
           </small>
+          {!prefixes && (
+            <small role="alert">Enter a JSON array of strings for each line starting with [.</small>
+          )}
         </label>
       )}
       {shell === 'sandboxed' && (
@@ -175,7 +195,7 @@ function PolicyForm({
           The installation limits these choices. Individual tickets may also have tighter limits.
         </p>
       )}
-      <button type="submit" className="btn" disabled={locked}>
+      <button type="submit" className="btn" disabled={locked || !prefixes}>
         Save tool permissions
       </button>
     </form>

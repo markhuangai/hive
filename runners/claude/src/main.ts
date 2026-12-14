@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { attempts } from './attempts.ts';
 import { assignment, cancel, instanceId, log } from './contract.ts';
 import { checkSocket, json, matches, parse } from './http.ts';
@@ -24,8 +25,21 @@ async function listen() {
   const jobs = attempts(hiveSocket, vault);
   const sessions = new Map<
     string,
-    { digest: string; abort: AbortController; session: ReturnType<typeof providerSession> }
+    {
+      timer: NodeJS.Timeout;
+      digest: string;
+      abort: AbortController;
+      session: ReturnType<typeof providerSession>;
+    }
   >();
+  const releaseIds = z.array(z.uuid()).max(4096);
+  function release(id: string) {
+    const entry = sessions.get(id);
+    if (!entry) return;
+    sessions.delete(id);
+    clearTimeout(entry.timer);
+    entry.abort.abort();
+  }
   const server = createServer({ requestTimeout: 8000, headersTimeout: 5000 }, async (req, res) => {
     const requestId = randomUUID();
     if (!matches(req.headers.authorization, 'Bearer ' + service)) return json(res, 401);
@@ -37,6 +51,7 @@ async function listen() {
             : { files: false, shell: false };
           return json(res, 200, {
             ...status,
+            relaySessions: sessions.size,
             workspace: capabilities.files,
             shell: capabilities.shell,
           });
@@ -73,13 +88,13 @@ async function listen() {
               vault,
               abort.signal,
             );
-            sessions.set(job.attemptId, { digest, abort, session });
-            setTimeout(() => {
-              sessions.delete(job.attemptId);
-              abort.abort();
-            }, ms).unref();
+            const timer = setTimeout(release, ms, job.attemptId).unref();
+            sessions.set(job.attemptId, { timer, digest, abort, session });
             return json(res, 200, { ok: true });
           }
+          case '/v1/release':
+            for (const id of releaseIds.parse(data)) release(id);
+            return json(res, 200, { ok: true });
           case '/v1/pricing':
             return json(res, 200, await pricing(data));
           case '/v1/start': {
@@ -153,7 +168,7 @@ async function listen() {
     log('info', 'runner.listening', { outcome: 'ready', recoveryKeyId: vault.keyId });
   });
   const stop = () => {
-    for (const entry of sessions.values()) entry.abort.abort();
+    for (const id of sessions.keys()) release(id);
     server.close();
     server.closeAllConnections();
     jobs.close();

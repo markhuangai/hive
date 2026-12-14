@@ -9,7 +9,7 @@ use axum::{Extension, Json, Router, extract::State, http::StatusCode, routing::p
 use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{SqliteConnection, SqlitePool, types::Json as Stored};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -41,6 +41,10 @@ enum Shell {
     Allowlisted,
     Sandboxed,
 }
+
+const COMMAND_LIMIT: usize = 32;
+// Each surviving prefix comes from the agent, instance or ticket policy.
+const PINNED_LIMIT: usize = 3 * COMMAND_LIMIT;
 
 const COMMANDS: &[&str] = &[
     "echo",
@@ -96,11 +100,15 @@ impl Policy {
         names
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_limit(COMMAND_LIMIT)
+    }
+
+    fn validate_limit(&self, limit: usize) -> Result<()> {
         if (self.web == Web::Allowlist) == self.hosts.is_empty()
             || (self.shell == Shell::Allowlisted) == self.commands.is_empty()
             || self.hosts.len() > 32
-            || self.commands.len() > 32
+            || self.commands.len() > limit
             || self.hosts.iter().any(|host| {
                 host.len() > 253
                     || host.split('.').any(|label| {
@@ -126,12 +134,6 @@ impl Policy {
             return Err(Error("invalid-input"));
         }
         Ok(())
-    }
-
-    pub(crate) fn decode(value: Value) -> Result<Self> {
-        let policy: Self = serde_json::from_value(value).map_err(|_| Error("corrupt-settings"))?;
-        policy.validate().map_err(|_| Error("corrupt-settings"))?;
-        Ok(policy)
     }
 
     fn narrow(&mut self, bound: Self) {
@@ -207,7 +209,7 @@ pub fn schema() -> Value {
 
 async fn revision(db: &mut SqliteConnection) -> Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM change_log WHERE kind IN ('tool_policy.insert','tool_policy.update')",
+        "SELECT count(*) FROM change_log WHERE kind IN ('tool_policy.insert','tool_policy.update','tool_policy.saved')",
     )
     .fetch_one(db)
     .await?)
@@ -219,13 +221,15 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     let revision = revision(&mut tx).await?;
     let mut policies = Vec::new();
     let mut ceiling = None;
-    for (agent, ticket, policy) in sqlx::query_as::<_, (Option<String>, Option<String>, Value)>(
-        "SELECT agent_id,ticket_key,policy FROM tool_policies ORDER BY id",
-    )
-    .fetch_all(&mut *tx)
-    .await?
+    for (agent, ticket, policy) in
+        sqlx::query_as::<_, (Option<String>, Option<String>, Stored<Policy>)>(
+            "SELECT agent_id,ticket_key,policy FROM tool_policies ORDER BY id",
+        )
+        .fetch_all(&mut *tx)
+        .await?
     {
-        let mut row = json!(Policy::decode(policy)?);
+        policy.validate().map_err(|_| Error("corrupt-settings"))?;
+        let mut row = json!(policy.0);
         if let Some(id) = agent {
             row["agentId"] = json!(id);
         } else if let Some(key) = ticket {
@@ -330,7 +334,7 @@ pub async fn snapshot(
     let mut agent = Policy::default();
     let mut ceiling = None;
     let mut task = None;
-    for (id, value) in sqlx::query_as::<_, (String, Value)>(
+    for (id, Stored(policy)) in sqlx::query_as::<_, (String, Stored<Policy>)>(
         "SELECT id,policy FROM tool_policies WHERE id='instance' OR agent_id=? OR ticket_key=?",
     )
     .bind(agent_id)
@@ -338,7 +342,7 @@ pub async fn snapshot(
     .fetch_all(db)
     .await?
     {
-        let policy = Policy::decode(value)?;
+        policy.validate().map_err(|_| Error("corrupt-settings"))?;
         if id == "instance" {
             ceiling = Some(policy);
         } else if id == format!("agent:{agent_id}") {
@@ -358,7 +362,11 @@ pub async fn snapshot(
 
 pub async fn current(db: &mut SqliteConnection, scope: &Scope) -> Result<Policy> {
     let mut live = snapshot(db, &scope.agent_id, &scope.ticket_key).await?;
-    live.narrow(Policy::decode(scope.config["toolPolicy"].clone())?);
+    let pinned = scope.pinned_policy();
+    pinned
+        .validate_limit(PINNED_LIMIT)
+        .map_err(|_| Error("corrupt-settings"))?;
+    live.narrow(pinned.clone());
     Ok(live)
 }
 
@@ -503,8 +511,10 @@ fn classify(
     }
 }
 
+pub const AUDIT_PATH: &str = "/v1/tool";
+
 pub fn attempt_routes() -> Router<AppState> {
-    Router::new().route("/v1/tool", post(audit))
+    Router::new().route(AUDIT_PATH, post(audit))
 }
 
 async fn audit(
@@ -533,10 +543,14 @@ async fn record(
                 executionAttemptId=%scope.id,workspaceId=%scope.id,expectedAttemptId=%scope.claim_id,
                 actionId=%scope.action_id,agentId=%scope.agent_id,ticketKey=%scope.ticket_key,
                 generation=scope.generation,runnerId=scope.runner_id.as_deref(),runnerEpoch=scope.runner_epoch,
-                adapter=scope.config["provider"].as_str().unwrap_or("claude"),$($fields)*)
+                adapter=scope.adapter(),$($fields)*)
         };
     }
-    scope.check(&mut tx).await.inspect_err(|error| {
+    match request.action {
+        Action::Start { .. } => scope.check(&mut tx).await.map(|_| ()),
+        Action::Result { .. } => scope.check_active(&mut tx).await,
+    }
+    .map_err(|error| {
         tool_event!(
             tracing::Level::WARN,
             event = "tool.call",
@@ -545,6 +559,7 @@ async fn record(
             outcome = "denied",
             reason = error.0
         );
+        Error("key-access-denied")
     })?;
     match request.action {
         ref action @ Action::Start { ref tool, .. } => {
@@ -647,4 +662,32 @@ async fn record(
 pub async fn history(pool: &SqlitePool) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar::<_,Value>("SELECT json_object('callId',call_id,'attemptId',attempt_id,'tool',tool,'target',target,'mode',mode,'decision',decision,'outcome',outcome,'reason',reason,'durationMs',duration_ms,'exitStatus',exit_status) FROM tool_calls ORDER BY rowid DESC")
         .fetch_all(pool).await?)
+}
+
+#[tokio::test]
+async fn composed_command_prefixes_survive_attempt_storage() {
+    let policy = |wide: &str, narrow: &str| {
+        let mut commands = vec![vec![wide.to_owned()]];
+        commands.extend((0..31).map(|i| vec![narrow.to_owned(), i.to_string()]));
+        Policy {
+            commands,
+            shell: Shell::Allowlisted,
+            ..Policy::default()
+        }
+    };
+    let mut pinned = policy("echo", "ls");
+    let ceiling = policy("ls", "echo");
+    pinned.validate().unwrap();
+    ceiling.validate().unwrap();
+    pinned.narrow(ceiling);
+    assert_eq!(pinned.commands.len(), 62);
+    assert!(pinned.validate().is_err());
+    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let Stored(restored) = sqlx::query_scalar::<_, Stored<Policy>>("SELECT ?")
+        .bind(Stored(&pinned))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    restored.validate_limit(PINNED_LIMIT).unwrap();
+    assert_eq!(restored.commands, pinned.commands);
 }

@@ -65,9 +65,18 @@ async function workspace(path: string, signal: AbortSignal, body?: object): Prom
   return JSON.parse((await read(res, 12 * 1024 * 1024)).toString('utf8'));
 }
 
+let unavailable = false;
 export async function workspaceCapabilities() {
   if (!process.env.HIVE_TOOL_SOCKET) return { files: false, shell: false };
-  return capabilities.parse(await workspace('/status', AbortSignal.timeout(2000)));
+  try {
+    const status = capabilities.parse(await workspace('/status', AbortSignal.timeout(2000)));
+    unavailable = false;
+    return status;
+  } catch {
+    if (!unavailable) log('warn', 'runner.workspace', { reason: 'workspace-unavailable' });
+    unavailable = true;
+    return { files: false, shell: false };
+  }
 }
 
 export async function releaseWorkspace(job: Start) {
@@ -202,7 +211,7 @@ async function audited(
   const callId = randomUUID();
   const started = performance.now();
   const fields = { callId, tool: task.tool, workspaceId: job.attemptId };
-  async function record(body: object) {
+  async function record(body: { stage: 'start' | 'result' }) {
     try {
       const response = await hive(
         socket,
@@ -214,6 +223,7 @@ async function audited(
       );
       if (response.statusCode === 200) return await parse(response);
       response.destroy();
+      if (body.stage === 'result') throw new RunFailure('tool-unconfirmed');
     } catch {
       log(
         'error',
@@ -294,6 +304,14 @@ function taskFor(tool: string, input: unknown): Call {
   }
 }
 
+export function invalidToolInput() {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: 'invalid-input' }],
+    structuredContent: { reason: 'invalid-input' },
+  };
+}
+
 export async function runTool(
   socket: string,
   job: Start,
@@ -301,7 +319,13 @@ export async function runTool(
   name: string,
   input: unknown,
 ) {
-  const task = taskFor(name, input);
+  let task;
+  try {
+    task = taskFor(name, input);
+  } catch (error) {
+    if (error instanceof z.ZodError) return invalidToolInput();
+    throw error;
+  }
   const data = await audited(socket, job, signal, task);
   return {
     content: [

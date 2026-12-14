@@ -51,6 +51,15 @@ test('estimates charge reported subsets once, use inclusive context tiers and re
   assert.throws(() => estimate(price, null), /missing-usage/);
 });
 
+test('estimates avoid overflow from finite per-million rates', () => {
+  const high = priceSchema.parse({ ...price, rates: { input: 1e307, output: 0 } });
+  assert.equal(estimate(high, { prompt_tokens: 100, completion_tokens: 0 }).usage.costUsd, 1e303);
+  assert.throws(
+    () => estimate(high, { prompt_tokens: 100_000_000, completion_tokens: 0 }),
+    /invalid-usage/,
+  );
+});
+
 async function endpoint(t: TestContext) {
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-openai-'));
   const { path } = directory;
@@ -60,14 +69,20 @@ async function endpoint(t: TestContext) {
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   t.after(async () => {
-    if (server.exitCode === null) {
+    if (server.pid && server.exitCode === null && server.signalCode === null) {
       const exited = once(server, 'exit');
       server.kill();
       await exited;
     }
     await directory.remove();
   });
-  const origin = String((await once(server.stdout, 'data'))[0]).trim();
+  const ready = await Promise.race([
+    once(server.stdout, 'data', { signal: AbortSignal.timeout(10000) }),
+    once(server, 'exit').then(() => {
+      throw new Error('Controlled provider exited before startup');
+    }),
+  ]);
+  const origin = String(ready[0]).trim();
   const ca = await readFile(join(path, 'ca.pem'), 'utf8');
   const trusted = getCACertificates('default');
   setDefaultCACertificates([...trusted, ca]);
@@ -119,6 +134,24 @@ const request = {
   messages: [{ role: 'user', content: job.prompt }],
   tools: [{ type: 'function', function: { name: 'ticket_read', parameters: { type: 'object' } } }],
 };
+
+test('a normalized HTTPS destination retains its routing prefix', async (t) => {
+  const provider = await endpoint(t);
+  const base = provider.origin.replace('127.0.0.1', 'LOCALHOST') + '/gateway';
+  await chatCompletion(job, base, provider.key, request, AbortSignal.timeout(10000));
+  assert.equal((await provider.calls())[0].path, '/gateway/chat/completions');
+});
+
+test('provider fixture rejects a bare key as Chat Completions authentication', async (t) => {
+  const provider = await endpoint(t);
+  const response = await fetch(provider.origin + '/chat/completions', {
+    method: 'POST',
+    headers: { authorization: provider.key },
+    body: JSON.stringify(request),
+  });
+  await response.text();
+  assert.equal((await provider.calls())[0].keyMatched, false);
+});
 
 test('simultaneous Chat Completions requests isolate HTTPS prefixes, keys, aliases and provider default effort', async (t) => {
   const a = await endpoint(t);

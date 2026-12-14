@@ -84,6 +84,49 @@ async fn enrollment_is_owner_only_and_revocation_survives_restart() {
     assert!(!logs.contains(token));
 }
 
+#[tokio::test]
+async fn remote_expiry_runs_even_without_a_local_adapter() {
+    use tokio::time::{Duration, sleep, timeout};
+    let company = Company::new().await;
+    let registration = company
+        .service
+        .post(
+            "/api/runners",
+            json!({
+                "operationId":Uuid::new_v4(),"action":"enroll","name":"Remote"
+            }),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(company.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE remote_runners SET instance=?,epoch=1,lease_until=unixepoch() WHERE id=?")
+        .bind(Uuid::new_v4().to_string())
+        .bind(registration["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT instance IS NULL AND lease_until=0 FROM remote_runners",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expired worker should be fenced independently of local reconciliation");
+}
+
 #[test]
 fn two_remote_workers_use_the_instrumented_hive_binary() {
     let output = std::process::Command::new("node")

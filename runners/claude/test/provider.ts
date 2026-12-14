@@ -17,6 +17,7 @@ type Step = {
   calls?: unknown[];
   usage?: unknown;
   location?: string;
+  oversizedStream?: boolean;
   stall?: boolean;
   hold?: boolean;
   stopReason?: string;
@@ -139,7 +140,7 @@ const server = createServer(
     const data = body ? JSON.parse(body) : {};
     const model = lookup ? decodeURIComponent(path.split('/').at(-1)!) : data.model;
     const provided = chat
-      ? req.headers.authorization?.replace(/^Bearer /, '')
+      ? req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
       : req.headers['x-api-key'];
     const mapped = existsSync(modelKeys)
       ? JSON.parse(readFileSync(modelKeys, 'utf8'))[model]
@@ -159,6 +160,9 @@ const server = createServer(
           chat ? tool.function?.name : tool.name,
         ),
         keyMatched,
+        ...(chat && data.messages?.at(-1)?.content === 'invalid-input'
+          ? { rejectedCall: data.messages.at(-1).tool_call_id }
+          : {}),
       }) + '\n',
     );
     const current = step();
@@ -277,6 +281,9 @@ const server = createServer(
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     function event(type: string, content: object = {}) {
       res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...content }) + '\n\n');
+    }
+    if (current.oversizedStream) {
+      for (let index = 0; index < 257; index++) res.write(': ' + 'x'.repeat(65536) + '\n\n');
     }
     event('message_start', { message });
     event('content_block_start', {

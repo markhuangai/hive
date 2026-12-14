@@ -40,9 +40,8 @@ export function ProviderForm({
   const ids = new Set([...matches, ...prices].map((item) => item.model));
   const [discovered, setDiscovered] = useState<Effort[]>();
   const levels = discovered ?? matches.find((item) => item.model === model.trim())?.levels ?? [];
-  const [effort, setEffort] = useState<Effort | null>(
-    current && binding?.effort && levels.includes(binding.effort) ? binding.effort : null,
-  );
+  const [effort, setEffort] = useState<Effort | null>(current ? (binding?.effort ?? null) : null);
+  const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
   const chosen = keys.find((item) => item.id === keyId);
   const authorized = !!connection?.enabled && !!chosen && approved(chosen, connection);
@@ -54,7 +53,7 @@ export function ProviderForm({
     setMessage('');
   }
   async function discover() {
-    clearSupport();
+    setMessage('');
     setChecking(true);
     try {
       const found = await modelLevels({
@@ -77,6 +76,7 @@ export function ProviderForm({
   }
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (unavailable) return;
     const data = new FormData(event.currentTarget);
     if (Number(data.get('budget')) <= 0) {
       setMessage('Estimated spend must be greater than zero.');
@@ -188,8 +188,8 @@ export function ProviderForm({
                 list="known-models"
                 value={model}
                 onChange={(event) => {
+                  if (event.target.value.trim() !== model.trim()) clearSupport();
                   setModel(event.target.value);
-                  clearSupport();
                 }}
               />
             </label>
@@ -236,6 +236,11 @@ export function ProviderForm({
                 }}
               >
                 <option value="">Provider default</option>
+                {unavailable && (
+                  <option disabled value={effort}>
+                    {effortLabel(effort)} · Unavailable
+                  </option>
+                )}
                 {levels.map((level) => (
                   <option value={level} key={level}>
                     {effortLabel(level)}
@@ -243,6 +248,9 @@ export function ProviderForm({
                 ))}
               </select>
             </label>
+            {unavailable && (
+              <small>Choose another thinking level or Provider default before saving.</small>
+            )}
             {!levels.length && (
               <small>
                 Only Provider default is available. Set model support for this connection in
@@ -293,7 +301,7 @@ export function ProviderForm({
             </label>
             <button
               className="btn btn-primary"
-              disabled={!authorized || !model.trim() || catalog.paused}
+              disabled={unavailable || !authorized || !model.trim() || catalog.paused}
             >
               Save provider settings
             </button>

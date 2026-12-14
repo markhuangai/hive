@@ -415,6 +415,52 @@ async fn restore_preserves_admission_and_execution_denials_as_distinct_tool_outc
 }
 
 #[tokio::test]
+async fn unchanged_policy_save_preserves_permissions_after_reconciliation() {
+    let mut c = Company::new().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let snapshot = tmp.path().join("before");
+    let target = tempfile::tempdir().unwrap();
+    let report = tmp.path().join("cutover.json");
+    let digest = backup(c.service.directory.path(), &snapshot);
+    let saved = c.service.post("/api/tool-policy", json!({"operationId":Uuid::new_v4(),"expectedRevision":0,
+        "instance":true,"files":"read_write","web":"public_web","hosts":[],"shell":"sandboxed","commands":[]})).await;
+    assert_eq!(saved.status(), 200);
+    let state = c
+        .service
+        .client
+        .get(c.service.url("/api/tool-policy"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(state["revision"], 1);
+    c.service.stop();
+    checked(source_report(
+        c.service.directory.path(),
+        &snapshot,
+        &digest,
+        &report,
+    ));
+    checked(restore(target.path(), &snapshot, &digest));
+    let password = Uuid::new_v4().to_string();
+    checked(cli("recover-owner", target.path(), &[], &password));
+    checked(reconcile(
+        target.path(),
+        &report,
+        &sha(&fs::read(&report).unwrap()),
+        &password,
+    ));
+    let pool = database(target.path()).await;
+    let policy: Value = sqlx::query_scalar("SELECT policy FROM tool_policies WHERE id='instance'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(policy, state["instance"]);
+}
+
+#[tokio::test]
 async fn failed_report_staging_preserves_source_access() {
     let mut c = Company::new().await;
     let tmp = tempfile::tempdir().unwrap();

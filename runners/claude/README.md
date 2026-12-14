@@ -1,6 +1,6 @@
 # Hive provider runner
 
-The optional Node 24 runner executes a claimed Hive action with the Claude Agent SDK or an OpenAI-compatible Chat Completions endpoint. The Hive host handles all provider credentials and requests, including work assigned to a [remote worker](../../docs/self-hosting.md#connect-a-worker). Workers receive the assigned context and tool results. Providers receive the prompt, conversation and any tool results sent on later turns. Check the provider’s billing and data handling terms before enabling automation.
+The optional runner requires Node 24.5 or newer. It executes a claimed Hive action with the Claude Agent SDK or an OpenAI-compatible Chat Completions endpoint. The Hive host handles all provider credentials and requests, including work assigned to a [remote worker](../../docs/self-hosting.md#connect-a-worker). Workers receive the assigned context and tool results. Providers receive the prompt, conversation and any tool results sent on later turns. Check the provider’s billing and data handling terms before enabling automation.
 
 ## Set up an agent
 
@@ -42,7 +42,7 @@ For example, 15 input tokens at $1 and 8 output tokens at $2 per million cost an
 
 ## Process and permissions
 
-The trusted Node 24 service reads the recovery key and service credential from separate files. Hive verifies the configured SHA-256 fingerprint of the SPKI DER public key. Keep an independent offline copy of the private key for every retained backup. Read the [authority and recovery decision](../../docs/adr/0012-live-runtime.md) before changing credentials.
+The trusted Node service reads the recovery key and service credential from separate files. Hive verifies the configured SHA-256 fingerprint of the SPKI DER public key. Keep an independent offline copy of the private key for every retained backup. Read the [authority and recovery decision](../../docs/adr/0012-live-runtime.md) before changing credentials.
 
 The Compose image runs the trusted parent as UID 0 and GID 10001. Each SDK process runs as UID and GID 10002 in a fresh private directory under the temporary filesystem. Reserve this identity for the worker. It must have no access to the socket directory, service credential or recovery key. Compose waits for an authenticated response from the private status socket. The parent keeps only the capabilities to read mounted credentials, manage worker directories, change user and group, and terminate workers across user IDs. Mount no workspace or database in the runner. Local developer tests under a normal user share that user's permissions and use synthetic credentials only.
 
@@ -89,7 +89,7 @@ Each finished report contains a result or failure at sequence 1 and an exit at s
 
 ## Local verification
 
-Build the [embedded Hive release](../../server/README.md) first. Use Linux, Node 24, OpenSSL and Python 3. From this directory run
+Build the [embedded Hive release](../../server/README.md) first. Use Linux, Node 24.5 or newer, OpenSSL and Python 3. From this directory run
 
 ```sh
 npm ci

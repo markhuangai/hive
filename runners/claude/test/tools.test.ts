@@ -6,11 +6,12 @@ import { link, mkdir, mkdtempDisposable, readdir, symlink, writeFile } from 'nod
 import { createServer, request, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { start } from '../src/contract.ts';
+import { localTool } from '../src/local-tool.ts';
 import { parse } from '../src/http.ts';
 import { off, permitted, workspaceResult, type Task, type ToolPolicy } from '../src/tool-policy.ts';
-import { readWeb } from '../src/tools.ts';
+import { workspaceCapabilities, readWeb } from '../src/tools.ts';
 
 test('a bounded workspace grant travels with the assigned Hive tool inventory', () => {
   const inventory = start.pick({ tools: true, toolPolicy: true });
@@ -110,15 +111,29 @@ test('the diagnostic collector reads every workspace startup record across resta
   }
 });
 
-test('file service confines each attempt, rejects links and releases all scratch', async (t) => {
+test('effective command policies accept intersections across six bounded grants', () => {
+  for (const count of [62, 192, 193]) {
+    const commands = Array.from({ length: count }, (_, i) => ['echo', String(i)]);
+    const policy = { ...off, shell: 'allowlisted', commands };
+    assert.equal(start.shape.toolPolicy.safeParse(policy).success, count <= 192);
+  }
+});
+
+async function fileService(t: TestContext, limited = false) {
   const dir = await mkdtempDisposable(join(tmpdir(), 'hive-files-'));
   const root = join(dir.path, 'scratch');
   const socketPath = join(dir.path, 'tools.sock');
   await mkdir(root, { mode: 0o700 });
-  const child = spawn(process.execPath, ['src/workspace.ts'], {
-    env: { HIVE_TOOL_MODE: 'files', HIVE_WORKSPACE_ROOT: root, HIVE_TOOL_SOCKET: socketPath },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const child = spawn(
+    limited ? '/bin/bash' : process.execPath,
+    limited
+      ? ['-c', 'trap "" XFSZ; ulimit -f 1; exec "$1" src/workspace.ts', 'fixture', process.execPath]
+      : ['src/workspace.ts'],
+    {
+      env: { HIVE_TOOL_MODE: 'files', HIVE_WORKSPACE_ROOT: root, HIVE_TOOL_SOCKET: socketPath },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    },
+  );
   t.after(async () => {
     if (child.exitCode === null && !child.signalCode) {
       const closed = once(child, 'close');
@@ -147,6 +162,169 @@ test('file service confines each attempt, rejects links and releases all scratch
   }
   const run = (task: Task, policy = write, attempt = id) =>
     call('/run', { id: attempt, task, policy, seconds: 20 });
+  return { root, socketPath, id, other, write, read, run, call };
+}
+
+function useSocket(t: TestContext, path: string) {
+  const previous = process.env.HIVE_TOOL_SOCKET;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HIVE_TOOL_SOCKET;
+    else process.env.HIVE_TOOL_SOCKET = previous;
+  });
+  process.env.HIVE_TOOL_SOCKET = path;
+}
+
+test('local tools report transfer failures and uncertain write receipts separately from denials', async (t) => {
+  const { socketPath, id, run, write } = await fileService(t);
+  useSocket(t, socketPath);
+  const socket = socketPath + '-host';
+  const job = start.parse({
+    attemptId: id,
+    operationId: randomUUID(),
+    installationId: randomUUID(),
+    agentId: randomUUID(),
+    ticketKey: 'NS-1',
+    actionId: randomUUID(),
+    actionKind: 'work',
+    claimId: randomUUID(),
+    model: 'test',
+    effort: null,
+    slot: 1,
+    generation: 1,
+    maxTurns: 1,
+    seconds: 10,
+    budget: 1,
+    tools: ['attachment_copy', 'file_write'],
+    toolPolicy: write,
+    prompt: 'Write',
+    token: randomUUID(),
+    connectionId: randomUUID(),
+    destinationRevision: 1,
+    keyId: randomUUID(),
+    keyVersion: 1,
+  });
+  let status = 403;
+  const host = createServer(async (req, res) => {
+    const body = await parse(req);
+    if (
+      req.url === '/v1/tool' &&
+      body &&
+      typeof body === 'object' &&
+      'stage' in body &&
+      body.stage === 'start' &&
+      status === 503
+    )
+      return res.end(JSON.stringify({ decision: 'allow', reason: 'authorized', policy: write }));
+    res.writeHead(status).end();
+  });
+  host.listen(socket);
+  await once(host, 'listening');
+  t.after(() => {
+    host.close();
+  });
+  const call = async (name: string, input: object) =>
+    (await localTool(socket, job, AbortSignal.timeout(3000), name, input)).content[0]?.text;
+  const input = { path: 'report', content: 'saved' };
+  assert.equal(await call('file_write', input), 'tool-denied');
+  status = 503;
+  const reason = await call('file_write', input);
+  assert.equal(
+    (await run({ tool: 'file_read', path: input.path })).data,
+    Buffer.from(input.content).toString('base64'),
+  );
+  const statuses = [401, 403, 404, 409, 413, 422, 500];
+  const reasons = [];
+  for (status of statuses)
+    reasons.push(await call('attachment_copy', { attachmentId: randomUUID(), path: 'copy' }));
+  assert.deepEqual(
+    [reason, ...reasons],
+    [
+      'tool-unconfirmed',
+      'attachment-denied',
+      'attachment-denied',
+      'not-found',
+      'operation-id-conflict',
+      'attachment-limit',
+      'invalid-input',
+      'tool-unconfirmed',
+    ],
+  );
+});
+
+test('discovery withdraws capabilities while the workspace is unavailable and recovers', async (t) => {
+  const { socketPath } = await fileService(t);
+  useSocket(t, socketPath + '-missing');
+  assert.deepEqual(await workspaceCapabilities(), { files: false, shell: false });
+  process.env.HIVE_TOOL_SOCKET = socketPath;
+  assert.deepEqual(await workspaceCapabilities(), { files: true, shell: false });
+});
+
+test('failed writes preserve the old file and leave no partial copies', async (t) => {
+  const { root, id, run } = await fileService(t, true);
+  const save = {
+    tool: 'file_write',
+    path: 'report',
+    data: Buffer.from('original').toString('base64'),
+    fresh: false,
+  } as const;
+  assert.equal((await run(save)).reason, 'ok');
+  const data = Buffer.alloc(4096).toString('base64');
+  assert.notEqual((await run({ ...save, data })).reason, 'ok');
+  assert.notEqual((await run({ ...save, path: 'copy', data, fresh: true })).reason, 'ok');
+  assert.equal((await run({ tool: 'file_read', path: save.path })).data, save.data);
+  assert.deepEqual(await readdir(join(root, id, 'work')), ['report']);
+});
+
+test('a disconnected caller still releases its workspace after queued work', async (t) => {
+  const { run, id, socketPath, root } = await fileService(t);
+  await run({ tool: 'file_read', path: 'missing' });
+  const post = (path: string) => request({ socketPath, path, method: 'POST', agent: false });
+  const barrier = async () => {
+    const status = request({ socketPath, path: '/status', agent: false });
+    const response = once(status, 'response');
+    status.end();
+    const [res] = await response;
+    res.resume();
+  };
+  const pending = post('/run');
+  pending.write(' ');
+  await barrier();
+  const release = post('/release');
+  release.on('error', (error: NodeJS.ErrnoException) => assert.equal(error.code, 'ECONNRESET'));
+  release.end(JSON.stringify({ id }));
+  await barrier();
+  release.destroy();
+  await once(release, 'close').catch((error: NodeJS.ErrnoException) =>
+    assert.equal(error.code, 'ECONNRESET'),
+  );
+  await barrier();
+  const finished = once(pending, 'response');
+  pending.end('{}');
+  (await finished)[0].resume();
+  await run({ tool: 'file_read', path: 'missing' }, off, randomUUID());
+  assert.ok(!(await readdir(root)).includes(id));
+});
+
+test('quota rejects new writes without clearing earlier copies and permits replacements', async (t) => {
+  const { run } = await fileService(t);
+  const save = {
+    tool: 'file_write',
+    path: '0',
+    data: Buffer.alloc(8 * 1024 * 1024).toString('base64'),
+    fresh: true,
+  } as const;
+  for (let i = 0; i < 4; i++) assert.equal((await run({ ...save, path: String(i) })).reason, 'ok');
+  const data = Buffer.from('x').toString('base64');
+  for (const fresh of [true, false]) {
+    assert.equal((await run({ ...save, path: 'nested/over', data, fresh })).reason, 'size-limit');
+    assert.equal((await run({ ...save, data })).reason, 'file-exists');
+  }
+  assert.equal((await run({ ...save, data, fresh: false })).reason, 'ok');
+  assert.equal((await run({ tool: 'file_read', path: '0' })).data, data);
+});
+
+test('file service confines each attempt, rejects links and releases all scratch', async (t) => {
+  const { root, id, other, read, run, call } = await fileService(t);
   const path = 'dir/report.txt';
   const data = Buffer.from([0, 1, 255]).toString('base64');
   const save: Task = { tool: 'file_write', path, data, fresh: true };
@@ -175,7 +353,7 @@ test('file service confines each attempt, rejects links and releases all scratch
       .reason,
     'command-denied',
   );
-  const outside = join(dir.path, 'outside');
+  const outside = join(root, '..', 'outside');
   await writeFile(outside, 'outside');
   await symlink(outside, join(root, id, 'work', 'symbolic'));
   assert.equal((await run({ ...load, path: 'symbolic' })).reason, 'unsafe-file');

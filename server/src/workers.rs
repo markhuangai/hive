@@ -138,12 +138,37 @@ pub async fn edit(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    for receipt in receipts {
-        receipt.log(op);
-    }
+    finish_relays(receipts, op);
     response["id"] = json!(id);
     runtime_event!(op,tracing::Level::INFO,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),outcome,committed=true);
     Ok(response)
+}
+
+fn finish_relays(receipts: Vec<runtime::ExitReceipt>, op: &Operation) {
+    if receipts.is_empty() {
+        return;
+    }
+    let ids = receipts.iter().map(|r| r.id.clone()).collect();
+    for receipt in receipts {
+        receipt.log(op);
+    }
+    release_relays(ids);
+}
+
+fn release_relays(ids: Vec<String>) {
+    // A slow adapter must not hold up lease expiry or the next heartbeat.
+    tokio::spawn(async move {
+        let Some(adapter) = Adapter::configured() else {
+            tracing::warn!(target:"hive",event="runtime.exit",reason="runner-offline");
+            return;
+        };
+        for batch in ids.chunks(4096) {
+            if !matches!(adapter.call::<Value>("release", Some(&json!(batch))).await, Ok(r) if r["ok"]==true)
+            {
+                tracing::warn!(target:"hive",event="runtime.exit",reason="relay-release-unconfirmed");
+            }
+        }
+    });
 }
 
 async fn fence(
@@ -196,9 +221,7 @@ pub async fn expire(app: &AppState, restart: bool) -> Result<()> {
     tx.commit().await?;
     if !expired.is_empty() || !receipts.is_empty() {
         let op = Operation::new(app.instance_id.clone(), None, "runner", "lease");
-        for receipt in receipts {
-            receipt.log(&op);
-        }
+        finish_relays(receipts, &op);
         for (id, epoch) in expired {
             runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%id,runnerEpoch=epoch,reason,outcome="offline",committed=true);
         }
@@ -252,10 +275,13 @@ async fn authenticate(
     Ok(next.run(req).await)
 }
 
-pub fn routes(app: AppState) -> Router<AppState> {
+pub fn routes(
+    app: AppState,
+    config: rmcp::transport::streamable_http_server::StreamableHttpServerConfig,
+) -> Router<AppState> {
     Router::new().nest(
         "/runner",
-        runtime::callbacks(&app, true)
+        runtime::callbacks(&app, Some(config))
             .route("/v1/poll", post(poll))
             .route_layer(from_fn_with_state(app, authenticate)),
     )
@@ -405,9 +431,7 @@ async fn heartbeat(
         }
     }
     tx.commit().await?;
-    for receipt in receipts {
-        receipt.log(op);
-    }
+    finish_relays(receipts, op);
     if expired || changed {
         runtime_event!(op,tracing::Level::INFO,event="runner.status",operationId=%op.id,runnerId=%worker.id,
             runnerInstance=%worker.instance,runnerEpoch=worker.epoch,leaseUntil=until,runnerCapacity=input.capacity,
@@ -419,12 +443,15 @@ async fn heartbeat(
         && adapter.status().await.is_ok()
     {
         let op = Operation::new(app.instance_id.clone(), None, "runner", "claim");
-        if let Some(assignment) =
+        if let Some(mut assignment) =
             tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), &op).await?
         {
             if !matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true)
             {
                 runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,executionAttemptId=%assignment["attemptId"],reason="relay-unconfirmed");
+                if let Some(id) = assignment["attemptId"].as_str() {
+                    release_relays(vec![id.to_owned()]);
+                }
                 return Err(Error("runner-offline"));
             }
             let mut tx = app.pool.begin().await?;
@@ -435,7 +462,14 @@ async fn heartbeat(
                     .await?;
             if let Err(error) = scope.check(&mut tx).await {
                 runtime_event!(op,tracing::Level::WARN,event="runtime.start",runnerId=%worker.id,executionAttemptId=%scope.id,reason=error.0,outcome="denied");
+                drop(tx);
+                release_relays(vec![scope.id]);
             } else {
+                let deadline = assignment["leaseUntil"]
+                    .as_i64()
+                    .ok_or(Error("invalid-assignment"))?;
+                let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+                assignment["remainingMs"] = json!((i128::from(deadline) * 1000 - now_ms).max(0));
                 job = Some(assignment);
             }
         }

@@ -152,15 +152,20 @@ async fn upgrade_from(version: i64) {
             .await
             .unwrap();
         }
-        for (agent, connection, levels) in [
-            ("Rowan", &claude, json!(["low", "high"])),
-            ("Maya", &claude, json!(["medium", "low"])),
-            ("Ben", &openai, json!(["high"])),
+        for (agent, connection, model, levels) in [
+            ("Rowan", &claude, "alias", json!(["low", "high"])),
+            ("Maya", &claude, "alias", json!(["medium", "low"])),
+            ("Ben", &openai, "alias", json!(["high"])),
+            ("Ada", &claude, "reversed", json!(["low", "high"])),
+            ("Bea", &claude, "reversed", json!(["high", "low"])),
+            ("Avery", &claude, "disjoint", json!(["low"])),
+            ("Dana", &claude, "disjoint", json!(["high"])),
         ] {
-            sqlx::query("INSERT INTO agent_bindings VALUES(?,?,?,1,'alias',NULL,8,75,2.5,1,?)")
+            sqlx::query("INSERT INTO agent_bindings VALUES(?,?,?,1,?,NULL,8,75,2.5,1,?)")
                 .bind(&c.ids[agent])
                 .bind(connection)
                 .bind(&key)
+                .bind(model)
                 .bind(levels)
                 .execute(&mut *tx)
                 .await
@@ -194,7 +199,7 @@ async fn upgrade_from(version: i64) {
         return;
     }
     let profiles = catalog["bindings"].as_array().unwrap();
-    assert_eq!(profiles.len(), 3);
+    assert_eq!(profiles.len(), 7);
     for profile in profiles {
         let dormant = profile["agentId"] == c.ids["Ben"];
         assert_eq!(profile["enabled"], !dormant);
@@ -205,17 +210,27 @@ async fn upgrade_from(version: i64) {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["connectionId"] == profile["connectionId"])
+            .find(|item| {
+                item["connectionId"] == profile["connectionId"]
+                    && item["model"] == profile["model"]
+                    && item["destinationRevision"] == profile["destinationRevision"]
+            })
             .unwrap();
         assert_eq!(support["verified"], false);
-        assert_eq!(
-            support["levels"],
-            if dormant {
-                json!(["high"])
-            } else {
-                json!(["low"])
-            }
-        );
+        let mut levels: Vec<_> = support["levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level.as_str().unwrap())
+            .collect();
+        levels.sort_unstable();
+        match profile["model"].as_str().unwrap() {
+            "reversed" => assert_eq!(levels, ["high", "low"]),
+            "disjoint" => assert!(levels.is_empty()),
+            "alias" if dormant => assert_eq!(levels, ["high"]),
+            "alias" => assert_eq!(levels, ["low"]),
+            other => panic!("unexpected model {other}"),
+        }
     }
 }
 

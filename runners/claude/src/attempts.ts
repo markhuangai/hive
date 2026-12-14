@@ -25,9 +25,10 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
     const job = jobs.get(attemptId);
     return { status: job?.status ?? 'unknown', events: job?.events.slice(after) ?? [] };
   }
-  async function run(input: Start, job: Job, controller: AbortController) {
+  async function run(input: Start, job: Job, controller: AbortController, remaining?: number) {
     const { signal } = controller;
-    const deadline = input.leaseUntil ? input.leaseUntil * 1000 - Date.now() : Infinity;
+    const deadline =
+      remaining ?? (input.leaseUntil ? input.leaseUntil * 1000 - Date.now() : Infinity);
     const timer = setTimeout(
       () => controller.abort('timeout'),
       Math.max(1, Math.min(deadline, input.seconds * 1000)),
@@ -49,18 +50,21 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
             ? error.message
             : 'runner-error';
       result = { kind: 'failure', reason };
-    } finally {
-      clearTimeout(timer);
-      if (
-        process.env.HIVE_TOOL_SOCKET &&
-        (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
-      ) {
-        try {
-          await (await import('./tools.ts')).releaseWorkspace(input);
-        } catch {
-          log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
-          result = { kind: 'failure', reason: 'workspace-cleanup-failed' };
-        }
+    }
+    clearTimeout(timer);
+    if (
+      process.env.HIVE_TOOL_SOCKET &&
+      (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
+    ) {
+      try {
+        await (await import('./tools.ts')).releaseWorkspace(input);
+      } catch {
+        log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
+        result = {
+          ...result,
+          kind: 'failure',
+          reason: 'workspace-cleanup-failed',
+        };
       }
     }
     const sdkVersion = adapterVersion(input);
@@ -82,7 +86,7 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
     );
     log('info', 'runner.exit', { outcome: 'exited' }, input);
   }
-  function begin(input: Start) {
+  function begin(input: Start, remaining?: number) {
     const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     const prior = jobs.get(input.attemptId);
     if (prior) {
@@ -112,7 +116,7 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       },
       input,
     );
-    void run(input, job, abort);
+    void run(input, job, abort, remaining);
     return job.status;
   }
   function stop(attemptId: string) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parse } from './src/http.ts';
@@ -81,13 +82,18 @@ try {
   assert.equal((await run(script('(sleep 1; echo late > stale-exit) & exit 0'))).reason, 'ok');
   const controller = new AbortController();
   const cancelled = run(
-    script('echo started > started; (sleep 1; echo late > stale-cancel) & wait'),
+    script('sleep 1; echo started > started; (sleep 1; echo late > stale-cancel) & wait'),
     {},
     controller.signal,
   );
-  await delay(250);
-  controller.abort();
-  await assert.rejects(cancelled, { name: 'AbortError' });
+  const aborted = assert.rejects(cancelled, { name: 'AbortError' });
+  const deadline = AbortSignal.timeout(5000);
+  try {
+    while (!existsSync('/run/hive-tools/started')) await delay(25, undefined, { signal: deadline });
+  } finally {
+    controller.abort();
+    await aborted;
+  }
   const resumed = Date.now();
   assert.equal((await run(file)).text, 'proof\n');
   assert.ok(Date.now() - resumed < 4000);

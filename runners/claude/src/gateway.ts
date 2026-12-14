@@ -269,7 +269,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         break;
       }
     } catch (error) {
-      if (closed.signal.aborted && !parent.aborted) {
+      if (closed.signal.aborted && !parent.aborted && !(error instanceof RunFailure)) {
         terminal = true;
         log(
           'warn',

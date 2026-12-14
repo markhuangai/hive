@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { RunFailure, type Start } from './contract.ts';
 import { hive } from './hive.ts';
 import { read } from './http.ts';
-import { runTool, readWorkspace, copyWorkspace } from './tools.ts';
+import { invalidToolInput, runTool, readWorkspace, copyWorkspace } from './tools.ts';
 
 const publish = z.strictObject({ path: z.string(), operationId: z.uuid() });
 const copy = z.strictObject({ path: z.string(), attachmentId: z.uuid() });
@@ -30,13 +30,21 @@ async function transfer(
   );
   if (response.statusCode !== 200) {
     response.destroy();
-    throw new RunFailure(
-      response.statusCode === 409
-        ? 'operation-id-conflict'
-        : response.statusCode === 413
-          ? 'attachment-limit'
-          : 'attachment-denied',
-    );
+    switch (response.statusCode) {
+      case 401:
+      case 403:
+        throw new RunFailure('attachment-denied');
+      case 404:
+        throw new RunFailure('not-found');
+      case 409:
+        throw new RunFailure('operation-id-conflict');
+      case 413:
+        throw new RunFailure('attachment-limit');
+      case 422:
+        throw new RunFailure('invalid-input');
+      default:
+        throw new RunFailure('tool-unconfirmed');
+    }
   }
   return JSON.parse((await read(response, 12 * 1024 * 1024)).toString('utf8'));
 }
@@ -50,7 +58,9 @@ export async function localTool(
 ) {
   try {
     if (name === 'attachment_publish') {
-      const { path, operationId } = publish.parse(input);
+      const args = publish.safeParse(input);
+      if (!args.success) return invalidToolInput();
+      const { path, operationId } = args.data;
       const data = await readWorkspace(socket, job, signal, path);
       const result = receipt.parse(
         await transfer(socket, job, signal, {
@@ -66,7 +76,9 @@ export async function localTool(
       };
     }
     if (name === 'attachment_copy') {
-      const { path, attachmentId } = copy.parse(input);
+      const args = copy.safeParse(input);
+      if (!args.success) return invalidToolInput();
+      const { path, attachmentId } = args.data;
       const { data } = z
         .object({ data: z.base64() })
         .parse(await transfer(socket, job, signal, { kind: 'copy', attachmentId }));
@@ -75,12 +87,7 @@ export async function localTool(
     }
     return await runTool(socket, job, signal, name, input);
   } catch (error) {
-    const reason =
-      error instanceof RunFailure
-        ? error.message
-        : error instanceof z.ZodError
-          ? 'invalid-input'
-          : 'tool-unconfirmed';
+    const reason = error instanceof RunFailure ? error.message : 'tool-unconfirmed';
     return { isError: true, content: [{ type: 'text', text: reason }] };
   }
 }

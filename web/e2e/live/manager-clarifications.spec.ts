@@ -39,7 +39,7 @@ test('an authority decision follows the reporting line and the stored owner repl
   await page.getByRole('button', { name: /NS-2/ }).click();
   await page.getByLabel('Reply as Owner').fill('Approved up to 20%.');
   await page.getByRole('button', { name: 'Send reply' }).click();
-  await expect(page.getByText('Approved up to 20%.', { exact: true })).toBeVisible();
+  await expect(page.locator('ol.message-list > li').last()).toContainText('Approved up to 20%.');
   await direction('Rowan', 'resolve');
   await page.goto(live.url + '/owner/tickets/NS-1');
   await page.reload();

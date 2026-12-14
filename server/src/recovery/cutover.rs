@@ -258,7 +258,10 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
-        if change.kind.starts_with("tool_policy.") {
+        if matches!(
+            change.kind.as_str(),
+            "tool_policy.insert" | "tool_policy.update"
+        ) {
             if let Some(key) = change.subject.strip_prefix("ticket:") {
                 count+=sqlx::query(r#"INSERT OR IGNORE INTO tool_policies(id,ticket_key,policy)
                     SELECT ?,ticket_key,'{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'

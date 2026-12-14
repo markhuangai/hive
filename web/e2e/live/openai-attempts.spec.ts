@@ -61,13 +61,17 @@ runtimeTest(
         timeout: 1000,
       });
     }).toPass({ timeout: 8000 });
+    const history = page.getByRole('region', { name: 'Run history' });
+    const attempt = (await history.innerText()).match(/Attempt [a-f0-9-]{36}/)?.[0];
+    if (!attempt) throw new Error('Missing completed attempt ID');
     await live.stop();
     await live.start();
     await page.goto(live.url + '/owner/tickets/NS-1');
-    const history = page.getByRole('region', { name: 'Run history' });
-    await expect(history).toContainText('ticket_submit');
-    await expect(history).toContainText('OpenAI-compatible · custom-model');
-    await expect(history).toContainText('Estimated spend · $0.000062 · manual');
+    const restored = history.getByRole('article').filter({ hasText: attempt });
+    await expect(restored).toContainText('completed');
+    await expect(restored).toContainText('ticket_submit');
+    await expect(restored).toContainText('OpenAI-compatible · custom-model');
+    await expect(restored).toContainText('Estimated spend · $0.000062 · manual');
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     expect(await runner.calls()).toHaveLength(2);
   },

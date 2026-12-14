@@ -155,13 +155,15 @@ export function estimate(price: z.infer<typeof priceSchema>, raw: unknown) {
     throw new ProviderFailure('invalid-usage');
   const { tiers, ...standard } = price.rates;
   const row = tiers.findLast((tier) => inputTokens >= tier.size) ?? standard;
-  const costUsd =
-    ((inputTokens - cacheRead - cacheWrite) * row.input +
-      cacheRead * (row.cacheRead ?? row.input) +
-      cacheWrite * (row.cacheWrite ?? row.input) +
-      (outputTokens - reasoningTokens) * row.output +
-      reasoningTokens * (row.reasoning ?? row.output)) /
-    1_000_000;
+  const charge = (scale: number) =>
+    ((inputTokens - cacheRead - cacheWrite) / scale) * row.input +
+    (cacheRead / scale) * (row.cacheRead ?? row.input) +
+    (cacheWrite / scale) * (row.cacheWrite ?? row.input) +
+    ((outputTokens - reasoningTokens) / scale) * row.output +
+    (reasoningTokens / scale) * (row.reasoning ?? row.output);
+  // Preserve ordinary rounding, scaling counts first only when the intermediate sum overflows.
+  const subtotal = charge(1);
+  const costUsd = Number.isFinite(subtotal) ? subtotal / 1_000_000 : charge(1_000_000);
   if (!Number.isFinite(costUsd)) throw new ProviderFailure('invalid-usage');
   return {
     usage: { inputTokens, outputTokens, costUsd },

@@ -135,6 +135,21 @@ runtimeTest(
     await button('Save connection').click();
     await expect(button('Edit Analysis')).toBeVisible();
     expect((await settings(page, live)).bindings[0]).toEqual(binding);
+    await button('Model support for Analysis').click();
+    await page.getByLabel('Model ID or alias').fill(binding.model);
+    await page.getByLabel('none', { exact: true }).uncheck();
+    await button('Save model support').click();
+    await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
+    await profile(page, 'Rowan');
+    await page.getByLabel('Estimated spend (USD)').fill('2');
+    await expect(page.getByLabel('Thinking level')).toHaveValue('none');
+    await expect(page.getByText(/choose another thinking level/i)).toBeVisible();
+    await expect(button('Save provider settings')).toBeDisabled();
+    await page.getByLabel('Thinking level').selectOption('');
+    await button('Save provider settings').click();
+    await expect(page.getByText(/Confirmed revision/)).toBeVisible();
+    expect((await settings(page, live)).bindings[0]).toMatchObject({ effort: null, budget: 2 });
+    await page.getByRole('link', { name: 'Settings' }).click();
     for (const url of [base + '/new', base]) {
       await button('Edit Analysis').click();
       await page.getByLabel('Base URL').fill(url);

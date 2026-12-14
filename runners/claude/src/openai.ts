@@ -99,6 +99,15 @@ export async function chatCompletion(
   )
     throw new ProviderFailure('unexpected-tools');
   const baseURL = baseUrl.replace(/\/$/, '');
+  const destination = new URL(baseURL + '/chat/completions');
+  if (
+    destination.protocol !== 'https:' ||
+    destination.username ||
+    destination.password ||
+    destination.search ||
+    destination.hash
+  )
+    throw new ProviderFailure('invalid-request');
   let malformed = false;
   const client = new OpenAI({
     apiKey: key,
@@ -112,8 +121,7 @@ export async function chatCompletion(
     // The SDK accepts ambient custom headers. Rebuild the wire request solely from this admission.
     fetch: async (url, init) => {
       if (
-        String(url) !== baseURL + '/chat/completions' ||
-        !baseURL.startsWith('https://') ||
+        String(url) !== destination.href ||
         init?.method !== 'POST' ||
         typeof init.body !== 'string'
       )
@@ -230,6 +238,7 @@ export async function runOpenAI(
         ...(job.effort === null ? {} : { reasoning_effort: job.effort }),
       });
       if (Buffer.byteLength(body) > 16 * 1024 * 1024) throw new RunFailure('context-limit');
+      const priorUsage = completeUsage;
       completeUsage = false;
       const response = await fetch(bridge.url + '/chat/completions', {
         method: 'POST',
@@ -242,6 +251,7 @@ export async function runOpenAI(
       const raw: unknown = await response.json();
       if (!response.ok) {
         const error = z.object({ reason: z.string().regex(/^[a-z0-9_-]{1,80}$/) }).safeParse(raw);
+        if (error.success && error.data.reason === 'authorize-denied') completeUsage = priorUsage;
         throw new RunFailure(error.success ? error.data.reason : stage);
       }
       const result = reply.parse(raw);
@@ -275,7 +285,16 @@ export async function runOpenAI(
       for (const { id, name, arguments: args } of calls) {
         signal.throwIfAborted();
         const output = await mcp.callTool({ name, arguments: args }, undefined, { signal });
-        if (output.isError) throw new RunFailure('tool-rejected');
+        if (output.isError) {
+          if (
+            !z
+              .strictObject({ reason: z.literal('invalid-input') })
+              .safeParse(output.structuredContent).success
+          )
+            throw new RunFailure('tool-rejected');
+          messages.push({ role: 'tool', tool_call_id: id, content: 'invalid-input' });
+          continue;
+        }
         if (
           z.object({ attemptFinished: z.literal(true) }).safeParse(output.structuredContent).success
         )

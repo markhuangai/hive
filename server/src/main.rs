@@ -164,7 +164,7 @@ async fn serve(
         Arc::new(
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
         ),
-        mcp_config,
+        mcp_config.clone(),
     );
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
@@ -180,7 +180,7 @@ async fn serve(
         .layer(sessions);
     let app = Router::new()
         .merge(browser)
-        .merge(workers::routes(state.clone()))
+        .merge(workers::routes(state.clone(), mcp_config))
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
         .route("/owner/tickets/{key}", get(assets::index))

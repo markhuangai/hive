@@ -6,12 +6,20 @@ use crate::{
 };
 use sqlx::{Acquire, types::Json};
 
-// Within one agent, an explicit retry or a new reply on an existing claim still takes precedence.
-async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<(String, String, String)>> {
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    actor: String,
+    id: String,
+    ticket_key: String,
+    age_order: i64,
+}
+
+async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<Candidate>> {
     sqlx::query_as(
         "WITH ranked AS (
-         SELECT a.actor,a.id,t.ticket_key,a.ready_ms,t.number,a.kind,
-           row_number() OVER (PARTITION BY a.actor ORDER BY a.slot IS NULL,
+         SELECT a.actor,a.id,t.ticket_key,a.slot,
+           row_number() OVER (ORDER BY a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS age_order,
+           row_number() OVER (PARTITION BY a.actor,a.slot ORDER BY
                a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS priority
          FROM ticket_actions a
          JOIN tickets t ON t.id=a.ticket_id
@@ -32,8 +40,8 @@ async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<(String, String, S
                  WHERE ticket_id=a.ticket_id AND agent_id=a.actor)))
            FROM runtime_attempts r WHERE r.claim_id=a.attempt_id ORDER BY r.generation DESC LIMIT 1))
          )
-         SELECT actor,id,ticket_key FROM ranked WHERE priority=1
-         ORDER BY ready_ms,number,ticket_key,kind,id",
+         SELECT actor,id,ticket_key,age_order FROM ranked WHERE priority=1
+         ORDER BY slot IS NULL,age_order",
     )
     .fetch_all(db)
     .await
@@ -57,8 +65,19 @@ pub async fn reserve(
         .await
         .map_err(|_| providers::Error("storage-failed"))?
         .ok_or(providers::Error("workspace-not-set-up"))?;
-    let mut selected = None;
-    for (agent_id, id, key) in candidates {
+    // Prefer a compatible claimed action per agent, then compare those choices by queue age.
+    let mut eligible = Vec::new();
+    let mut assigned = std::collections::HashSet::new();
+    for Candidate {
+        actor: agent_id,
+        id,
+        ticket_key: key,
+        age_order,
+    } in candidates
+    {
+        if assigned.contains(&agent_id) {
+            continue;
+        }
         let binding = providers::binding(&mut tx, &agent_id).await?;
         let access = match providers::authorize(&mut tx, &binding).await {
             Ok(access) => access,
@@ -79,6 +98,12 @@ pub async fn reserve(
         {
             continue;
         }
+        assigned.insert(agent_id.clone());
+        eligible.push((age_order, agent_id, id, binding, access, policy));
+    }
+    eligible.sort_unstable_by_key(|item| item.0);
+    let mut selected = None;
+    for (_, agent_id, id, binding, access, policy) in eligible {
         let actor = Principal::Agent {
             owner_id: owner_id.clone(),
             agent_id: agent_id.clone(),
