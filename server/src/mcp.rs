@@ -69,6 +69,36 @@ impl ServerHandler for Identity {
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
             tools: vec![
+                ticket_tool(
+                    "ticket_list",
+                    "List root requests in issued order",
+                    &[],
+                    false,
+                ),
+                ticket_tool(
+                    "ticket_read",
+                    "Read a ticket and its conversation",
+                    &["ticketKey"],
+                    false,
+                ),
+                ticket_tool(
+                    "ticket_create",
+                    "Open a root request as owner",
+                    &["operationId", "body"],
+                    false,
+                ),
+                ticket_tool(
+                    "ticket_claim",
+                    "Claim the oldest root request, optionally checking the expected key",
+                    &["operationId"],
+                    true,
+                ),
+                ticket_tool(
+                    "ticket_message_append",
+                    "Reply to a root request",
+                    &["operationId", "ticketKey", "body"],
+                    false,
+                ),
                 tool(
                     "identity",
                     "Read the authenticated identity and company",
@@ -134,10 +164,32 @@ impl ServerHandler for Identity {
             | "organization_edit"
             | "directory"
             | "agent_credential_mint"
-            | "agent_credential_revoke") => name,
+            | "agent_credential_revoke"
+            | "ticket_list"
+            | "ticket_read"
+            | "ticket_create"
+            | "ticket_claim"
+            | "ticket_message_append") => name,
             _ => "unknown-tool",
         }
         .into();
+        if tool_operation.route.starts_with("ticket_") {
+            use crate::tickets::{self, Command, Error};
+            let command:Command=serde_json::from_value(serde_json::json!({(tool_operation.route.clone()):request.arguments.unwrap_or_default()}))
+                .map_err(|_|ErrorData::invalid_params("invalid-input",None))?;
+            if let Some(id) = command.operation() {
+                tool_operation.parent_id = Some(tool_operation.id.clone());
+                tool_operation.id = id.to_string();
+            }
+            let response = tickets::execute(&self.pool, principal, &tool_operation, command)
+                .await
+                .map_err(|e| match e {
+                    Error::Storage(_) | Error::Corrupt => ErrorData::internal_error(e.code(), None),
+                    Error::Forbidden => ErrorData::invalid_request(e.code(), None),
+                    _ => ErrorData::invalid_params(e.code(), None),
+                })?;
+            return Ok(CallToolResult::structured(response.data).into());
+        }
         let operation = &tool_operation;
         let details = crate::organization::fields(principal);
         let log = |level, outcome, reason: &str| {
@@ -308,4 +360,28 @@ impl ServerHandler for Identity {
         }
         result
     }
+}
+
+fn ticket_tool(
+    name: &'static str,
+    description: &'static str,
+    required: &[&str],
+    optional_key: bool,
+) -> Tool {
+    use serde_json::json;
+    let mut fields = json!({});
+    if required.contains(&"operationId") {
+        fields["operationId"] = json!({"type":"string","format":"uuid"});
+    }
+    if required.contains(&"body") {
+        fields["body"] = json!({"type":"string","minLength":1});
+    }
+    if optional_key || required.contains(&"ticketKey") {
+        fields["ticketKey"] = json!({"type":"string","pattern":"^[A-Z0-9]{1,4}-[1-9][0-9]*$"});
+    }
+    tool(
+        name,
+        description,
+        json!({"type":"object","properties":fields,"required":required,"additionalProperties":false}),
+    )
 }

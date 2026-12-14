@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type MouseEvent, type SubmitEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactElement,
+  type MouseEvent,
+  type SubmitEvent,
+} from 'react';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../workspace/database';
 import type {
@@ -45,15 +52,30 @@ interface RootChatPanelProps {
   onRetryDetail: () => void;
   onCloseDrawer: () => void;
   onOpenTicket: (ticketKey: TicketKey) => void;
-  onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
-  onAppendMessage: (
-    ticketId: TicketId,
-    body: string,
-    operationId: OperationId,
-  ) => Promise<AppendMessageResult>;
-  onClaimTicket: (ticketId: TicketId) => void;
-  onResolveClarification?: (input: ResolveClarificationInput) => Promise<ClarificationActionResult>;
 }
+type ChatActions =
+  | {
+      mode: 'live';
+      composer: ReactElement;
+      onCreateRequest?: never;
+      onAppendMessage?: never;
+      onClaimTicket?: never;
+      onResolveClarification?: never;
+    }
+  | {
+      mode?: 'prototype';
+      composer?: never;
+      onCreateRequest: (body: string, operationId: OperationId) => Promise<CreateTicketResult>;
+      onAppendMessage: (
+        ticketId: TicketId,
+        body: string,
+        operationId: OperationId,
+      ) => Promise<AppendMessageResult>;
+      onClaimTicket: (ticketId: TicketId) => void;
+      onResolveClarification?: (
+        input: ResolveClarificationInput,
+      ) => Promise<ClarificationActionResult>;
+    };
 
 function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
@@ -114,6 +136,7 @@ function describeAppendError(
 }
 
 export function RootChatPanel({
+  composer,
   workspaceKind,
   workspace,
   tickets,
@@ -133,7 +156,7 @@ export function RootChatPanel({
   onAppendMessage,
   onClaimTicket,
   onResolveClarification,
-}: RootChatPanelProps) {
+}: RootChatPanelProps & ChatActions) {
   const { rootAgent } = workspace;
   const headingRef = useRef<HTMLHeadingElement>(null);
   const composerKey = draftStorageKey(workspaceKind, workspace.company.id, selectedTicket?.id);
@@ -144,7 +167,7 @@ export function RootChatPanel({
     error: string | null;
   }>(() => ({
     key: composerKey,
-    draft: loadDraft(composerKey),
+    draft: composer ? { body: '', operationId: newOperationId() } : loadDraft(composerKey),
     error: null,
   }));
   const [sending, setSending] = useState(false);
@@ -156,7 +179,7 @@ export function RootChatPanel({
   }, []);
 
   const activeDraft =
-    composerState.key === composerKey ? composerState.draft : loadDraft(composerKey);
+    composer || composerState.key === composerKey ? composerState.draft : loadDraft(composerKey);
   const composerError = composerState.key === composerKey ? composerState.error : null;
 
   function updateDraftBody(body: string) {
@@ -166,7 +189,7 @@ export function RootChatPanel({
 
   async function handleNewRequestSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending) return;
+    if (!onCreateRequest || sending) return;
     const submitted = activeDraft;
     setSending(true);
     setComposerState({ key: composerKey, draft: submitted, error: null });
@@ -194,7 +217,7 @@ export function RootChatPanel({
 
   async function handleReplySubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending || !selectedTicket) return;
+    if (!onAppendMessage || sending || !selectedTicket) return;
     const submitted = activeDraft;
     setSending(true);
     setComposerState({ key: composerKey, draft: submitted, error: null });
@@ -311,44 +334,45 @@ export function RootChatPanel({
 
         {selectedTicket === null ? (
           <div className="chat-body">
-            {activeActor.kind === 'owner' ? (
-              <form
-                className="composer"
-                onSubmit={(event) => {
-                  void handleNewRequestSubmit(event);
-                }}
-              >
-                <div className="field">
-                  <label htmlFor="root-new-request">Message to {rootAgent.name}</label>
-                  <textarea
-                    id="root-new-request"
-                    rows={3}
-                    disabled={sending}
-                    value={activeDraft.body}
-                    placeholder={`Ask ${rootAgent.name} to take on a piece of work…`}
-                    onChange={(event) => {
-                      updateDraftBody(event.target.value);
-                    }}
-                  />
-                </div>
-                {composerError && (
-                  <div className="failure" role="alert">
-                    {composerError}
+            {composer ??
+              (activeActor.kind === 'owner' ? (
+                <form
+                  className="composer"
+                  onSubmit={(event) => {
+                    void handleNewRequestSubmit(event);
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor="root-new-request">Message to {rootAgent.name}</label>
+                    <textarea
+                      id="root-new-request"
+                      rows={3}
+                      disabled={sending}
+                      value={activeDraft.body}
+                      placeholder={`Ask ${rootAgent.name} to take on a piece of work…`}
+                      onChange={(event) => {
+                        updateDraftBody(event.target.value);
+                      }}
+                    />
                   </div>
-                )}
-                <div className="composer-actions">
-                  <span className="composer-actor">Sending as {actorLabel}</span>
-                  <button className="btn btn-primary" type="submit" disabled={sending}>
-                    {sending ? 'Sending…' : 'Send request'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <p className="muted-note">
-                Switch <strong>Acting as</strong> to <strong>Owner</strong> to start a new request
-                thread, or select an existing thread above.
-              </p>
-            )}
+                  {composerError && (
+                    <div className="failure" role="alert">
+                      {composerError}
+                    </div>
+                  )}
+                  <div className="composer-actions">
+                    <span className="composer-actor">Sending as {actorLabel}</span>
+                    <button className="btn btn-primary" type="submit" disabled={sending}>
+                      {sending ? 'Sending…' : 'Send request'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <p className="muted-note">
+                  Switch <strong>Acting as</strong> to <strong>Owner</strong> to start a new request
+                  thread, or select an existing thread above.
+                </p>
+              ))}
           </div>
         ) : (
           <div className="chat-body">
@@ -381,7 +405,8 @@ export function RootChatPanel({
                   </a>
                 )}
               </div>
-              {selectedDetail?.ticket.state.status === 'todo' &&
+              {onClaimTicket &&
+                selectedDetail?.ticket.state.status === 'todo' &&
                 selectedDetail.ticket.boardId === workspace.board.id &&
                 isAssignedManager(activeActor, rootAgent, selectedDetail.ticket) && (
                   <button
@@ -479,47 +504,48 @@ export function RootChatPanel({
               </ol>
             )}
 
-            {canReply && (
-              <form
-                className="composer"
-                onSubmit={(event) => {
-                  void handleReplySubmit(event);
-                }}
-              >
-                <div className="field">
-                  <label htmlFor={`chat-reply-${selectedTicket.key}`}>
-                    {activeActor.kind === 'agent'
-                      ? `Follow-up as ${rootAgent.name}`
-                      : 'Reply as Owner'}
-                  </label>
-                  <textarea
-                    id={`chat-reply-${selectedTicket.key}`}
-                    rows={3}
-                    disabled={sending}
-                    value={activeDraft.body}
-                    placeholder={
-                      activeActor.kind === 'agent'
-                        ? `Ask the owner a follow-up on ${selectedTicket.key}…`
-                        : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
-                    }
-                    onChange={(event) => {
-                      updateDraftBody(event.target.value);
-                    }}
-                  />
-                </div>
-                {composerError && (
-                  <div className="failure" role="alert">
-                    {composerError}
+            {composer ??
+              (canReply && (
+                <form
+                  className="composer"
+                  onSubmit={(event) => {
+                    void handleReplySubmit(event);
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor={`chat-reply-${selectedTicket.key}`}>
+                      {activeActor.kind === 'agent'
+                        ? `Follow-up as ${rootAgent.name}`
+                        : 'Reply as Owner'}
+                    </label>
+                    <textarea
+                      id={`chat-reply-${selectedTicket.key}`}
+                      rows={3}
+                      disabled={sending}
+                      value={activeDraft.body}
+                      placeholder={
+                        activeActor.kind === 'agent'
+                          ? `Ask the owner a follow-up on ${selectedTicket.key}…`
+                          : `Reply to ${rootAgent.name} on ${selectedTicket.key}…`
+                      }
+                      onChange={(event) => {
+                        updateDraftBody(event.target.value);
+                      }}
+                    />
                   </div>
-                )}
-                <div className="composer-actions">
-                  <span className="composer-actor">Sending as {actorLabel}</span>
-                  <button className="btn btn-primary" type="submit" disabled={sending}>
-                    {sending ? 'Sending…' : 'Send reply'}
-                  </button>
-                </div>
-              </form>
-            )}
+                  {composerError && (
+                    <div className="failure" role="alert">
+                      {composerError}
+                    </div>
+                  )}
+                  <div className="composer-actions">
+                    <span className="composer-actor">Sending as {actorLabel}</span>
+                    <button className="btn btn-primary" type="submit" disabled={sending}>
+                      {sending ? 'Sending…' : 'Send reply'}
+                    </button>
+                  </div>
+                </form>
+              ))}
           </div>
         )}
       </div>

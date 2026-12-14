@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { clearPendingTicket } from './tickets';
 import { LiveWorkspace } from './Workspace';
 import {
   AccessFailure,
@@ -283,6 +284,7 @@ export function Access() {
                 setIssued(null);
                 void act(async () => {
                   await signOut();
+                  if (session.company) clearPendingTicket(session.ownerId, session.company.id);
                   setSession({ status: 'sign-in-required' });
                   setCredential(null);
                 }, 'Signed out.');
@@ -313,6 +315,7 @@ export function Access() {
       </section>
       {session?.status === 'authenticated' && (
         <LiveWorkspace
+          ownerId={session.ownerId}
           company={session.company}
           onCompany={(company) => {
             setSession((current) =>

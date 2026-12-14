@@ -276,3 +276,55 @@ pub fn initialize() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+#[derive(Default)]
+pub struct TicketFields {
+    pub company: String,
+    pub board: String,
+    pub stage: &'static str,
+    pub ticket: String,
+    pub key: String,
+    pub requested: String,
+    pub eligible: String,
+    pub active: String,
+    pub attempt: String,
+    pub message: String,
+    pub position: i64,
+    pub before: &'static str,
+    pub after: &'static str,
+    pub part: usize,
+    pub parts: usize,
+}
+
+impl Operation {
+    pub fn ticket_event(
+        &self,
+        principal: &crate::api::Principal,
+        event: Event<'_>,
+        reason: &str,
+        f: &TicketFields,
+    ) {
+        let actor = crate::organization::fields(principal);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        macro_rules! log {
+            ($level:expr) => { tracing::event!(target:"hive",$level,
+                event=event.name,outcome=event.outcome,reason,stage=f.stage,
+                operationId=%self.id,requestId=%self.request_id,
+                parentOperationId=self.parent_id.as_deref().unwrap_or(""),
+                instanceId=%self.instance_id, sequence,elapsedMs=self.started.elapsed().as_millis() as u64,
+                transport=self.transport,routeFamily=%self.route,appVersion=env!("CARGO_PKG_VERSION"),
+                schemaVersion=crate::db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),
+                ownerId=principal.owner_id(),principalKind=actor.principal_kind,principalId=actor.principal_id,
+                companyId=%f.company,boardId=%f.board,ticketId=%f.ticket,ticketKey=%f.key,
+                requestedKey=%f.requested,eligibleTicketId=%f.eligible,activeTicketId=%f.active,
+                attempt=1,executionAttemptId=%f.attempt,targetCapacity=1,messageId=%f.message,messageSequence=f.position,
+                beforeState=f.before,afterState=f.after,decisionPart=f.part,decisionParts=f.parts,
+                committed=event.outcome=="committed",replayed=event.outcome=="replayed") }
+        }
+        match event.outcome {
+            "failed" => log!(tracing::Level::ERROR),
+            "replayed" | "rejected" => log!(tracing::Level::WARN),
+            _ => log!(tracing::Level::INFO),
+        }
+    }
+}

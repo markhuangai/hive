@@ -1,10 +1,11 @@
 use crate::{
     db,
     diagnostics::{Event, Operation, OrganizationFields},
+    tickets::{self, Command},
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Query, Request, State},
+    extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -138,6 +139,10 @@ fn success(body: impl Serialize, owner: Option<String>, committed: bool, reason:
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/tickets", get(ticket_list).post(ticket_create))
+        .route("/api/tickets/claim", post(ticket_claim))
+        .route("/api/tickets/{key}", get(ticket_read))
+        .route("/api/tickets/{key}/messages", post(ticket_append))
         .route("/api/session", get(session_state))
         .route("/api/enroll", post(enroll))
         .route("/api/sign-in", post(sign_in))
@@ -323,6 +328,8 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     let mut session_failure = None;
     let mut response = if !crate::config::allowed_request(host, origin, mutation, &state.origins) {
         Failure::new(StatusCode::FORBIDDEN, "origin-denied").into_response()
+    } else if mcp && ambiguous_credentials(request.headers()) {
+        Failure::new(StatusCode::BAD_REQUEST, "ambiguous-credentials").into_response()
     } else if mcp {
         let bearer = request
             .headers()
@@ -977,4 +984,141 @@ pub fn observed(router: Router<AppState>, state: AppState) -> Router {
     router
         .layer(middleware::from_fn_with_state(state.clone(), observe))
         .with_state(state)
+}
+
+fn ambiguous_credentials(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(header::AUTHORIZATION)
+        && (headers.contains_key(header::COOKIE)
+            || headers.get_all(header::AUTHORIZATION).iter().count() > 1)
+}
+
+struct TicketCaller {
+    principal: Principal,
+    operation: Operation,
+    browser: bool,
+    pool: SqlitePool,
+}
+
+impl FromRequestParts<AppState> for TicketCaller {
+    type Rejection = Failure;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Failure> {
+        let headers = &parts.headers;
+        let browser = !headers.contains_key(header::AUTHORIZATION);
+        let principal = if browser {
+            let session = Session::from_request_parts(parts, state)
+                .await
+                .map_err(|_| Failure::session(false))?;
+            Principal::Owner {
+                owner_id: owner(&session, state).await?,
+            }
+        } else {
+            if ambiguous_credentials(headers) {
+                return Err(Failure::new(
+                    StatusCode::BAD_REQUEST,
+                    "ambiguous-credentials",
+                ));
+            }
+            authenticate_mcp(
+                state,
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            )
+            .await?
+        };
+        let operation = parts
+            .extensions
+            .get::<Operation>()
+            .cloned()
+            .ok_or_else(|| Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "missing-operation"))?;
+        Ok(Self {
+            principal,
+            operation,
+            browser,
+            pool: state.pool.clone(),
+        })
+    }
+}
+
+impl TicketCaller {
+    async fn run(self, command: Command) -> ApiResult {
+        if command
+            .operation()
+            .is_some_and(|id| id.to_string() != self.operation.id)
+        {
+            return Err(Failure::new(StatusCode::BAD_REQUEST, "operation-mismatch"));
+        }
+        let response = tickets::execute(&self.pool, &self.principal, &self.operation, command)
+            .await
+            .map_err(|error| {
+                use tickets::Error;
+                let status = match error {
+                    Error::Missing => StatusCode::NOT_FOUND,
+                    Error::Forbidden => StatusCode::FORBIDDEN,
+                    Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                    Error::Conflict(_) => StatusCode::CONFLICT,
+                    Error::Corrupt | Error::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                Failure::new(status, error.code())
+            })?;
+        Ok(success(
+            response.data,
+            self.browser.then(|| self.principal.owner_id().into()),
+            response.outcome == "committed",
+            response.outcome,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MessageInput {
+    operation_id: Uuid,
+    body: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimInput {
+    operation_id: Uuid,
+    ticket_key: Option<String>,
+}
+
+async fn ticket_list(caller: TicketCaller) -> ApiResult {
+    caller.run(Command::List {}).await
+}
+async fn ticket_read(caller: TicketCaller, Path(ticket_key): Path<String>) -> ApiResult {
+    caller.run(Command::Read { ticket_key }).await
+}
+async fn ticket_create(caller: TicketCaller, Json(input): Json<MessageInput>) -> ApiResult {
+    caller
+        .run(Command::Create {
+            operation_id: input.operation_id,
+            body: input.body,
+        })
+        .await
+}
+async fn ticket_claim(caller: TicketCaller, Json(input): Json<ClaimInput>) -> ApiResult {
+    caller
+        .run(Command::Claim {
+            operation_id: input.operation_id,
+            ticket_key: input.ticket_key,
+        })
+        .await
+}
+async fn ticket_append(
+    caller: TicketCaller,
+    Path(ticket_key): Path<String>,
+    Json(input): Json<MessageInput>,
+) -> ApiResult {
+    caller
+        .run(Command::MessageAppend {
+            operation_id: input.operation_id,
+            ticket_key,
+            body: input.body,
+        })
+        .await
 }

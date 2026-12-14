@@ -72,7 +72,12 @@ export function confirmReconciliation(expected: string | undefined, settledMint 
   }
   if (unconfirmedOperation === expected) unconfirmedOperation = undefined;
 }
-async function request(path: string, schema: z.ZodType, body?: Record<string, unknown>) {
+export async function request<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  body?: Record<string, unknown>,
+): Promise<T> {
+  const ticketWrite = path === '/api/tickets' || path.startsWith('/api/tickets/');
   if (body && recoveryUnavailable() && path.includes('credential'))
     throw new AccessFailure('recovery-storage', true);
   const pending = unconfirmedWrite();
@@ -125,7 +130,7 @@ async function request(path: string, schema: z.ZodType, body?: Record<string, un
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
-    if (body && !mint) unconfirmedOperation = operationId;
+    if (body && !mint && !ticketWrite) unconfirmedOperation = operationId;
     event('unconfirmed', 'warn', 'connection-failed');
     throw new AccessFailure('connection-failed', Boolean(body));
   }
@@ -134,13 +139,13 @@ async function request(path: string, schema: z.ZodType, body?: Record<string, un
       .object({ code: z.string() })
       .safeParse(await response.json().catch(() => null));
     const code = parsed.success ? parsed.data.code : `http-${String(response.status)}`;
-    if (body && response.status >= 500 && !mint) unconfirmedOperation = operationId;
+    if (body && response.status >= 500 && !mint && !ticketWrite) unconfirmedOperation = operationId;
     event('rejected', 'warn', code);
     throw new AccessFailure(code, response.status >= 500 && Boolean(body));
   }
   const parsed = schema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
-    if (body && !mint) unconfirmedOperation = operationId;
+    if (body && !mint && !ticketWrite) unconfirmedOperation = operationId;
     event('unconfirmed', 'warn', 'invalid-response');
     throw new AccessFailure('invalid-response', Boolean(body));
   }

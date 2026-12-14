@@ -29,7 +29,11 @@ npm run test:e2e
 
 ## Live owner access and coverage
 
-Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Use Teams to add a team and its manager or a specialist. Use Agents to edit reporting lines, responsibilities, private instructions and specialist Scale. The live boards start empty. Ticket journeys remain in the prototype. See [company and access recovery](../docs/adr/0009-company-directory.md). The live UI does not open either prototype database.
+Build the live UI with `npm run build:live`. Rust embeds `dist-live/`, separately from the prototype's `dist/`. Follow [service setup](../server/README.md) to enroll, sign in and configure MCP access. Use Teams to add a team and its manager or a specialist. Use Agents to edit reporting lines, responsibilities, private instructions and specialist Scale. On the root board, choose **Talk to** your manager. Send a request to create a ticket or select an existing thread to add context. Open a card for a preview or use **Full page** to bookmark it. **Refresh tickets** and **Reconnect** fetch changes without idle polling. Team ticket workflows remain in the prototype.
+
+If delivery is uncertain, keep the tab open and choose **Retry send**. The tab retains only the unresolved submission for this owner and company in session storage. If storage fails, recovery lasts only in memory. Reconnect alone cannot confirm delivery. Sign-out clears pending ticket data. Check the board before resending after losing a tab. See [root conversation recovery](../docs/adr/0010-root-conversations.md).
+
+See [company and access recovery](../docs/adr/0009-company-directory.md). The live UI does not open either prototype database.
 
 `npm run test:unit` runs the existing Node logic tests. `npm run test:integration` runs React with real IndexedDB in headless Chromium. `npm run test:coverage` runs both projects together and includes every production TypeScript and TSX file. The frontend executable-line floor is 90%. The [root coverage check](../scripts/check-coverage.mjs) also requires complete source inventories and an independent 90% backend result.
 

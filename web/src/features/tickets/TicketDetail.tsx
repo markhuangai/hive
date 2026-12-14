@@ -2,6 +2,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type ReactElement,
   type KeyboardEvent,
   type MouseEvent,
   type SubmitEvent,
@@ -74,6 +75,7 @@ const TABS: readonly { id: DetailTab; label: string }[] = [
 ];
 
 interface TicketDetailBaseProps {
+  mode?: 'prototype';
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   selection: BoardContext;
@@ -107,12 +109,27 @@ interface TicketDetailBaseProps {
   onResolveClarification: (input: ResolveClarificationInput) => Promise<ClarificationActionResult>;
 }
 
+type DetailContent =
+  | TicketDetailBaseProps
+  | (Pick<
+      TicketDetailBaseProps,
+      | 'workspaceKind'
+      | 'workspace'
+      | 'selection'
+      | 'organization'
+      | 'detail'
+      | 'activeActor'
+      | 'onOpenLinkedTicket'
+      | 'actionError'
+      | 'claiming'
+    > & { mode: 'live'; composer: ReactElement });
+
 type TicketDetailProps =
-  | (TicketDetailBaseProps & {
+  | (DetailContent & {
       variant: 'page';
       onBackToBoard: (ticketKey: TicketKey) => void;
     })
-  | (TicketDetailBaseProps & {
+  | (DetailContent & {
       variant: 'drawer';
       onOpenFullPage: (ticketKey: TicketKey) => void;
       onCloseDrawer: (ticketKey: TicketKey) => void;
@@ -355,8 +372,6 @@ export function TicketDetail(props: TicketDetailProps) {
     activeActor,
     actionError,
     claiming,
-    onClaimTicket,
-    onAppendMessage,
   } = props;
   const { ticket, messages, activities } = detail;
   const origin = activities[0]?.kind === 'ticket-created' ? activities[0].origin : undefined;
@@ -400,7 +415,9 @@ export function TicketDetail(props: TicketDetailProps) {
   const [activeTab, setActiveTab] = useState<DetailTab>(
     variant === 'drawer' ? 'conversation' : 'overview',
   );
-  const [draft, setDraft] = useState<ComposerDraft>(() => loadDraft(draftKey));
+  const [draft, setDraft] = useState<ComposerDraft>(() =>
+    props.mode === 'live' ? { body: '', operationId: newOperationId() } : loadDraft(draftKey),
+  );
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [submissionDraft, setSubmissionDraft] = useState(EMPTY_SUBMISSION_DRAFT);
@@ -420,7 +437,7 @@ export function TicketDetail(props: TicketDetailProps) {
     patch: Partial<WorkSubmissionDraft>,
     clearFields: readonly SubmitField[],
   ) {
-    if (pending) return;
+    if (props.mode === 'live' || pending) return;
     setSubmissionDraft((current) => ({ ...current, ...patch }));
     setSubmissionFailure(null);
     if (missing.length)
@@ -428,7 +445,7 @@ export function TicketDetail(props: TicketDetailProps) {
   }
 
   async function submitWork(input: SubmitTicketInput) {
-    if (pending) return;
+    if (props.mode === 'live' || pending) return;
     const { actor, operationId, ticketId } = input;
     setPending({ actor, operationId, ticketId });
     setSubmissionFailure(null);
@@ -445,14 +462,14 @@ export function TicketDetail(props: TicketDetailProps) {
   }
 
   function selectTab(tab: DetailTab) {
-    if (tab === 'overview' && activeTab !== tab && pending) {
+    if (props.mode !== 'live' && tab === 'overview' && activeTab !== tab && pending) {
       props.recordTicketView({ ...pending, reason: 'submission-pending-retained' });
     }
     setActiveTab(tab);
   }
 
   async function handleDispatchRequest(requestId: AssistanceRequestId) {
-    if (dispatchingIds.has(requestId)) return;
+    if (props.mode === 'live' || dispatchingIds.has(requestId)) return;
     setDispatchingIds((current) => new Set(current).add(requestId));
     setDispatchError(null);
     const res = await props.onDispatchAssistance(requestId);
@@ -508,11 +525,11 @@ export function TicketDetail(props: TicketDetailProps) {
 
   async function handleReplySubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending) return;
+    if (props.mode === 'live' || sending) return;
     const submitted = draft;
     setSending(true);
     setComposerError(null);
-    const result = await onAppendMessage(ticket.id, submitted.body, submitted.operationId);
+    const result = await props.onAppendMessage(ticket.id, submitted.body, submitted.operationId);
     setSending(false);
     if (result.status === 'appended' || result.status === 'replayed') {
       setDraft(clearDraft(draftKey, submitted));
@@ -890,69 +907,73 @@ export function TicketDetail(props: TicketDetailProps) {
                 </ul>
               </section>
             )}
-            {activeAssignee && (
-              <WorkSubmissionForm
-                ticket={ticket}
-                idPrefix={idPrefix}
-                activeActor={activeActor}
-                draft={submissionDraft}
-                saving={pending !== null}
-                failure={submissionFailure}
-                missing={missing}
-                updateDraft={updateSubmissionDraft}
-                onSubmit={submitWork}
-              />
-            )}
-            <ReviewControls
-              ticket={ticket}
-              {...(detail.revisions ? { revisions: detail.revisions } : {})}
-              {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
-              organization={organization}
-              activeActor={activeActor}
-              idPrefix={idPrefix}
-              onStartReview={props.onStartReview}
-              onDecideReview={props.onDecideReview}
-            />
-            {canAskQuestion && (
-              <QuestionAssistanceForm
-                key={`${ticket.id}:ask`}
-                ticket={ticket}
-                organization={organization}
-                activeActor={activeActor}
-                idPrefix={idPrefix}
-                onRequestQuestion={props.onRequestQuestion}
-              />
-            )}
-            <ClarificationPanel
-              workspaceKind={workspaceKind}
-              ticket={ticket}
-              activities={activities}
-              {...(detail.clarifications ? { clarifications: detail.clarifications } : {})}
-              organization={organization}
-              activeActor={activeActor}
-              idPrefix={idPrefix}
-              onOpenLinkedTicket={props.onOpenLinkedTicket}
-              onCreateClarification={props.onCreateClarification}
-              onAdvanceClarification={props.onAdvanceClarification}
-              onResolveClarification={props.onResolveClarification}
-            />
-            {assigned &&
-              ticket.kind === 'work' &&
-              ticket.state.status === 'in-progress' &&
-              ticket.state.claimedByAgentId === manager.id && (
-                <ChildDeliverableForm
-                  key={`${ticket.id}:${manager.id}`}
-                  workspaceKind={workspaceKind}
-                  workspace={workspace}
-                  organization={organization}
+            {props.mode !== 'live' && (
+              <>
+                {activeAssignee && (
+                  <WorkSubmissionForm
+                    ticket={ticket}
+                    idPrefix={idPrefix}
+                    activeActor={activeActor}
+                    draft={submissionDraft}
+                    saving={pending !== null}
+                    failure={submissionFailure}
+                    missing={missing}
+                    updateDraft={updateSubmissionDraft}
+                    onSubmit={submitWork}
+                  />
+                )}
+                <ReviewControls
                   ticket={ticket}
-                  actor={activeActor}
-                  onCreate={(input) => props.onCreateChild(input, ticket.key)}
+                  {...(detail.revisions ? { revisions: detail.revisions } : {})}
+                  {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
+                  organization={organization}
+                  activeActor={activeActor}
+                  idPrefix={idPrefix}
+                  onStartReview={props.onStartReview}
+                  onDecideReview={props.onDecideReview}
                 />
-              )}
-            {assigned &&
-              ticket.state.status === 'in-progress' &&
-              ticket.state.claimedByAgentId === manager.id && <DelegationForm {...props} />}
+                {canAskQuestion && (
+                  <QuestionAssistanceForm
+                    key={`${ticket.id}:ask`}
+                    ticket={ticket}
+                    organization={organization}
+                    activeActor={activeActor}
+                    idPrefix={idPrefix}
+                    onRequestQuestion={props.onRequestQuestion}
+                  />
+                )}
+                <ClarificationPanel
+                  workspaceKind={workspaceKind}
+                  ticket={ticket}
+                  activities={activities}
+                  {...(detail.clarifications ? { clarifications: detail.clarifications } : {})}
+                  organization={organization}
+                  activeActor={activeActor}
+                  idPrefix={idPrefix}
+                  onOpenLinkedTicket={props.onOpenLinkedTicket}
+                  onCreateClarification={props.onCreateClarification}
+                  onAdvanceClarification={props.onAdvanceClarification}
+                  onResolveClarification={props.onResolveClarification}
+                />
+                {assigned &&
+                  ticket.kind === 'work' &&
+                  ticket.state.status === 'in-progress' &&
+                  ticket.state.claimedByAgentId === manager.id && (
+                    <ChildDeliverableForm
+                      key={`${ticket.id}:${manager.id}`}
+                      workspaceKind={workspaceKind}
+                      workspace={workspace}
+                      organization={organization}
+                      ticket={ticket}
+                      actor={activeActor}
+                      onCreate={(input) => props.onCreateChild(input, ticket.key)}
+                    />
+                  )}
+                {assigned &&
+                  ticket.state.status === 'in-progress' &&
+                  ticket.state.claimedByAgentId === manager.id && <DelegationForm {...props} />}
+              </>
+            )}
           </div>
           {variant === 'page' && (
             <aside className="overview-side" aria-label="Activity summary">
@@ -1000,45 +1021,51 @@ export function TicketDetail(props: TicketDetailProps) {
             ))}
           </ol>
 
-          {isRoot && ticket.boardId === board.id && (activeActor.kind === 'owner' || assigned) && (
-            <form
-              className="composer"
-              onSubmit={(event) => {
-                void handleReplySubmit(event);
-              }}
-            >
-              <div className="field">
-                <label htmlFor={`${idPrefix}-reply-${ticket.key}`}>
-                  {activeActor.kind === 'agent' ? `Follow-up as ${manager.name}` : 'Reply as Owner'}
-                </label>
-                <textarea
-                  id={`${idPrefix}-reply-${ticket.key}`}
-                  rows={variant === 'drawer' ? 2 : 3}
-                  disabled={sending}
-                  value={draft.body}
-                  placeholder={
-                    activeActor.kind === 'agent'
-                      ? `Ask the owner a follow-up on ${ticket.key}…`
-                      : `Reply to ${manager.name} on ${ticket.key}…`
-                  }
-                  onChange={(event) => {
-                    updateDraftBody(event.target.value);
+          {props.mode === 'live'
+            ? props.composer
+            : isRoot &&
+              ticket.boardId === board.id &&
+              (activeActor.kind === 'owner' || assigned) && (
+                <form
+                  className="composer"
+                  onSubmit={(event) => {
+                    void handleReplySubmit(event);
                   }}
-                />
-              </div>
-              {composerError && (
-                <div className="failure" role="alert">
-                  {composerError}
-                </div>
+                >
+                  <div className="field">
+                    <label htmlFor={`${idPrefix}-reply-${ticket.key}`}>
+                      {activeActor.kind === 'agent'
+                        ? `Follow-up as ${manager.name}`
+                        : 'Reply as Owner'}
+                    </label>
+                    <textarea
+                      id={`${idPrefix}-reply-${ticket.key}`}
+                      rows={variant === 'drawer' ? 2 : 3}
+                      disabled={sending}
+                      value={draft.body}
+                      placeholder={
+                        activeActor.kind === 'agent'
+                          ? `Ask the owner a follow-up on ${ticket.key}…`
+                          : `Reply to ${manager.name} on ${ticket.key}…`
+                      }
+                      onChange={(event) => {
+                        updateDraftBody(event.target.value);
+                      }}
+                    />
+                  </div>
+                  {composerError && (
+                    <div className="failure" role="alert">
+                      {composerError}
+                    </div>
+                  )}
+                  <div className="composer-actions">
+                    <span className="composer-actor">Sending as {actorLabel}</span>
+                    <button className="btn btn-primary" type="submit" disabled={sending}>
+                      {sending ? 'Sending…' : 'Send reply'}
+                    </button>
+                  </div>
+                </form>
               )}
-              <div className="composer-actions">
-                <span className="composer-actor">Sending as {actorLabel}</span>
-                <button className="btn btn-primary" type="submit" disabled={sending}>
-                  {sending ? 'Sending…' : 'Send reply'}
-                </button>
-              </div>
-            </form>
-          )}
         </div>
       )}
 
@@ -1117,14 +1144,15 @@ export function TicketDetail(props: TicketDetailProps) {
           <div className="drawer-title-block">
             <div className="drawer-title-row">
               <h2 className="drawer-title">{ticket.openingMessage}</h2>
-              {canClaimTicket(activeActor, manager, organization.agents, ticket) &&
+              {props.mode !== 'live' &&
+                canClaimTicket(activeActor, manager, organization.agents, ticket) &&
                 ticket.state.status === 'todo' && (
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
                     disabled={claiming}
                     onClick={() => {
-                      onClaimTicket(ticket.id);
+                      props.onClaimTicket(ticket.id);
                     }}
                   >
                     Claim {ticket.key}
@@ -1195,14 +1223,15 @@ export function TicketDetail(props: TicketDetailProps) {
         </a>
         <div className="header-actions">
           <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
-          {canClaimTicket(activeActor, manager, organization.agents, ticket) &&
+          {props.mode !== 'live' &&
+            canClaimTicket(activeActor, manager, organization.agents, ticket) &&
             ticket.state.status === 'todo' && (
               <button
                 type="button"
                 className="btn btn-primary"
                 disabled={claiming}
                 onClick={() => {
-                  onClaimTicket(ticket.id);
+                  props.onClaimTicket(ticket.id);
                 }}
               >
                 Claim {ticket.key}

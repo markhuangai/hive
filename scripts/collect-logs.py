@@ -18,6 +18,9 @@ FIELDS = {
     "credentialId", "previousManagerId", "resultingManagerId", "expectedRevision",
     "observedRevision", "resultingRevision", "previousScale", "resultingScale",
     "pathPart", "decisionPart", "decisionParts",
+    "stage", "ticketId", "ticketKey", "requestedKey", "eligibleTicketId", "activeTicketId",
+    "executionAttemptId", "targetCapacity", "messageId", "messageSequence",
+    "beforeState", "afterState", "replayed",
 }
 
 

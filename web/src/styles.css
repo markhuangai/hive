@@ -2582,3 +2582,41 @@ button.primary:hover:not(:disabled),
   border-color: var(--accent);
   background: var(--active);
 }
+
+.live-tickets {
+  margin: 1rem;
+  min-width: 0;
+  padding: 1rem;
+  border-radius: var(--radius-sheet);
+  background: var(--sheet);
+  overflow-wrap: anywhere;
+}
+
+.live-drawer {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.live-drawer::backdrop {
+  background: transparent;
+}
+
+.live-tickets .drawer-backdrop,
+.live-tickets .right-drawer {
+  position: fixed;
+}
+
+.live-ticket-tools {
+  padding: 0.75rem 1rem 0;
+}
+
+.live-tickets .chat-panel,
+.live-tickets .ticket-drawer {
+  flex: 1;
+}
