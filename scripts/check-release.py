@@ -125,14 +125,14 @@ def main():
 
         fixture_server = directory / "server"
         shutil.copytree(ROOT / "server", fixture_server, ignore=shutil.ignore_patterns("target", "hive-data"))
-        fixture_assets = directory / "web/dist-live"
-        shutil.copytree(ROOT / "web/dist-live", fixture_assets)
+        fixture_assets = directory / "web/dist"
+        shutil.copytree(ROOT / "web/dist", fixture_assets)
         build = ["cargo", "build", "--release", "--locked", "--manifest-path", str(fixture_server / "Cargo.toml"), "--target-dir", str(directory / "target")]
-        entry = fixture_assets / "live.html"
+        entry = fixture_assets / "index.html"
         original_entry = entry.read_bytes()
         entry.unlink()
         missing_entry = subprocess.run(build, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert missing_entry.returncode != 0 and b"Run npm run build:live" in missing_entry.stderr
+        assert missing_entry.returncode != 0 and b"Run npm run build" in missing_entry.stderr
         entry.write_bytes(original_entry)
         asset = fixture_assets / references.paths[0].lstrip("/")
         saved = asset.read_bytes()
@@ -144,7 +144,7 @@ def main():
         packaged = directory / "target/release/hive"
         before = hashlib.sha256(packaged.read_bytes()).hexdigest()
         rust_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in fixture_server.rglob("*.rs")}
-        html_path = fixture_assets / "live.html"
+        html_path = fixture_assets / "index.html"
         marker = "hive-ui-only-rebuild-proof"
         html_path.write_text(html_path.read_text().replace("</body>", f"<!-- {marker} --></body>"))
         run(*build)

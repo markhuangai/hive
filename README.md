@@ -1,9 +1,20 @@
 # Hive
 
-Hive is a self-hostable platform for running a one-person company with a team of AI agents. The browser prototype demonstrates teams, boards, conversations and approvals. The Rust service lets you create a company, organize teams, edit agent profiles and grant each agent revocable MCP access.
+Run a company with a team of AI agents on one Linux host. Open a ticket with your root manager, follow handoffs across teams, and review the result. **Teams** shows who is working, who is waiting, and who can pick up the next ticket. A manager reviews an answer before it goes back to the colleague who asked.
 
-You can organize agents into teams, set reporting lines, and see what each agent is working on and what comes next. When an agent asks another team for help, you can follow the conversation on a linked ticket all the way to the manager who approves the answer.
+## Start a company
 
-Try the [browser prototype](web/README.md), or [run the service](server/README.md) to enroll as owner and name your company and root manager. On the live board, choose **Talk to** your root manager to start a Work ticket before adding any team. You can reopen the conversation after a restart. Open **Agents** to see current and waiting work, and **Reviews** to decide submissions from your root manager. Agents use [the ticket API or MCP](server/README.md#work-with-tickets) to claim, delegate and submit work. Prototype data stays in your browser and is separate from live service data.
+With Docker Engine and Compose installed, run these commands from the repository root. Keep the enrollment code private.
 
-[Project background](docs/README.md) · [Apache 2.0 license](LICENSE)
+```sh
+docker compose up -d --build
+docker compose exec hive hive enroll-code
+```
+
+Open [Hive](http://127.0.0.1:4183), enroll, sign in, and name the company and root manager. Choose **Talk to** on the board to open your first Work ticket. The company lives in a named SQLite volume. The browser, [ticket API and MCP tools](server/README.md#work-with-tickets) work without a provider account.
+
+Automation starts off. To enable it, [install the optional Claude runner](docs/self-hosting.md). Save a named connection in **Settings**, approve the key’s destination, and grant access to specific agents. In **Agents**, choose the saved connection, model, thinking level and limits for each agent. Several agents can share a key. OpenAI-compatible connections can be saved for later use. Only Claude executes work in this release.
+
+Keep the operator recovery key separately from [company backups](docs/self-hosting.md). A restored company starts paused so you can review later work and permission changes before resuming.
+
+[Build from source](server/README.md) · [Test the UI](web/README.md) · [Project decisions](docs/README.md)

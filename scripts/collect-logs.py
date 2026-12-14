@@ -9,6 +9,12 @@ from pathlib import Path
 import sys
 
 FIELDS = {
+    "snapshotId", "cutoff", "sourceInstallationId", "manifestSha256", "databaseSha256", "credentialCount",
+    "outstandingCount", "paused", "firstSequence", "lastSequence", "reportSha256", "installationId",
+    "vaultId", "recoveryKeyId", "connectionId", "destinationRevision", "keyId", "keyVersion", "scope",
+    "grant", "model", "effort", "effectiveEffort", "adapter", "sdkVersion", "maxTurns", "seconds",
+    "generation", "budget", "tool", "subtype", "usage", "fence", "actionKind", "providerStatus", "admitted",
+    "attemptId", "runnerInstance", "leaseUntil", "inputTokens", "outputTokens", "costUsd",
     "timestamp", "level", "target", "event", "outcome", "reason", "operationId",
     "requestId", "parentOperationId", "sessionPresent", "instanceId", "sequence", "elapsedMs", "transport", "routeFamily",
     "ownerId", "status", "committed", "attempt", "appVersion", "schemaVersion",

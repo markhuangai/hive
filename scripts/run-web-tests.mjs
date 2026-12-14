@@ -8,9 +8,11 @@ import { capturedLogs, monitorProcess, stopProcesses, waitForService } from '../
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const directory = await mkdtemp(join(tmpdir(), 'hive-web-integration-'));
 const binary = join(root, 'server/target/release/hive');
+const needsRunner = process.argv.includes('integration') || process.argv.includes('--coverage');
+const runner = needsRunner ? await (await import('../web/e2e/live/runner.ts')).startRunner() : null;
 const collector = spawn('python3', [join(root, 'scripts/collect-logs.py'), join(directory, 'logs')], { stdio: ['pipe', 'ignore', 'inherit'] });
 const collectorProcess = monitorProcess(collector, 'Diagnostic collector');
-const service = spawn(binary, ['serve', '--data-dir', directory, '--listen', '127.0.0.1:0'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, HIVE_LOG: 'info' } });
+const service = spawn(binary, ['serve', '--data-dir', directory, '--listen', '127.0.0.1:0'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...runner?.environment, HIVE_LOG: 'info' } });
 const serviceProcess = monitorProcess(service, 'Hive service');
 try {
   if (!service.stderr || !collector.stdin) throw new Error('Missing diagnostic pipes');
@@ -18,8 +20,9 @@ try {
   service.stderr.pipe(collector.stdin);
   const url = await ready;
   const code = execFileSync(binary, ['enroll-code', '--data-dir', directory], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  if (runner) await runner.script([{ text: 'Metadata' }, { stall: true }]);
   const child = spawn(process.execPath, [join(root, 'web/node_modules/vitest/vitest.mjs'), 'run', ...process.argv.slice(2)], {
-    cwd: join(root, 'web'), stdio: 'inherit', env: { ...process.env, HIVE_TEST_API: url, HIVE_TEST_CODE: code },
+    cwd: join(root, 'web'), stdio: 'inherit', env: { ...process.env, HIVE_TEST_API: url, HIVE_TEST_CODE: code, HIVE_TEST_PROVIDER: runner?.url },
   });
   process.exitCode = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', (code) => accept(code ?? 1)); });
 } catch (error) {
@@ -30,6 +33,14 @@ try {
   for (const result of stopped) {
     if (result.status === 'rejected') {
       console.error('Integration subprocess shutdown failed:', result.reason.message);
+      process.exitCode = 1;
+    }
+  }
+  if (runner) {
+    try {
+      await runner.close();
+    } catch (error) {
+      console.error('Runner shutdown failed:', error.message);
       process.exitCode = 1;
     }
   }

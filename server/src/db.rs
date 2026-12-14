@@ -11,7 +11,7 @@ use sqlx::{
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 7;
 
 pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -64,4 +64,13 @@ pub async fn open(path: &Path) -> Result<SqlitePool, Box<dyn std::error::Error +
         .await?;
     sqlx::migrate!().run(&pool).await?;
     Ok(pool)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut out, "{byte:02x}").expect("writing a string cannot fail");
+    }
+    out
 }

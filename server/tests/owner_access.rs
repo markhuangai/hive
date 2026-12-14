@@ -90,7 +90,7 @@ async fn fresh_instance_reports_uninitialized_identity() {
         .await;
     assert_eq!(invalid.status(), 422);
     let absent_owner = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(absent_owner.status(), 401);
     service.stop();
@@ -306,7 +306,10 @@ async fn enrollment_is_atomic_codes_expire_and_identity_survives_restart() {
     let expired = service.code(1);
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let response = service
-        .post("/api/enroll", json!({"code":expired,"password":PASSWORD}))
+        .post(
+            "/api/enroll",
+            json!({"code":expired,"password":test_password()}),
+        )
         .await;
     assert_eq!(response.status(), 409);
     assert_eq!(
@@ -315,8 +318,14 @@ async fn enrollment_is_atomic_codes_expire_and_identity_survives_restart() {
     );
     let code = service.code(600);
     let (a, b) = tokio::join!(
-        service.post("/api/enroll", json!({"code":code,"password":PASSWORD})),
-        service.post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+        service.post(
+            "/api/enroll",
+            json!({"code":code,"password":test_password()})
+        ),
+        service.post(
+            "/api/enroll",
+            json!({"code":code,"password":test_password()})
+        )
     );
     assert_eq!(
         [a.status().as_u16(), b.status().as_u16()]
@@ -326,7 +335,10 @@ async fn enrollment_is_atomic_codes_expire_and_identity_survives_restart() {
         1
     );
     let replay = service
-        .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+        .post(
+            "/api/enroll",
+            json!({"code":code,"password":test_password()}),
+        )
         .await;
     assert_eq!(replay.status(), 409);
     assert_eq!(replay.json::<Value>().await.unwrap()["code"], "code-used");
@@ -335,7 +347,7 @@ async fn enrollment_is_atomic_codes_expire_and_identity_survives_restart() {
         .await;
     assert_eq!(bad.status(), 401);
     let login = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(login.status(), 200);
     let cookies = login.headers().get("set-cookie").unwrap().to_str().unwrap();
@@ -362,12 +374,12 @@ async fn enrollment_is_atomic_codes_expire_and_identity_survives_restart() {
         401
     );
     let login = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(login.json::<Value>().await.unwrap()["ownerId"], owner);
     service.stop();
     let logs = service.logs();
-    for secret in [&code, &expired, PASSWORD] {
+    for secret in [&code, &expired, test_password()] {
         assert!(!logs.contains(secret), "service logs protect secrets");
     }
     assert!(logs.contains("code-used") && logs.contains("code-expired"));
@@ -385,7 +397,10 @@ async fn enrollment_rolls_back_the_owner_when_code_consumption_fails() {
     .unwrap();
     sqlx::query("CREATE TRIGGER reject_consumption BEFORE UPDATE ON enrollment_codes BEGIN SELECT RAISE(ABORT, 'acceptance-consumption-failure'); END").execute(&pool).await.unwrap();
     let response = service
-        .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+        .post(
+            "/api/enroll",
+            json!({"code":code,"password":test_password()}),
+        )
         .await;
     assert_eq!(response.status(), 500);
     assert_eq!(
@@ -424,21 +439,24 @@ async fn enrollment_rolls_back_the_owner_when_code_consumption_fails() {
     service.stop();
     let logs = service.logs();
     assert!(logs.contains("ERROR") && logs.contains("storage-failed"));
-    assert!(!logs.contains(&code) && !logs.contains(PASSWORD));
+    assert!(!logs.contains(&code) && !logs.contains(test_password()));
 }
 
 async fn mcp_credential(service: &Service) -> String {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -466,13 +484,16 @@ async fn browser_activity_renews_a_seven_day_session_until_expiry() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     let login = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(login.status(), 200);
     assert!(
@@ -550,14 +571,17 @@ async fn renewal_failure_preserves_a_committed_credential_response() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -617,14 +641,17 @@ async fn settling_an_unseen_mint_cancels_the_delayed_original() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -672,14 +699,17 @@ async fn pending_mint_and_early_snapshot_reconcile_only_after_settlement() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -858,13 +888,16 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     let owner = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await
         .json::<Value>()
         .await
@@ -986,6 +1019,8 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
             "identity",
             "organization_edit",
             "organization_read",
+            "provider_configure",
+            "provider_settings",
             "ticket_board",
             "ticket_child",
             "ticket_claim",
@@ -1045,7 +1080,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
     let logs = service.logs();
     assert!(!logs.contains(token));
     assert!(!logs.contains(&code));
-    assert!(!logs.contains(PASSWORD));
+    assert!(!logs.contains(test_password()));
     assert!(logs.contains("credential-revoked"));
     let events: Vec<Value> = logs
         .lines()
@@ -1094,7 +1129,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .unwrap();
     assert_eq!(start["requestId"], rejected["requestId"]);
     assert_eq!(start["instanceId"], rejected["instanceId"]);
-    assert_eq!(rejected["schemaVersion"], 5);
+    assert_eq!(rejected["schemaVersion"], 7);
     assert_eq!(rejected["uiBuild"].as_str().unwrap().len(), 64);
     assert!(rejected["timestamp"].as_str().unwrap().contains('T'));
     assert!(events.iter().any(|event| event["event"] == "identity"
@@ -1259,14 +1294,17 @@ async fn stale_revocation_does_not_revoke_a_replacement_credential() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
     );
     assert_eq!(
         service
-            .post("/api/sign-in", json!({"password":PASSWORD}))
+            .post("/api/sign-in", json!({"password":test_password()}))
             .await
             .status(),
         200
@@ -1343,7 +1381,10 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
     let code = service.code(600);
     assert_eq!(
         service
-            .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+            .post(
+                "/api/enroll",
+                json!({"code":code,"password":test_password()})
+            )
             .await
             .status(),
         200
@@ -1356,7 +1397,7 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
     .unwrap();
     sqlx::query("CREATE TRIGGER reject_duplicate_session_save BEFORE UPDATE ON tower_sessions BEGIN SELECT RAISE(ABORT, 'duplicate-session-save'); END").execute(&pool).await.unwrap();
     let login = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(
         login.status(),
@@ -1380,7 +1421,7 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
         .unwrap();
     sqlx::query("CREATE TRIGGER reject_session_insert BEFORE INSERT ON tower_sessions BEGIN SELECT RAISE(ABORT, 'acceptance-session-failure'); END").execute(&pool).await.unwrap();
     let failed = service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     assert_eq!(failed.status(), 500);
     assert!(!failed.headers().contains_key("set-cookie"));
@@ -1402,7 +1443,7 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
     let missing = reqwest::Client::new()
         .post(service.url("/api/sign-in"))
         .header("Origin", &service.base)
-        .json(&json!({"password":PASSWORD}))
+        .json(&json!({"password":test_password()}))
         .send()
         .await
         .unwrap();
@@ -1434,7 +1475,7 @@ async fn sign_in_persists_once_and_reports_a_failed_session_insert() {
     assert_eq!(missing["committed"], false);
     assert_eq!(missing["reason"], "session-delete-sqlite-1");
     let logs = service.logs();
-    for secret in [PASSWORD, code.as_str(), "acceptance-session-failure"] {
+    for secret in [test_password(), code.as_str(), "acceptance-session-failure"] {
         assert!(
             !logs.contains(secret),
             "session diagnostics exclude raw values"
@@ -1447,10 +1488,13 @@ async fn shutdown_closes_an_open_legacy_mcp_stream() {
     let mut service = Service::start().await;
     let code = service.code(600);
     service
-        .post("/api/enroll", json!({"code":code,"password":PASSWORD}))
+        .post(
+            "/api/enroll",
+            json!({"code":code,"password":test_password()}),
+        )
         .await;
     service
-        .post("/api/sign-in", json!({"password":PASSWORD}))
+        .post("/api/sign-in", json!({"password":test_password()}))
         .await;
     let operation = uuid::Uuid::new_v4().to_string();
     let mint: Value = service
@@ -1633,7 +1677,7 @@ async fn session_activity_is_scoped_to_one_authenticated_browser() {
         other
             .post(service.url("/api/sign-in"))
             .header("Origin", &service.base)
-            .json(&json!({"password":PASSWORD}))
+            .json(&json!({"password":test_password()}))
             .send()
             .await
             .unwrap()

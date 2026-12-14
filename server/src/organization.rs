@@ -399,6 +399,16 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) async fn require_active(db: &mut SqliteConnection) -> Result<(), Error> {
+    if sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+        .fetch_one(db)
+        .await?
+    {
+        return Err(Error::Conflict("paused"));
+    }
+    Ok(())
+}
+
 pub async fn edit(
     pool: &SqlitePool,
     principal: &Principal,
@@ -409,6 +419,7 @@ pub async fn edit(
         return Err(Error::OwnerRequired);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_active(&mut tx).await?;
     let mut snapshot = read_from(&mut tx, principal.owner_id())
         .await?
         .ok_or(Error::Conflict("company-uninitialized"))?;
@@ -820,50 +831,7 @@ pub async fn directory(
     let snapshot = read_from(&mut tx, principal.owner_id())
         .await?
         .ok_or(Error::Conflict("company-uninitialized"))?;
-    let caller = match principal {
-        Principal::Owner { .. } => None,
-        Principal::Agent { agent_id, .. } => {
-            if !snapshot
-                .organization
-                .agents
-                .iter()
-                .any(|agent| &agent.id.0 == agent_id)
-            {
-                return Err(Error::Invalid("invalid-agent"));
-            }
-            Some(agent_id.as_str())
-        }
-    };
-    let mut colleagues = Vec::new();
-    for agent in &snapshot.organization.agents {
-        if caller == Some(agent.id.0.as_str()) {
-            continue;
-        }
-        let manager = if agent.kind == AgentKind::Manager {
-            &agent.id
-        } else {
-            agent
-                .manager_id
-                .as_ref()
-                .ok_or(Error::Invalid("invalid-manager"))?
-        };
-        let board = snapshot
-            .organization
-            .boards
-            .iter()
-            .find(|board| &board.owner_agent_id == manager)
-            .ok_or(Error::Invalid("invalid-board"))?;
-        colleagues.push(Colleague {
-            id: agent.id.clone(),
-            name: agent.name.clone(),
-            kind: agent.kind,
-            manager_id: agent.manager_id.clone(),
-            team_name: board.team_name.clone(),
-            prefix: board.prefix.clone(),
-            responsibilities: agent.responsibilities.clone(),
-            scale: agent.scale,
-        });
-    }
+    let colleagues = colleagues(&snapshot, principal)?;
     tx.commit().await?;
     for (index, colleague) in colleagues.iter().enumerate() {
         let mut details = fields(principal);
@@ -920,6 +888,7 @@ pub async fn mint_agent_credential(
         return Err(Error::Invalid("invalid-agent"));
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_active(&mut tx).await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents JOIN companies ON companies.id=agents.company_id WHERE agents.id=? AND companies.owner_id=?)")
         .bind(&input.agent_id.0).bind(principal.owner_id()).fetch_one(&mut *tx).await?;
     if !exists {
@@ -1130,4 +1099,55 @@ pub async fn setup(
     tx.commit().await?;
     log_setup(operation, principal, &result, "created", true);
     Ok((result, true))
+}
+
+pub(crate) fn colleagues(
+    snapshot: &Snapshot,
+    principal: &Principal,
+) -> Result<Vec<Colleague>, Error> {
+    let caller = match principal {
+        Principal::Owner { .. } => None,
+        Principal::Agent { agent_id, .. } => {
+            if !snapshot
+                .organization
+                .agents
+                .iter()
+                .any(|agent| &agent.id.0 == agent_id)
+            {
+                return Err(Error::Invalid("invalid-agent"));
+            }
+            Some(agent_id.as_str())
+        }
+    };
+    let mut colleagues = Vec::new();
+    for agent in &snapshot.organization.agents {
+        if caller == Some(agent.id.0.as_str()) {
+            continue;
+        }
+        let manager = if agent.kind == AgentKind::Manager {
+            &agent.id
+        } else {
+            agent
+                .manager_id
+                .as_ref()
+                .ok_or(Error::Invalid("invalid-manager"))?
+        };
+        let board = snapshot
+            .organization
+            .boards
+            .iter()
+            .find(|board| &board.owner_agent_id == manager)
+            .ok_or(Error::Invalid("invalid-board"))?;
+        colleagues.push(Colleague {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            kind: agent.kind,
+            manager_id: agent.manager_id.clone(),
+            team_name: board.team_name.clone(),
+            prefix: board.prefix.clone(),
+            responsibilities: agent.responsibilities.clone(),
+            scale: agent.scale,
+        });
+    }
+    Ok(colleagues)
 }

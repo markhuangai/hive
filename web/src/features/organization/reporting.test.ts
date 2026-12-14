@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { newAgentId } from '../agents/agent';
 import { deriveTicketPrefix, newBoardId } from '../tickets/board';
 import { newCompanyId } from './company';
-import { applyOrganizationChange, validateOrganization, type Organization } from './reporting';
+import { OrganizationSchema, validateOrganization, type Organization } from './reporting';
 
 function company() {
   const companyId = newCompanyId();
@@ -70,25 +70,34 @@ describe('reporting rules', () => {
   });
 
   it('preserves historical prefixes even when no current board uses them', () => {
-    const { org, root, issued } = company();
+    const { org, issued } = company();
     const prefix = deriveTicketPrefix('Finance');
     org.prefixes.push({ ...issued, prefix, boardId: newBoardId() });
     expect(validateOrganization(org)).toBeNull();
+    expect(OrganizationSchema.parse(org).prefixes).toEqual(org.prefixes);
     expect(
-      applyOrganizationChange(org, {
-        actor: { kind: 'owner' },
-        expectedRevision: 0,
-        change: {
-          kind: 'team',
-          agentId: newAgentId(),
-          managerId: root.id,
-          teamName: 'Finance',
-          prefix,
-          name: 'Maya',
-          role: 'Lead',
-          responsibilities: 'Reporting',
-        },
-      }),
-    ).toEqual({ status: 'rejected', reason: 'prefix-taken' });
+      OrganizationSchema.safeParse({ ...org, prefixes: [...org.prefixes, issued] }).success,
+    ).toBe(false);
   });
+});
+
+it('rejects a stored reporting cycle before rendering a live snapshot', () => {
+  const { org, root, board, issued } = company();
+  const child = { ...root, id: newAgentId(), managerId: root.id };
+  child.managerId = child.id;
+  const finance = {
+    ...board,
+    id: newBoardId(),
+    ownerAgentId: child.id,
+    prefix: deriveTicketPrefix('Finance'),
+  };
+  const data = {
+    ...org,
+    agents: [root, child],
+    boards: [board, finance],
+    prefixes: [issued, { ...issued, boardId: finance.id, prefix: finance.prefix }],
+  };
+  expect(OrganizationSchema.safeParse(data).success).toBe(false);
+  child.managerId = root.id;
+  expect(OrganizationSchema.safeParse(data).success).toBe(true);
 });

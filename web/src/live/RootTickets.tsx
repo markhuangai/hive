@@ -252,14 +252,12 @@ export function RootTickets({
     workspaceKind: 'owner' as const,
     activeActor: owner,
     actionError: null,
-    claiming: false,
   };
   const detailProps = {
     ...shared,
     onStartReview: review.save,
     onDecideReview: review.save,
     organization,
-    mode: 'live' as const,
     composer:
       active?.ticket.state.status !== 'done' &&
       (active?.ticket.requester.kind === 'owner' || active?.ticket.escalationLink) ? (
@@ -322,7 +320,6 @@ export function RootTickets({
           onOpenChatDrawer={() => {
             select({ kind: 'chat', key: null });
           }}
-          onClaimTicket={() => {}}
         />
       </div>
       {drawer && (
@@ -338,7 +335,6 @@ export function RootTickets({
             {drawer.kind === 'chat' ? (
               <RootChatPanel
                 {...shared}
-                mode="live"
                 composer={selected?.state.status === 'done' ? <></> : composer}
                 tickets={tickets}
                 threadError={null}
@@ -346,7 +342,6 @@ export function RootTickets({
                 selectedDetail={active}
                 detailLoading={!!key && !active}
                 detailError={failure && !active ? failure : null}
-                claimError={null}
                 onSelectThread={(id) => {
                   select({ kind: 'chat', key: tickets.find((t) => t.id === id)?.key ?? null });
                 }}

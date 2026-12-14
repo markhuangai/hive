@@ -116,9 +116,9 @@ for (const terminated of [false, true]) {
           resolve(root, 'scripts/run-web-tests.mjs'),
           '--project',
           'unit',
-          'store.test.ts',
+          'routing.test.ts',
           '-t',
-          'cannot append messages',
+          'parses board and ticket routes for the owner',
         ],
         { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(20_000) },
       );

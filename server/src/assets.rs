@@ -5,11 +5,11 @@ use axum::{
 };
 
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../web/dist-live/"]
+#[folder = "../web/dist/"]
 pub struct Assets;
 
 pub async fn index() -> Response {
-    let page = Assets::get("live.html").expect("entry validated at build time");
+    let page = Assets::get("index.html").expect("entry validated at build time");
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         page.data,

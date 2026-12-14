@@ -1,0 +1,51 @@
+services:
+  hive:
+    environment:
+      HIVE_SERVICE_KEY_FILE: /run/secrets/service
+      HIVE_SOCKET_DIR: /run/hive
+      HIVE_RECOVERY_KEY_ID: ${HIVE_RECOVERY_KEY_ID:?provide the public key fingerprint}
+    group_add: ["${HIVE_SERVICE_GID:-10001}"]
+    secrets: [service]
+    volumes:
+      - sockets:/run/hive
+  runner:
+    profiles: [runner]
+    build: runners/claude
+    environment:
+      HIVE_LOG: ${HIVE_LOG:-info}
+      HIVE_SOCKET_DIR: /run/hive
+      HIVE_SERVICE_KEY_FILE: /run/secrets/service
+      HIVE_RECOVERY_KEY_FILE: /run/secrets/recovery
+      HIVE_PROVIDER_RETRIES: ${HIVE_PROVIDER_RETRIES:-1}
+    secrets: [service, recovery]
+    volumes:
+      - sockets:/run/hive
+    networks: [hive]
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    # Change worker identity, manage private temporary files, and stop children across UIDs.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+    healthcheck:
+      test: ["CMD", "node", "src/health.ts"]
+      interval: 10s
+      timeout: 4s
+      start_period: 10s
+      start_interval: 1s
+      retries: 3
+    tmpfs:
+      - /tmp:mode=1777
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "4"
+volumes:
+  sockets:
+secrets:
+  service:
+    file: ${HIVE_SERVICE_FILE:?provide the service credential file}
+  recovery:
+    file: ${HIVE_RECOVERY_FILE:?provide the private recovery key file}

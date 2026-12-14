@@ -13,7 +13,6 @@ interface AgentFormProps {
   target: 'team' | 'sme' | Agent;
   organization: Organization;
   store: Pick<WorkspaceStore, 'saveOrganization'>;
-  service?: boolean;
   owner: OwnerActor;
   onSaved: (organization: Organization) => void;
   onCancel?: () => void;
@@ -28,7 +27,7 @@ const rejectionMessages: Record<RejectionReason, string> = {
   'invalid-agent': 'This agent is no longer available.',
   'invalid-root': 'Only the root manager can report to the owner.',
   'invalid-board': 'The manager must have a team board.',
-  'owner-required': 'Switch to Owner to make changes.',
+  'owner-required': 'Only the owner can make changes.',
   'invalid-input': 'Check the profile fields and try again.',
 };
 
@@ -39,7 +38,6 @@ export function AgentForm({
   owner,
   onSaved,
   onCancel,
-  service = false,
 }: AgentFormProps) {
   const agent = typeof target === 'string' ? null : target;
   const managers = organization.agents.filter(
@@ -114,7 +112,7 @@ export function AgentForm({
       onSaved(result.organization);
     } else if (result.status === 'failed') {
       setError({
-        message: `Hive couldn’t save this profile (${result.failure.errorType}). ${service ? 'Reconnect and try again.' : 'Check browser storage and reload.'}`,
+        message: `Hive couldn’t save this profile (${result.failure.errorType}). Reconnect and try again.`,
       });
     } else if (result.reason === 'stale-revision') {
       setError({ message: rejectionMessages[result.reason], stale: true });

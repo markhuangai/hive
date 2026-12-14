@@ -1,12 +1,10 @@
 import type { MouseEvent } from 'react';
 import { formatRoute } from '../../routing';
-import type { WorkspaceKind } from '../../workspace/database';
+import type { WorkspaceKind } from '../../routing';
 import type { Agent } from '../agents/agent';
 import {
   formatActorName,
   formatTicketKind,
-  canClaimTicket,
-  type Actor,
   type Ticket,
   type TicketId,
   type TicketKey,
@@ -15,14 +13,10 @@ import {
 interface TicketCardProps {
   workspaceKind: WorkspaceKind;
   ticket: Ticket;
-  manager: Agent;
   agents: readonly Agent[];
-  activeActor: Actor;
-  claiming: boolean;
   selected: boolean;
   onOpenTicket: (ticketKey: TicketKey) => void;
   onSelectTicket: (ticketId: TicketId) => void;
-  onClaimTicket: (ticketId: TicketId) => void;
 }
 
 function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
@@ -32,14 +26,10 @@ function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
 export function TicketCard({
   workspaceKind,
   ticket,
-  manager,
   agents,
-  activeActor,
-  claiming,
   selected,
   onOpenTicket,
   onSelectTicket,
-  onClaimTicket,
 }: TicketCardProps) {
   const href = formatRoute({ kind: 'ticket', workspace: workspaceKind, ticketKey: ticket.key });
   const isInProgress = ticket.state.status === 'in-progress';
@@ -113,20 +103,6 @@ export function TicketCard({
           </div>
         </a>
       </div>
-      {canClaimTicket(activeActor, manager, agents, ticket) && ticket.state.status === 'todo' && (
-        <div className="ticket-card-actions">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={claiming}
-            onClick={() => {
-              onClaimTicket(ticket.id);
-            }}
-          >
-            Claim {ticket.key}
-          </button>
-        </div>
-      )}
     </article>
   );
 }

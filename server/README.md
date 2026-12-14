@@ -4,12 +4,12 @@ Use Rust 1.100.1 and Node 24. Build the browser assets before compiling the serv
 
 ```sh
 npm ci --prefix ../web
-npm run build:live --prefix ../web
+npm run build --prefix ../web
 cargo build --release --locked
 ./target/release/hive serve --data-dir ./hive-data
 ```
 
-The service binds to `127.0.0.1:4183`. It serves the embedded UI, browser API and `/mcp` from the same listener. The executable needs no Node, build tree or external frontend files at runtime. The separate prototype remains available through `web/`.
+The service binds to `127.0.0.1:4183`. It serves the embedded UI, browser API and `/mcp` from the same listener. The executable needs no Node, build tree or external frontend files at runtime.
 
 ## Claim the instance
 
@@ -56,17 +56,23 @@ x-operation-id: 7b61a4a9-5300-46b3-b352-c6011effe882
 {"operationId":"7b61a4a9-5300-46b3-b352-c6011effe882","body":"Forecast revenue."}
 ```
 
-Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID and complete original payload, including target, expected versions and attempt IDs. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. A blocking request or submission releases the slot. There is no automated execution.
+Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID and complete original payload, including target, expected versions and attempt IDs. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. A blocking request or submission releases the slot. Automation is optional and starts off.
 
 Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GET /api/directory` to compare direct reports’ responsibilities and read `orgRevision`. Read the ticket before delegation. Pass `expectedRevision`, `expectedActivityCount`, `expectedMessageCount`, `expectedAttemptId`, `recipientId`, `title` and `outcome`. Use `context` to explain the choice. Read `ticket_work` before claiming a review or clarification. Use its action ID and the returned execution attempt when acting. Reviews require the exact revision ID and number.
 
 Follow [the live workflow](../docs/adr/0011-ticket-workflow.md) for dispatch and visibility. For delayed decisions, compare `respondentId` or `reviewerId` with the caller, then check `activeCount` against `targetCapacity`. Follow `originTicketId`, `blockerId`, `beforeCount`, `afterCount` and `deliveryId` to verify which wait cleared.
 
-Back up the stopped data directory before upgrading. Schema 5 migrates existing claims, threads and receipts and separates the issuing board from the current board. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
+Back up the stopped data directory before upgrading. Schema 7 preserves the claims, threads and receipts from schema 5. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
+
+## Optional automation
+
+Follow the [operator guide](../docs/self-hosting.md) to install the runner. The owner reads `GET /api/providers` or MCP `provider_settings`. Use `POST /api/providers` with a new operation UUID, the expected catalog revision and a typed change. MCP `provider_configure` accepts binding and off changes. An agent cannot change its own settings. Model metadata requires an explicit `POST /api/providers/model` with current permission. No discovery occurs on a catalog read.
+
+Read `GET /api/runtime` for the attempt ID, claim outcome and tool. The owner can post cancel, resolve or retry to the same path. For an unconfirmed write read `GET /api/providers/operations/{id}`. An explicit POST to that path returns an existing receipt or cancels any uncommitted write. Never retry an uncertain attempt before comparing Hive history, runner events and provider admissions. [Execution and recovery decision](../docs/adr/0012-live-runtime.md)
 
 ## Remote access and recovery
 
-Put TLS on a reverse proxy. Keep the service listener reachable only by that proxy and trusted host processes. Configure an exact HTTPS public origin with `--public-origin https://hive.example`; this enables Secure cookies. Preserve the public Host header. The service does not trust forwarded headers and requires a matching Origin on browser writes. Native MCP clients may omit Origin. A non-loopback listener requires a configured public origin. Protect the data directory with host filesystem permissions.
+Put TLS on a reverse proxy. Keep the service listener reachable only by that proxy and trusted host processes. Configure an exact HTTPS public origin with `--public-origin https://hive.example`; this enables Secure cookies. Preserve the public Host header. The service does not trust forwarded headers and requires a matching Origin on browser writes. Native MCP clients may omit Origin. Outside the dedicated loopback-published Compose network, a non-loopback listener requires a configured public origin. Protect the data directory with host filesystem permissions.
 
 Stop Hive and back up the complete data directory, including any SQLite WAL files, before an upgrade. Migration failure prevents the listener from starting. A prior binary refuses a newer schema. To roll back a schema upgrade, restore a compatible backup while the service is stopped and use its matching binary. Do not edit migration records to make a binary start.
 
@@ -77,8 +83,9 @@ Browser sign-in survives a restart. After seven days without a successful authen
 ## Verify it
 
 ```sh
+npm ci --prefix ../runners/claude
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo llvm-cov --locked --include-build-script --fail-under-lines 90 --json --summary-only --output-path target/coverage.json
 cargo build --release --locked

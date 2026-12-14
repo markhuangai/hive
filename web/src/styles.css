@@ -2620,3 +2620,44 @@ button.primary:hover:not(:disabled),
 .live-tickets .ticket-drawer {
   flex: 1;
 }
+
+.provider-area {
+  display: grid;
+  max-width: 52rem;
+  min-width: 0;
+  gap: 1rem;
+  margin: 1.5rem 0;
+  padding: 0;
+  border: 0;
+  overflow-wrap: anywhere;
+}
+
+.provider-area :is(h2, h3, fieldset, section, p) {
+  margin: 0;
+}
+
+.provider-area .agent-work-panel {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.provider-area .agent-work-heading {
+  flex-wrap: wrap;
+}
+
+.provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.provider-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 1rem;
+}
+
+.provider-area small {
+  color: var(--muted);
+}

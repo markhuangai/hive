@@ -1,5 +1,5 @@
 import { test, expect } from './service';
-import { company } from './workflow';
+import { company, ticketResult } from './workflow';
 test('a delegated quote retains its brief and appears on the receiving board after restart', async ({
   live,
   page,
@@ -20,4 +20,47 @@ test('a delegated quote retains its brief and appears on the receiving board aft
   await page.getByRole('link', { name: 'Agents', exact: true }).click();
   await page.getByRole('link', { name: 'Ben', exact: true }).click();
   await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
+});
+
+test('peer Work has independent links and brief questions return to the author', async ({
+  live,
+  page,
+}) => {
+  const c = await company(page, live);
+  await c.handoff('Rowan', 'Avery');
+  const parent = ticketResult.parse(await c.act('Avery', 'claim', 'NS-1')).ticket;
+  const brief = {
+    expectedRevision: 4,
+    expectedActivityCount: parent.activityCount,
+    expectedMessageCount: parent.messageCount,
+    expectedAttemptId: parent.state.executionAttemptId,
+    title: 'Prepare quote',
+    outcome: 'Budget by line',
+  };
+  await c.act('Avery', 'child', 'NS-1', { ...brief, recipientId: c.ids.Maya });
+  await c.act('Avery', 'delegate', 'NS-1', { ...brief, recipientId: c.ids.Ada });
+  const claim = await c.act('Maya', 'claim', 'FIN-1');
+  for (const blocking of [false, true]) {
+    const q = await c.act('Maya', 'clarify', 'FIN-1', {
+      expectedAttemptId: claim.executionAttemptId,
+      question: 'Currency?',
+      routeKind: 'brief',
+      blocking,
+    });
+    expect(q.ticket).toMatchObject({ state: { status: blocking ? 'waiting' : 'in-progress' } });
+    const d = await c.act('Avery', 'clarification_claim', 'FIN-1', {
+      clarificationId: q.clarificationId,
+    });
+    await c.act('Avery', 'direction', 'FIN-1', {
+      clarificationId: q.clarificationId,
+      expectedAttemptId: d.executionAttemptId,
+      action: 'resolve',
+      decision: 'EUR',
+    });
+  }
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  await page.getByRole('link', { name: 'Child deliverable FIN-1' }).click();
+  await expect(page.getByTestId('ticket-state')).toHaveText('To Do');
+  await page.getByRole('link', { name: 'Parent NS-1' }).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Ada');
 });

@@ -39,7 +39,15 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            runners/claude/package-lock.json
+
+      - name: Install and type-check the optional runner
+        working-directory: runners/claude
+        run: |
+          npm ci
+          npm run typecheck
 
       - name: Install UI dependencies
         working-directory: web
@@ -61,11 +69,11 @@ jobs:
         working-directory: web
         run: npm run format:check
 
-      - name: Build the isolated prototype and live UI
+      - name: Build the embedded UI
         working-directory: web
         run: |
           npm run build
-          npm run build:live
+          node --test ../scripts/unified-ui.test.mjs
 
       - name: Set up the pinned Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -89,13 +97,17 @@ jobs:
         working-directory: server
         run: cargo build --release --locked
 
+      - name: Exercise the Claude adapter with controlled HTTPS
+        working-directory: runners/claude
+        run: npm test
+
       - name: Run UI unit tests
         working-directory: web
         run: |
           node --test ../scripts/run-web-tests.test.mjs
           npm run test:unit
 
-      - name: Run UI integration tests with native Chromium storage
+      - name: Run UI integration tests against the real service
         working-directory: web
         run: npm run test:integration
 
@@ -106,6 +118,7 @@ jobs:
       - name: Run Rust unit and integration tests
         working-directory: server
         run: |
+          cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
           cargo test --locked --test owner_access
           cargo test --locked
 
@@ -126,6 +139,9 @@ jobs:
 
       - name: Exercise the executable-only package and UI-only rebuild
         run: python3 scripts/check-release.py
+
+      - name: Exercise a fresh Compose install and recovery
+        run: bash tests/self-host/compose-smoke.sh
 
       - name: Retain coverage summaries
         if: always()

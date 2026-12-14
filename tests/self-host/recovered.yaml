@@ -1,0 +1,11 @@
+services:
+  hive:
+    volumes:
+      - recovered:/data
+      - restored_sockets:/run/hive
+  runner:
+    volumes:
+      - restored_sockets:/run/hive
+volumes:
+  recovered:
+  restored_sockets:

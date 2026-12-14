@@ -4,6 +4,8 @@ status: accepted
 
 # Develop features test-first and require CI before merge
 
+[ADR 0012](0012-live-runtime.md) supersedes the prototype, IndexedDB and dual-build requirements below. Both independent coverage floors remain in force.
+
 Hive has no separate QA team. The person implementing a feature or fixing a bug owns the tests that demonstrate its behavior. Start with observable acceptance cases, including the failure and recovery paths relevant to the change. Write a test, run it to see the intended assertion fail, implement the smallest passing change, then refactor with the suite green.
 
 For example, a stale approval must leave the requester waiting. Retrying a valid approval must deliver exactly one answer. Exercise the actual ticket operation and verify the resulting state. Use a browser test when the behavior spans the board, the review inbox, or a page reload.

@@ -21,7 +21,7 @@ pub struct Dispatch {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
     pub ticket_key: String,
-    assistance_request_id: String,
+    pub(super) assistance_request_id: String,
 }
 #[derive(sqlx::FromRow)]
 struct Request {
@@ -171,8 +171,27 @@ impl Context<'_> {
         if route.router != req.router || route.receiver != req.receiver {
             return Err(Error::Conflict("route-changed"));
         }
-        self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
+        if let Some(scope) = self.scope {
+            if scope.action_id != req.id {
+                return Err(Error::Forbidden);
+            }
+        } else {
+            let settled: bool = sqlx::query_scalar(
+                "SELECT coalesce((SELECT r.status IN ('failed','cancelled','resolved')
+                 FROM ticket_actions a JOIN runtime_attempts r ON r.action_id=a.id
+                 AND r.claim_id=a.attempt_id AND r.agent_id=a.actor AND r.slot=a.slot
+                 WHERE a.id=? AND a.actor=? AND a.kind='dispatch' AND a.paused=0
+                 ORDER BY r.generation DESC LIMIT 1),0)",
+            )
+            .bind(&req.id)
+            .bind(&req.router)
+            .fetch_one(&mut *self.db)
             .await?;
+            if !settled {
+                self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
+                    .await?;
+            }
+        }
         sqlx::query("DELETE FROM ticket_actions WHERE id=?")
             .bind(&req.id)
             .execute(&mut *self.db)
@@ -296,7 +315,7 @@ impl Context<'_> {
         let mut deliveries = vec![];
         let blockers = data["blockers"].as_array_mut().ok_or(Error::Corrupt)?;
         for r in sqlx::query_as::<_, Request>(
-            "SELECT * FROM assistance WHERE origin=? ORDER BY created_ms,rowid",
+            "SELECT * FROM assistance WHERE origin=? ORDER BY created_ms,tie_order",
         )
         .bind(&row.id)
         .fetch_all(&mut *self.db)

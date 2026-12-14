@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import type { Organization } from '../organization/reporting';
-import type { ReviewDecisionResult, StartReviewResult } from '../../workspace/store';
 import {
   formatActorName,
   formatReviewStatusLabel,
@@ -22,57 +21,13 @@ export interface ReviewControlsProps {
   organization: Organization;
   activeActor: Actor;
   idPrefix: string;
-  onStartReview: (input: StartReviewInput) => Promise<StartReviewResult | LiveResult>;
-  onDecideReview: (input: ReviewDecisionInput) => Promise<ReviewDecisionResult | LiveResult>;
+  onStartReview: (input: StartReviewInput) => Promise<LiveResult>;
+  onDecideReview: (input: ReviewDecisionInput) => Promise<LiveResult>;
 }
 
 function sameActor(left: Actor, right: Actor): boolean {
   if (left.kind !== right.kind) return false;
   return left.kind === 'owner' || (right.kind === 'agent' && left.agentId === right.agentId);
-}
-
-function describeStartError(
-  result: Exclude<StartReviewResult, { status: 'review-started' | 'replayed' }>,
-): string {
-  if (result.status === 'failed') {
-    return `Hive couldn’t start the review (${result.failure.errorType}).`;
-  }
-  switch (result.reason) {
-    case 'active-slot-occupied':
-      return `Finish or release ${result.activeTicketKey} before starting another review.`;
-    case 'not-oldest-eligible-ticket':
-      return `Handle ${result.eligibleTicketKey} first to keep arrival order.`;
-    case 'wrong-reviewer':
-      return 'Only the assignee’s current direct reviewer can start this review.';
-    case 'stale-revision':
-      return 'A newer revision was submitted. Reload to review the latest revision.';
-    case 'review-already-active':
-      return 'This review is already active.';
-    default:
-      return 'Hive could not start this review. Reload and try again.';
-  }
-}
-
-function describeDecisionError(
-  result: Exclude<ReviewDecisionResult, { status: 'approved' | 'changes-requested' | 'replayed' }>,
-): string {
-  if (result.status === 'failed') {
-    return `Hive couldn’t record the review decision (${result.failure.errorType}).`;
-  }
-  switch (result.reason) {
-    case 'feedback-required':
-      return 'Enter alignment feedback before requesting changes.';
-    case 'wrong-reviewer':
-      return 'Only the assignee’s current direct reviewer can decide this revision.';
-    case 'review-claim-required':
-      return 'Start this review before recording a decision.';
-    case 'stale-revision':
-      return 'That decision targeted an older revision. Reload to review the latest revision.';
-    case 'already-decided':
-      return 'This ticket has already been approved and is final.';
-    default:
-      return 'Hive could not record this decision. Reload and try again.';
-  }
 }
 
 export function EvidenceList({ evidence }: { evidence: readonly EvidenceItem[] }) {
@@ -106,7 +61,6 @@ export function ReviewControls({
 }: ReviewControlsProps) {
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   const inReview = ticket.state.status === 'in-review' ? ticket.state : null;
   const isAuthorizedReviewer = inReview !== null && sameActor(activeActor, inReview.reviewer);
@@ -114,8 +68,7 @@ export function ReviewControls({
   async function handleStart() {
     if (!inReview || busy) return;
     setBusy(true);
-    setError(null);
-    const result = await onStartReview({
+    await onStartReview({
       actor: activeActor,
       operationId: newOperationId(),
       ticketId: ticket.id,
@@ -123,16 +76,11 @@ export function ReviewControls({
       expectedRevisionNumber: inReview.revisionNumber,
     });
     setBusy(false);
-    if (result.status === 'error' || result.status === 'saved') return;
-    if (result.status !== 'review-started' && result.status !== 'replayed') {
-      setError(describeStartError(result));
-    }
   }
 
   async function handleDecision(decision: 'approve' | 'request-changes') {
     if (!inReview || !inReview.reviewAttemptId || busy) return;
     setBusy(true);
-    setError(null);
     const result = await onDecideReview({
       actor: activeActor,
       operationId: newOperationId(),
@@ -144,16 +92,7 @@ export function ReviewControls({
       feedback: feedback.trim(),
     });
     setBusy(false);
-    if (
-      result.status === 'saved' ||
-      result.status === 'approved' ||
-      result.status === 'changes-requested' ||
-      result.status === 'replayed'
-    ) {
-      setFeedback('');
-      return;
-    }
-    if (result.status !== 'error') setError(describeDecisionError(result));
+    if (result.status === 'saved') setFeedback('');
   }
 
   if (!publicReview && (!revisions || revisions.length === 0)) {
@@ -226,12 +165,6 @@ export function ReviewControls({
             </button>
           </div>
         </div>
-      )}
-
-      {error && (
-        <p className="failure" role="alert">
-          {error}
-        </p>
       )}
 
       {revisions && revisions.length > 0 ? (

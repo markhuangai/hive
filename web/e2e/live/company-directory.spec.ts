@@ -184,3 +184,24 @@ test('late organization reads cannot undo a saved profile', async ({ page, live 
   await link(page, 'Ben').click();
   await expect(page.getByLabel('Scale', { exact: true })).toHaveValue('2');
 });
+
+test('a manager cannot report to a descendant and a stale tab cannot overwrite a profile', async ({
+  page,
+  live,
+  context,
+}) => {
+  await openBen(page, live);
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await other.getByLabel('Scale', { exact: true }).fill('3');
+  await page.getByLabel('Scale', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('Changes saved.')).toBeVisible();
+  await other.getByRole('button', { name: 'Save changes' }).click();
+  await expect(other.getByRole('alert')).toContainText('changed in another tab');
+  await link(page, 'Agents').click();
+  await link(page, 'Maya').click();
+  await page.getByLabel('Direct manager').selectOption({ label: 'Dana' });
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('alert')).toContainText('does not report to this manager');
+});

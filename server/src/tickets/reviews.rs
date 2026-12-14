@@ -22,7 +22,9 @@ enum Evidence {
 }
 impl Evidence {
     fn validate(&self) -> Result<Value> {
-        let id = id("ev");
+        self.validate_with_id(&id("ev"))
+    }
+    fn validate_with_id(&self, id: &str) -> Result<Value> {
         match self {
             Self::Note { body } => {
                 Ok(json!({"kind":"note","id":id,"body":text(body,"empty-note")?}))
@@ -44,6 +46,23 @@ impl Evidence {
         }
     }
 }
+
+pub(crate) fn valid_stored_evidence(raw: &str) -> bool {
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return false;
+    };
+    let mut ids = std::collections::HashSet::new();
+    items.into_iter().all(|mut item| {
+        let Some(Value::String(id)) = item.as_object_mut().and_then(|v| v.remove("id")) else {
+            return false;
+        };
+        valid_id(&id, "ev-")
+            && serde_json::from_value::<Evidence>(item)
+                .is_ok_and(|value| value.validate_with_id(&id).is_ok())
+            && ids.insert(id)
+    })
+}
+
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -51,8 +70,8 @@ pub struct ReviewStart {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
     pub ticket_key: String,
-    expected_revision_id: String,
-    expected_revision_number: i64,
+    pub(super) expected_revision_id: String,
+    pub(super) expected_revision_number: i64,
 }
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]

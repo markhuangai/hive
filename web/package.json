@@ -9,19 +9,17 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview",
     "typecheck": "tsc -b",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test:unit": "vitest run --project unit",
     "test:e2e": "playwright test",
-    "build:live": "tsc -b && vite build --mode live",
     "test:integration": "node ../scripts/run-web-tests.mjs --project integration",
     "test:coverage": "node ../scripts/run-web-tests.mjs --coverage"
   },
   "dependencies": {
-    "idb": "^8.0.4",
+    "jose": "6.3.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zod": "^4.6.7"
@@ -39,7 +37,6 @@
     "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
-    "fake-indexeddb": "^6.2.9",
     "globals": "^17.15.0",
     "prettier": "^3.10.2",
     "typescript": "~6.0.3",

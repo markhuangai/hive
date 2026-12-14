@@ -1,5 +1,5 @@
 import type { Route } from '../../routing';
-import type { WorkspaceKind } from '../../workspace/database';
+import type { WorkspaceKind } from '../../routing';
 import type { Organization } from '../organization/reporting';
 import { WorkspaceLink } from '../organization/WorkspaceLink';
 import { getInitials, type Agent } from './agent';

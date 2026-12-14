@@ -6,15 +6,14 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { teams, type TeamRead, type TeamWork } from '../../live/teams';
 import type { Route } from '../../routing';
 import { z } from 'zod';
-import type { OrganizationStatusRead, WorkspaceStore } from '../../workspace/store';
+import type { WorkspaceStore } from '../../workspace/store';
 import { AgentIdSchema, type Agent, type AgentId } from '../agents/agent';
-import { AgentWork } from '../agents/AgentWork';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
-import { formatActorName, type Actor, type Ticket, type TicketKey } from '../tickets/ticket';
-import type { AgentStatus, LatestAction } from './status';
+import { formatActorName, type OwnerActor, type TicketKey } from '../tickets/ticket';
 import type { Organization } from './reporting';
 import { WorkspaceLink } from './WorkspaceLink';
 
@@ -24,7 +23,7 @@ const OrgReturn = z.object({
   showList: z.boolean(),
 });
 
-const actionLabels: Record<LatestAction['kind'], string> = {
+const actionLabels: Record<NonNullable<TeamWork['latest']>['kind'], string> = {
   'ticket-created': 'Opened',
   'ticket-delegated': 'Delegated',
   'ticket-claimed': 'Claimed',
@@ -55,27 +54,19 @@ function revealParents(ids: ReadonlySet<AgentId>, organization: Organization, id
   return expanded;
 }
 
-interface OrganizationViewCommonProps {
+interface OrganizationViewProps {
   route: Extract<Route, { kind: 'teams' | 'agents' | 'agent' }>;
   organization: Organization;
-  workRefresh: readonly Ticket[];
-  actor: Actor;
+  actor: OwnerActor;
   navigate: (route: Route) => void;
   onSaved: (organization: Organization) => void;
+  store: WorkspaceStore;
+  agentPanel: (agent: Agent) => ReactNode;
 }
-type OrganizationViewProps = OrganizationViewCommonProps &
-  (
-    | {
-        mode: 'live';
-        store: Pick<WorkspaceStore, 'saveOrganization'>;
-        agentPanel?: (agent: Agent) => ReactNode;
-      }
-    | { mode?: 'prototype'; store: WorkspaceStore }
-  );
 
 export function OrganizationView(props: OrganizationViewProps) {
-  const { store, organization, workRefresh, route, actor, navigate, onSaved } = props;
-  const statusStore = props.mode === 'live' ? null : props.store;
+  const { store, organization, route, actor, navigate, onSaved } = props;
+  const statusStore = teams;
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
   const [showList, setShowList] = useState(returned?.showList ?? false);
@@ -85,9 +76,9 @@ export function OrganizationView(props: OrganizationViewProps) {
       : new Set([organization.rootAgentId]),
   );
   const [offline, setOffline] = useState(false);
-  const [snapshot, setSnapshot] = useState<OrganizationStatusRead | null>(null);
-  const displayTeams = route.kind === 'teams' && !(adding && actor.kind === 'owner');
-  const acceptSnapshot = useEffectEvent((result: OrganizationStatusRead) => {
+  const [snapshot, setSnapshot] = useState<TeamRead | null>(null);
+  const displayTeams = route.kind === 'teams' && !adding;
+  const acceptSnapshot = useEffectEvent((result: TeamRead) => {
     if (result.status === 'loaded') {
       if (result.organization.orgRevision < organization.orgRevision) return;
       if (result.organization.orgRevision > organization.orgRevision) onSaved(result.organization);
@@ -95,7 +86,7 @@ export function OrganizationView(props: OrganizationViewProps) {
     setSnapshot(result);
   });
   useEffect(() => {
-    if (!displayTeams || !statusStore) return;
+    if (!displayTeams) return;
     const activeStore = statusStore;
     let generation = 0;
     function refresh(source?: string | null) {
@@ -104,7 +95,7 @@ export function OrganizationView(props: OrganizationViewProps) {
         return;
       }
       const read = ++generation;
-      void activeStore.loadOrganizationStatus(source).then((result) => {
+      void activeStore.loadOrganizationStatus().then((result) => {
         if (read === generation) acceptSnapshot(result);
       });
     }
@@ -121,7 +112,7 @@ export function OrganizationView(props: OrganizationViewProps) {
       : null;
   const pageRef = useRef<HTMLElement>(null);
   const chartRef = useRef<HTMLElement>(null);
-  const chartVisible = !(adding && actor.kind === 'owner') && route.kind !== 'agents' && !showList;
+  const chartVisible = !adding && route.kind !== 'agents' && !showList;
   useLayoutEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
@@ -187,7 +178,7 @@ export function OrganizationView(props: OrganizationViewProps) {
     }
     navigate(next);
   }
-  function statusLine(agent: Agent, work: AgentStatus) {
+  function statusLine(agent: Agent, work: TeamWork) {
     const { status, latest, waits } = work;
     const ticketLink = (key: TicketKey) => (
       <WorkspaceLink
@@ -274,9 +265,9 @@ export function OrganizationView(props: OrganizationViewProps) {
           {(showList || !agent.managerId) && <span>Reports to {managerName(agent)}</span>}
           {work ? (
             statusLine(agent, work)
-          ) : statusStore ? (
+          ) : (
             <span>{snapshot?.status === 'failed' ? 'Status unavailable' : 'Loading status…'}</span>
-          ) : null}
+          )}
           {boardLink(agent.id)}
           {!showList && children && (
             <button
@@ -318,42 +309,14 @@ export function OrganizationView(props: OrganizationViewProps) {
           </div>
           {boardLink(agent.kind === 'manager' ? agent.id : agent.managerId)}
         </header>
-        {statusStore && (
-          <AgentWork
-            agent={agent}
-            store={statusStore}
-            workspace={workspace}
-            navigate={navigate}
-            revision={organization.orgRevision}
-            refresh={workRefresh}
-          />
-        )}
-        {actor.kind === 'owner' ? (
-          <AgentForm
-            target={agent}
-            owner={actor}
-            store={store}
-            organization={organization}
-            onSaved={onSaved}
-            service={props.mode === 'live'}
-          />
-        ) : (
-          <dl className="agent-facts">
-            <dt>Reports to</dt>
-            <dd>{managerName(agent)}</dd>
-            <dt>Role instructions</dt>
-            <dd>{agent.role || '—'}</dd>
-            <dt>Responsibilities</dt>
-            <dd>{agent.responsibilities || '—'}</dd>
-            {agent.kind === 'sme' && (
-              <>
-                <dt>Scale</dt>
-                <dd>{agent.scale}</dd>
-              </>
-            )}
-          </dl>
-        )}
-        {props.mode === 'live' && props.agentPanel?.(agent)}
+        <AgentForm
+          target={agent}
+          owner={actor}
+          store={store}
+          organization={organization}
+          onSaved={onSaved}
+        />
+        {props.agentPanel(agent)}
       </section>
     );
   }
@@ -367,7 +330,7 @@ export function OrganizationView(props: OrganizationViewProps) {
             {agents.size === 1 ? 'agent' : 'agents'}
           </span>
         </div>
-        {actor.kind === 'owner' && !adding && (
+        {!adding && (
           <div className="header-actions">
             <button
               type="button"
@@ -389,7 +352,7 @@ export function OrganizationView(props: OrganizationViewProps) {
           </div>
         )}
       </header>
-      {adding && actor.kind === 'owner' ? (
+      {adding ? (
         <AgentForm
           key={adding}
           owner={actor}
@@ -405,7 +368,6 @@ export function OrganizationView(props: OrganizationViewProps) {
             onSaved(org);
             setAdding(null);
           }}
-          service={props.mode === 'live'}
         />
       ) : route.kind === 'agents' ? (
         <Agents workspace={workspace} navigate={navigate} organization={organization} />
@@ -431,6 +393,15 @@ export function OrganizationView(props: OrganizationViewProps) {
               Reporting lines
             </button>
           </div>
+          <p>
+            Refresh for changes made by external clients.{' '}
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new Event('hive:reconnected'))}
+            >
+              Refresh status
+            </button>
+          </p>
           {offline && <p role="status">Live updates are off. Reload to refresh.</p>}
           {snapshot?.status === 'failed' && (
             <p role="alert" className="failure">

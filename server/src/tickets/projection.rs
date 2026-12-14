@@ -241,6 +241,36 @@ impl Context<'_> {
         }
         Ok(json!({"tickets":tickets}))
     }
+    pub(super) async fn teams(&mut self) -> Result<Value> {
+        if !self.owner() {
+            return Err(Error::Forbidden);
+        }
+        let mut agents = Vec::new();
+        for agent in &self.org.agents {
+            let id = &agent.id.0;
+            let mut work = self.work(id).await?;
+            let latest: Option<(String,String,i64)> = sqlx::query_as(
+                "SELECT ticket_key,kind,at_ms FROM (
+                   SELECT t.ticket_key,json_extract(h.detail,'$.kind') kind,h.at_ms,h.position
+                   FROM ticket_activity h JOIN tickets t ON t.id=h.ticket_id
+                   WHERE h.actor=? AND t.company_id=?
+                   UNION ALL
+                   SELECT t.ticket_key,'reply',m.sent_ms,m.position
+                   FROM ticket_messages m JOIN tickets t ON t.id=m.ticket_id
+                   WHERE m.agent_id=? AND t.company_id=? AND NOT EXISTS
+                   (SELECT 1 FROM ticket_activity a WHERE a.operation_id=m.operation_id AND a.actor=m.agent_id)
+                 ) ORDER BY at_ms DESC,position DESC,ticket_key DESC LIMIT 1")
+                .bind(id).bind(&self.org.company_id.0).bind(id).bind(&self.org.company_id.0)
+                .fetch_optional(&mut *self.db).await?;
+            if let Some((key, kind, at)) = latest {
+                work["latest"] = json!({"key":key,"kind":kind,"at":utc(at)?});
+            }
+            work["agentId"] = json!(id);
+            agents.push(work);
+        }
+        Ok(json!({"organization":self.org,"agents":agents}))
+    }
+
     pub(super) async fn work(&mut self, agent: &str) -> Result<Value> {
         let actor = if agent == "owner" {
             self.principal.owner_id().to_owned()
@@ -272,6 +302,23 @@ impl Context<'_> {
                 item["attemptId"] = json!(attempt);
             }
             if a.paused {
+                let blockers: Vec<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT b.kind,r.question_key FROM ticket_blockers b
+                     LEFT JOIN assistance r ON r.id=b.subject
+                     WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.tie_order",
+                )
+                .bind(&row.id)
+                .fetch_all(&mut *self.db)
+                .await?;
+                item["waitKind"] =
+                    json!(blockers.first().map_or("clarification", |b| b.0.as_str()));
+                item["waitKey"] = json!(
+                    blockers
+                        .first()
+                        .and_then(|b| b.1.as_ref())
+                        .unwrap_or(&row.ticket_key)
+                );
+                item["blockerCount"] = json!(blockers.len());
                 waiting.push(item)
             } else if a.slot.is_some() {
                 now.push(item)
@@ -284,6 +331,21 @@ impl Context<'_> {
             self.f.attempt = a.attempt_id.clone().unwrap_or_default();
             self.f.slot = a.slot.unwrap_or_default();
             self.selected("ticket.work", "action-order");
+        }
+        let submissions = sqlx::query_as::<_,Row>(
+            "SELECT * FROM ticket_rows WHERE company_id=? AND assignee_id=? AND
+              (status='in-review' OR (status='waiting' AND EXISTS
+                (SELECT 1 FROM ticket_actions a WHERE a.ticket_id=ticket_rows.id AND a.kind='review')))
+              ORDER BY ready_ms,number,ticket_key")
+            .bind(&self.org.company_id.0).bind(&actor).fetch_all(&mut *self.db).await?;
+        for row in submissions {
+            let mut item = self.summary(&row).await?;
+            item["actionKind"] = json!("review");
+            item["actionId"] = json!(row.id);
+            item["waitKind"] = json!("review");
+            item["waitKey"] = json!(row.ticket_key);
+            item["blockerCount"] = json!(0);
+            waiting.push(item);
         }
         let active = now.len() as i64;
         self.f.occupied = active;

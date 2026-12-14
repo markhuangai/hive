@@ -1,0 +1,390 @@
+mod support;
+#[path = "support/workflow.rs"]
+pub mod workflow;
+use serde_json::json;
+use workflow::Company;
+#[tokio::test]
+async fn unconfigured_runtime_preserves_manual_claims_across_restart() {
+    let mut c = Company::new().await;
+    c.create().await;
+    let response = c
+        .service
+        .client
+        .get(c.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let state: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(state["attempts"], json!([]));
+    assert_eq!(state["runnerAvailable"], false);
+    let claim = c.claim("Rowan", "NS-1").await;
+    c.service.restart().await;
+    assert_eq!(
+        c.work("Rowan").await["now"][0]["attemptId"],
+        claim["executionAttemptId"]
+    );
+}
+
+#[test]
+fn native_sdk_uses_the_instrumented_hive_binary() {
+    let output = std::process::Command::new("node")
+        .current_dir("../runners/claude")
+        .env("HIVE_TEST_BINARY", env!("CARGO_BIN_EXE_hive"))
+        .args([
+            "--test",
+            "--test-name-pattern",
+            "native SDK assignment",
+            "test/runner.test.ts",
+        ])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    for line in report.lines().filter(|l| {
+        l.contains("native SDK assignment")
+            || l.starts_with("  Error:")
+            || l.starts_with("  AssertionError")
+    }) {
+        eprintln!(
+            "{}",
+            line.split(" (")
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(132)
+                .collect::<String>()
+        );
+    }
+    assert!(
+        report.contains("native SDK assignment") && output.status.success(),
+        "Native SDK integration failed. Run the focused runner test with HIVE_TEST_BINARY pointing at the current Hive binary."
+    );
+}
+
+#[tokio::test]
+async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
+    use uuid::Uuid;
+    let mut c = Company::new().await;
+    c.create().await;
+    let input = json!({"operationId":Uuid::new_v4(),"ticketKey":"NS-1"});
+    let saved = c.call("Rowan", "/claim", input.clone(), 200).await;
+    c.service.stop();
+    let destination = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(destination.path().join("hive.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run_to(5, &pool).await.unwrap();
+    tower_sessions_sqlx_store::SqliteStore::new(pool.clone())
+        .migrate()
+        .await
+        .unwrap();
+    sqlx::query("ATTACH DATABASE ? AS original")
+        .bind(
+            c.service
+                .directory
+                .path()
+                .join("hive.sqlite3")
+                .to_str()
+                .unwrap(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "
+    INSERT INTO owners SELECT * FROM original.owners;
+    INSERT INTO tower_sessions SELECT * FROM original.tower_sessions;
+    INSERT INTO companies SELECT * FROM original.companies;
+    INSERT INTO agents SELECT * FROM original.agents;
+    INSERT INTO boards SELECT * FROM original.boards;
+    INSERT INTO prefixes SELECT * FROM original.prefixes;
+    INSERT INTO agent_credentials SELECT * FROM original.agent_credentials;
+    INSERT INTO ticket_counters SELECT * FROM original.ticket_counters;
+    INSERT INTO tickets SELECT * FROM original.tickets;
+    INSERT INTO ticket_messages SELECT * FROM original.ticket_messages;
+    INSERT INTO ticket_activity SELECT * FROM original.ticket_activity;
+    INSERT INTO ticket_actions SELECT * FROM original.ticket_actions;
+    INSERT INTO ticket_receipts SELECT * FROM original.ticket_receipts;
+ ",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    pool.close().await;
+    c.service.directory = destination;
+    c.service.restart().await;
+    assert_eq!(
+        c.call("Rowan", "/claim", input, 200).await["executionAttemptId"],
+        saved["executionAttemptId"]
+    );
+    assert_eq!(
+        c.work("Rowan").await["now"][0]["attemptId"],
+        saved["executionAttemptId"]
+    );
+    let catalog = c
+        .service
+        .client
+        .get(c.service.url("/api/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(catalog["bindings"], json!([]));
+}
+
+#[path = "support/provider.rs"]
+mod provider;
+
+use provider::{Runner, edit, state};
+use serde_json::Value;
+use tokio::time::{Duration, sleep, timeout};
+use uuid::Uuid;
+
+async fn automation(
+    c: &mut Company,
+    who: &str,
+    steps: Value,
+) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
+    let mut runner = Runner::start();
+    let ready = runner.read();
+    let dir = std::path::PathBuf::from(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
+    std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
+    c.service
+        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
+        .await;
+    let initial = state(c).await;
+    assert_eq!(initial["runnerAvailable"], true);
+    let key = Uuid::new_v4();
+    let connection = Uuid::new_v4();
+    let agent = &c.ids[who];
+    for change in [
+        runner.envelope(&initial, key, None, 1),
+        json!({"kind":"connection","id":connection,"provider":"claude","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
+        json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
+        json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
+        json!({"kind":"binding","agentId":agent,"connectionId":connection,"keyId":key,"model":"model-a","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
+    ] {
+        edit(c, change, 200).await;
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(c.service.directory.path().join("hive.sqlite3")),
+        )
+        .await
+        .unwrap();
+    (runner, pool, dir)
+}
+
+async fn settled(c: &Company) -> Value {
+    timeout(Duration::from_secs(25), async {
+        loop {
+            let history = c
+                .service
+                .client
+                .get(c.service.url("/api/runtime"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let attempt = &history["attempts"][0];
+            if matches!(
+                attempt["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "uncertain")
+            ) {
+                return attempt.clone();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("attempt should settle")
+}
+
+#[tokio::test]
+async fn intermediate_tools_preserve_the_claim_until_submission() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Avery").await;
+    let steps = json!([
+        {"tool":"ticket_child","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","recipientId":c.ids["Ada"],"expectedRevision":"$orgRevision","expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount","title":"Quote","outcome":"Check costs","context":"Forecast"}},
+        {"tool":"ticket_clarify","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","routeKind":"brief","blocking":false,"question":"When?"}},
+        {"tool":"ticket_question","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","targetAgentId":c.ids["Ben"],"blocking":false,"questionPrompt":"Total?"}},
+        {"tool":"ticket_submit","input":{"operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId","result":"Quote","evidence":[{"kind":"note","body":"Checked costs"}]}}
+    ]);
+    let (_runner, pool, _) = automation(&mut c, "Avery", steps).await;
+    let result = settled(&c).await;
+    let tools: Vec<String> = sqlx::query_scalar(
+        "SELECT detail->>'$.tool' FROM runtime_events WHERE attempt_id=? AND kind='tool' ORDER BY id",
+    )
+    .bind(result["id"].as_str().unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tools,
+        [
+            "ticket_child",
+            "ticket_clarify",
+            "ticket_question",
+            "ticket_submit"
+        ]
+    );
+    assert_eq!(result["tool"], "ticket_submit");
+    assert_eq!(result["status"], "completed");
+}
+
+#[tokio::test]
+async fn failed_dispatch_can_be_completed_manually() {
+    dispatch_after_settlement(false).await;
+}
+
+#[tokio::test]
+async fn active_dispatch_requires_confirmed_cancellation_before_manual_completion() {
+    dispatch_after_settlement(true).await;
+}
+
+async fn dispatch_after_settlement(cancel: bool) {
+    let mut c = Company::new().await;
+    let key = c.assign("Ada").await;
+    let claim = c.claim("Ada", &key).await;
+    let req=c.act("Ada",&key,"question",json!({"expectedAttemptId":claim["executionAttemptId"],"targetAgentId":c.ids["Ben"],"blocking":true,"questionPrompt":"Total?"})).await;
+    let step = if cancel {
+        json!({"stall":true})
+    } else {
+        json!({"status":401})
+    };
+    let (_runner, pool, dir) = automation(&mut c, "Avery", json!([step])).await;
+    if cancel {
+        timeout(Duration::from_secs(20), async {
+            while std::fs::metadata(dir.join("requests.jsonl")).unwrap().len() == 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM runtime_attempts WHERE status='running'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        c.call(
+            "Avery",
+            &format!("/{key}/dispatch"),
+            json!({"assistanceRequestId":req["assistanceRequestId"]}),
+            409,
+        )
+        .await;
+        let response = c
+            .service
+            .post(
+                "/api/runtime",
+                json!({"operationId":Uuid::new_v4(),"attemptId":id,"action":"cancel"}),
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+    }
+    let attempt = settled(&c).await;
+    assert_eq!(attempt["actionKind"], "dispatch");
+    assert_eq!(
+        attempt["status"],
+        if cancel { "cancelled" } else { "failed" }
+    );
+    let answer = c
+        .act(
+            "Avery",
+            &key,
+            "dispatch",
+            json!({"assistanceRequestId":req["assistanceRequestId"]}),
+        )
+        .await;
+    assert_eq!(answer["ticket"]["key"], "FIN-1");
+    assert_eq!(c.work("Avery").await["active"], 0);
+}
+
+#[tokio::test]
+async fn manual_claim_races_enabled_scheduler_for_one_slot() {
+    let mut c = Company::new().await;
+    let (_runner, pool, dir) = automation(&mut c, "Rowan", json!([{"stall":true}])).await;
+    let sends = || {
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    c.create().await;
+    // Queue both writers across two scheduler ticks before allowing either to commit.
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (manual, ()) = tokio::join!(
+        c.send("Rowan", "/claim", json!({"ticketKey":"NS-1"})),
+        async {
+            sleep(Duration::from_millis(900)).await;
+            lock.commit().await.unwrap();
+        }
+    );
+    let automated = match manual.status().as_u16() {
+        200 => false,
+        409 => true,
+        status => panic!("unexpected claim status {status}"),
+    };
+    if automated {
+        timeout(Duration::from_secs(20), async {
+            while sends() == 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    sleep(Duration::from_millis(900)).await;
+    let work = c.work("Rowan").await;
+    assert_eq!(work["active"], 1);
+    assert_eq!(work["now"].as_array().unwrap().len(), 1);
+    let claims: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM ticket_activity WHERE detail->>'$.kind'='ticket-claimed'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(work["now"][0]["attemptId"], claims[0]);
+    let history = c
+        .service
+        .client
+        .get(c.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        history["attempts"].as_array().unwrap().len(),
+        usize::from(automated)
+    );
+    assert_eq!(sends(), usize::from(automated));
+    let body = manual.json::<Value>().await.unwrap();
+    if automated {
+        assert_eq!(body["code"], "ticket-already-claimed");
+        let attempt = &history["attempts"][0];
+        assert_eq!(attempt["ticketKey"], "NS-1");
+        assert!(attempt["tool"].is_null());
+        assert_eq!(c.service.post("/api/runtime",json!({"operationId":Uuid::new_v4(),"attemptId":attempt["id"],"action":"cancel"})).await.status(),200);
+    } else {
+        assert_eq!(body["executionAttemptId"], claims[0]);
+    }
+}

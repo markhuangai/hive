@@ -76,7 +76,7 @@ impl tower_sessions::SessionStore for SessionStore {
     }
 }
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub struct Event<'a> {
     pub name: &'a str,
@@ -359,3 +359,17 @@ effectiveLevel=LOG_LEVEL.get().copied().unwrap_or("INFO"),deliveryId=%f.delivery
         }
     }
 }
+
+macro_rules! runtime_event {
+    ($operation:expr,$level:expr,$($fields:tt)*) => {{
+        let operation=&$operation;
+        tracing::event!(target:"hive",$level,
+            instanceId=%operation.instance_id,requestId=%operation.request_id,
+            sequence=crate::diagnostics::SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1,
+            elapsedMs=operation.started.elapsed().as_millis() as u64,
+            appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=crate::db::SCHEMA_VERSION,
+            uiBuild=env!("HIVE_UI_BUILD"),transport=operation.transport,adapter="claude",
+            $($fields)*);
+    }};
+}
+pub(crate) use runtime_event;
