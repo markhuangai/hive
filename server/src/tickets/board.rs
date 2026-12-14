@@ -174,10 +174,12 @@ impl Context<'_> {
         self.f.action.clear();
         self.f.slot = 0;
 
-        if let Some(a) = queue
-            .iter()
-            .find(|a| a.slot.is_some() && target == Some(&a.ticket_key) && a.kind == kind)
-        {
+        if let Some(a) = queue.iter().find(|a| {
+            a.slot.is_some()
+                && target == Some(&a.ticket_key)
+                && a.kind == kind
+                && expected.is_none_or(|id| id == a.id)
+        }) {
             self.f.active = a.ticket_id.0.clone();
             self.f.attempt = a.attempt_id.clone().ok_or(Error::Corrupt)?;
             return Err(Error::Conflict("ticket-already-claimed"));
@@ -221,6 +223,7 @@ impl Context<'_> {
         .bind(&a.id)
         .execute(&mut *self.db)
         .await?;
+        self.f.occupied += 1;
         Ok(a)
     }
     pub(super) async fn claim(&mut self, target: Option<&str>, ms: i64) -> Result<(String, Value)> {
@@ -246,11 +249,16 @@ impl Context<'_> {
             return Err(Error::Conflict("stale-assignment"));
         }
         let attempt = self.f.attempt.clone();
+        let at_claim: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM ticket_messages WHERE ticket_id=?")
+                .bind(&a.ticket_id)
+                .fetch_one(&mut *self.db)
+                .await?;
         self.activity(
             &a.ticket_id,
             &attempt,
             ms,
-            json!({"kind":"ticket-claimed","fromStatus":"todo","toStatus":"in-progress"}),
+            json!({"kind":"ticket-claimed","messageCountAtClaim":at_claim,"fromStatus":"todo","toStatus":"in-progress"}),
         )
         .await?;
         Ok((a.ticket_key, json!({"executionAttemptId":attempt})))
@@ -302,7 +310,7 @@ impl Context<'_> {
         "title":text(&i.title,"missing-title")?,
             "outcome":text(&i.outcome,"missing-outcome")?
         });
-        if !i.criteria.trim().is_empty() {
+        if !message_text(&i.criteria).is_empty() {
             brief["criteria"] = json!(text(&i.criteria, "missing-criteria")?);
         }
         if child {
@@ -326,7 +334,7 @@ impl Context<'_> {
         if let Some(saved) = &row.brief {
             brief = parse(saved)?;
         }
-        let context = if i.context.trim().is_empty() {
+        let context = if message_text(&i.context).is_empty() {
             format!("Assigned to {}", i.recipient_id.0)
         } else {
             text(&i.context, "invalid-context")?

@@ -55,6 +55,13 @@ async fn ordered_claims_and_drain() {
         loser.json::<Value>().await.unwrap()["code"],
         "ticket-already-claimed"
     );
+    c.call("Ben", "/claim", json!({"ticketKey":first}), 409)
+        .await;
+    assert_eq!(
+        c.get("Owner", "NS-1").await["ticket"]["requester"]["kind"],
+        "owner"
+    );
+    c.service.stop();
     let events: Vec<Value> = c
         .service
         .logs()
@@ -65,18 +72,12 @@ async fn ordered_claims_and_drain() {
     assert!(
         events
             .iter()
-            .any(|e| e["outcome"] == "committed" && e["level"] == "INFO")
+            .any(|e| e["outcome"] == "committed" && e["level"] == "INFO" && e["activeCount"] == 3)
     );
     assert!(
         events
             .iter()
             .any(|e| e["reason"] == "ticket-already-claimed" && e["level"] == "WARN")
-    );
-    c.call("Ben", "/claim", json!({"ticketKey":first}), 409)
-        .await;
-    assert_eq!(
-        c.get("Owner", "NS-1").await["ticket"]["requester"]["kind"],
-        "owner"
     );
 }
 #[tokio::test]

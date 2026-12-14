@@ -62,7 +62,7 @@ export function RootTickets({
   const trigger = useRef<HTMLButtonElement>(null);
   const restoreChatFocus = useRef(false);
   const view = useRef(0);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const { drafts, setDrafts } = delivery;
   const page = route.kind === 'ticket';
   const key = page ? route.ticketKey : (drawer?.key ?? null);
   const active = detail?.ticket.key === key ? detail : null;
@@ -208,6 +208,7 @@ export function RootTickets({
       <button type="button" className="btn btn-sm" onClick={refresh}>
         Refresh tickets
       </button>
+      {review.error && <p role="alert">{review.error}</p>}
       {review.pending && (
         <button
           className="btn"

@@ -144,6 +144,7 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   const [pending, setPending] = useState(() =>
     companyId ? pendingTicket(ownerId, companyId) : { input: null, temporary: false },
   );
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [tickets, setTickets] = useState<Ticket[]>([]);
@@ -192,6 +193,8 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   }
 
   return {
+    drafts,
+    setDrafts,
     pending,
     sending,
     sendError,
@@ -208,6 +211,8 @@ const reviewInput = z.union([StartReviewInputSchema, ReviewDecisionInputSchema])
 type ReviewInput = z.infer<typeof reviewInput>;
 export function useReview(company: string, key: string | null, refresh: () => void) {
   const storage = 'hive.review:' + company + ':' + (key ?? '');
+  const [failure, setFailure] = useState<{ storage: string; message: string }>();
+  const running = useRef(new Set<string>());
   const [, update] = useState(0);
   function load() {
     try {
@@ -220,10 +225,21 @@ export function useReview(company: string, key: string | null, refresh: () => vo
   async function save(
     input: ReviewInput | null,
   ): Promise<import('../features/tickets/ReviewControls').LiveResult> {
-    if (!input || !key) return { status: 'error', message: 'Open the ticket to review it.' };
+    function reject(message: string) {
+      setFailure({ storage, message });
+      return { status: 'error' } as const;
+    }
+    if (!input || !key) return reject('Open the ticket to review it.');
+    if (running.current.has(storage)) return reject('Review already in progress.');
     const pending = load();
     if (pending && pending.operationId !== input.operationId)
-      return { status: 'error', message: 'Retry the unconfirmed review first.' };
+      return reject('Retry the unconfirmed review first.');
+    running.current.add(storage);
+    setFailure(undefined);
+    update((n) => n + 1);
+    function clear() {
+      if (load()?.operationId === input?.operationId) sessionStorage.removeItem(storage);
+    }
     try {
       sessionStorage.setItem(storage, JSON.stringify(input));
       const { operationId, expectedRevisionId, expectedRevisionNumber } = input;
@@ -244,19 +260,26 @@ export function useReview(company: string, key: string | null, refresh: () => vo
         detail,
         body,
       );
-      sessionStorage.removeItem(storage);
+      clear();
       refresh();
       return { status: 'saved' };
     } catch (error) {
-      if (error instanceof AccessFailure && !error.unconfirmed) sessionStorage.removeItem(storage);
-      return {
-        status: 'error',
-        message:
-          error instanceof AccessFailure ? error.code : 'Review recovery storage unavailable.',
-      };
+      if (error instanceof AccessFailure) {
+        if (!error.unconfirmed) {
+          clear();
+          refresh();
+        }
+        return reject(
+          error.code === 'stale-revision'
+            ? 'Another session changed this review (stale-revision). The ticket has been refreshed.'
+            : error.code,
+        );
+      }
+      return reject('Review recovery storage unavailable.');
     } finally {
+      running.current.delete(storage);
       update((n) => n + 1);
     }
   }
-  return { pending: load(), save };
+  return { pending: load(), save, error: failure?.storage === storage ? failure.message : null };
 }

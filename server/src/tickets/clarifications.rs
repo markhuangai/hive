@@ -136,6 +136,7 @@ impl Context<'_> {
     }
     pub(super) async fn release(&mut self, row: &Row, subject: &str, ms: i64) -> Result<String> {
         self.f.before_count = self.blocker_count(&row.id).await?;
+        self.f.blocker.clear();
         let blocker: Option<String> = sqlx::query_scalar(
             "UPDATE ticket_blockers SET resolved_ms=?,resolved_by=? WHERE ticket_id=? AND
              subject=? AND resolved_ms IS NULL RETURNING id",
@@ -175,29 +176,33 @@ impl Context<'_> {
         Ok(row.status.label().into())
     }
     pub(super) async fn waiting(&mut self, row: &Row) -> Result<(Value, Actor)> {
-        let first: Option<(i64, String)> = sqlx::query_as(
-            "SELECT b.created_ms,coalesce(c.respondent,a.actor,q.assignee_id,r.router)
-             FROM ticket_blockers b LEFT JOIN clarifications c ON c.id=b.subject LEFT JOIN
-             assistance r ON r.id=b.subject LEFT JOIN tickets q ON
-             q.ticket_key=r.question_key LEFT JOIN ticket_actions a ON a.ticket_id=q.id
-             AND a.kind IN ('review','assignment') WHERE b.ticket_id=? AND b.resolved_ms
-             IS NULL ORDER BY b.created_ms,b.rowid LIMIT 1",
-        )
-        .bind(&row.id)
-        .fetch_optional(&mut *self.db)
-        .await?;
-        let (at, respondent) = if let Some(pair) = first {
-            pair
-        } else {
-            sqlx::query_as(
-                "SELECT created_ms,respondent FROM clarifications WHERE owner_key=? AND
-             resolution IS NULL",
-            )
-            .bind(&row.ticket_key)
-            .fetch_optional(&mut *self.db)
-            .await?
-            .ok_or(Error::Corrupt)?
+        let mut current = row.id.clone();
+        let mut since = None;
+        let respondent = loop {
+            let first: Option<(i64, String, Option<TicketId>)> = sqlx::query_as(
+                "SELECT b.created_ms,coalesce(c.respondent,a.actor,q.assignee_id,r.router),
+                 CASE WHEN q.status='waiting' THEN q.id END
+                 FROM ticket_blockers b LEFT JOIN clarifications c ON c.id=b.subject
+                 LEFT JOIN assistance r ON r.id=b.subject
+                 LEFT JOIN tickets q ON q.ticket_key=r.question_key
+                 LEFT JOIN ticket_actions a ON a.ticket_id=q.id AND a.kind IN ('review','assignment')
+                 WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.rowid LIMIT 1",
+            ).bind(&current).fetch_optional(&mut *self.db).await?;
+            if let Some((at, actor, child)) = first {
+                since.get_or_insert(at);
+                if let Some(id) = child {
+                    current = id;
+                    continue;
+                }
+                break actor;
+            }
+            let (at,actor):(i64,String)=sqlx::query_as(
+                "SELECT created_ms,respondent FROM clarifications WHERE owner_key=? AND resolution IS NULL"
+            ).bind(&row.ticket_key).fetch_optional(&mut *self.db).await?.ok_or(Error::Corrupt)?;
+            since.get_or_insert(at);
+            break actor;
         };
+        let at = since.ok_or(Error::Corrupt)?;
         let mut state = json!({"status":"waiting","resumeTo":"todo","waitingSince":utc(at)?});
         let review: Option<(String, i64)> = sqlx::query_as(
             "SELECT r.id,r.number FROM ticket_actions a JOIN revisions r ON r.id=a.id
@@ -213,21 +218,21 @@ impl Context<'_> {
         }
         Ok((state, self.identity(&respondent)?))
     }
-    async fn brief_author(&mut self, row: &Row, actor: &str) -> Result<String> {
-        let from: Option<String> = sqlx::query_scalar(
-            "SELECT actor FROM ticket_activity WHERE ticket_id=? AND json_extract(detail,
+    async fn brief_author(&mut self, row: &Row, actor: &str, before: i64) -> Result<(String, i64)> {
+        let from: Option<(String,i64)> = sqlx::query_as(
+            "SELECT actor,position FROM ticket_activity WHERE ticket_id=? AND position<? AND json_extract(detail,
              '$.kind')='ticket-delegated' AND json_extract(detail,'$.recipientId')=? ORDER
              BY position DESC LIMIT 1",
         )
         .bind(&row.id)
-        .bind(actor)
+        .bind(before).bind(actor)
         .fetch_optional(&mut *self.db)
         .await?;
-        let author = from.unwrap_or_else(|| row.requester_id.clone());
+        let (author, position) = from.unwrap_or_else(|| (row.requester_id.clone(), 0));
         if author == actor || author == self.principal.owner_id() && !self.root() {
             return Err(Error::Conflict("no-respondent"));
         }
-        Ok(author)
+        Ok((author, position))
     }
     async fn owner_thread(&mut self, row: &Row, question: &str, ms: i64) -> Result<String> {
         if !self.root() {
@@ -295,10 +300,10 @@ impl Context<'_> {
         .await?;
         let question = text(&i.question, "question-empty")?;
         let who = self.actor().to_owned();
-        let respondent = if i.route_kind == Route::Brief {
-            self.brief_author(&row, &who).await?
+        let (respondent, cursor) = if i.route_kind == Route::Brief {
+            self.brief_author(&row, &who, i64::MAX).await?
         } else {
-            self.manager(&who)?
+            (self.manager(&who)?, 0)
         };
         let cid = id("clar");
         self.f.clarification = cid.clone();
@@ -318,7 +323,7 @@ impl Context<'_> {
         } else {
             "escalation"
         };
-        let hops = json!([{"at":utc(ms)?,"actor":self.identity(&who)?,"action":"opened","toRespondent":self.identity(&respondent)?}]);
+        let hops = json!([{"at":utc(ms)?,"actor":self.identity(&who)?,"action":"opened","beforePosition":cursor,"toRespondent":self.identity(&respondent)?}]);
         sqlx::query(
             "INSERT INTO clarifications(id,ticket_id,requester,respondent,route,question,
              operation_id,created_ms,updated_ms,hops,owner_key) VALUES(?,?,?,?,?,?,?,?,?,?,
@@ -464,6 +469,10 @@ impl Context<'_> {
             if c.owner_key.is_some() {
                 return Err(Error::Conflict("owner-reply-required"));
             }
+            let mut cursor = list
+                .last()
+                .and_then(|h| h["beforePosition"].as_i64())
+                .unwrap_or(i64::MAX);
             let (next, owner_key, action) = match i.action {
                 Step::EscalateOwner => (
                     self.principal.owner_id().to_owned(),
@@ -473,11 +482,11 @@ impl Context<'_> {
                 Step::EscalateManager if !self.root() => {
                     (self.manager(&c.respondent)?, None, "escalated")
                 }
-                Step::ForwardBrief if c.route == "brief" => (
-                    self.brief_author(&row, &c.respondent).await?,
-                    None,
-                    "forwarded",
-                ),
+                Step::ForwardBrief if c.route == "brief" && cursor > 0 => {
+                    let (author, pos) = self.brief_author(&row, &c.respondent, cursor).await?;
+                    cursor = pos;
+                    (author, None, "forwarded")
+                }
                 _ => return Err(Error::Invalid("invalid-route")),
             };
             if owner_key.is_none() {
@@ -488,7 +497,7 @@ impl Context<'_> {
                     .await?;
             }
             self.f.respondent = next.clone();
-            list.push(json!({"at":utc(ms)?,"actor":actor,"action":action,"toRespondent":self.identity(&next)?}));
+            list.push(json!({"at":utc(ms)?,"actor":actor,"action":action,"beforePosition":cursor,"toRespondent":self.identity(&next)?}));
             sqlx::query(
                 "UPDATE clarifications SET respondent=?,updated_ms=?,hops=?,owner_key=? WHERE id=?",
             )
@@ -509,6 +518,54 @@ impl Context<'_> {
         self.activity(&row.id, &id("activity"), ms, detail).await?;
         Ok((row.ticket_key, json!({"clarificationId":c.id})))
     }
+    pub(super) async fn reconcile_escalations(
+        &mut self,
+        changed: &AgentId,
+        manager: &str,
+        ms: i64,
+    ) -> Result<()> {
+        let stale: Vec<(String, TicketId, Option<String>)> = sqlx::query_as(
+            "SELECT DISTINCT c.id,c.ticket_id,c.owner_key
+             FROM clarifications c, json_each(c.hops) h
+             WHERE c.resolution IS NULL AND json_extract(h.value,'$.actor.agentId')=?
+               AND json_extract(h.value,'$.toRespondent.agentId')<>?
+               AND (json_extract(h.value,'$.action')='escalated' OR
+                    (c.route='escalation' AND json_extract(h.value,'$.action')='opened'))",
+        )
+        .bind(&changed.0)
+        .bind(manager)
+        .fetch_all(&mut *self.db)
+        .await?;
+        for (cid, ticket, owner_key) in stale {
+            let row: Row = sqlx::query_as("SELECT * FROM ticket_rows WHERE id=?")
+                .bind(&ticket)
+                .fetch_one(&mut *self.db)
+                .await?;
+            sqlx::query("DELETE FROM ticket_actions WHERE id=?")
+                .bind(&cid)
+                .execute(&mut *self.db)
+                .await?;
+            sqlx::query("UPDATE clarifications SET resolution=json_object('cancelled',1),updated_ms=? WHERE id=?")
+                .bind(ms).bind(&cid).execute(&mut *self.db).await?;
+            if let Some(key) = owner_key {
+                sqlx::query("UPDATE tickets SET status='done',updated_ms=? WHERE ticket_key=?")
+                    .bind(ms)
+                    .bind(key)
+                    .execute(&mut *self.db)
+                    .await?;
+            }
+            self.release(&row, &cid, ms).await?;
+            sqlx::query("UPDATE tickets SET updated_ms=? WHERE id=?")
+                .bind(ms)
+                .bind(&ticket)
+                .execute(&mut *self.db)
+                .await?;
+            self.f.ticket = ticket.0;
+            self.f.clarification = cid;
+            self.selected("organization.edit", "escalation-cancelled");
+        }
+        Ok(())
+    }
     pub(super) async fn directions(&mut self, row: &Row, data: &mut Value) -> Result<()> {
         let mut clarifications = vec![];
         let mut blockers = vec![];
@@ -524,7 +581,8 @@ impl Context<'_> {
                     .bind(&c.id)
                     .fetch_optional(&mut *self.db)
                     .await?;
-            let status = if c.resolution.is_some() {
+            let resolution = c.resolution.as_deref().map(parse).transpose()?;
+            let status = if resolution.is_some() {
                 "resolved"
             } else {
                 "open"
@@ -548,8 +606,12 @@ impl Context<'_> {
             if let Some(key) = c.owner_key {
                 item["ownerThreadTicketKey"] = json!(key)
             }
-            if let Some(res) = c.resolution {
-                item["resolution"] = parse(&res)?;
+            if let Some(res) = resolution {
+                if res["cancelled"] == 1 {
+                    item["status"] = json!("cancelled");
+                } else {
+                    item["resolution"] = res;
+                }
             }
             if let Some(id) = b {
                 item["blockerId"] = json!(id);

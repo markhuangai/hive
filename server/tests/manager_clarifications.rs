@@ -109,6 +109,13 @@ async fn root_can_wait_for_owner_without_preempting_new_work() {
     let c = Company::new().await;
     c.create().await;
     let active = c.claim("Rowan", "NS-1").await;
+    c.act(
+        "Rowan",
+        "NS-1",
+        "messages",
+        json!({"body":"Please confirm."}),
+    )
+    .await;
     let wait = c
         .act(
             "Rowan",
@@ -149,6 +156,10 @@ async fn root_can_wait_for_owner_without_preempting_new_work() {
         "Schedule A"
     );
     assert_eq!(resolution["ticket"]["state"]["status"], "todo");
+    assert_eq!(
+        c.claim("Rowan", "NS-1").await["ticket"]["nextActor"]["agentId"],
+        c.ids["Rowan"]
+    );
 }
 
 #[tokio::test]
@@ -176,4 +187,58 @@ async fn cannot_skip_an_intermediate_manager() {
     let claim = c.act("Rowan", "NS-1", "clarification_claim", target).await;
     let linked=c.act("Rowan","NS-1","direction",json!({"clarificationId":req["clarificationId"],"expectedAttemptId":claim["executionAttemptId"],"action":"escalate-owner"})).await;
     assert_eq!(linked["clarifications"][0]["ownerThreadTicketKey"], "NS-2");
+}
+
+#[tokio::test]
+async fn reporting_edit_cancels_only_the_invalid_escalation() {
+    let mut c = Company::new().await;
+    let key = c.assign("Ben").await;
+    let a = c.claim("Ben", &key).await;
+    let esc=c.act("Ben",&key,"clarify",json!({"routeKind":"escalation","expectedAttemptId":a["executionAttemptId"],"question":"Approval?","blocking":true})).await;
+    let claim = c
+        .act(
+            "Maya",
+            &key,
+            "clarification_claim",
+            json!({"clarificationId":esc["clarificationId"]}),
+        )
+        .await;
+    let brief = c
+        .act(
+            "Ben",
+            &key,
+            "clarify",
+            json!({"routeKind":"brief","question":"Timing?","blocking":true}),
+        )
+        .await;
+    assert_eq!(
+        c.call(
+            "Maya",
+            "/NS-1/clarification_claim",
+            json!({"clarificationId":brief["clarificationId"]}),
+            409
+        )
+        .await["code"],
+        "active-slot-occupied"
+    );
+    c.edit_ben("Dana", 2).await;
+    c.call("Maya","/NS-1/direction",json!({"action":"resolve","decision":"Stale","expectedAttemptId":claim["executionAttemptId"],"clarificationId":esc["clarificationId"]}),409).await;
+    c.service.restart().await;
+    let detail = c.get("Ben", &key).await;
+    assert_eq!(detail["clarifications"][0]["status"], "cancelled");
+    assert_eq!(detail["clarifications"][1]["status"], "open");
+    assert_eq!(detail["ticket"]["state"]["status"], "waiting");
+    assert_eq!(c.work("Maya").await["active"], 0);
+    let retry = c
+        .act(
+            "Ben",
+            &key,
+            "clarify",
+            json!({"routeKind":"escalation","question":"Approval?","blocking":true}),
+        )
+        .await;
+    assert_eq!(
+        c.work("Dana").await["next"]["actionId"],
+        retry["clarificationId"]
+    );
 }

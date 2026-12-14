@@ -736,6 +736,10 @@ export function TicketDetail(props: TicketDetailProps) {
                 {detail.clarifications?.map((c) => (
                   <section key={c.id} className="handoff-section">
                     <h2>{c.question}</h2>
+                    {c.status === 'open' && (
+                      <p>Awaiting {formatActorName(c.currentRespondent, organization.agents)}</p>
+                    )}
+                    {c.status === 'cancelled' && <p>Cancelled after a reporting change</p>}
                     {c.hops.map((hop, i) => (
                       <p key={i}>
                         {formatActorName(hop.actor, organization.agents)} · {hop.action} · {hop.at}

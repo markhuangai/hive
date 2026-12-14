@@ -160,6 +160,15 @@ async fn two_waits_private_changes_and_one_delivery() {
     assert_eq!(origin["ticket"]["state"]["status"], "todo");
     assert_eq!(origin["deliveries"].as_array().unwrap().len(), 1);
     assert_eq!(origin["deliveries"][0]["answer"], "Approved total");
+    assert_eq!(
+        origin["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["body"] == "Approved total")
+            .count(),
+        1
+    );
     assert_eq!(origin["deliveries"][0]["id"], replay["deliveryId"]);
     c.service.stop();
     let logs = c.service.logs();
@@ -263,8 +272,31 @@ async fn invalid_pending_route_clears_only_its_wait() {
         }),
     )
     .await;
+    let other = c
+        .act(
+            "Ada",
+            &k,
+            "clarify",
+            json!({"question":"Timing?","routeKind":"brief","blocking":true}),
+        )
+        .await;
     c.edit_ben("Avery", 1).await;
-    assert_eq!(c.work("Avery").await["next"], Value::Null);
+    assert_eq!(
+        c.work("Avery").await["next"]["actionId"],
+        other["clarificationId"]
+    );
+    let waiting = c.get("Ada", &k).await;
+    assert_eq!(waiting["ticket"]["state"]["status"], "waiting");
+    assert_eq!(waiting["clarifications"][0]["status"], "open");
+    let claim = c
+        .act(
+            "Avery",
+            &k,
+            "clarification_claim",
+            json!({"clarificationId":other["clarificationId"]}),
+        )
+        .await;
+    c.act("Avery",&k,"direction",json!({"clarificationId":other["clarificationId"],"expectedAttemptId":claim["executionAttemptId"],"action":"resolve","decision":"Now"})).await;
     assert_eq!(
         c.get("Ada", &k).await["assistanceRequests"][0]["status"],
         "cancelled"
@@ -324,6 +356,10 @@ async fn direct_manager_cannot_delegate_back_and_notes_are_optional() {
     assert_eq!(ben[0]["scale"], 2);
     let a = c.claim("Ada", &k).await;
     c.act("Ada",&k,"question",json!({"targetAgentId":c.ids["Avery"],"blocking":true,"questionPrompt":"Policy?","expectedAttemptId":a["executionAttemptId"]})).await;
+    assert_eq!(
+        c.get("Ada", &k).await["blockers"][0]["routingManagerId"],
+        c.ids["Avery"]
+    );
     let manager = c.claim("Avery", "SAL-1").await;
     c.call("Avery", "/SAL-1/delegate", c.brief(&manager, "Ada"), 422)
         .await;

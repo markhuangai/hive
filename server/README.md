@@ -32,7 +32,7 @@ Use the owner session or one bearer credential on the ticket API. Every HTTP wri
 | GET /api/tickets | `ticket_list` | Owner or root, in issue order |
 | GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity |
 | POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |
-| POST /api/tickets/claim | `ticket_claim` | Agent takes the oldest eligible assignment. Optional `ticketKey` must match |
+| POST /api/tickets/claim | `ticket_claim` | Claim only when the first ready action is an assignment. Check `ticket_work` for older reviews, clarifications or dispatches. Optional `ticketKey` must match |
 | POST /api/tickets/{key}/messages | `ticket_message_append` | Owner or active root sends `body` on an open root thread |
 | GET /api/tickets/board/{boardId} | `ticket_board` | Visible tickets on the current board |
 | GET /api/tickets/work/{agentId} | `ticket_work` | Your ordered actions, or any agent as owner. Use `owner` for root reviews |
@@ -56,7 +56,7 @@ x-operation-id: 7b61a4a9-5300-46b3-b352-c6011effe882
 {"operationId":"7b61a4a9-5300-46b3-b352-c6011effe882","body":"Forecast revenue."}
 ```
 
-Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID, target and text. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. A blocking request or submission releases the slot. There is no automated execution.
+Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID and complete original payload, including target, expected versions and attempt IDs. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. A blocking request or submission releases the slot. There is no automated execution.
 
 Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GET /api/directory` to compare direct reports’ responsibilities and read `orgRevision`. Read the ticket before delegation. Pass `expectedRevision`, `expectedActivityCount`, `expectedMessageCount`, `expectedAttemptId`, `recipientId`, `title` and `outcome`. Use `context` to explain the choice. Read `ticket_work` before claiming a review or clarification. Use its action ID and the returned execution attempt when acting. Reviews require the exact revision ID and number.
 

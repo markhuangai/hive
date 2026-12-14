@@ -344,7 +344,12 @@ impl Context<'_> {
         }
         Ok(state)
     }
-    pub(super) async fn revisions(&mut self, row: &Row, data: &mut Value) -> Result<()> {
+    pub(super) async fn revisions(
+        &mut self,
+        row: &Row,
+        data: &mut Value,
+        queue_position: Option<usize>,
+    ) -> Result<()> {
         let mut visible = vec![];
         for r in sqlx::query_as::<_, Revision>(
             "SELECT * FROM review_rows WHERE ticket_id=? ORDER BY number",
@@ -379,14 +384,18 @@ impl Context<'_> {
                 item["reviewClaimedBy"] = json!(reviewer);
                 item["reviewAttemptId"] = json!(r.attempt_id);
             } else if r.paused == Some(false) {
-                let pos = self
-                    .queue(&r.reviewer)
-                    .await?
-                    .iter()
-                    .filter(|a| !a.paused && a.slot.is_none())
-                    .position(|a| a.id == r.id)
-                    .ok_or(Error::Corrupt)?;
-                summary["queuePosition"] = json!(pos + 1);
+                let position = if let Some(position) = queue_position {
+                    position
+                } else {
+                    self.queue(&r.reviewer)
+                        .await?
+                        .iter()
+                        .filter(|a| !a.paused && a.slot.is_none())
+                        .position(|a| a.id == r.id)
+                        .ok_or(Error::Corrupt)?
+                        + 1
+                };
+                summary["queuePosition"] = json!(position);
             }
             item["reviewStatus"] = summary["reviewStatus"].clone();
             data["publicReview"] = summary;

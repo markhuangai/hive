@@ -51,7 +51,7 @@ impl Context<'_> {
         }
         if sender.manager_id.as_ref() == Some(&target.id) {
             return Ok(Route {
-                router: who.into(),
+                router: to.into(),
                 receiver: to.into(),
                 kind: "to-own-manager",
             });
@@ -139,7 +139,7 @@ impl Context<'_> {
         )
         .await?;
         let mut extra = json!({"assistanceRequestId":request});
-        if router == who {
+        if kind != "sme-via-manager" {
             let req = self.pending_request(&row, &request).await?;
             extra["questionTicketKey"] = json!(self.send_question(req, ms).await?);
         } else {
@@ -158,14 +158,15 @@ impl Context<'_> {
         .fetch_optional(&mut *self.db)
         .await?
         .ok_or(Error::Conflict("request-not-pending"))?;
-        if req.router != self.actor() {
-            return Err(Error::Denied("wrong-router"));
-        }
+
         Ok(req)
     }
     pub(super) async fn dispatch(&mut self, i: &Dispatch, ms: i64) -> Result<(String, Value)> {
         let row = self.find(&i.ticket_key).await?;
         let req = self.pending_request(&row, &i.assistance_request_id).await?;
+        if req.router != self.actor() {
+            return Err(Error::Denied("wrong-router"));
+        }
         let route = self.route(&req.requester, &req.target)?;
         if route.router != req.router || route.receiver != req.receiver {
             return Err(Error::Conflict("route-changed"));
@@ -206,7 +207,7 @@ impl Context<'_> {
         .bind(&q.id)
         .bind(&key)
         .bind(utc(ms)?)
-        .bind(&req.router)
+        .bind(self.actor().to_owned())
         .bind(&req.id)
         .execute(&mut *self.db)
         .await?;
@@ -271,6 +272,8 @@ impl Context<'_> {
             .bind(revision)
             .bind(data.to_string())
             .execute(&mut *self.db)
+            .await?;
+        self.message(&origin.id, q.assignee_id.clone(), result, ms)
             .await?;
         self.activity(
             &origin.id,
@@ -361,6 +364,7 @@ impl Context<'_> {
                 .bind(&req.id)
                 .execute(&mut *self.db)
                 .await?;
+            self.f.action = req.id.clone();
             self.release(&row, &req.id, ms).await?;
             self.f.ticket = row.id.0;
             self.selected("organization.edit", "dispatch-cancelled");

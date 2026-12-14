@@ -94,6 +94,7 @@ impl Context<'_> {
         self.f.ready_ms = row.ready_ms;
         self.f.messages = row.message_count;
         self.f.activities = row.activity_count;
+        self.f.attempt.clear();
         if let Some(attempt) = &row.attempt_id {
             self.f.attempt.clone_from(attempt);
         }
@@ -155,7 +156,10 @@ impl Context<'_> {
                     && row.assignee_id == self.org.root_agent_id.0
                     && row.latest_agent.as_ref() == Some(&row.assignee_id)
                 {
-                    next = Actor::Owner
+                    let count:Option<i64>=sqlx::query_scalar("SELECT json_extract(detail,'$.messageCountAtClaim') FROM ticket_activity WHERE id=? AND ticket_id=?").bind(attempt).bind(&row.id).fetch_one(&mut *self.db).await?;
+                    if count.is_none_or(|n| row.message_count > n) {
+                        next = Actor::Owner;
+                    }
                 }
                 json!({
                     "status": "in-progress",
@@ -258,7 +262,8 @@ impl Context<'_> {
             let row = self.find(&a.ticket_key).await?;
             let mut item = self.summary(&row).await?;
             if a.kind == "review" {
-                self.revisions(&row, &mut item).await?;
+                self.revisions(&row, &mut item, Some(ready.len() + 1))
+                    .await?;
             }
             item["actionKind"] = json!(a.kind);
             item["actionId"] = json!(a.id);
@@ -276,6 +281,7 @@ impl Context<'_> {
             self.f.part = n + 1;
             self.f.ready_ms = a.ready_ms;
             self.f.action = a.id.clone();
+            self.f.attempt = a.attempt_id.clone().unwrap_or_default();
             self.f.slot = a.slot.unwrap_or_default();
             self.selected("ticket.work", "action-order");
         }
@@ -338,7 +344,10 @@ impl Context<'_> {
                 return Err(Error::Corrupt);
             }
             let mut detail = parse(&h.detail)?;
-            detail.as_object_mut().ok_or(Error::Corrupt)?;
+            detail
+                .as_object_mut()
+                .ok_or(Error::Corrupt)?
+                .remove("messageCountAtClaim");
             detail["id"] = json!(h.id);
             detail["ticketId"] = json!(row.id);
             detail["sequence"] = json!(h.position);
@@ -375,7 +384,7 @@ impl Context<'_> {
                 );
             }
         }
-        self.revisions(row, &mut data).await?;
+        self.revisions(row, &mut data, None).await?;
         self.directions(row, &mut data).await?;
         self.assistance(row, &mut data).await?;
         data["children"] = json!(children);

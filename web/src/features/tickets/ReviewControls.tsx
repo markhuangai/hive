@@ -14,7 +14,7 @@ import {
   type TicketRevision,
 } from './ticket';
 
-export type LiveResult = { status: 'saved' } | { status: 'error'; message: string };
+export type LiveResult = { status: 'saved' } | { status: 'error' };
 export interface ReviewControlsProps {
   ticket: Ticket;
   revisions?: readonly TicketRevision[];
@@ -123,11 +123,7 @@ export function ReviewControls({
       expectedRevisionNumber: inReview.revisionNumber,
     });
     setBusy(false);
-    if (result.status === 'error') {
-      setError(result.message);
-      return;
-    }
-    if (result.status === 'saved') return;
+    if (result.status === 'error' || result.status === 'saved') return;
     if (result.status !== 'review-started' && result.status !== 'replayed') {
       setError(describeStartError(result));
     }
@@ -157,7 +153,7 @@ export function ReviewControls({
       setFeedback('');
       return;
     }
-    setError(result.status === 'error' ? result.message : describeDecisionError(result));
+    if (result.status !== 'error') setError(describeDecisionError(result));
   }
 
   if (!publicReview && (!revisions || revisions.length === 0)) {

@@ -478,7 +478,11 @@ impl Context<'_> {
             (row, parse(&prev.result)?, "replayed")
         } else {
             let (key, extra) = self.mutate(cmd).await?;
+            let action_attempt = std::mem::take(&mut self.f.attempt);
             let row = self.find(&key).await?;
+            if !action_attempt.is_empty() {
+                self.f.attempt = action_attempt;
+            }
             self.f.stage = "receipt-insert";
             sqlx::query(
                 "INSERT INTO ticket_receipts(owner_id,principal_kind,principal_id,operation_id,
@@ -513,14 +517,6 @@ impl Context<'_> {
                 self.f.clarification = c.into();
             }
         }
-        self.selected(
-            cmd.event(),
-            if outcome == "replayed" {
-                "receipt-match"
-            } else {
-                "write-accepted"
-            },
-        );
         if let Some(msg) = extra["messageId"].as_str() {
             self.f.message = msg.into();
             self.f.position = data["messages"]
@@ -534,6 +530,14 @@ impl Context<'_> {
         if let Some(attempt) = extra["executionAttemptId"].as_str() {
             self.f.attempt = attempt.into();
         }
+        self.selected(
+            cmd.event(),
+            if outcome == "replayed" {
+                "receipt-match"
+            } else {
+                "write-accepted"
+            },
+        );
         for (k, v) in extra.as_object().ok_or(Error::Corrupt)? {
             data[k] = v.clone();
         }
@@ -726,6 +730,7 @@ pub(crate) async fn reporting_changed(
         ctx.f.reviewer = manager.clone();
         ctx.selected("organization.edit", "review-rerouted");
     }
+    ctx.reconcile_escalations(agent, &manager, ms).await?;
     ctx.reconcile_dispatch(ms).await?;
     Ok(())
 }

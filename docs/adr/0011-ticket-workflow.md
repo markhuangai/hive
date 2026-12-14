@@ -22,7 +22,7 @@ flowchart LR
   E -->|approve| F[Deliver one answer to origin]
 ```
 
-Recheck pending routes on reporting edits. Cancel invalid pending requests and clear only their own waits so the requester can choose again. A manager can ask a sibling team or their own manager directly. Brief clarifications return to the author. Escalations move one manager at a time. Only the root opens an owner thread. An owner reply queues a linking action that the root must claim before resolving the clarification.
+Recheck pending routes on reporting edits. Cancel invalid pending requests and clear only their own waits so the requester can choose again. A manager can ask a sibling team or their own manager directly. Brief clarifications return to the author. In live Hive, answering or forwarding a brief requires the manager’s shared slot, even when the browser prototype permits an immediate response. Escalations move one manager at a time. Only the root opens an owner thread. An owner reply queues a linking action that the root must claim before resolving the clarification.
 
 Apply [the review rules](0007-ticket-handoffs.md) to immutable submissions. Work needs evidence. A Question needs a written answer. The current direct manager reviews each submission, with the owner reviewing the root. A reporting edit moves queued and paused reviews and invalidates active review attempts. Decisions require both the revision and its current review claim.
 

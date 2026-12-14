@@ -139,7 +139,7 @@ impl ServerHandler for Identity {
                 ),
                 ticket_tool(
                     "ticket_claim",
-                    "Claim the oldest eligible assignment in your worklist, optionally checking the expected key",
+                    "Claim only if the first ready action is an assignment. Check ticket_work for older reviews, clarifications or dispatches.",
                     &["operationId"],
                     true,
                 ),

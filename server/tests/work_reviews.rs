@@ -112,6 +112,11 @@ async fn scale_drains_until_below_target() {
         .await;
     c.act("Ben", "NS-2", "submit", submission(&b)).await;
     c.claim("Ben", "NS-3").await;
+    let work = c.work("Maya").await;
+    for (i, item) in work["queue"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(item["publicReview"]["queuePosition"], i + 1);
+    }
+    assert_eq!(work["queue"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
