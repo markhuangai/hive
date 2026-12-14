@@ -1,0 +1,169 @@
+import { test, expect } from './service';
+import { company } from './workflow';
+import { randomUUID } from 'node:crypto';
+import { createShared, dropResponse, grant, profile, runtimeTest, settings } from './providers';
+
+test('owner distinguishes provider access from Hive credentials even when the runner is offline', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  await page.goto(live.url + '/owner/agents/' + c.ids.Ben);
+  await expect(page.getByRole('heading', { name: 'Provider settings' })).toBeVisible();
+  await expect(page.getByLabel('Saved connection')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Private keys' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add private key' })).toBeDisabled();
+});
+
+runtimeTest(
+  'named grants, private overrides, rotation receipts and offline revocation persist',
+  async ({ page, live, runner }) => {
+    const c = await company(page, live);
+    await page.goto(live.url);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const replacement = randomUUID();
+    const privateValue = randomUUID();
+    const secrets = [runner.key, replacement, privateValue];
+    const leaks = (text: string) => secrets.some((secret) => text.includes(secret));
+    let exposed = false;
+    page.on('request', (request) => {
+      if (leaks(request.postData() ?? '')) exposed = true;
+    });
+    page.on('console', (message) => {
+      if (leaks(message.text())) exposed = true;
+    });
+    await createShared(page, runner);
+    const saved = await settings(page, live);
+    expect(saved.keys).toMatchObject([{ grants: [], privateOwner: null, version: 1 }]);
+    const shared = saved.keys[0];
+    if (!shared) throw new Error('Missing shared key');
+    await button('Approve Company Claude').click();
+    await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+    await profile(page, 'Ben');
+    await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await expect(page.getByLabel('Agent key')).toHaveValue('');
+    await expect(button('Save provider settings')).toBeDisabled();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await grant(page, 'Rowan');
+    await grant(page, 'Ben');
+    await profile(page, 'Rowan');
+    await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await expect(page.getByLabel('Agent key')).toHaveValue(shared.id);
+    await page.getByLabel('Model ID').fill('model-a');
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
+    expect(await runner.calls()).toHaveLength(0);
+    await button('Look up model support').click();
+    await expect(page.getByText('Model metadata received.')).toBeVisible();
+    await page.getByLabel('Thinking level').selectOption('high');
+    await page.getByLabel('Maximum turns').fill('6');
+    await button('Save provider settings').click();
+    await expect(page.getByText(/Saved with Company key/)).toBeVisible();
+    expect(await runner.calls()).toMatchObject([
+      { path: '/gateway/v1/models/model-a', keyMatched: true },
+    ]);
+    await profile(page, 'Ben');
+    await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await page.getByLabel('Model ID').fill('model-b');
+    await page.getByLabel('Time limit').fill('91');
+    await page.getByLabel('Estimated spend').fill('1.5');
+    await button('Save provider settings').click();
+    await expect(page.getByText(/Saved with Company key/)).toBeVisible();
+    await live.stop();
+    await runner.pause();
+    await runner.start();
+    await live.start();
+    await page.reload();
+    const bindings = (await settings(page, live)).bindings;
+    expect(bindings.find((binding) => binding.agentId === c.ids.Rowan)).toMatchObject({
+      model: 'model-a',
+      effort: 'high',
+      maxTurns: 6,
+      keyId: shared.id,
+    });
+    expect(bindings.find((binding) => binding.agentId === c.ids.Ben)).toMatchObject({
+      model: 'model-b',
+      effort: null,
+      seconds: 91,
+      budget: 1.5,
+      keyId: shared.id,
+    });
+
+    await button('Add private key').click();
+    await page.getByLabel('Key name').fill('Ben only');
+    await page.getByLabel('Provider key value').fill(privateValue);
+    await button('Save key').click();
+    await button('Approve Company Claude').click();
+    await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await button('Remove Company Claude').click();
+    await expect(page.getByRole('alert')).toContainText('An agent uses this connection');
+    await button('Remove grant for Ben').click();
+    await expect(button('Grant Ben')).toBeVisible();
+    await profile(page, 'Ben');
+    await expect(page.getByLabel('Agent key')).toHaveValue(shared.id);
+    await expect(button('Save provider settings')).toBeDisabled();
+    await page.getByLabel('Agent key').selectOption({ label: 'Ben only · Private' });
+    await button('Save provider settings').click();
+    await expect(page.getByText(/Saved with Ben only/)).toBeVisible();
+    await profile(page, 'Rowan');
+    await expect(page.getByLabel('Agent key')).toHaveValue(shared.id);
+    await expect(page.getByLabel('Agent key').locator('option')).toHaveCount(2);
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await button('Rotate Company key').click();
+    const value = page.getByLabel('Provider key value');
+    await value.fill(replacement);
+    await dropResponse(page, 'providers');
+    await button('Save key').click();
+    await expect(button('Check operation')).toBeVisible();
+    await expect(value).toHaveValue('');
+    await button('Reconnect').click();
+    await expect(button('Check operation')).toBeVisible();
+    await page.reload();
+    await button('Check operation').click();
+    await expect(page.getByText('Company key · Version 2')).toBeVisible();
+    await expect(button('Check operation')).toHaveCount(0);
+    expect((await settings(page, live)).keys.find((key) => key.id === shared.id)).toMatchObject({
+      version: 2,
+      grants: [c.ids.Rowan],
+    });
+    await runner.pause();
+    await button('Refresh settings').click();
+    await expect(button('Rotate Company key')).toBeDisabled();
+    await button('Revoke Company key').click();
+    await expect(page.getByText('Company key · Version 2 · Revoked')).toBeVisible();
+    await runner.start();
+    await page.reload();
+    await expect(page.getByText('Company key · Version 2 · Revoked')).toBeVisible();
+    const read = await (await page.request.get(live.url + '/api/providers')).text();
+    expect(read.includes('ciphertext') || leaks(read)).toBe(false);
+    expect(leaks(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage])))).toBe(
+      false,
+    );
+    expect(leaks(await live.logs()) || exposed).toBe(false);
+    expect(await runner.calls()).toHaveLength(1);
+  },
+);
+
+runtimeTest(
+  'key fields clear when browser validation interrupts submission and on navigation',
+  async ({ page, live, runner }) => {
+    await company(page, live);
+    await page.goto(live.url + '/owner/settings');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const value = page.getByLabel('Provider key value');
+    await button('Add organization key').click();
+    await value.fill(runner.key);
+    await button('Save key').click();
+    expect(
+      await value.evaluate((input) => input instanceof HTMLInputElement && input.value === ''),
+    ).toBe(true);
+    await value.fill(runner.key);
+    await page.getByRole('link', { name: 'Agents', exact: true }).click();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await button('Add organization key').click();
+    expect(
+      await value.evaluate((input) => input instanceof HTMLInputElement && input.value === ''),
+    ).toBe(true);
+    expect((await settings(page, live)).keys).toHaveLength(0);
+  },
+);

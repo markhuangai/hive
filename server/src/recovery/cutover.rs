@@ -1,0 +1,350 @@
+use super::*;
+use crate::providers;
+use snapshot::{manifest, outstanding, state};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Change {
+    seq: i64,
+    kind: String,
+    subject: String,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Key {
+    id: String,
+    version: i64,
+    revoked: bool,
+    operation_id: String,
+    recovery_key_id: String,
+    private_owner: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Destination {
+    id: String,
+    destination_revision: i64,
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Attempt {
+    id: String,
+    agent_id: String,
+    ticket_key: String,
+    claim_id: String,
+    status: String,
+    tool: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Report {
+    version: u8,
+    snapshot_id: Uuid,
+    manifest_sha256: String,
+    company_id: String,
+    vault_id: String,
+    installation_id: String,
+    previous_report_sha256: Option<String>,
+    cutoff: i64,
+    last_sequence: i64,
+    changes: Vec<Change>,
+    attempts: Vec<Attempt>,
+    receipts: Vec<(String, String, String)>,
+    events: Vec<(String, String, i64)>,
+    keys: Vec<Key>,
+    grants: Vec<(String, String)>,
+    destinations: Vec<Destination>,
+    approvals: Vec<(String, String, i64)>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Recovery {
+    snapshot_id: String,
+    source_installation_id: String,
+    manifest_sha256: String,
+    cutoff: i64,
+    issued_report_sha256: Option<String>,
+    peer_report_sha256: Option<String>,
+    reviewed_seq: Option<i64>,
+    previous_password_hash: Option<String>,
+}
+
+async fn record(pool: &SqlitePool) -> Result<Option<Recovery>> {
+    Ok(sqlx::query_as("SELECT * FROM recovery")
+        .fetch_optional(pool)
+        .await?)
+}
+
+impl Report {
+    fn complete(&self) -> bool {
+        self.cutoff >= 0
+            && self.last_sequence >= self.cutoff
+            && self.last_sequence - self.cutoff == self.changes.len() as i64
+            && self
+                .changes
+                .iter()
+                .enumerate()
+                .all(|(i, c)| c.seq == self.cutoff + i as i64 + 1)
+    }
+}
+
+pub(super) async fn report(
+    pool: &SqlitePool,
+    snapshot: &Snapshot,
+    output: &Path,
+    op: &Operation,
+) -> Result<()> {
+    require(!output.try_exists()?, "destination-occupied")?;
+    let m = manifest(snapshot)?;
+    let current = state(pool).await?;
+    let old = record(pool).await?;
+    let previous = old
+        .as_ref()
+        .filter(|r| r.manifest_sha256 == snapshot.manifest_sha256)
+        .and_then(|r| r.peer_report_sha256.clone());
+    require(
+        current.company_id == m.company_id
+            && current.vault_id == m.vault_id
+            && current.seq >= m.cutoff
+            && (current.installation_id == m.source_installation_id || previous.is_some())
+            && (!current.paused
+                || old.as_ref().is_some_and(|r| {
+                    r.manifest_sha256 == snapshot.manifest_sha256
+                        && r.previous_password_hash.is_none()
+                        && r.issued_report_sha256.is_some()
+                })),
+        "source-lineage-mismatch",
+    )?;
+    let mut tx = pool.begin().await?;
+    let invalidated = snapshot::pause(&mut tx).await?;
+    // Keep the pause and its lineage together so an interrupted export can be repeated.
+    sqlx::query("INSERT OR REPLACE INTO recovery(singleton,snapshot_id,manifest_sha256,source_installation_id,cutoff,
+            issued_report_sha256,peer_report_sha256) VALUES(1,?,?,?,?,'',?)")
+        .bind(m.snapshot_id.to_string()).bind(&snapshot.manifest_sha256).bind(&m.source_installation_id)
+        .bind(m.cutoff).bind(&previous).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let saved = state(pool).await?;
+    let report=Report{
+        version:FORMAT,snapshot_id:m.snapshot_id,manifest_sha256:snapshot.manifest_sha256.clone(),
+        company_id:saved.company_id,vault_id:saved.vault_id,installation_id:saved.installation_id,
+        previous_report_sha256:previous,cutoff:m.cutoff,last_sequence:saved.seq,
+        changes:sqlx::query_as("SELECT * FROM change_log WHERE seq>? ORDER BY seq").bind(m.cutoff).fetch_all(pool).await?,
+        attempts:sqlx::query_as("SELECT id,agent_id,ticket_key,claim_id,status,tool FROM runtime_attempts ORDER BY id").fetch_all(pool).await?,
+        receipts:sqlx::query_as("SELECT operation_id,action,ticket_id FROM ticket_receipts WHERE operation_id IN
+            (SELECT subject FROM change_log WHERE kind='ticket_receipts.insert' AND seq>?) ORDER BY operation_id")
+            .bind(m.cutoff).fetch_all(pool).await?,
+        events:sqlx::query_as("SELECT attempt_id,kind,at FROM runtime_events WHERE attempt_id IN
+            (SELECT subject FROM change_log WHERE kind='runtime_events.insert' AND seq>?) ORDER BY id")
+            .bind(m.cutoff).fetch_all(pool).await?,
+        keys:sqlx::query_as("SELECT id,version,revoked,private_owner,operation_id,recovery_key_id FROM provider_keys ORDER BY id").fetch_all(pool).await?,
+        grants:sqlx::query_as("SELECT key_id,agent_id FROM provider_grants ORDER BY key_id,agent_id").fetch_all(pool).await?,
+        destinations:sqlx::query_as("SELECT id,destination_revision,enabled FROM provider_connections ORDER BY id").fetch_all(pool).await?,
+        approvals:sqlx::query_as("SELECT key_id,connection_id,destination_revision FROM provider_approvals ORDER BY key_id,connection_id").fetch_all(pool).await?,
+    };
+    require(report.complete(), "incomplete-source-history")?;
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    let digest = sha(&bytes);
+    sqlx::query("UPDATE recovery SET issued_report_sha256=?")
+        .bind(&digest)
+        .execute(pool)
+        .await?;
+    protected_write(output, &bytes)?;
+    let pending = outstanding(pool).await?;
+    log_stage!(op,tracing::Level::INFO,"source-report","isolated",true,
+        snapshotId=%m.snapshot_id,installationId=%report.installation_id,cutoff=m.cutoff,lastSequence=saved.seq,
+        credentialCount=invalidated,reportSha256=%digest,outstandingCount=pending.len(),paused=true);
+    println!(
+        "{}",
+        json!({"reportSha256":digest,"cutoff":m.cutoff,"lastSequence":saved.seq,"pendingAttempts":pending})
+    );
+    Ok(())
+}
+
+async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let mut count = 0;
+    let keys: Vec<Key> = sqlx::query_as("SELECT * FROM provider_keys WHERE NOT revoked")
+        .fetch_all(&mut *tx)
+        .await?;
+    for key in keys {
+        if !report.keys.iter().any(|k| {
+            k.id == key.id
+                && !k.revoked
+                && k.version == key.version
+                && k.operation_id == key.operation_id
+                && k.recovery_key_id == key.recovery_key_id
+                && k.private_owner == key.private_owner
+        }) {
+            count += sqlx::query("UPDATE provider_keys SET revoked=1,ciphertext=NULL WHERE id=?")
+                .bind(key.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+    }
+    let destinations: Vec<Destination> =
+        sqlx::query_as("SELECT * FROM provider_connections WHERE enabled")
+            .fetch_all(&mut *tx)
+            .await?;
+    for dest in destinations {
+        if !report.destinations.iter().any(|d| {
+            d.id == dest.id && d.destination_revision == dest.destination_revision && d.enabled
+        }) {
+            count += sqlx::query(
+                "UPDATE provider_connections SET enabled=0,revision=revision+1 WHERE id=?",
+            )
+            .bind(dest.id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+    }
+    let grants: Vec<(String, String)> =
+        sqlx::query_as("SELECT key_id,agent_id FROM provider_grants")
+            .fetch_all(&mut *tx)
+            .await?;
+    for grant in grants {
+        let subject = serde_json::to_string(&grant)?;
+        if !report.grants.contains(&grant)
+            || report
+                .changes
+                .iter()
+                .any(|c| c.kind == "grant.removed" && c.subject == subject)
+        {
+            count += sqlx::query("DELETE FROM provider_grants WHERE key_id=? AND agent_id=?")
+                .bind(grant.0)
+                .bind(grant.1)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+    }
+    let approvals: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT key_id,connection_id,destination_revision FROM provider_approvals")
+            .fetch_all(&mut *tx)
+            .await?;
+    for approval in approvals {
+        let subject = serde_json::to_string(&[&approval.0, &approval.1])?;
+        if disable
+            || !report.approvals.contains(&approval)
+            || report
+                .changes
+                .iter()
+                .any(|c| c.kind == "approval.removed" && c.subject == subject)
+        {
+            count +=
+                sqlx::query("DELETE FROM provider_approvals WHERE key_id=? AND connection_id=?")
+                    .bind(approval.0)
+                    .bind(approval.1)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+        }
+    }
+    for change in &report.changes {
+        if change.kind.starts_with("agent_bindings.") {
+            count +=
+                sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id=? AND enabled")
+                    .bind(&change.subject)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+        }
+    }
+    count+=sqlx::query("UPDATE agent_bindings AS b SET enabled=0 WHERE enabled AND NOT EXISTS(
+        SELECT 1 FROM provider_connections c JOIN provider_keys k ON k.id=b.key_id
+        JOIN provider_approvals a ON a.connection_id=c.id AND a.key_id=k.id
+        WHERE c.id=b.connection_id AND c.enabled AND NOT k.revoked AND a.destination_revision=c.destination_revision
+        AND b.destination_revision=c.destination_revision AND (k.private_owner=b.agent_id OR (k.private_owner IS NULL AND EXISTS(
+        SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=b.agent_id))))").execute(&mut *tx).await?.rows_affected();
+    sqlx::query("UPDATE hive_runtime SET revision=revision+1")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE recovery SET reviewed_seq=NULL")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(count)
+}
+
+pub(super) async fn reconcile(
+    pool: &SqlitePool,
+    file: &Path,
+    digest: &str,
+    disable: bool,
+    op: &Operation,
+) -> Result<()> {
+    let report: Report = serde_json::from_slice(&read_trusted(file, digest)?)?;
+    let target = state(pool).await?;
+    let r = record(pool)
+        .await?
+        .ok_or(Error("no-recovery-in-progress"))?;
+    require(
+        report.version == FORMAT
+            && report.complete()
+            && report.manifest_sha256 == r.manifest_sha256
+            && r.snapshot_id == report.snapshot_id.to_string()
+            && r.cutoff == report.cutoff
+            && target.company_id == report.company_id
+            && report.vault_id == target.vault_id
+            && report.installation_id != target.installation_id
+            && report.previous_report_sha256 == r.issued_report_sha256
+            && (r.issued_report_sha256.is_some()
+                || report.installation_id == r.source_installation_id),
+        "stale-or-incomplete-source-report",
+    )?;
+    let denied = denials(pool, &report, disable).await?;
+    if denied > 0 {
+        log_stage!(op,tracing::Level::WARN,"reconcile","later-access-denied",true,
+            snapshotId=%r.snapshot_id,rowsMatched=denied,reportSha256=digest,paused=true);
+    }
+    require(
+        !report.attempts.iter().any(|a| {
+            matches!(
+                a.status.as_str(),
+                "starting" | "running" | "cancelling" | "uncertain"
+            )
+        }) && outstanding(pool).await?.is_empty(),
+        "unresolved-attempts",
+    )?;
+    if !disable {
+        providers::verify_keys(pool).await.map_err(Error)?;
+    }
+    sqlx::query("UPDATE recovery SET peer_report_sha256=?,reviewed_seq=(SELECT coalesce(max(seq),0) FROM change_log)")
+        .bind(digest).execute(pool).await?;
+    log_stage!(op,tracing::Level::INFO,"reconcile","reviewed",true,
+        snapshotId=%r.snapshot_id,installationId=%target.installation_id,sourceInstallationId=%report.installation_id,
+        cutoff=r.cutoff,lastSequence=report.last_sequence,reportSha256=digest,paused=true);
+    Ok(())
+}
+
+pub(super) async fn resume(pool: &SqlitePool, digest: &str, op: &Operation) -> Result<()> {
+    let r = record(pool)
+        .await?
+        .ok_or(Error("no-recovery-in-progress"))?;
+    let saved = state(pool).await?;
+    require(
+        r.peer_report_sha256.as_deref() == Some(digest)
+            && r.reviewed_seq == Some(saved.seq)
+            && outstanding(pool).await?.is_empty(),
+        "reconcile-before-resume",
+    )?;
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM provider_approvals)")
+        .fetch_one(pool)
+        .await?
+    {
+        providers::verify_keys(pool).await.map_err(Error)?;
+    }
+    sqlx::query("UPDATE hive_runtime SET paused=0,revision=revision+1")
+        .execute(pool)
+        .await?;
+    log_stage!(op,tracing::Level::INFO,"resume","owner-confirmed",true,
+        snapshotId=%r.snapshot_id,installationId=%saved.installation_id,reportSha256=digest,paused=false);
+    Ok(())
+}

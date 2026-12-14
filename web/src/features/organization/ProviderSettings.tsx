@@ -1,0 +1,457 @@
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { z } from 'zod';
+import type { Agent, AgentId } from '../agents/agent';
+import { ProviderForm } from '../agents/ProviderForm';
+import type { Organization } from './reporting';
+import { ControlFeedback } from '../../live/ControlFeedback';
+import { useControls, explain } from '../../live/controls';
+import {
+  approved,
+  canEncrypt,
+  CatalogSchema,
+  Destination,
+  encodeChange,
+  Provider,
+  type Catalog,
+  type Connection,
+  type ProviderKey,
+  type SaveProvider,
+} from '../../live/providers';
+
+type EditorProps = { catalog: Catalog; save: SaveProvider };
+
+function KeyFields({ rotation = false }: { rotation?: boolean }) {
+  const secret = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const field = secret.current;
+    if (!field) return;
+    const form = field.form;
+    const clear = () => {
+      field.value = '';
+    };
+    form?.addEventListener('invalid', clear, true);
+    window.addEventListener('pagehide', clear);
+    return () => {
+      clear();
+      form?.removeEventListener('invalid', clear, true);
+      window.removeEventListener('pagehide', clear);
+    };
+  }, []);
+  return (
+    <>
+      {!rotation && (
+        <label className="field">
+          Key name
+          <input required name="keyName" autoComplete="off" />
+        </label>
+      )}
+      <label className="field">
+        Provider key value
+        <input
+          ref={secret}
+          type="password"
+          name="secret"
+          required
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={8192}
+        />
+      </label>
+      <small>
+        The browser encrypts this value before sending it to Hive. You cannot view it again.
+      </small>
+    </>
+  );
+}
+
+function readKey(form: HTMLFormElement, privateOwner: AgentId | null, previous?: ProviderKey) {
+  const input = form.querySelector<HTMLInputElement>('input[name="secret"]');
+  if (!input) throw new Error('Missing provider key field');
+  const value = input.value;
+  input.value = '';
+  return {
+    id: previous?.id ?? crypto.randomUUID(),
+    name: previous?.name ?? z.string().trim().parse(new FormData(form).get('keyName')),
+    privateOwner,
+    version: (previous?.version ?? 0) + 1,
+    value,
+  };
+}
+
+function ConnectionForm({
+  catalog,
+  save,
+  connection,
+  onClose,
+}: EditorProps & { connection: Connection | null; onClose: () => void }) {
+  const [shared, setShared] = useState(connection?.sharedKeyId ?? '');
+  const [provider, setProvider] = useState(connection?.provider ?? 'claude');
+  const [invalid, setInvalid] = useState(false);
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const key = shared === 'new' ? readKey(form, null) : null;
+    const fields = new FormData(form);
+    const url = Destination.safeParse(fields.get('url'));
+    setInvalid(!url.success);
+    if (!url.success) return;
+    void save({
+      kind: 'connection',
+      id: connection?.id ?? crypto.randomUUID(),
+      name: z.string().trim().parse(fields.get('name')),
+      provider,
+      baseUrl: url.data,
+      enabled: fields.has('enabled'),
+      sharedKeyId: key?.id ?? (shared || null),
+      ...(key ? { key } : {}),
+    });
+  }
+  return (
+    <form className="agent-form" onSubmit={submit} autoComplete="off">
+      <div className="provider-row">
+        <label className="field">
+          Connection name
+          <input required name="name" defaultValue={connection?.name} />
+        </label>
+        <label className="field">
+          Provider type
+          <select
+            value={provider}
+            onChange={(event) => {
+              setProvider(Provider.parse(event.target.value));
+            }}
+          >
+            <option value="claude">Claude</option>
+            <option value="openai">OpenAI-compatible</option>
+          </select>
+        </label>
+      </div>
+      <label className="field">
+        Base URL
+        <input
+          required
+          name="url"
+          aria-invalid={invalid}
+          defaultValue={connection?.baseUrl ?? 'https://api.anthropic.com'}
+        />
+      </label>
+      {invalid && (
+        <p className="field-error" role="alert">
+          {explain('invalid-url')}
+        </p>
+      )}
+      {provider === 'openai' && <small>{explain('openai-unavailable')}</small>}
+      {connection && (
+        <small>
+          Changing the type or URL requires fresh destination approval and model settings.
+        </small>
+      )}
+      <label className="field">
+        Shared key
+        <select
+          value={shared}
+          onChange={(event) => {
+            setShared(event.target.value);
+          }}
+        >
+          <option value="">No shared key</option>
+          {catalog.keys
+            .filter((key) => !key.privateOwner && (!key.revoked || key.id === shared))
+            .map((key) => (
+              <option key={key.id} value={key.id} disabled={key.revoked}>
+                {key.name}
+                {key.revoked ? ' · Revoked' : ''}
+              </option>
+            ))}
+          <option value="new" disabled={!canEncrypt(catalog)}>
+            New organization key
+          </option>
+        </select>
+      </label>
+      {shared === 'new' && <KeyFields />}
+      <small>
+        Choose named agents and approve the exact destination separately. Saved agents keep their
+        selected key.
+      </small>
+      <label>
+        <input type="checkbox" name="enabled" defaultChecked={connection?.enabled ?? true} />{' '}
+        Enabled
+      </label>
+      <div className="provider-actions">
+        <button className="btn btn-primary">Save connection</button>
+        <button type="button" className="btn" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Connections({ catalog, save }: EditorProps) {
+  const [editing, setEditing] = useState<Connection | null>();
+  return (
+    <section className="provider-area" aria-label="Connections">
+      <div className="agent-work-heading">
+        <h2>Connections</h2>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => {
+            setEditing(null);
+          }}
+        >
+          New connection
+        </button>
+      </div>
+      {editing !== undefined && (
+        <ConnectionForm
+          key={editing?.id ?? 'new'}
+          connection={editing}
+          catalog={catalog}
+          save={save}
+          onClose={() => {
+            setEditing(undefined);
+          }}
+        />
+      )}
+      {!catalog.connections.length && editing === undefined && <p>No connections saved.</p>}
+      {catalog.connections.map((connection) => {
+        const key = catalog.keys.find((key) => key.id === connection.sharedKeyId);
+        return (
+          <article key={connection.id} className="agent-work-panel">
+            <div className="agent-work-heading">
+              <h3>{connection.name}</h3>
+              <span>{connection.enabled ? 'Enabled' : 'Disabled'}</span>
+            </div>
+            <p>
+              {connection.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} ·{' '}
+              <code>{connection.baseUrl}</code>
+            </p>
+            <p>
+              {key
+                ? 'Shared key · ' + key.name + (key.revoked ? ' · Revoked' : '')
+                : 'No shared key'}
+            </p>
+            <div className="provider-actions">
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  setEditing(connection);
+                }}
+              >
+                Edit {connection.name}
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  void save({ kind: 'remove', id: connection.id });
+                }}
+              >
+                Remove {connection.name}
+              </button>
+            </div>
+          </article>
+        );
+      })}
+    </section>
+  );
+}
+
+function KeyInventory({
+  catalog,
+  save,
+  agents,
+  privateOwner,
+}: EditorProps & { agents: Agent[]; privateOwner: AgentId | null }) {
+  const [editing, setEditing] = useState<ProviderKey | null>();
+  const keys = catalog.keys.filter((key) => key.privateOwner === privateOwner);
+  const title = privateOwner ? 'Private keys' : 'Organization keys';
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void save({
+      kind: 'key',
+      key: readKey(event.currentTarget, privateOwner, editing ?? undefined),
+    });
+  }
+  return (
+    <section className="provider-area" aria-label={title}>
+      <div className="agent-work-heading">
+        <h2>{title}</h2>
+        <button
+          className="btn"
+          disabled={!canEncrypt(catalog)}
+          onClick={() => {
+            setEditing(null);
+          }}
+        >
+          {privateOwner ? 'Add private key' : 'Add organization key'}
+        </button>
+      </div>
+      <small>
+        {privateOwner
+          ? 'Only this agent can use a private key.'
+          : 'New keys have no grants. Grant access to each agent by name.'}
+      </small>
+      {editing !== undefined && (
+        <form
+          className="agent-form"
+          key={editing?.id ?? 'new'}
+          onSubmit={submit}
+          autoComplete="off"
+        >
+          {editing && <strong>Rotate {editing.name}</strong>}
+          <KeyFields rotation={!!editing} />
+          <div className="provider-actions">
+            <button className="btn btn-primary">Save key</button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setEditing(undefined);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+      {keys.map((key) => (
+        <article className="agent-work-panel" key={key.id} aria-label={key.name}>
+          <h3>
+            {key.name} · Version {key.version}
+            {key.revoked ? ' · Revoked' : ''}
+          </h3>
+          {!key.revoked && (
+            <>
+              <h4>Destinations</h4>
+              {!catalog.connections.length && <p>Save a connection before approval.</p>}
+              {catalog.connections.map((connection) => (
+                <div key={connection.id} className="provider-actions">
+                  <strong>{connection.name}</strong>
+                  <code>{connection.baseUrl}</code>
+                  {approved(key, connection) ? (
+                    <span>Approved</span>
+                  ) : (
+                    <button
+                      className="btn btn-sm"
+                      disabled={!connection.enabled}
+                      onClick={() => {
+                        void save({
+                          kind: 'approve',
+                          id: key.id,
+                          connectionId: connection.id,
+                          destinationRevision: connection.destinationRevision,
+                        });
+                      }}
+                    >
+                      Approve {connection.name}
+                    </button>
+                  )}
+                </div>
+              ))}
+              {!privateOwner && (
+                <>
+                  <h4>Agent grants</h4>
+                  <div className="provider-actions">
+                    {agents.map((agent) => {
+                      const granted = key.grants.includes(agent.id);
+                      const distinctName = agents.some(
+                        (other) => agent.id !== other.id && agent.name === other.name,
+                      )
+                        ? agent.name + ' · ' + agent.id
+                        : agent.name;
+                      return (
+                        <button
+                          key={agent.id}
+                          className="btn btn-sm"
+                          onClick={() => {
+                            void save({
+                              kind: 'grant',
+                              id: key.id,
+                              agentId: agent.id,
+                              grant: !granted,
+                            });
+                          }}
+                        >
+                          {granted ? 'Remove grant for ' : 'Grant '}
+                          {distinctName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+              <div className="provider-actions">
+                <button
+                  className="btn"
+                  disabled={!canEncrypt(catalog)}
+                  onClick={() => {
+                    setEditing(key);
+                  }}
+                >
+                  Rotate {key.name}
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    void save({ kind: 'revoke', id: key.id });
+                  }}
+                >
+                  Revoke {key.name}
+                </button>
+              </div>
+            </>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+export function ProviderSettings({
+  organization,
+  agent,
+}: {
+  organization: Organization;
+  agent?: Agent;
+}) {
+  const controls = useControls(organization.companyId, '/api/providers', CatalogSchema);
+  const catalog = controls.data;
+  const save: SaveProvider = async (change) => {
+    if (!catalog) return false;
+    return controls.save((operation) => encodeChange(catalog, change, operation), catalog.revision);
+  };
+  return (
+    <section className="provider-area" aria-label={agent ? 'Provider settings' : 'Settings'}>
+      {agent ? <h2>Provider settings</h2> : <h1>Settings</h1>}
+      <ControlFeedback controls={controls} label="settings" />
+      {catalog && catalog.companyId === organization.companyId && (
+        <>
+          <div>
+            Claude runner · {catalog.runnerAvailable ? 'Online' : 'Offline'}
+            {catalog.paused && <p>{explain('paused')}</p>}
+            {!canEncrypt(catalog) && (
+              <p>
+                Adding or rotating keys requires HTTPS or localhost and a verified runner recovery
+                key.
+              </p>
+            )}
+          </div>
+          <fieldset className="provider-area" key={catalog.revision} disabled={controls.locked}>
+            {agent ? (
+              <ProviderForm agent={agent} catalog={catalog} save={save} />
+            ) : (
+              <Connections catalog={catalog} save={save} />
+            )}
+            <KeyInventory
+              catalog={catalog}
+              save={save}
+              agents={organization.agents}
+              privateOwner={agent?.id ?? null}
+            />
+          </fieldset>
+        </>
+      )}
+    </section>
+  );
+}

@@ -4,6 +4,8 @@ status: accepted
 
 # Establish owner access through one packaged service
 
+[ADR 0012](0012-live-runtime.md) supersedes the prototype, IndexedDB and dual-build requirements below. Both independent coverage floors remain in force.
+
 The owner approved the complete React UI through PR #47 before the Rust phase. The first service slice establishes one owner independently of company initialization. A host-local single-use enrollment code and a database transaction prevent a remote visitor or concurrent enrollment from replacing that owner.
 
 Axum serves the embedded live React UI, browser session API and official rmcp Streamable HTTP transport on one listener. SQLx and the tower-sessions SQLx store share one SQLite driver and connection pool. Browser cookies and principal-bound MCP bearer credentials have separate lifecycles. Every MCP request checks current credential state, including calls inside an existing transport session. The service validates configured hosts and origins. Remote access requires TLS at a reverse proxy.

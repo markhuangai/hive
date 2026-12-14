@@ -1,14 +1,8 @@
 import { getInitials, type Agent } from '../agents/agent';
 import { useEffect, useRef, type RefObject } from 'react';
-import type { WorkspaceKind } from '../../workspace/database';
+import type { WorkspaceKind } from '../../routing';
 import type { Workspace } from '../../workspace/store';
-import {
-  summarizeAgentWork,
-  type Actor,
-  type Ticket,
-  type TicketId,
-  type TicketKey,
-} from './ticket';
+import { type Ticket, type TicketId, type TicketKey } from './ticket';
 import type { BoardContext } from './board';
 import { TicketCard } from './TicketCard';
 
@@ -17,12 +11,9 @@ interface RootBoardProps {
   workspace: Workspace;
   selection: BoardContext;
   tickets: readonly Ticket[];
-  crossBoardReviews?: readonly Ticket[];
   agents: readonly Agent[];
-  activeActor: Actor;
   notice: string | null;
   actionError: string | null;
-  claiming: boolean;
   selectedDrawerTicketId: TicketId | null;
   chatOpen: boolean;
   chatTriggerRef: RefObject<HTMLButtonElement | null>;
@@ -31,8 +22,6 @@ interface RootBoardProps {
   onOpenTicket: (ticketKey: TicketKey) => void;
   onSelectTicketDrawer: (ticketId: TicketId) => void;
   onOpenChatDrawer: () => void;
-  onClaimTicket: (ticketId?: TicketId) => void;
-  liveEmpty?: boolean;
 }
 
 export function RootBoard({
@@ -40,12 +29,9 @@ export function RootBoard({
   workspace,
   selection,
   tickets,
-  crossBoardReviews = [],
   agents,
-  activeActor,
   notice,
   actionError,
-  claiming,
   selectedDrawerTicketId,
   chatOpen,
   chatTriggerRef,
@@ -54,8 +40,6 @@ export function RootBoard({
   onOpenTicket,
   onSelectTicketDrawer,
   onOpenChatDrawer,
-  onClaimTicket,
-  liveEmpty = false,
 }: RootBoardProps) {
   const { board, manager } = selection;
   const isRoot = board.id === workspace.board.id;
@@ -73,19 +57,6 @@ export function RootBoard({
     onFocusRestored();
   }, [restoreFocusTicketKey, onFocusRestored, tickets]);
 
-  const worker =
-    activeActor.kind === 'agent'
-      ? agents.find(
-          (agent) =>
-            agent.id === activeActor.agentId &&
-            (agent.id === manager.id || (agent.kind === 'sme' && agent.managerId === manager.id)),
-        )
-      : undefined;
-  const summary = worker
-    ? summarizeAgentWork(worker, [...tickets, ...crossBoardReviews], board.id)
-    : null;
-  const nextAssignment = summary?.nextItem?.kind === 'assignment' ? summary.nextItem.ticket : null;
-  const nextReview = summary?.nextItem?.kind === 'review' ? summary.nextItem.ticket : null;
   const todo = tickets.filter((ticket) => ticket.state.status === 'todo');
   const inProgress = tickets.filter((ticket) => ticket.state.status === 'in-progress');
   const waiting = tickets.filter((ticket) => ticket.state.status === 'waiting');
@@ -141,30 +112,7 @@ export function RootBoard({
         </div>
 
         <div className="header-actions">
-          {worker && nextAssignment && (
-            <button
-              type="button"
-              className="btn"
-              disabled={claiming}
-              onClick={() => {
-                onClaimTicket(nextAssignment.id);
-              }}
-            >
-              Claim oldest ticket
-            </button>
-          )}
-          {worker && !nextAssignment && nextReview && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                onOpenTicket(nextReview.key);
-              }}
-            >
-              Review {nextReview.key} next
-            </button>
-          )}
-          {isRoot && !liveEmpty && (
+          {isRoot && (
             <button
               ref={chatTriggerRef}
               type="button"
@@ -208,16 +156,10 @@ export function RootBoard({
                     key={ticket.id}
                     workspaceKind={workspaceKind}
                     ticket={ticket}
-                    manager={manager}
                     agents={agents}
-                    activeActor={activeActor}
-                    claiming={claiming}
                     selected={selectedDrawerTicketId === ticket.id}
                     onOpenTicket={onOpenTicket}
                     onSelectTicket={onSelectTicketDrawer}
-                    onClaimTicket={(ticketId) => {
-                      onClaimTicket(ticketId);
-                    }}
                   />
                 ))
               )}

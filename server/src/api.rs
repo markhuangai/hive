@@ -3,6 +3,7 @@ use crate::{
     diagnostics::{Event, Operation, OrganizationFields},
     tickets::{self, Command},
 };
+use crate::{providers, runtime};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, Request, State},
@@ -143,6 +144,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tickets", get(ticket_list).post(ticket_create))
         .route("/api/tickets/claim", post(ticket_claim))
         .route("/api/tickets/board/{id}", get(ticket_board))
+        .route("/api/providers", get(catalog).post(configure))
+        .route("/api/providers/model", post(model))
+        .route(
+            "/api/providers/operations/{id}",
+            get(provider_receipt).post(settle_write),
+        )
+        .route("/api/runtime", get(attempts).post(control))
+        .route("/api/teams/status", get(teams_status))
         .route("/api/tickets/work/{id}", get(ticket_work))
         .route("/api/tickets/{key}/{action}", post(ticket_action))
         .route("/api/tickets/{key}", get(ticket_read))
@@ -1144,6 +1153,10 @@ async fn ticket_board(
 ) -> ApiResult {
     caller.run(Command::Board { board_id }).await
 }
+async fn teams_status(caller: TicketCaller) -> ApiResult {
+    caller.run(Command::Teams).await
+}
+
 async fn ticket_work(caller: TicketCaller, Path(agent_id): Path<String>) -> ApiResult {
     caller.run(Command::Work { agent_id }).await
 }
@@ -1174,4 +1187,50 @@ async fn ticket_action(
     let cmd = serde_json::from_value(serde_json::json!({(name):args}))
         .map_err(|_| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"))?;
     caller.run(cmd).await
+}
+
+impl TicketCaller {
+    fn settings(
+        &self,
+        response: Result<serde_json::Value, providers::Error>,
+        write: bool,
+    ) -> ApiResult {
+        let value = response.map_err(|e| Failure::new(e.status(), e.0))?;
+        Ok(success(
+            value,
+            self.browser.then(|| self.principal.owner_id().into()),
+            write,
+            if write { "committed" } else { "read" },
+        ))
+    }
+}
+async fn catalog(c: TicketCaller) -> ApiResult {
+    c.settings(providers::read(&c.pool, &c.principal).await, false)
+}
+async fn configure(c: TicketCaller, Json(input): Json<serde_json::Value>) -> ApiResult {
+    c.settings(
+        providers::write(&c.pool, &c.principal, &c.operation, input).await,
+        true,
+    )
+}
+async fn provider_receipt(c: TicketCaller, Path(id): Path<String>) -> ApiResult {
+    c.settings(providers::receipt(&c.pool, &c.principal, &id).await, false)
+}
+async fn model(c: TicketCaller, Json(input): Json<providers::Lookup>) -> ApiResult {
+    c.settings(
+        providers::lookup(&c.pool, &c.principal, input, &c.operation).await,
+        false,
+    )
+}
+async fn attempts(c: TicketCaller) -> ApiResult {
+    c.settings(runtime::read(&c.pool, &c.principal).await, false)
+}
+async fn control(c: TicketCaller, Json(input): Json<runtime::Control>) -> ApiResult {
+    c.settings(
+        runtime::control(&c.pool, &c.principal, input, &c.operation).await,
+        true,
+    )
+}
+async fn settle_write(c: TicketCaller, Path(id): Path<Uuid>) -> ApiResult {
+    c.settings(providers::settle(&c.pool, &c.principal, id).await, true)
 }

@@ -1,9 +1,8 @@
 import { useEffect, useRef, type SubmitEvent } from 'react';
-import type { SetupField, SetupInput, StorageFailure } from '../../workspace/store';
+import type { SetupField, SetupInput } from '../../workspace/store';
 
 interface SetupFormProps {
   fieldErrors: readonly SetupField[];
-  failure: StorageFailure | null;
   saving: boolean;
   onSubmit: (input: SetupInput) => void;
 }
@@ -17,7 +16,7 @@ function textValue(value: FormDataEntryValue | null): string {
   return typeof value === 'string' ? value : '';
 }
 
-export function SetupForm({ fieldErrors, failure, saving, onSubmit }: SetupFormProps) {
+export function SetupForm({ fieldErrors, saving, onSubmit }: SetupFormProps) {
   const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -55,13 +54,6 @@ export function SetupForm({ fieldErrors, failure, saving, onSubmit }: SetupFormP
           autoComplete="off"
           error={fieldErrors.includes('rootManagerName') ? FIELD_ERRORS.rootManagerName : null}
         />
-        {failure && (
-          <div className="failure" role="alert">
-            Hive couldn’t save your company because browser storage reported{' '}
-            <code>{failure.errorType}</code>. Reload the page and try again. If it keeps failing,
-            check that this site is allowed to store data.
-          </div>
-        )}
         <button className="primary" type="submit" disabled={saving}>
           {saving ? 'Creating company…' : 'Create company'}
         </button>

@@ -21,7 +21,7 @@ pub struct Dispatch {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
     pub ticket_key: String,
-    assistance_request_id: String,
+    pub(super) assistance_request_id: String,
 }
 #[derive(sqlx::FromRow)]
 struct Request {
@@ -171,8 +171,14 @@ impl Context<'_> {
         if route.router != req.router || route.receiver != req.receiver {
             return Err(Error::Conflict("route-changed"));
         }
-        self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
-            .await?;
+        if let Some(scope) = self.scope {
+            if scope.action_id != req.id {
+                return Err(Error::Forbidden);
+            }
+        } else {
+            self.take(Some(&row.ticket_key), "dispatch", Some(&req.id), ms)
+                .await?;
+        }
         sqlx::query("DELETE FROM ticket_actions WHERE id=?")
             .bind(&req.id)
             .execute(&mut *self.db)
@@ -296,7 +302,7 @@ impl Context<'_> {
         let mut deliveries = vec![];
         let blockers = data["blockers"].as_array_mut().ok_or(Error::Corrupt)?;
         for r in sqlx::query_as::<_, Request>(
-            "SELECT * FROM assistance WHERE origin=? ORDER BY created_ms,rowid",
+            "SELECT * FROM assistance WHERE origin=? ORDER BY created_ms,tie_order",
         )
         .bind(&row.id)
         .fetch_all(&mut *self.db)

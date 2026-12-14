@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
+import { loadTheme, saveTheme } from '../theme';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
+import { ProviderSettings } from '../features/organization/ProviderSettings';
 import { OrganizationView } from '../features/organization/OrganizationView';
 import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
 import { useTicketDelivery } from './tickets';
 import { RootTickets } from './RootTickets';
+import { RunHistory } from '../features/tickets/RunHistory';
 import { Worklist } from './Worklist';
 import { formatRoute, parseRoute, type Route } from '../routing';
 import type { SetupField, SetupInput, WorkspaceStore } from '../workspace/store';
@@ -27,6 +30,10 @@ export function LiveWorkspace({
   company: Company | null;
   onCompany: (company: Company) => void;
 }) {
+  const [theme, setTheme] = useState(() => loadTheme());
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
   const delivery = useTicketDelivery(ownerId, company?.id);
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [fields, setFields] = useState<SetupField[]>([]);
@@ -123,7 +130,6 @@ export function LiveWorkspace({
         {error && <p role="alert">{error}</p>}
         <SetupForm
           fieldErrors={fields}
-          failure={null}
           saving={saving}
           onSubmit={(input) => {
             void submit(input);
@@ -159,8 +165,24 @@ export function LiveWorkspace({
         <WorkspaceLink to={{ kind: 'reviews', workspace: 'owner' }} navigate={navigate}>
           Reviews
         </WorkspaceLink>
+        {' · '}
+        <WorkspaceLink to={{ kind: 'settings', workspace: 'owner' }} navigate={navigate}>
+          Settings
+        </WorkspaceLink>
+        <button
+          type="button"
+          onClick={() => {
+            const next = theme === 'light' ? 'dark' : 'light';
+            saveTheme(next);
+            setTheme(next);
+          }}
+        >
+          {theme === 'light' ? 'Dark' : 'Light'} theme
+        </button>
       </nav>
-      {route.kind === 'reviews' ? (
+      {route.kind === 'settings' ? (
+        <ProviderSettings organization={organization} />
+      ) : route.kind === 'reviews' ? (
         <section>
           <h1>Reviews</h1>
           <Worklist agentId="owner" navigate={navigate} />
@@ -168,11 +190,9 @@ export function LiveWorkspace({
       ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
         <OrganizationView
           key={formatRoute(route)}
-          mode="live"
           store={store}
           route={route}
           organization={organization}
-          workRefresh={[]}
           agentPanel={(agent) => (
             <>
               <Worklist
@@ -180,6 +200,8 @@ export function LiveWorkspace({
                 agentId={agent.id}
                 navigate={navigate}
               />
+              <RunHistory organization={organization} agentId={agent.id} />
+              <ProviderSettings organization={organization} agent={agent} />
               <AgentAccess agentId={agent.id} />
             </>
           )}

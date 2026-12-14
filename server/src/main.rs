@@ -1,3 +1,4 @@
+mod adapter;
 mod api;
 mod assets;
 mod config;
@@ -5,6 +6,9 @@ mod db;
 mod diagnostics;
 mod mcp;
 mod organization;
+mod providers;
+mod recovery;
+mod runtime;
 mod tickets;
 
 #[cfg(test)]
@@ -28,11 +32,28 @@ async fn main() {
     let instance: Arc<str> = uuid::Uuid::new_v4().to_string().into();
     let operation = Operation::new(instance.clone(), None, "cli", "startup");
     let result = match config::Cli::parse().command {
+        config::Command::Recovery(command) => recovery::run(command, &operation).await,
+        config::Command::Health {
+            listen,
+            compose_port,
+            public_origin,
+        } => config::health(listen, compose_port, public_origin).await,
         config::Command::Serve {
             data_dir,
             listen,
             public_origin,
-        } => serve(&data_dir, listen, public_origin, instance, &operation).await,
+            compose_port,
+        } => {
+            serve(
+                &data_dir,
+                listen,
+                public_origin,
+                compose_port,
+                instance,
+                &operation,
+            )
+            .await
+        }
         config::Command::EnrollCode {
             data_dir,
             valid_seconds,
@@ -90,23 +111,27 @@ async fn serve(
     path: &Path,
     address: std::net::SocketAddr,
     public: Vec<String>,
+    compose_port: Option<u16>,
     instance: Arc<str>,
     operation: &Operation,
 ) -> RuntimeResult {
-    if !address.ip().is_loopback() && public.is_empty() {
+    if !address.ip().is_loopback() && public.is_empty() && compose_port.is_none() {
         return Err("Remote listening requires --public-origin with TLS reverse proxy".into());
     }
+    std::fs::create_dir_all(path)?;
+    let _guard = recovery::offline(path)?;
     let pool = db::open(path).await?;
+    recovery::require_recovered(&pool).await?;
     let store = SqliteStore::new(pool.clone());
     store.migrate().await?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
-    let origins = config::origins(bound, &public);
+    let origins = config::origins(config::browser_address(bound, compose_port), &public);
     let hosts = origins
         .iter()
         .map(|v| v.split_once("://").unwrap().1.to_string())
         .collect::<Vec<_>>();
-    let loopback_http = bound.ip().is_loopback() && public.is_empty();
+    let loopback_http = (bound.ip().is_loopback() || compose_port.is_some()) && public.is_empty();
     let state = api::AppState {
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
@@ -114,6 +139,10 @@ async fn serve(
         instance_id: instance,
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
+    sqlx::query("UPDATE provider_writes SET status='cancelled' WHERE status='pending'")
+        .execute(&pool)
+        .await?;
+    runtime::start(state.clone()).await?;
     let mcp_config = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts)
         .with_allowed_origins(origins.clone())
@@ -152,6 +181,8 @@ async fn serve(
         .route("/owner/tickets/{key}/", get(assets::index))
         .route("/owner/reviews", get(assets::index))
         .route("/owner/reviews/", get(assets::index))
+        .route("/owner/settings", get(assets::index))
+        .route("/owner/settings/", get(assets::index))
         .route("/owner/teams", get(assets::index))
         .route("/owner/teams/{id}", get(assets::index))
         .route("/owner/agents", get(assets::index))

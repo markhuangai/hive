@@ -1,0 +1,749 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { request } from 'node:http';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+
+const web = createRequire(resolve('web/package.json'));
+const { Client, StreamableHTTPClientTransport } = web('@modelcontextprotocol/client');
+const { chromium } = web('@playwright/test');
+const { CompactEncrypt, importSPKI } = web('jose');
+const mcpVersion =
+  web('./package-lock.json').packages['node_modules/@modelcontextprotocol/client'].version;
+const paid = process.argv[2] === '--trusted';
+const operator = process.env;
+const limits = paid
+  ? {
+      model: operator.HIVE_MODEL,
+      seconds: Number(operator.HIVE_SECONDS),
+      maxTurns: Number(operator.HIVE_MAX_TURNS),
+      budget: Number(operator.HIVE_BUDGET_USD),
+    }
+  : { model: 'claude-sonnet-4-6', seconds: 30, maxTurns: 3, budget: 1 };
+if (paid) {
+  assert.ok(operator.HIVE_TRUSTED_SHA && operator.HIVE_TRUSTED_SHA === process.argv[3]);
+  assert.equal(operator.HIVE_PROVIDER_RETRIES, '0');
+  assert.equal(limits.maxTurns, 1);
+  assert.ok(
+    limits.model &&
+      Number.isInteger(limits.seconds) &&
+      limits.seconds > 0 &&
+      limits.seconds <= 86400 &&
+      Number.isFinite(limits.budget) &&
+      limits.budget > 0,
+  );
+  const path = realpathSync(operator.HIVE_CLAUDE_KEY_FILE);
+  assert.ok(
+    !path.startsWith(process.cwd() + '/') &&
+      statSync(path).isFile() &&
+      (statSync(path).mode & 0o077) === 0,
+  );
+}
+
+async function loopback() {
+  const server = createServer();
+  await new Promise((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done));
+  const { port } = server.address();
+  await new Promise((done) => server.close(done));
+  return port;
+}
+const name = 'hive-check-' + randomUUID();
+const port = await loopback();
+const url = 'http://127.0.0.1:' + port;
+const scratch = mkdtempSync(join(tmpdir(), 'hive-drill-'));
+const fixture = join(scratch, 'fixture');
+const secret = () => randomBytes(32).toString('hex');
+const password = secret(),
+  recoveredPassword = secret();
+const value = paid ? readFileSync(operator.HIVE_CLAUDE_KEY_FILE, 'utf8').trim() : secret();
+const hidden = [password, recoveredPassword, value];
+const env = {
+  ...operator,
+  HIVE_PORT: String(port),
+  HIVE_LOG: 'info',
+  HIVE_SERVICE_GID: String(process.getgid()),
+  DRILL_UID: String(process.getuid()),
+  DRILL_FIXTURE: fixture,
+};
+const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compose.yaml'];
+const adapters = [...base, '-f', 'compose.runner.yaml', '--profile', 'runner'];
+const source = paid ? adapters : [...adapters, '-f', 'tests/self-host/controlled.yaml'];
+const engine = run('docker', ['info', '--format', '{{.OperatingSystem}}']);
+assert.equal(engine.status, 0, 'Docker engine unavailable');
+const remote =
+  !paid &&
+  engine.stdout.includes('Docker Desktop') &&
+  run('docker', [
+    'run',
+    '--rm',
+    '--mount',
+    'type=bind,source=' +
+      resolve('runners/claude/test/provider.ts') +
+      ',target=/provider.ts,readonly',
+    'node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530',
+    'test',
+    '-f',
+    '/provider.ts',
+  ]).status !== 0;
+if (remote) source.push('-f', 'tests/self-host/remote-engine.yaml');
+const restored = [...source, '-f', 'tests/self-host/recovered.yaml'];
+const proof = [];
+
+function run(program, args, input) {
+  const result = spawnSync(program, args, {
+    input,
+    encoding: 'utf8',
+    env,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  return result;
+}
+
+function invoke(stack, args, input, expectedFailure) {
+  if (remote && env.HIVE_SERVICE_FILE) {
+    env.DRILL_SERVICE = readFileSync(env.HIVE_SERVICE_FILE, 'utf8');
+    env.DRILL_RECOVERY = readFileSync(env.HIVE_RECOVERY_FILE, 'utf8');
+  }
+  const result = run('docker', [...stack, ...args], input);
+  const events = result.stderr
+    .split('\n')
+    .filter((line) => line.startsWith('{'))
+    .map((line) => JSON.parse(line));
+  if (events.length) proof.push(...events);
+  if (expectedFailure) {
+    assert.ok(
+      result.status !== 0 && events.some((event) => event.reason === expectedFailure),
+      'Expected ' + expectedFailure,
+    );
+    return;
+  }
+  if (result.status !== 0) {
+    const messages = events.map((e) => e.reason).filter(Boolean);
+    const build = (result.stdout + '\n' + result.stderr)
+      .split('\n')
+      .filter((line) =>
+        /error TS\d{4}|error\[E\d+\]|failed to (?:read|resolve|download)|npm error code/i.test(
+          line,
+        ),
+      )
+      .slice(-3)
+      .map((line) => line.slice(0, 150))
+      .join(' ');
+    const category = result.stderr.match(
+      /(permission denied|no such file|unhealthy|cannot connect|cannot start|address already in use|failed to build|failed to solve|exit code: \d+)/i,
+    )?.[0];
+    throw new Error(
+      'Docker ' +
+        args[0] +
+        ' failed, exit ' +
+        result.status +
+        ' ' +
+        (messages.join(', ') || build || category || 'inspect service readiness'),
+    );
+  }
+  return result.stdout.trim();
+}
+
+function credential(filename) {
+  const path = join(scratch, filename);
+  const key = secret();
+  hidden.push(key);
+  writeFileSync(path, key, { flag: 'wx' });
+  chmodSync(path, 0o440);
+  return path;
+}
+function recoveryKey(filename) {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072 });
+  const path = join(scratch, filename);
+  writeFileSync(path, privateKey.export({ format: 'pem', type: 'pkcs8' }), {
+    flag: 'wx',
+    mode: 0o400,
+  });
+  const id = createHash('sha256')
+    .update(publicKey.export({ format: 'der', type: 'spki' }))
+    .digest('hex');
+  return { path, id };
+}
+const cli = (stack, args, password, reason) =>
+  invoke(stack, ['run', '--rm', '--no-deps', '-T', 'hive', ...args], password, reason);
+const service = (stack, ...args) => invoke(stack, args);
+function checkLogs(stack, serviceName, phase) {
+  const lines = service(stack, 'logs', '--no-log-prefix', '--no-color', serviceName);
+  assert.ok(
+    lines &&
+      hidden.every((key) => !lines.includes(key)) &&
+      !lines.includes('PRIVATE KEY') &&
+      !lines.includes('ciphertext'),
+  );
+  const capture = join(scratch, phase + '-' + serviceName);
+  const parsed = run('python3', ['scripts/collect-logs.py', capture], lines + '\n');
+  if (parsed.status !== 0)
+    throw new Error(
+      'Unexpected ' +
+        serviceName +
+        ' log fields ' +
+        (parsed.stderr.match(/Unsupported diagnostic fields .*$/m)?.[0] ?? 'or malformed JSON'),
+    );
+  const validated = run('python3', ['scripts/collect-logs.py', '--read', capture]);
+  assert.equal(validated.status, 0);
+  const summary = JSON.parse(validated.stderr);
+  assert.ok(
+    Object.values(summary.instances).every((entry) => !entry.truncated && entry.gaps.length === 0),
+  );
+}
+function hostCheck(headers) {
+  return new Promise((done, reject) => {
+    const req = request(url + '/api/session', { headers }, (res) => {
+      res.resume();
+      done(res.statusCode);
+    });
+    req.once('error', reject);
+    req.end();
+  });
+}
+async function until(fn, seconds, detail) {
+  const limit = Date.now() + seconds * 1000;
+  do {
+    const value = await fn();
+    if (value) return value;
+    await wait(150);
+  } while (Date.now() < limit);
+  throw new Error(detail);
+}
+function api(page) {
+  return async (path, body, status = 200) => {
+    const response = await page.request.fetch(url + '/api/' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        Origin: url,
+        ...(body?.operationId ? { 'x-operation-id': body.operationId } : {}),
+      },
+      ...(body ? { data: body } : {}),
+    });
+    const result = await response.json();
+    assert.equal(response.status(), status, path + ' ' + (result.code ?? response.status()));
+    return result;
+  };
+}
+async function tool(token, name, args = {}) {
+  const client = new Client({ name: 'compose-drill', version: '1' });
+  try {
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL('/mcp', url), {
+        requestInit: { headers: { Authorization: 'Bearer ' + token } },
+      }),
+    );
+    const reply = await client.callTool({ name, arguments: args });
+    assert.ok(reply.structuredContent);
+    return reply.structuredContent;
+  } finally {
+    await client.close();
+  }
+}
+async function configure(call, agentId, destination) {
+  const s = await until(
+    async () => {
+      const result = await call('providers');
+      return result.runnerAvailable && result;
+    },
+    15,
+    'Runner unavailable',
+  );
+  let revision = s.revision;
+  const save = async (change) => {
+    const result = await call('providers', {
+      operationId: randomUUID(),
+      expectedRevision: revision,
+      ...change,
+    });
+    revision = result.revision;
+  };
+  async function encrypted(name, privateOwner) {
+    const context = {
+      companyId: s.companyId,
+      vaultId: s.vaultId,
+      secretId: randomUUID(),
+      privateOwner,
+      version: 1,
+      operationId: randomUUID(),
+      recoveryKeyId: s.recoveryKeyId,
+    };
+    const publicKey = await importSPKI(s.publicKey, 'RSA-OAEP-256');
+    const ciphertext = await new CompactEncrypt(new TextEncoder().encode(value))
+      .setProtectedHeader({
+        alg: 'RSA-OAEP-256',
+        enc: 'A256GCM',
+        kid: s.recoveryKeyId,
+        hive: context,
+      })
+      .encrypt(publicKey);
+    return {
+      operationId: context.operationId,
+      key: { name, id: context.secretId, privateOwner, version: 1, ciphertext },
+    };
+  }
+  const connectionId = randomUUID();
+  const shared = await encrypted('Company', null);
+  const keyId = shared.key.id;
+  await save({
+    kind: 'connection',
+    id: connectionId,
+    name: 'Claude',
+    provider: 'claude',
+    baseUrl: destination,
+    enabled: true,
+    ...shared,
+  });
+  const destinationRevision = revision;
+  await save({ kind: 'approve', id: keyId, connectionId, destinationRevision });
+  await save({ kind: 'grant', id: keyId, agentId, grant: true });
+  const profile = {
+    kind: 'binding',
+    agentId,
+    keyId,
+    connectionId,
+    ...limits,
+    enabled: true,
+    levels: paid ? [] : ['high'],
+    effort: paid ? null : 'high',
+  };
+  await save(profile);
+  if (paid) return;
+  const ben = 'agent-' + randomUUID(),
+    ada = 'agent-' + randomUUID();
+  for (const [expectedRevision, name, id] of [
+    [0, 'Ben', ben],
+    [1, 'Ada', ada],
+  ]) {
+    await call('organization', {
+      expectedRevision,
+      change: {
+        name,
+        kind: 'sme',
+        managerId: agentId,
+        agentId: id,
+        role: '',
+        responsibilities: 'Forecast',
+        scale: 2,
+      },
+    });
+  }
+  await save({ kind: 'grant', id: keyId, agentId: ben, grant: true });
+  await save({ ...profile, agentId: ben, model: 'claude-haiku-4-5', effort: null, maxTurns: 2 });
+  const personal = await encrypted('Private', ada);
+  await save({ kind: 'key', operationId: personal.operationId, ...personal.key });
+  await save({ kind: 'approve', id: personal.key.id, connectionId, destinationRevision });
+  await save({ ...profile, keyId: personal.key.id, agentId: ada });
+  return { ben, ada, agentId, keyId, connectionId, personal: personal.key.id, save };
+}
+const requests = () =>
+  (remote
+    ? service(source, 'exec', '-T', 'provider', 'cat', '/fixture/requests.jsonl')
+    : readFileSync(join(fixture, 'requests.jsonl'), 'utf8')
+  )
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+function script(body, delayMs) {
+  const script = JSON.stringify([
+    {
+      tool: 'ticket_message_append',
+      delayMs,
+      input: { operationId: '$operationId', ticketKey: '$ticketKey', body },
+    },
+  ]);
+  if (remote)
+    invoke(source, ['exec', '-T', 'provider', 'sh', '-c', 'cat > /fixture/script.json'], script);
+  else writeFileSync(join(fixture, 'script.json'), script);
+}
+async function verifyEffect(call, token, answer, index) {
+  const attempt = await until(
+    async () => {
+      const item = (await call('runtime')).attempts;
+      return (
+        item.length > index &&
+        !['starting', 'running', 'cancelling'].includes(item[0].status) &&
+        item[0]
+      );
+    },
+    limits.seconds + 12,
+    'No settled Hive effect',
+  );
+  assert.equal(
+    attempt.tool,
+    'ticket_message_append',
+    'Missing effect ' + attempt.status + ' ' + attempt.reason,
+  );
+  assert.equal(attempt.status, 'completed');
+  const ticket = await tool(token, 'ticket_read', { ticketKey: 'NS-1' });
+  assert.equal(ticket.messages.filter((m) => m.body === answer).length, 1);
+  if (!paid) {
+    const sends = requests();
+    assert.equal(sends.length, index + 1);
+    assert.ok(
+      sends.every(
+        (send) =>
+          send.keyMatched &&
+          send.model === limits.model &&
+          send.effort === 'high' &&
+          send.path === '/prefix/v1/messages' &&
+          send.tools.length &&
+          send.tools.every((name) => name.startsWith('mcp__hive__ticket_')),
+      ),
+    );
+  }
+}
+
+async function install(browser) {
+  console.log('Building isolated Compose project ' + name);
+  service(base, 'up', '-d', '--build', '--wait', 'hive');
+  assert.equal(service(base, 'port', 'hive', '4183'), '127.0.0.1:' + port);
+  assert.equal(await hostCheck({ Host: 'invalid.example' }), 403);
+  assert.equal(await hostCheck({ Origin: 'https://invalid.example' }), 403);
+  assert.equal((await fetch(url + '/v1/start')).status, 404);
+  service(
+    base,
+    'exec',
+    '-T',
+    'hive',
+    'sh',
+    '-ec',
+    'test "$(id -u)" = 10001 && test ! -e /web && test ! -e /server && ! command -v node && ! command -v npm',
+  );
+  const page = await browser.newPage();
+  const code = service(base, 'exec', '-T', 'hive', 'hive', 'enroll-code');
+  hidden.push(code);
+  await page.goto(url);
+  await page.getByLabel('Enrollment code').fill(code);
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Enroll owner' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByLabel('Company name').waitFor();
+  const call = api(page);
+  const setup = await call('company', {
+    operationId: randomUUID(),
+    companyName: 'Northstar Studio',
+    rootManagerName: 'Rowan',
+  });
+  const token = (await call('credential', { operationId: randomUUID() })).token;
+  hidden.push(token);
+  assert.equal((await tool(token, 'identity')).ownerId, (await call('identity')).ownerId);
+  assert.equal((await call('runtime')).runnerAvailable, false);
+  service(base, 'restart', 'hive');
+  service(base, 'up', '-d', '--wait', 'hive');
+  assert.equal(
+    (await call('organization')).snapshot.organization.rootAgentId,
+    setup.organization.rootAgentId,
+  );
+  checkLogs(base, 'hive', 'offline');
+  console.log('Runner-off browser, REST, MCP, Host/Origin and volume restart passed');
+  return { call, token, agentId: setup.organization.rootAgentId };
+}
+
+async function runSource(browser) {
+  const { call, token, agentId } = await install(browser);
+  let destination = 'https://api.anthropic.com';
+  if (!paid) {
+    service(source, 'up', '-d', 'provider');
+    destination =
+      (await until(
+        () =>
+          service(source, 'logs', '--no-log-prefix', '--no-color', 'provider').match(
+            /https:\/\/provider:\d+/,
+          )?.[0],
+        30,
+        'Controlled provider did not start',
+      )) + '/prefix';
+    if (remote)
+      env.DRILL_CA = service(source, 'exec', '-T', 'provider', 'cat', '/fixture/ca.pem') + '\n';
+    else assert.ok(existsSync(join(fixture, 'ca.pem')));
+  }
+  service(source, 'up', '-d', '--build', '--wait', 'hive', 'runner');
+  for (const svc of ['hive', 'runner']) {
+    const id = service(source, 'ps', '-q', svc);
+    const info = JSON.parse(invoke([], ['inspect', id]))[0];
+    assert.ok(info.Image.startsWith('sha256:'));
+    if (svc === 'runner') {
+      assert.equal(Object.keys(info.NetworkSettings.Ports).length, 0);
+      assert.ok(!info.Mounts.some((m) => m.Destination === '/data'));
+    } else assert.ok(!info.Mounts.some((m) => m.Destination === '/run/secrets/recovery'));
+    console.log(svc + ' image ' + info.Image);
+  }
+  service(
+    source,
+    'exec',
+    '-T',
+    '--user',
+    '10002:10002',
+    'runner',
+    'sh',
+    '-ec',
+    'test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
+  );
+  const config = await configure(call, agentId, destination);
+  const answer = 'Confirmed ' + randomUUID();
+  if (!paid) script(answer, 2500);
+  await call('tickets', {
+    operationId: randomUUID(),
+    body:
+      'Use ticket_message_append exactly once on NS-1. Set body to exactly "' +
+      answer +
+      '". Use a fresh UUID operationId. Do nothing else.',
+  });
+  if (!paid) {
+    await until(() => requests().length === 1, limits.seconds, 'No controlled HTTPS admission');
+    service(
+      source,
+      'exec',
+      '-T',
+      'runner',
+      'node',
+      '-e',
+      `
+      const fs=require('node:fs');
+      const found=fs.readdirSync('/proc').filter(n=>/^\\d+$/.test(n)).some(pid=>{
+        const path='/proc/'+pid+'/status';
+        if(!fs.existsSync(path))return false;
+        const status=fs.readFileSync(path,'utf8');
+        return /^Uid:\\s+10002\\s+10002\\s/m.test(status)&&/^Gid:\\s+10002\\s+10002\\s/m.test(status);
+      });
+      process.exit(found?0:1);
+    `,
+    );
+  }
+  await verifyEffect(call, token, answer, 0);
+  console.log(
+    'One scoped action confirmed over independent @modelcontextprotocol/client ' + mcpVersion,
+  );
+  if (paid) {
+    console.log('Trusted SHA ' + operator.HIVE_TRUSTED_SHA + ' limits ' + JSON.stringify(limits));
+    checkLogs(source, 'hive', 'trusted');
+    checkLogs(source, 'runner', 'trusted');
+    return;
+  }
+  const before = await call('providers');
+  const snapshot = JSON.parse(cli(source, ['backup', '--output', '/snapshots/company']));
+  await config.save({ kind: 'grant', id: config.keyId, agentId: config.ben, grant: false });
+  service(source, 'stop', 'hive', 'runner');
+  checkLogs(source, 'hive', 'before');
+  checkLogs(source, 'runner', 'before');
+  const input = ['--input', '/snapshots/company', '--manifest-sha256', snapshot.manifestSha256];
+  const report = JSON.parse(
+    cli(source, ['source-report', ...input, '--output', '/snapshots/source.json']),
+  );
+  assert.ok(report.lastSequence > report.cutoff);
+  assert.equal(report.pendingAttempts.length, 0);
+  console.log('Controlled execution, child permissions, snapshot and source isolation passed');
+  await recover(browser, config, input, report, before, token);
+}
+
+async function recover(browser, config, input, report, before, oldToken) {
+  const previous = env.HIVE_SERVICE_FILE;
+  env.HIVE_SERVICE_FILE = credential('new-service');
+  const meta = JSON.parse(cli(restored, ['restore', ...input]));
+  assert.equal(meta.paused, true);
+  cli(restored, ['recover-owner'], recoveredPassword);
+  const review = [
+    'reconcile',
+    '--report',
+    '/snapshots/source.json',
+    '--report-sha256',
+    report.reportSha256,
+    '--source-isolated',
+    '--effects-settled',
+    '--confirm-access',
+  ];
+  const resume = ['resume', '--report-sha256', report.reportSha256];
+  cli(restored, resume, recoveredPassword, 'reconcile-before-resume');
+  service(restored, 'up', '-d', '--wait', 'hive');
+  const page = await browser.newPage();
+  const call = api(page);
+  await call('sign-in', { password }, 401);
+  await call('sign-in', { password: recoveredPassword });
+  assert.equal(
+    (await fetch(url + '/mcp', { headers: { Authorization: 'Bearer ' + oldToken } })).status,
+    401,
+  );
+  const after = await call('providers');
+  assert.equal(after.paused, true);
+  assert.equal(after.companyId, before.companyId);
+  assert.equal(after.vaultId, before.vaultId);
+  assert.deepEqual(
+    after.bindings,
+    before.bindings.map((b) => ({ ...b, reason: 'paused' })),
+  );
+  assert.deepEqual(after.keys, before.keys);
+  assert.deepEqual(after.connections, before.connections);
+  await call('tickets', { operationId: randomUUID(), body: 'paused' }, 409);
+  service(restored, 'stop', 'hive');
+  cli(restored, review, recoveredPassword, 'runner-offline');
+  const current = env.HIVE_RECOVERY_FILE;
+  env.HIVE_RECOVERY_FILE = recoveryKey('other.pem').path;
+  service(restored, 'up', '-d', '--force-recreate', 'runner');
+  await runnerReady(restored);
+  cli(restored, review, recoveredPassword, 'recovery-key-mismatch');
+  env.HIVE_RECOVERY_FILE = current;
+  service(restored, 'up', '-d', '--force-recreate', 'runner');
+  await runnerReady(restored);
+  cli(restored, review, recoveredPassword);
+  assert.equal(requests().length, 1);
+  cli(restored, resume, recoveredPassword);
+  service(restored, 'up', '-d', '--wait', 'hive');
+  const ready = await call('providers');
+  assert.equal(ready.paused, false);
+  assert.equal(ready.keys.find((k) => k.id === config.keyId).grants.includes(config.ben), false);
+  assert.equal(ready.bindings.find((b) => b.agentId === config.ben).enabled, false);
+  assert.equal(ready.bindings.find((b) => b.agentId === config.ada).keyId, config.personal);
+  assert.equal(ready.bindings.find((b) => b.agentId === config.ada).reason, null);
+  const fresh = (await call('credential', { operationId: randomUUID() })).token;
+  hidden.push(fresh);
+  assert.ok(fresh !== oldToken);
+  const answer = 'Recovered ' + randomUUID();
+  script(answer, 0);
+  await call('tickets/NS-1/messages', {
+    operationId: randomUUID(),
+    body: 'Confirm the restored assignment',
+  });
+  await verifyEffect(call, fresh, answer, 1);
+  service(restored, 'stop', 'hive', 'runner');
+  checkLogs(restored, 'hive', 'restored');
+  checkLogs(restored, 'runner', 'restored');
+  const reverse = JSON.parse(
+    cli(restored, ['source-report', ...input, '--output', '/snapshots/reverse.json']),
+  );
+  assert.ok(reverse.lastSequence > reverse.cutoff);
+  env.HIVE_SERVICE_FILE = previous;
+  service(source, 'up', '-d', '--force-recreate', 'runner');
+  await runnerReady(source);
+  cli(
+    source,
+    [
+      'reconcile',
+      '--report',
+      '/snapshots/reverse.json',
+      '--report-sha256',
+      reverse.reportSha256,
+      '--source-isolated',
+      '--effects-settled',
+      '--confirm-access',
+    ],
+    password,
+  );
+  cli(source, ['resume', '--report-sha256', reverse.reportSha256], password);
+  service(source, 'up', '-d', '--wait', 'hive');
+  await call('sign-in', { password });
+  assert.equal(
+    (await call('providers')).keys.find((k) => k.id === config.keyId).grants.includes(config.ben),
+    false,
+  );
+  assert.equal(requests().length, 2);
+  assert.ok(proof.some((event) => event.reason === 'recovery-key-mismatch'));
+  assert.ok(proof.some((event) => event.reason === 'later-access-denied'));
+  const cliLogs = proof.map((event) => JSON.stringify(event)).join('\n');
+  assert.ok(hidden.every((key) => !cliLogs.includes(key)));
+  assert.equal(
+    run('python3', ['scripts/collect-logs.py', join(scratch, 'cli')], cliLogs).status,
+    0,
+  );
+  console.log(
+    'Paused restore, offline and wrong-key denials, encrypted reuse, one new effect and switch-back passed',
+  );
+}
+
+async function runnerReady(stack) {
+  await until(
+    () =>
+      service(stack, 'logs', '--no-color', '--no-log-prefix', 'runner').includes(
+        'runner.listening',
+      ),
+    20,
+    'Runner did not become ready',
+  );
+}
+
+let browser;
+let cleanup = base;
+try {
+  mkdirSync(fixture, { mode: 0o700 });
+  if (!paid) writeFileSync(join(fixture, 'expected-key'), value, { mode: 0o600 });
+  if (remote) {
+    console.log(
+      'Remote Docker engine, supplying synthetic fixtures through Compose secrets and configs',
+    );
+    env.DRILL_CA = 'waiting-for-controlled-provider';
+    env.DRILL_PROVIDER = readFileSync('runners/claude/test/provider.ts', 'utf8');
+    env.DRILL_EXPECTED = value;
+  }
+  const key = recoveryKey('recovery.pem');
+  env.HIVE_RECOVERY_FILE = key.path;
+  env.HIVE_RECOVERY_KEY_ID = key.id;
+  env.HIVE_SERVICE_FILE = credential('service');
+  cleanup = paid ? source : restored;
+  browser = await chromium.launch();
+  await runSource(browser);
+} catch (error) {
+  const stack = String(error.stack)
+    .split('\n')
+    .filter((line) => line.includes('/tests/self-host/drill.mjs:'))
+    .slice(0, 5);
+  const message = String(error.message)
+    .split('\n')[0]
+    .replace(/https?:\/\/[^ ]+/g, '[REDACTED]');
+  const description = [error.name + ' ' + message, ...stack].join('\n');
+  console.error(
+    hidden.reduce((text, secret) => text.replaceAll(secret, '[REDACTED]'), description),
+  );
+  process.exitCode = 1;
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    try {
+      service(cleanup, 'down', '--volumes', '--remove-orphans');
+      if (cleanup === restored) service(source, 'down', '--volumes', '--remove-orphans');
+      for (const suffix of ['hive', 'runner']) {
+        const image = name + '-' + suffix;
+        if (run('docker', ['image', 'inspect', image]).status === 0)
+          invoke([], ['image', 'rm', image]);
+      }
+      for (const type of ['container', 'volume', 'network']) {
+        assert.equal(
+          invoke(
+            [],
+            [
+              type,
+              'ls',
+              ...(type === 'container' ? ['--all'] : []),
+              '--filter',
+              'label=com.docker.compose.project=' + name,
+              '--quiet',
+            ],
+          ),
+          '',
+        );
+      }
+      console.log('Removed drill containers, volumes, networks and local image tags for ' + name);
+    } finally {
+      rmSync(scratch, { recursive: true });
+    }
+  }
+}

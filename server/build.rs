@@ -3,11 +3,11 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 fn main() {
-    let root = Path::new("../web/dist-live");
-    println!("cargo::rerun-if-changed=../web/dist-live");
+    let root = Path::new("../web/dist");
+    println!("cargo::rerun-if-changed=../web/dist");
     println!("cargo::rerun-if-changed=migrations");
-    let html = fs::read_to_string(root.join("live.html"))
-        .expect("Run npm run build:live before compiling Hive");
+    let html = fs::read_to_string(root.join("index.html"))
+        .expect("Run npm run build before compiling Hive");
     let document = Html::parse_document(&html);
     let mut hash = Sha256::new();
     hash.update(html.as_bytes());

@@ -1,0 +1,34 @@
+services:
+  hive:
+    build: .
+    environment:
+      HIVE_LISTEN: 0.0.0.0:4183
+      HIVE_COMPOSE_PORT: ${HIVE_PORT:-4183}
+      HIVE_LOG: ${HIVE_LOG:-info}
+    ports:
+      - "127.0.0.1:${HIVE_PORT:-4183}:4183"
+    volumes:
+      - company:/data
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [hive]
+    healthcheck:
+      test: ["CMD", "hive", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_interval: 1s
+      start_period: 15s
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "4"
+networks:
+  hive:
+volumes:
+  company:

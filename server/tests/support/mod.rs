@@ -58,6 +58,9 @@ impl Service {
         String::from_utf8(output.stdout).unwrap().trim().into()
     }
     pub async fn restart(&mut self) {
+        self.restart_with(&std::collections::HashMap::new()).await
+    }
+    pub async fn restart_with(&mut self, env: &std::collections::HashMap<String, String>) {
         self.stop();
         let log = self
             .directory
@@ -68,6 +71,7 @@ impl Service {
         self.child = Some(
             Command::new(env!("CARGO_BIN_EXE_hive"))
                 .arg("serve")
+                .envs(env)
                 .arg("--data-dir")
                 .arg(self.directory.path())
                 .arg("--listen")

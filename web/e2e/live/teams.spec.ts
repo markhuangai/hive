@@ -1,0 +1,122 @@
+import { test, expect } from './service';
+import { company, ticketResult } from './workflow';
+
+test('Teams and agent detail show the same queue and activity across clients', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  await page.goto(live.url + '/owner/teams');
+  const rowan = page.getByRole('group', { name: 'Rowan', exact: true });
+  await expect(rowan).toContainText('Ready');
+  await expect(rowan).toContainText('1 queued');
+  await expect(page.getByRole('group', { name: 'Maya', exact: true })).toContainText('Idle');
+  await c.handoff('Rowan', 'Maya');
+  await c.handoff('Maya', 'Ben');
+  await c.act('Ben', 'claim', 'NS-1');
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  await expect(rowan).toContainText('Delegated NS-1');
+  await page.getByRole('button', { name: 'Reporting lines' }).click();
+  const ben = page.getByRole('group', { name: 'Ben', exact: true });
+  await expect(ben).toContainText('Working');
+  await expect(ben).toContainText('1 of 2 working');
+  await expect(ben).toContainText('Claimed NS-1');
+  const link = ben.getByRole('link', { name: 'Ben', exact: true });
+  await link.press('Enter');
+  await expect(page.getByText(/Scale 2 · 1 active/)).toBeVisible();
+  await page.goBack();
+  await expect(link).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(ben).toBeVisible();
+  await expect(page.getByRole('combobox', { name: /acting as/i })).toHaveCount(0);
+});
+
+test('theme persists on the embedded board', async ({ page, live }) => {
+  await company(page, live);
+  await page.goto(live.url);
+  await expect(page.getByRole('button', { name: 'Dark theme' })).toBeVisible();
+  await page.getByRole('button', { name: 'Dark theme' }).click();
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('button', { name: 'Light theme' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+});
+
+test('Teams refreshes after a browser write and reports failures without inventing idle agents', async ({
+  page,
+  live,
+  context,
+}) => {
+  await company(page, live);
+  await page.goto(live.url + '/owner/teams');
+  const root = page.getByRole('group', { name: 'Rowan', exact: true });
+  await expect(root).toContainText('1 queued');
+  const other = await context.newPage();
+  await other.goto(live.url);
+  await other.getByRole('button', { name: 'Talk to Rowan' }).click();
+  await other.getByLabel('Message to Rowan').fill('Second request');
+  await other.getByRole('button', { name: 'Send request' }).click();
+  await expect(root).toContainText('2 queued');
+  await page.route('**/api/teams/status', (route) => route.abort(), { times: 1 });
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  await expect(root).toContainText('Status unavailable');
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  await expect(root).toContainText('2 queued');
+});
+
+test('Scale drains racing claims and preserves ready order', async ({ page, live }) => {
+  const c = await company(page, live);
+  for (const key of ['NS-1', 'NS-2', 'NS-3']) {
+    if (key !== 'NS-1') await c.post('tickets', { body: 'Quote' });
+    await c.handoff('Rowan', 'Maya', key);
+    await c.handoff('Maya', 'Ben', key);
+  }
+  const claims = await Promise.all(
+    [1, 2].map(() => c.tool('Ben', 'ticket_claim', { operationId: crypto.randomUUID() })),
+  );
+  expect(claims.map((r) => ticketResult.parse(r).ticket.key).sort()).toEqual(['NS-1', 'NS-2']);
+  await c.post('organization', {
+    expectedRevision: 4,
+    change: {
+      kind: 'profile',
+      agentId: c.ids.Ben,
+      managerId: c.ids.Maya,
+      role: '',
+      responsibilities: 'Forecast',
+      scale: 1,
+    },
+  });
+  await expect(c.act('Ben', 'claim', 'NS-3')).rejects.toThrow(/active-slot-occupied/);
+  await page.goto(live.url + '/owner/teams');
+  await page.getByRole('button', { name: 'Reporting lines' }).click();
+  await expect(page.getByRole('group', { name: 'Ben', exact: true })).toContainText(
+    '2 of 1 working · draining',
+  );
+  await page.getByRole('link', { name: 'Ben', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Next' })).toContainText('NS-3');
+});
+
+test('phone and keyboard can reach all five columns, preview, full ticket and return to chat', async ({
+  page,
+  live,
+}) => {
+  await company(page, live);
+  await page.goto(live.url);
+  for (const name of ['To Do', 'In Progress', 'Waiting', 'In Review', 'Done'])
+    await expect(page.getByRole('region', { name })).toBeVisible();
+  const card = page.locator('[data-ticket-card-id="NS-1"]');
+  await card.press('Enter');
+  const preview = page.getByRole('dialog', { name: 'Ticket preview' });
+  await expect(preview.getByTestId('ticket-header')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(card).toBeFocused();
+  await card.press('Enter');
+  await preview.getByTestId('ticket-header').getByRole('link', { name: 'NS-1' }).click();
+  await expect(page).toHaveURL(/owner\/tickets\/NS-1$/);
+  await page.goBack();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const trigger = page.getByRole('button', { name: 'Talk to Rowan' });
+  await trigger.click();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+});

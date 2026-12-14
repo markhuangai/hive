@@ -1,0 +1,57 @@
+import type { IncomingMessage } from 'node:http';
+import { parse } from './http.ts';
+import { request, type OutgoingHttpHeaders } from 'node:http';
+import { instanceId, RunFailure, type Start } from './contract.ts';
+
+export function hive(
+  socketPath: string,
+  token: string,
+  signal: AbortSignal,
+  method: string,
+  path: string,
+  body?: Buffer,
+  headers: OutgoingHttpHeaders = {},
+): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const upstream = request(
+      {
+        socketPath,
+        path,
+        method,
+        signal,
+        agent: false,
+        headers: {
+          ...headers,
+          authorization: 'Bearer ' + token,
+          ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}),
+        },
+      },
+      resolve,
+    );
+    upstream.on('error', reject);
+    upstream.end(body);
+  });
+}
+export async function decision(
+  socket: string,
+  job: Start,
+  signal: AbortSignal,
+  action: 'launch' | 'authorize',
+) {
+  let response;
+  try {
+    response = await hive(
+      socket,
+      job.token,
+      AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      'POST',
+      '/v1/' + action,
+      Buffer.from(JSON.stringify({ attemptId: job.attemptId, instanceId })),
+    );
+    if (response.statusCode === 200) return await parse(response);
+    response.destroy();
+  } catch {
+    throw new RunFailure(action + '-unconfirmed');
+  }
+  throw new RunFailure(action + '-denied');
+}

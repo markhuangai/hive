@@ -78,6 +78,12 @@ export async function request<T>(
   body?: Record<string, unknown>,
 ): Promise<T> {
   const ticketWrite = path === '/api/tickets' || path.startsWith('/api/tickets/');
+  const sessionWrite =
+    body &&
+    !ticketWrite &&
+    path !== '/api/providers' &&
+    path !== '/api/runtime' &&
+    !path.startsWith('/api/providers/');
   if (body && recoveryUnavailable() && path.includes('credential'))
     throw new AccessFailure('recovery-storage', true);
   const pending = unconfirmedWrite();
@@ -130,7 +136,7 @@ export async function request<T>(
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
-    if (body && !mint && !ticketWrite) unconfirmedOperation = operationId;
+    if (sessionWrite && !mint) unconfirmedOperation = operationId;
     event('unconfirmed', 'warn', 'connection-failed');
     throw new AccessFailure('connection-failed', Boolean(body));
   }
@@ -139,15 +145,24 @@ export async function request<T>(
       .object({ code: z.string() })
       .safeParse(await response.json().catch(() => null));
     const code = parsed.success ? parsed.data.code : `http-${String(response.status)}`;
-    if (body && response.status >= 500 && !mint && !ticketWrite) unconfirmedOperation = operationId;
+    if (sessionWrite && response.status >= 500 && !mint) unconfirmedOperation = operationId;
     event('rejected', 'warn', code);
     throw new AccessFailure(code, response.status >= 500 && Boolean(body));
   }
   const parsed = schema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
-    if (body && !mint && !ticketWrite) unconfirmedOperation = operationId;
+    if (sessionWrite && !mint) unconfirmedOperation = operationId;
     event('unconfirmed', 'warn', 'invalid-response');
     throw new AccessFailure('invalid-response', Boolean(body));
+  }
+  if (body && (ticketWrite || path === '/api/organization')) {
+    try {
+      const channel = new BroadcastChannel('hive:work');
+      channel.postMessage(operationId);
+      channel.close();
+    } catch {
+      event('updates-unavailable', 'warn');
+    }
   }
   event('completed', 'info');
   return parsed.data;

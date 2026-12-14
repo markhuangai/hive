@@ -20,7 +20,9 @@ export class LiveService {
   private collectorProcess: MonitoredProcess | null = null;
   constructor(readonly directory: string) {}
 
-  async start() {
+  private environment: NodeJS.ProcessEnv = {};
+  async start(environment = this.environment) {
+    this.environment = environment;
     this.collector = spawn(
       'python3',
       [resolve('../scripts/collect-logs.py'), join(this.directory, 'logs')],
@@ -37,7 +39,10 @@ export class LiveService {
         '--listen',
         this.url ? new URL(this.url).host : '127.0.0.1:0',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, HIVE_LOG: 'info' } },
+      {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: { ...process.env, ...environment, HIVE_LOG: 'info' },
+      },
     );
     this.serviceProcess = monitorProcess(this.child, 'Hive service');
     if (!this.child.stderr || !this.collector.stdin) throw new Error('Missing diagnostic pipes');

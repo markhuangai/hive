@@ -1,0 +1,156 @@
+import { test, expect } from './service';
+import { company } from './workflow';
+import { createShared, grant, profile, runtimeTest, settings } from './providers';
+
+test('owner saves several named connections per provider and keeps them across restart', async ({
+  page,
+  live,
+}) => {
+  await company(page, live);
+  await page.goto(live.url);
+  const settings = page.getByRole('link', { name: 'Settings' });
+  await expect(settings).toBeVisible();
+  await settings.click();
+  for (const [i, provider] of ['claude', 'openai', 'claude', 'openai'].entries()) {
+    await page.getByRole('button', { name: 'New connection' }).click();
+    await page.getByLabel('Connection name').fill('Service ' + String(i));
+    await page.getByLabel('Provider type').selectOption(provider);
+    await page.getByLabel('Base URL').fill('https://example.org/gateway/v1');
+    await page.getByRole('button', { name: 'Save connection' }).click();
+    await expect(page.getByRole('button', { name: 'Edit Service ' + String(i) })).toBeVisible();
+  }
+  await live.stop();
+  await live.start();
+  await page.reload();
+  for (const i of [0, 1, 2, 3])
+    await expect(page.getByRole('button', { name: 'Edit Service ' + String(i) })).toBeVisible();
+  await page.getByRole('button', { name: 'Edit Service 0' }).click();
+  await page.getByLabel('Connection name').fill('Renamed');
+  await page.getByLabel('Enabled').uncheck();
+  await page.getByRole('button', { name: 'Save connection' }).click();
+  await expect(page.getByRole('button', { name: 'Edit Renamed' })).toBeVisible();
+  await page.getByRole('button', { name: 'Remove Service 3' }).click();
+  await expect(page.getByRole('button', { name: 'Edit Service 3' })).toHaveCount(0);
+});
+
+test('invalid destinations remain local and stale edits never replace a newer connection', async ({
+  page,
+  live,
+  context,
+}) => {
+  await company(page, live);
+  await page.goto(live.url + '/owner/settings');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await button('New connection').click();
+  await page.getByLabel('Connection name').fill('News');
+  const input = page.getByLabel('Base URL');
+  let writes = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/providers') && request.method() === 'POST') writes++;
+  });
+  for (const url of [
+    'bad',
+    'https:example.org',
+    'http://example.org',
+    'https://user@example.org',
+    'https://example.org?x',
+    'https://example.org#frag',
+  ]) {
+    await input.fill(url);
+    await button('Save connection').click();
+    await expect(page.getByText(/Enter an HTTPS/)).toBeVisible();
+  }
+  expect(writes).toBe(0);
+  await input.fill('https://example.org/prefix');
+  await button('Save connection').click();
+  await expect(button('Edit News')).toBeVisible();
+  const second = await context.newPage();
+  await second.goto(page.url());
+  await second.getByRole('button', { name: 'Edit News' }).click();
+  await second.getByLabel('Connection name').fill('Outdated');
+  await button('Edit News').click();
+  await page.getByLabel('Connection name').fill('New name');
+  await button('Save connection').click();
+  await expect(button('Edit New name')).toBeVisible();
+  await second.getByRole('button', { name: 'Save connection' }).click();
+  await expect(second.getByRole('alert')).toContainText('Settings changed elsewhere');
+  await second.getByRole('button', { name: 'Refresh settings' }).click();
+  await expect(second.getByRole('button', { name: 'Edit New name' })).toBeVisible();
+  await second.close();
+
+  await button('Edit New name').click();
+  await page.getByLabel('Connection name').fill('Never sent');
+  await page.route('**/api/providers', (route) => route.abort('failed'), { times: 1 });
+  await button('Save connection').click();
+  await button('Check operation').click();
+  await expect(button('Cancel if uncommitted')).toBeVisible();
+  await button('Cancel if uncommitted').click();
+  await expect(page.getByRole('alert')).toContainText('Hive cancelled');
+  await page.reload();
+  await expect(button('Edit New name')).toBeVisible();
+});
+
+runtimeTest(
+  'renames preserve pinned choices while a changed destination invalidates approval and model support',
+  async ({ page, live, runner }) => {
+    await company(page, live);
+    await page.goto(live.url);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const base = runner.url + '/openai/v1';
+    await createShared(page, runner);
+    await grant(page, 'Rowan');
+    await button('New connection').click();
+    await page.getByLabel('Connection name').fill('Planning');
+    await page.getByLabel('Provider type').selectOption('openai');
+    await page.getByLabel('Base URL').fill(base);
+    await page.getByLabel('Shared key').selectOption({ label: 'Company key' });
+    await button('Save connection').click();
+    await button('Approve Planning').click();
+    await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+    await profile(page, 'Rowan');
+    await page.getByLabel('Saved connection').selectOption({ label: 'Planning' });
+    await page.getByLabel('Model ID').fill('planning-model');
+    await expect(button('Look up model support')).toHaveCount(0);
+    await page.getByText('Specify supported levels').click();
+    await page.getByLabel('None', { exact: true }).check();
+    await page.getByLabel('Thinking level').selectOption('none');
+    await page.getByLabel('Enable automation').check();
+    await button('Save provider settings').click();
+    await expect(page.getByText('Automation enabled', { exact: true })).toBeVisible();
+    const binding = (await settings(page, live)).bindings[0];
+    if (!binding) throw new Error('Missing saved binding');
+    expect(binding).toMatchObject({
+      model: 'planning-model',
+      effort: 'none',
+      reason: 'openai-unavailable',
+    });
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await button('Edit Planning').click();
+    await page.getByLabel('Connection name').fill('Analysis');
+    await page.getByLabel('Shared key').selectOption('');
+    await button('Save connection').click();
+    await expect(button('Edit Analysis')).toBeVisible();
+    expect((await settings(page, live)).bindings[0]).toEqual(binding);
+    for (const url of [base + '/new', base]) {
+      await button('Edit Analysis').click();
+      await page.getByLabel('Base URL').fill(url);
+      await button('Save connection').click();
+      await expect(button('Approve Analysis')).toBeVisible();
+      expect((await settings(page, live)).bindings[0]?.reason).toBe('destination-unapproved');
+      await button('Approve Analysis').click();
+      await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+    }
+    await profile(page, 'Rowan');
+    await expect(page.getByLabel('Agent key')).toHaveValue(binding.keyId);
+    await expect(page.getByLabel('Model ID')).toHaveValue(binding.model);
+    await expect(page.getByLabel('Thinking level')).toHaveValue('');
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
+    await button('Save provider settings').click();
+    await expect(page.getByText(/Confirmed revision/)).toBeVisible();
+    expect((await settings(page, live)).bindings[0]).toMatchObject({
+      effort: null,
+      reason: 'openai-unavailable',
+    });
+    expect(await runner.calls()).toHaveLength(0);
+  },
+);

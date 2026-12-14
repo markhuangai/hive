@@ -1,0 +1,41 @@
+# A remote Docker engine cannot bind local checkout files. Use only synthetic fixture material.
+services:
+  hive:
+    read_only: false
+    secrets: !override
+      - source: service
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+  runner:
+    read_only: false
+    volumes: !override
+      - sockets:/run/hive
+    configs:
+      - source: ca
+        target: /run/ca.pem
+    secrets: !override
+      - source: service
+        mode: 0400
+      - source: recovery
+        mode: 0400
+  provider:
+    user: "0:0"
+    volumes: !override []
+    configs:
+      - source: script
+        target: /provider.ts
+    command: ["sh", "-ec", "mkdir /fixture && cp /run/secrets/expected /fixture/expected-key && exec node /provider.ts /fixture"]
+    secrets: [expected]
+configs:
+  script:
+    environment: DRILL_PROVIDER
+  ca:
+    environment: DRILL_CA
+secrets:
+  service: !override
+    environment: DRILL_SERVICE
+  recovery: !override
+    environment: DRILL_RECOVERY
+  expected:
+    environment: DRILL_EXPECTED

@@ -1,0 +1,146 @@
+import { CompactEncrypt, importSPKI } from 'jose';
+import { z } from 'zod';
+import { AgentIdSchema, type AgentId } from '../features/agents/agent';
+import { CompanyIdSchema } from '../features/organization/company';
+import { AccessFailure, request } from './api';
+
+const Revision = z.int().nonnegative();
+const Id = z.uuid();
+const Name = z.string().trim().min(1);
+export const Destination = z
+  .string()
+  .max(2048)
+  .regex(/^https:\/\/[^/@]+(?:\/|$)/iu)
+  .refine((value) => !/[?#\s\\]/u.test(value))
+  .pipe(z.url({ protocol: /^https$/ }));
+export const Provider = z.enum(['claude', 'openai']);
+const ConnectionSchema = z.object({
+  id: Id,
+  name: Name,
+  provider: Provider,
+  baseUrl: Destination,
+  enabled: z.boolean(),
+  revision: Revision,
+  destinationRevision: Revision,
+  sharedKeyId: Id.nullable(),
+});
+const KeySchema = z.object({
+  id: Id,
+  name: Name,
+  privateOwner: AgentIdSchema.nullable(),
+  version: z.int().positive(),
+  revoked: z.boolean(),
+  grants: z.array(AgentIdSchema),
+  approved: z.array(z.object({ connectionId: Id, destinationRevision: Revision })),
+});
+export const Levels = {
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  openai: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+} as const;
+const Effort = z.enum([...Levels.claude, ...Levels.openai]);
+const BindingSchema = z.object({
+  agentId: AgentIdSchema,
+  connectionId: Id,
+  keyId: Id,
+  model: Name,
+  effort: Effort.nullable(),
+  maxTurns: z.int().positive(),
+  seconds: z.int().positive(),
+  budget: z.number().positive(),
+  enabled: z.boolean(),
+  destinationRevision: Revision,
+  levels: z.array(Effort),
+  reason: z.string().nullable(),
+});
+export const CatalogSchema = z.object({
+  revision: Revision,
+  companyId: CompanyIdSchema,
+  vaultId: z.string().regex(/^[0-9a-f]{32}$/u),
+  publicKey: Name.nullable(),
+  recoveryKeyId: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/u)
+    .nullable(),
+  runnerAvailable: z.boolean(),
+  paused: z.boolean(),
+  connections: z.array(ConnectionSchema),
+  keys: z.array(KeySchema),
+  bindings: z.array(BindingSchema),
+});
+export type Catalog = z.infer<typeof CatalogSchema>;
+export type Connection = z.infer<typeof ConnectionSchema>;
+export type ProviderKey = z.infer<typeof KeySchema>;
+export type Binding = z.infer<typeof BindingSchema>;
+export type Effort = z.infer<typeof Effort>;
+type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { value: string };
+export type ProviderChange =
+  | ({ kind: 'connection'; key?: NewKey } & Omit<Connection, 'revision' | 'destinationRevision'>)
+  | { kind: 'remove' | 'revoke'; id: string }
+  | { kind: 'key'; key: NewKey }
+  | { kind: 'grant'; id: string; agentId: AgentId; grant: boolean }
+  | { kind: 'approve'; id: string; connectionId: string; destinationRevision: number }
+  | ({ kind: 'binding' } & Omit<Binding, 'reason' | 'destinationRevision'>)
+  | { kind: 'off'; agentId: AgentId };
+export type SaveProvider = (change: ProviderChange) => Promise<boolean>;
+
+export function approved(key: ProviderKey, connection: Connection) {
+  return key.approved.some(
+    (a) =>
+      a.connectionId === connection.id && a.destinationRevision === connection.destinationRevision,
+  );
+}
+
+export function eligible(key: ProviderKey, agentId: AgentId) {
+  return (
+    !key.revoked &&
+    (key.privateOwner === null ? key.grants.includes(agentId) : key.privateOwner === agentId)
+  );
+}
+
+export function canEncrypt(catalog: Catalog) {
+  return (
+    window.isSecureContext &&
+    catalog.runnerAvailable &&
+    !!catalog.publicKey &&
+    !!catalog.recoveryKeyId &&
+    !catalog.paused
+  );
+}
+
+export async function encodeChange(catalog: Catalog, change: ProviderChange, operationId: string) {
+  if (!('key' in change)) return change;
+  if (!canEncrypt(catalog) || !catalog.publicKey || !catalog.recoveryKeyId)
+    throw new AccessFailure('runner-offline', false);
+  const { value, ...key } = change.key;
+  const context = {
+    vaultId: catalog.vaultId,
+    companyId: catalog.companyId,
+    secretId: key.id,
+    privateOwner: key.privateOwner,
+    version: key.version,
+    operationId,
+    recoveryKeyId: catalog.recoveryKeyId,
+  };
+  const publicKey = await importSPKI(catalog.publicKey, 'RSA-OAEP-256');
+  const ciphertext = await new CompactEncrypt(new TextEncoder().encode(value))
+    .setProtectedHeader({
+      alg: 'RSA-OAEP-256',
+      enc: 'A256GCM',
+      kid: catalog.recoveryKeyId,
+      hive: context,
+    })
+    .encrypt(publicKey);
+  const encrypted = { ...key, ciphertext };
+  return change.kind === 'key' ? { kind: 'key', ...encrypted } : { ...change, key: encrypted };
+}
+
+export async function modelLevels(
+  input: Pick<Binding, 'agentId' | 'keyId' | 'connectionId' | 'model'>,
+) {
+  const metadata = await request(
+    '/api/providers/model',
+    z.object({ levels: z.array(Effort) }),
+    input,
+  );
+  return Levels.claude.filter((level) => metadata.levels.includes(level));
+}

@@ -220,3 +220,43 @@ async fn equal_ready_time_and_number_use_binary_key() {
         .await;
     c.claim("Maya", "FIN-1").await;
 }
+
+#[tokio::test]
+async fn owners_team_snapshot_matches_occupied_and_queued_agent_work() {
+    let c = Company::new().await;
+    c.create().await;
+    c.create().await;
+    c.claim("Rowan", "NS-1").await;
+    let endpoint = c.service.url("/api/teams/status");
+    let denied = reqwest::Client::new()
+        .get(&endpoint)
+        .bearer_auth(&c.tokens["Rowan"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let snapshot = c
+        .service
+        .client
+        .get(&endpoint)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let row = snapshot["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agentId"] == c.ids["Rowan"])
+        .unwrap();
+    let agent = c.work("Rowan").await;
+    for field in ["target", "active", "draining", "now", "queue", "waiting"] {
+        assert_eq!(row[field], agent[field], "{field}");
+    }
+    assert_eq!(row["latest"]["key"], "NS-1");
+    assert_eq!(row["queue"][0]["key"], "NS-2");
+}

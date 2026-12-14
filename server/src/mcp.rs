@@ -65,126 +65,144 @@ impl ServerHandler for Identity {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = vec![
+            tool(
+                "provider_settings",
+                "Read owner provider configuration",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            tool(
+                "provider_configure",
+                "Save an agent binding or turn automation off",
+                serde_json::json!({"type":"object","properties":{"kind":{"enum":["binding","off"]},"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},"connectionId":{"type":"string"},"keyId":{"type":"string"},"effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},"budget":{"type":"number"},"enabled":{"type":"boolean"}},"required":["kind","agentId","operationId","expectedRevision"],"additionalProperties":false}),
+            ),
+            typed_tool::<crate::tickets::Dispatch>(
+                "ticket_dispatch",
+                "Dispatch your next pending Question to its receiving manager",
+            ),
+            typed_tool::<crate::tickets::Question>(
+                "ticket_question",
+                "Request advice from active work or review",
+            ),
+            typed_tool::<crate::tickets::ReviewDecide>(
+                "ticket_review_decide",
+                "Approve or return the claimed revision with guidance",
+            ),
+            typed_tool::<crate::tickets::ReviewStart>(
+                "ticket_review_start",
+                "Claim the next submitted revision",
+            ),
+            typed_tool::<crate::tickets::Submit>(
+                "ticket_submit",
+                "Submit the active result with supporting evidence",
+            ),
+            typed_tool::<crate::tickets::Direction>(
+                "ticket_direction",
+                "Resolve or forward your claimed clarification one step",
+            ),
+            typed_tool::<crate::tickets::ClarificationClaim>(
+                "ticket_clarification_claim",
+                "Claim the next clarification by ID before acting",
+            ),
+            typed_tool::<crate::tickets::Clarify>(
+                "ticket_clarify",
+                "Ask for direction on a claimed assignment or escalate a review",
+            ),
+            tool(
+                "ticket_board",
+                "Read accessible tickets on a board",
+                serde_json::json!({"type":"object","properties":{"boardId":{"type":"string"}},"required":["boardId"],"additionalProperties":false}),
+            ),
+            tool(
+                "ticket_work",
+                "Read worklist and active capacity by agentId. Use owner for human reviews",
+                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"}},"required":["agentId"],"additionalProperties":false}),
+            ),
+            typed_tool::<crate::tickets::Handoff>(
+                "ticket_delegate",
+                "Hand the claimed ticket to a direct report, preserving its key",
+            ),
+            typed_tool::<crate::tickets::Handoff>(
+                "ticket_child",
+                "Open separate Work for a sibling manager or direct report",
+            ),
+            ticket_tool(
+                "ticket_list",
+                "List root requests in issued order",
+                &[],
+                false,
+            ),
+            ticket_tool(
+                "ticket_read",
+                "Read a ticket and its conversation",
+                &["ticketKey"],
+                false,
+            ),
+            ticket_tool(
+                "ticket_create",
+                "Open a root request as owner",
+                &["operationId", "body"],
+                false,
+            ),
+            ticket_tool(
+                "ticket_claim",
+                "Claim only if the first ready action is an assignment. Check ticket_work for older reviews, clarifications or dispatches.",
+                &["operationId"],
+                true,
+            ),
+            ticket_tool(
+                "ticket_message_append",
+                "Reply to a root request",
+                &["operationId", "ticketKey", "body"],
+                false,
+            ),
+            tool(
+                "identity",
+                "Read the authenticated identity and company",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            tool(
+                "company_setup",
+                "Create the company and root manager",
+                serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"companyName":{"type":"string"},"rootManagerName":{"type":"string"}},"required":["operationId","companyName","rootManagerName"],"additionalProperties":false}),
+            ),
+            tool(
+                "organization_read",
+                "Read the owner organization",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            tool(
+                "organization_edit",
+                "Add a team or SME or edit a profile",
+                serde_json::json!({"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"change":{"oneOf":[change_schema("team"),change_schema("sme"),change_schema("profile")]}},"required":["expectedRevision","change"],"additionalProperties":false}),
+            ),
+            tool(
+                "directory",
+                "List discoverable colleagues",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            tool(
+                "agent_credential_mint",
+                "Create a named agent credential",
+                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"}},"required":["agentId","operationId"],"additionalProperties":false}),
+            ),
+            tool(
+                "agent_credential_revoke",
+                "Revoke a named agent credential",
+                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"credentialId":{"type":"string","format":"uuid"}},"required":["agentId","credentialId"],"additionalProperties":false}),
+            ),
+        ];
+        if let Some(scope) = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|p| p.extensions.get::<crate::runtime::Scope>())
+        {
+            tools.retain(|t| scope.permits(&t.name));
+        }
         Ok(ListToolsResult {
-            tools: vec![
-                typed_tool::<crate::tickets::Dispatch>(
-                    "ticket_dispatch",
-                    "Dispatch your next pending Question to its receiving manager",
-                ),
-                typed_tool::<crate::tickets::Question>(
-                    "ticket_question",
-                    "Request advice from active work or review",
-                ),
-                typed_tool::<crate::tickets::ReviewDecide>(
-                    "ticket_review_decide",
-                    "Approve or return the claimed revision with guidance",
-                ),
-                typed_tool::<crate::tickets::ReviewStart>(
-                    "ticket_review_start",
-                    "Claim the next submitted revision",
-                ),
-                typed_tool::<crate::tickets::Submit>(
-                    "ticket_submit",
-                    "Submit the active result with supporting evidence",
-                ),
-                typed_tool::<crate::tickets::Direction>(
-                    "ticket_direction",
-                    "Resolve or forward your claimed clarification one step",
-                ),
-                typed_tool::<crate::tickets::ClarificationClaim>(
-                    "ticket_clarification_claim",
-                    "Claim the next clarification by ID before acting",
-                ),
-                typed_tool::<crate::tickets::Clarify>(
-                    "ticket_clarify",
-                    "Ask for direction on a claimed assignment or escalate a review",
-                ),
-                tool(
-                    "ticket_board",
-                    "Read accessible tickets on a board",
-                    serde_json::json!({"type":"object","properties":{"boardId":{"type":"string"}},"required":["boardId"],"additionalProperties":false}),
-                ),
-                tool(
-                    "ticket_work",
-                    "Read worklist and active capacity by agentId. Use owner for human reviews",
-                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"}},"required":["agentId"],"additionalProperties":false}),
-                ),
-                typed_tool::<crate::tickets::Handoff>(
-                    "ticket_delegate",
-                    "Hand the claimed ticket to a direct report, preserving its key",
-                ),
-                typed_tool::<crate::tickets::Handoff>(
-                    "ticket_child",
-                    "Open separate Work for a sibling manager or direct report",
-                ),
-                ticket_tool(
-                    "ticket_list",
-                    "List root requests in issued order",
-                    &[],
-                    false,
-                ),
-                ticket_tool(
-                    "ticket_read",
-                    "Read a ticket and its conversation",
-                    &["ticketKey"],
-                    false,
-                ),
-                ticket_tool(
-                    "ticket_create",
-                    "Open a root request as owner",
-                    &["operationId", "body"],
-                    false,
-                ),
-                ticket_tool(
-                    "ticket_claim",
-                    "Claim only if the first ready action is an assignment. Check ticket_work for older reviews, clarifications or dispatches.",
-                    &["operationId"],
-                    true,
-                ),
-                ticket_tool(
-                    "ticket_message_append",
-                    "Reply to a root request",
-                    &["operationId", "ticketKey", "body"],
-                    false,
-                ),
-                tool(
-                    "identity",
-                    "Read the authenticated identity and company",
-                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                ),
-                tool(
-                    "company_setup",
-                    "Create the company and root manager",
-                    serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"companyName":{"type":"string"},"rootManagerName":{"type":"string"}},"required":["operationId","companyName","rootManagerName"],"additionalProperties":false}),
-                ),
-                tool(
-                    "organization_read",
-                    "Read the owner organization",
-                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                ),
-                tool(
-                    "organization_edit",
-                    "Add a team or SME or edit a profile",
-                    serde_json::json!({"type":"object","properties":{"expectedRevision":{"type":"integer","minimum":0},"change":{"oneOf":[change_schema("team"),change_schema("sme"),change_schema("profile")]}},"required":["expectedRevision","change"],"additionalProperties":false}),
-                ),
-                tool(
-                    "directory",
-                    "List discoverable colleagues",
-                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                ),
-                tool(
-                    "agent_credential_mint",
-                    "Create a named agent credential",
-                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"}},"required":["agentId","operationId"],"additionalProperties":false}),
-                ),
-                tool(
-                    "agent_credential_revoke",
-                    "Revoke a named agent credential",
-                    serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"credentialId":{"type":"string","format":"uuid"}},"required":["agentId","credentialId"],"additionalProperties":false}),
-                ),
-            ],
+            tools,
             ..Default::default()
         })
     }
@@ -206,6 +224,29 @@ impl ServerHandler for Identity {
             .extensions
             .get::<Operation>()
             .ok_or_else(|| ErrorData::internal_error("Operation context missing", None))?;
+        let scope = parts.extensions.get::<crate::runtime::Scope>();
+        if scope.is_some_and(|s| !s.permits(&request.name)) {
+            return Err(ErrorData::invalid_request("forbidden", None));
+        }
+        if matches!(
+            request.name.as_ref(),
+            "provider_settings" | "provider_configure"
+        ) {
+            use crate::providers;
+            providers::owner(principal).map_err(|e| ErrorData::invalid_request(e.0, None))?;
+            let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+            let result = if request.name == "provider_settings" {
+                providers::read(&self.pool, principal).await
+            } else if matches!(args["kind"].as_str(), Some("binding" | "off")) {
+                providers::write(&self.pool, principal, operation, args).await
+            } else {
+                return Err(ErrorData::invalid_params("invalid-input", None));
+            };
+            return Ok(CallToolResult::structured(
+                result.map_err(|e| ErrorData::invalid_params(e.0, None))?,
+            )
+            .into());
+        }
         let mut tool_operation = operation.clone();
         tool_operation.route = match request.name.as_ref() {
             name @ ("identity"
@@ -243,15 +284,18 @@ impl ServerHandler for Identity {
                 tool_operation.parent_id = Some(tool_operation.id.clone());
                 tool_operation.id = id.to_string();
             }
-            let response = tickets::execute(&self.pool, principal, &tool_operation, command)
-                .await
-                .map_err(|e| match e {
-                    Error::Storage(_) | Error::Corrupt => ErrorData::internal_error(e.code(), None),
-                    Error::Forbidden | Error::Denied(_) => {
-                        ErrorData::invalid_request(e.code(), None)
-                    }
-                    _ => ErrorData::invalid_params(e.code(), None),
-                })?;
+            let response =
+                tickets::execute_scoped(&self.pool, principal, &tool_operation, command, scope)
+                    .await
+                    .map_err(|e| match e {
+                        Error::Storage(_) | Error::Corrupt => {
+                            ErrorData::internal_error(e.code(), None)
+                        }
+                        Error::Forbidden | Error::Denied(_) => {
+                            ErrorData::invalid_request(e.code(), None)
+                        }
+                        _ => ErrorData::invalid_params(e.code(), None),
+                    })?;
             return Ok(CallToolResult::structured(response.data).into());
         }
         let operation = &tool_operation;

@@ -1,0 +1,22 @@
+services:
+  hive:
+    volumes:
+      - snapshots:/snapshots
+  provider:
+    image: node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+    command: ["node", "/provider.ts", "/fixture"]
+    environment:
+      PROVIDER_HOST: 0.0.0.0
+      PROVIDER_NAME: provider
+    user: "${DRILL_UID}:${HIVE_SERVICE_GID}"
+    volumes:
+      - ./runners/claude/test/provider.ts:/provider.ts:ro
+      - ${DRILL_FIXTURE}:/fixture
+    networks: [hive]
+  runner:
+    environment:
+      NODE_EXTRA_CA_CERTS: /run/ca.pem
+    volumes:
+      - ${DRILL_FIXTURE}/ca.pem:/run/ca.pem:ro
+volumes:
+  snapshots:

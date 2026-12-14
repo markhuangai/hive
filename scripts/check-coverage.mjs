@@ -108,7 +108,7 @@ try {
       if (scenario === 'backend-malformed') delete rustSource.summary;
       if (scenario === 'frontend-inconsistent') f[source].lines.covered = 0;
       if (scenario === 'backend-inconsistent') rustSource.summary.lines.covered = 0;
-      if (scenario === 'frontend-test-included') f[join(root, 'web/src/workspace/store.test.ts')] = structuredClone(f[source]);
+      if (scenario === 'frontend-test-included') f[join(root, 'web/src/routing.test.ts')] = structuredClone(f[source]);
       if (scenario === 'backend-duplicate') b.data[0].files.push(structuredClone(rustSource));
       if (scenario === 'backend-missing-file') b.data[0].files = b.data[0].files.filter((file) => file !== rustSource);
       if (scenario === 'missing-file') delete f[Object.keys(f).find((key) => key !== 'total')];

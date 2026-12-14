@@ -27,7 +27,7 @@ pub struct ClarificationClaim {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
     pub ticket_key: String,
-    clarification_id: String,
+    pub(super) clarification_id: String,
 }
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -186,7 +186,7 @@ impl Context<'_> {
                  LEFT JOIN assistance r ON r.id=b.subject
                  LEFT JOIN tickets q ON q.ticket_key=r.question_key
                  LEFT JOIN ticket_actions a ON a.ticket_id=q.id AND a.kind IN ('review','assignment')
-                 WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.rowid LIMIT 1",
+                 WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.tie_order LIMIT 1",
             ).bind(&current).fetch_optional(&mut *self.db).await?;
             if let Some((at, actor, child)) = first {
                 since.get_or_insert(at);
@@ -570,7 +570,7 @@ impl Context<'_> {
         let mut clarifications = vec![];
         let mut blockers = vec![];
         for c in sqlx::query_as::<_, Clarification>(
-            "SELECT * FROM clarifications WHERE ticket_id=? ORDER BY created_ms,rowid",
+            "SELECT * FROM clarifications WHERE ticket_id=? ORDER BY created_ms,tie_order",
         )
         .bind(&row.id)
         .fetch_all(&mut *self.db)

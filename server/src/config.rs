@@ -11,6 +11,17 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(flatten)]
+    Recovery(crate::recovery::Command),
+    /// Probe the live listener and owner store from inside the container.
+    Health {
+        #[arg(long, default_value = "127.0.0.1:4183", env = "HIVE_LISTEN")]
+        listen: SocketAddr,
+        #[arg(long, env = "HIVE_COMPOSE_PORT", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "public_origin")]
+        compose_port: Option<u16>,
+        #[arg(long, value_parser = public_origin)]
+        public_origin: Option<String>,
+    },
     Serve {
         #[arg(long, default_value = "./hive-data", env = "HIVE_DATA_DIR")]
         data_dir: PathBuf,
@@ -18,6 +29,9 @@ pub enum Command {
         listen: SocketAddr,
         #[arg(long, value_parser = public_origin)]
         public_origin: Vec<String>,
+        /// Bridge listener behind a loopback-only Compose publication at this port.
+        #[arg(long, env = "HIVE_COMPOSE_PORT", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "public_origin")]
+        compose_port: Option<u16>,
     },
     EnrollCode {
         #[arg(long, default_value = "./hive-data", env = "HIVE_DATA_DIR")]
@@ -82,4 +96,40 @@ pub fn allowed_request(
                 None => !mutation,
             }
     })
+}
+
+pub fn browser_address(bound: SocketAddr, compose_port: Option<u16>) -> SocketAddr {
+    compose_port.map_or(bound, |port| SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+pub async fn health(
+    listen: SocketAddr,
+    port: Option<u16>,
+    origin: Option<String>,
+) -> crate::RuntimeResult {
+    let local = SocketAddr::from(([127, 0, 0, 1], listen.port()));
+    let host = origin.map_or_else(
+        || browser_address(local, port).to_string(),
+        |origin| origin.trim_start_matches("https://").to_owned(),
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(4))
+        .build()?
+        .get(format!("http://{local}/api/session"))
+        .header("host", host)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err("listener-not-ready".into());
+    }
+    let body: serde_json::Value = response.json().await?;
+    if !matches!(
+        body["status"].as_str(),
+        Some("sign-in-required" | "enrollment-required")
+    ) {
+        return Err("store-not-ready".into());
+    }
+    Ok(())
 }

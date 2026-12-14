@@ -14,7 +14,7 @@ mod clarifications;
 pub use clarifications::ClarificationClaim;
 pub use clarifications::Clarify;
 pub use clarifications::Direction;
-mod reviews;
+pub(crate) mod reviews;
 pub use reviews::ReviewDecide;
 pub use reviews::ReviewStart;
 pub use reviews::Submit;
@@ -23,6 +23,7 @@ pub use questions::Dispatch;
 pub use questions::Question;
 mod board;
 mod projection;
+pub(crate) mod scheduler;
 pub use board::Handoff;
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +33,8 @@ pub use board::Handoff;
     deny_unknown_fields
 )]
 pub enum Command {
+    #[serde(skip)]
+    Teams,
     #[serde(rename = "ticket_dispatch")]
     Dispatch(Dispatch),
     #[serde(rename = "ticket_question")]
@@ -113,6 +116,7 @@ fn normalize_text(value: &mut Value) {
 impl Command {
     fn event(&self) -> &'static str {
         match self {
+            Self::Teams => "organization.status",
             Self::Board { .. } => "ticket.board",
             Self::Work { .. } => "ticket.work",
             Self::Delegate(_) => "ticket.delegate",
@@ -243,6 +247,16 @@ pub async fn execute(
     op: &Operation,
     cmd: Command,
 ) -> Result<Response> {
+    execute_scoped(pool, principal, op, cmd, None).await
+}
+
+pub async fn execute_scoped(
+    pool: &SqlitePool,
+    principal: &Principal,
+    op: &Operation,
+    cmd: Command,
+    scope: Option<&crate::runtime::Scope>,
+) -> Result<Response> {
     let name = cmd.event();
     let mut f = TicketFields {
         stage: "authorize",
@@ -263,6 +277,13 @@ pub async fn execute(
         } else {
             pool.begin().await?
         };
+        if cmd.operation().is_some()
+            && sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+                .fetch_one(&mut *tx)
+                .await?
+        {
+            return Err(Error::Conflict("paused"));
+        }
         let snapshot = organization::read_from(&mut tx, principal.owner_id())
             .await
             .map_err(|e| match e {
@@ -270,7 +291,14 @@ pub async fn execute(
                 _ => Error::Corrupt,
             })?
             .ok_or(Error::Conflict("workspace-not-set-up"))?;
+        if let Some(scope) = scope {
+            if cmd.key() != Some(scope.ticket_key.as_str()) || !scope.permits(&op.route) {
+                return Err(Error::Forbidden);
+            }
+            scope.check(&mut tx).await.map_err(|e| Error::Denied(e.0))?;
+        }
         let mut ctx = Context {
+            scope,
             db: &mut tx,
             org: &snapshot.organization,
             principal,
@@ -278,8 +306,21 @@ pub async fn execute(
             f: &mut f,
         };
         let response = ctx.run(&cmd).await?;
+        if let Some(scope) = scope
+            && cmd.operation().is_some()
+        {
+            if response.outcome != "committed" {
+                return Err(Error::Conflict("operation-id-conflict"));
+            }
+            scope.record(&mut tx, op).await?;
+        }
         f.stage = "commit";
         tx.commit().await?;
+        if let Some(scope) = scope
+            && cmd.operation().is_some()
+        {
+            scope.committed(op);
+        }
         Ok(response)
     }
     .await;
@@ -318,6 +359,7 @@ fn text(value: &str, empty: &'static str) -> Result<String> {
 }
 
 struct Context<'a> {
+    scope: Option<&'a crate::runtime::Scope>,
     db: &'a mut SqliteConnection,
     org: &'a Organization,
     principal: &'a Principal,
@@ -410,6 +452,7 @@ impl Context<'_> {
         }
         self.f.stage = "read";
         let data = match cmd {
+            Command::Teams => self.teams().await?,
             Command::List {} => self.list(None).await?,
             Command::Board { board_id } => self.list(Some(board_id)).await?,
             Command::Work { agent_id } => self.work(agent_id).await?,
@@ -674,6 +717,7 @@ pub(crate) async fn reporting_changed(
         ..Default::default()
     };
     let mut ctx = Context {
+        scope: None,
         db,
         org,
         principal,

@@ -1,13 +1,26 @@
+import { mkdir, writeFile } from 'node:fs/promises';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
 
 const integrationAPI = process.env.HIVE_TEST_API;
 
-export default defineConfig(({ mode }) => ({
-  plugins: [react()],
+export default defineConfig({
+  plugins: [
+    react(),
+    {
+      name: 'hive-module-inventory',
+      apply: 'build',
+      async writeBundle(_, bundle) {
+        const modules = Object.values(bundle).flatMap((chunk) =>
+          chunk.type === 'chunk' ? Object.keys(chunk.modules) : [],
+        );
+        await mkdir('.vite', { recursive: true });
+        await writeFile('.vite/modules.json', JSON.stringify(modules.sort()));
+      },
+    },
+  ],
   optimizeDeps: { include: ['react-dom/client'] },
-  build: mode === 'live' ? { outDir: 'dist-live', rolldownOptions: { input: 'live.html' } } : {},
   server: integrationAPI
     ? {
         proxy: {
@@ -23,7 +36,6 @@ export default defineConfig(({ mode }) => ({
         },
       }
     : {},
-  preview: { port: 4173, strictPort: true },
   test: {
     coverage: {
       provider: 'v8',
@@ -32,7 +44,10 @@ export default defineConfig(({ mode }) => ({
       reporter: ['text', 'json-summary'],
       thresholds: { lines: 90 },
     },
-    provide: { enrollmentCode: process.env.HIVE_TEST_CODE ?? '' },
+    provide: {
+      enrollmentCode: process.env.HIVE_TEST_CODE ?? '',
+      providerUrl: process.env.HIVE_TEST_PROVIDER ?? '',
+    },
     projects: [
       {
         extends: true,
@@ -40,7 +55,6 @@ export default defineConfig(({ mode }) => ({
           name: 'unit',
           include: ['src/**/*.test.ts'],
           environment: 'node',
-          setupFiles: ['fake-indexeddb/auto'],
         },
       },
       {
@@ -59,4 +73,4 @@ export default defineConfig(({ mode }) => ({
       },
     ],
   },
-}));
+});

@@ -178,35 +178,39 @@ function accessEvents(page: Page) {
   return events;
 }
 
-test('live access preserves a populated prototype on its own origin', async ({ browser, live }) => {
-  const prototype = await browser.newContext();
-  const sample = await prototype.newPage();
-  await sample.goto('http://localhost:4173/');
-  await sample.getByLabel('Company name').fill('Browser Prototype');
-  await sample.getByLabel('Root manager name').fill('Prototype Manager');
-  await sample.getByRole('button', { name: 'Create company' }).click();
-  await expect(
-    sample.getByRole('heading', { name: 'Browser Prototype', exact: true }),
-  ).toBeVisible();
-  const saved = await prototype.storageState({ indexedDB: true });
-  const isolated = await browser.newContext({
-    storageState: {
-      cookies: [],
-      origins: saved.origins.map((entry) => ({ ...entry, origin: live.url })),
-    },
-  });
-  const page = await isolated.newPage();
+test('the embedded service ignores and preserves existing browser records', async ({
+  browser,
+  live,
+}) => {
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await page.goto(live.url);
+  await page.evaluate(async () => {
+    for (const name of ['hive-owner', 'hive-sample']) {
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open(name, 6);
+        request.onupgradeneeded = () => {
+          request.result.createObjectStore('workspace').put({ companyId: 'legacy' }, 'current');
+          request.result
+            .createObjectStore('companies')
+            .put({ name: 'Browser Prototype' }, 'legacy');
+        };
+        request.onsuccess = () => {
+          request.result.close();
+          resolve();
+        };
+        request.onerror = () => {
+          reject(request.error ?? new Error('Cannot seed browser storage'));
+        };
+      });
+    }
+  });
+  const saved = await context.storageState({ indexedDB: true });
+  await page.reload();
   await expect(page.getByRole('heading', { name: 'Enroll owner' })).toBeVisible();
-  const after = await isolated.storageState({ indexedDB: true });
-  expect(JSON.stringify(after.origins)).toBe(
-    JSON.stringify(saved.origins.map((entry) => ({ ...entry, origin: live.url }))),
-  );
-  await expect(
-    sample.getByRole('heading', { name: 'Browser Prototype', exact: true }),
-  ).toBeVisible();
-  await isolated.close();
-  await prototype.close();
+  await expect(page.getByText('Browser Prototype')).toHaveCount(0);
+  expect((await context.storageState({ indexedDB: true })).origins).toEqual(saved.origins);
+  await context.close();
 });
 
 test('a fresh embedded service offers owner enrollment', async ({ page, live }) => {
@@ -622,4 +626,48 @@ test('Reconnect reports an interrupted creation revoked by another tab', async (
   await expect(other.getByRole('button', { name: 'Create credential' })).toBeEnabled();
   await page.getByRole('button', { name: 'Reconnect' }).click();
   await expect(page.getByText('The requested credential was already revoked.')).toBeVisible();
+});
+
+test('empty setup fields and competing owner tabs preserve exactly one company and root', async ({
+  page,
+  live,
+  context,
+}) => {
+  await enrollAndSignIn(page, live);
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.getByLabel('Company name')).toBeFocused();
+  await page.getByLabel('Company name').fill('Acme');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.getByLabel('Root manager name')).toBeFocused();
+  const other = await context.newPage();
+  await other.goto(live.url);
+  await other.getByLabel('Company name').fill('Other');
+  await Promise.all(
+    [page, other].map(async (tab) => {
+      await tab.getByLabel('Root manager name').fill('Root');
+      const done = tab.waitForResponse((r) => r.url() === live.url + '/api/company');
+      await tab.getByRole('button', { name: 'Create company' }).click();
+      await done;
+    }),
+  );
+  const ids = await Promise.all(
+    [page, other].map(async (tab) => {
+      await tab.reload();
+      await expect(tab.getByRole('heading', { name: 'Root’s board' })).toBeVisible();
+      const response = await tab.request.get(live.url + '/api/organization');
+      return z
+        .object({
+          snapshot: z.object({
+            organization: z.object({
+              companyId: z.string(),
+              rootAgentId: z.string(),
+              agents: z.array(z.unknown()).length(1),
+              boards: z.array(z.unknown()).length(1),
+            }),
+          }),
+        })
+        .parse(await response.json()).snapshot.organization;
+    }),
+  );
+  expect(ids[0]).toEqual(ids[1]);
 });

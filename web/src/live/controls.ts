@@ -1,0 +1,161 @@
+import { useEffect, useState } from 'react';
+import { z } from 'zod';
+import type { CompanyId } from '../features/organization/company';
+import { AccessFailure, request, unconfirmedWrite } from './api';
+
+const messages: Readonly<Record<string, string>> = {
+  'stale-revision': 'Settings changed elsewhere. Refresh before editing again.',
+  'key-access-denied': 'This agent needs a named grant or a private key.',
+  'destination-unapproved': 'Approve this key for the current destination before use.',
+  'connection-in-use': 'An agent uses this connection. Change their settings before removing it.',
+  'runner-offline': 'The Claude runner is offline. Check the runner and its recovery key.',
+  'unsupported-effort': 'Choose a supported thinking level for this model.',
+  'invalid-url': 'Enter an HTTPS base URL without credentials, a query or a fragment.',
+  paused: 'Execution is paused for recovery. Review access before resuming on the host.',
+  'attempt-uncertain': 'Check for work already performed and record the outcome before retrying.',
+  'openai-unavailable': 'OpenAI-compatible execution is unavailable.',
+  'pending-write': 'Hive is still checking this change. Check its status again.',
+  'cancelled-write': 'Hive cancelled the change. Refresh before editing again.',
+  'recovery-storage': 'Allow session storage to confirm changes in this tab.',
+  'reconciliation-required': 'Use Reconnect to check the previous change first.',
+  unauthenticated: 'Sign in again to manage provider settings.',
+};
+export function explain(code: string) {
+  return messages[code] ?? code.replaceAll('-', ' ');
+}
+
+const Receipt = z.object({ operationId: z.uuid(), revision: z.int().positive() });
+const Pending = z.object({
+  operationId: z.uuid(),
+  expectedRevision: z.int().nonnegative().nullable(),
+});
+type Pending = z.infer<typeof Pending>;
+
+function readPending(key: string) {
+  try {
+    const raw = sessionStorage.getItem(key);
+    return raw === null ? null : Pending.parse(JSON.parse(raw) as unknown);
+  } catch {
+    return 'unavailable' as const;
+  }
+}
+
+export function useControls<T>(
+  companyId: CompanyId,
+  path: '/api/providers' | '/api/runtime',
+  schema: z.ZodType<T>,
+) {
+  const key = 'hive.operation.' + companyId + path;
+  const [pending, setPending] = useState(() => readPending(key));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [generation, setGeneration] = useState(0);
+  const [data, setData] = useState<T>();
+  function refresh() {
+    setError('');
+    setGeneration((n) => n + 1);
+  }
+  useEffect(() => {
+    let active = true;
+    void request(path, schema)
+      .then((value) => {
+        if (active) setData(value);
+      })
+      .catch(() => {
+        if (active) setError('Hive could not load these settings. Refresh to try again.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [path, schema, generation]);
+
+  async function run(operation: Pending, payload?: Record<string, unknown>, cancel = false) {
+    const { operationId, expectedRevision } = operation;
+    const confirmation = Receipt.refine(
+      (value) =>
+        value.operationId === operationId &&
+        (expectedRevision === null || value.revision === expectedRevision + 1),
+    );
+    try {
+      const receipt = payload
+        ? await request(path, confirmation, {
+            ...payload,
+            operationId,
+            ...(expectedRevision === null ? {} : { expectedRevision }),
+          })
+        : await request(
+            '/api/providers/operations/' + operationId,
+            confirmation,
+            cancel ? {} : undefined,
+          );
+      sessionStorage.removeItem(key);
+      setPending(null);
+      setData(undefined);
+      setNotice('Confirmed revision ' + String(receipt.revision) + '.');
+      refresh();
+      return true;
+    } catch (error) {
+      if (
+        error instanceof AccessFailure &&
+        (error.code === 'cancelled-write' ||
+          (payload && !error.unconfirmed && error.code !== 'pending-write'))
+      ) {
+        sessionStorage.removeItem(key);
+        setPending(null);
+        setError(explain(error.code));
+      } else {
+        setPending(operation);
+        setError('Change unconfirmed. Check the original operation before trying again.');
+      }
+      return false;
+    }
+  }
+
+  async function save(
+    build: (operationId: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
+    expectedRevision: number | null = null,
+  ) {
+    if (busy || pending) return false;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', false);
+      const operation = { operationId: crypto.randomUUID(), expectedRevision };
+      const payload = await build(operation.operationId);
+      if (readPending(key) !== null) throw new AccessFailure('recovery-storage', false);
+      sessionStorage.setItem(key, JSON.stringify(operation));
+      return await run(operation, payload);
+    } catch (error) {
+      setError(
+        error instanceof AccessFailure
+          ? explain(error.code)
+          : 'Could not prepare this change. Check encryption and session storage.',
+      );
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function check(cancel = false) {
+    if (!pending || pending === 'unavailable' || busy) return;
+    setBusy(true);
+    try {
+      await run(pending, undefined, cancel);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return {
+    data,
+    save,
+    refresh,
+    busy,
+    locked: busy || !!pending,
+    error: pending === 'unavailable' ? explain('recovery-storage') : error,
+    notice,
+    pending: pending && pending !== 'unavailable' ? pending.operationId : null,
+    check,
+  };
+}
