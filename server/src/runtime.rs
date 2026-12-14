@@ -30,11 +30,47 @@ struct Summary {
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
 }
-pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
-    providers::owner(p)?;
-    let paused: bool = sqlx::query_scalar("SELECT paused FROM hive_runtime")
-        .fetch_one(pool)
-        .await?;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryFilter {
+    agent_id: Option<String>,
+    ticket_key: Option<String>,
+}
+
+impl HistoryFilter {
+    fn rule(&self) -> Result<Option<&'static str>> {
+        match (self.agent_id.as_deref(), self.ticket_key.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(id), None) if crate::organization::valid_id(id, "agent-") => Ok(Some("agent")),
+            (None, Some(key))
+                if key.split_once('-').is_some_and(|(prefix, number)| {
+                    crate::organization::valid_prefix(prefix)
+                        && number
+                            .parse::<i64>()
+                            .is_ok_and(|n| n > 0 && n.to_string() == number)
+                }) =>
+            {
+                Ok(Some("ticket"))
+            }
+            _ => Err(Error("invalid-input")),
+        }
+    }
+}
+
+pub async fn read(
+    pool: &SqlitePool,
+    p: &Principal,
+    filter: HistoryFilter,
+    op: &Operation,
+) -> Result<Value> {
+    let owner = providers::owner(p)?;
+    let rule = filter.rule()?;
+    let mut tx = pool.begin().await?;
+    let (paused, company): (bool, Option<String>) =
+        sqlx::query_as("SELECT paused, (SELECT id FROM companies) FROM hive_runtime")
+            .fetch_one(&mut *tx)
+            .await?;
     let attempts = sqlx::query_as::<_, Summary>(
         "SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
@@ -42,15 +78,43 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
          (SELECT CAST(e.detail->>'$.usage.costUsd' AS REAL) FROM runtime_events e WHERE e.attempt_id=r.id
             AND e.kind IN ('result','failure') ORDER BY e.id DESC LIMIT 1) cost_usd
          FROM runtime_attempts r
+         WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
          ORDER BY started_at DESC, rowid DESC",
     )
-    .fetch_all(pool)
+    .bind(&filter.agent_id)
+    .bind(&filter.ticket_key)
+    .fetch_all(&mut *tx)
     .await?;
+    let ids = rule.map(|_| attempts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
+    let calls = crate::tool_policy::history(&mut tx, ids.as_deref()).await?;
+    tx.commit().await?;
     let available = match Adapter::configured() {
         Some(a) => a.status().await.is_ok(),
         None => false,
     };
-    let calls = crate::tool_policy::history(pool).await?;
+    if let Some(rule) = rule {
+        const SAMPLE: usize = 16;
+        let attempt_ids: Vec<_> = attempts
+            .iter()
+            .take(SAMPLE)
+            .map(|r| Uuid::parse_str(&r.id).ok())
+            .collect();
+        let pairs: Vec<_> = calls
+            .iter()
+            .take(SAMPLE)
+            .map(|call| {
+                ["callId", "attemptId"]
+                    .map(|field| call[field].as_str().and_then(|s| Uuid::parse_str(s).ok()))
+            })
+            .collect();
+        runtime_event!(op, tracing::Level::INFO, event="runtime.history", operationId=%op.id,
+            ownerId=owner, companyId=company.as_deref(), rule, agentId=filter.agent_id.as_deref(),
+            ticketKey=filter.ticket_key.as_deref(), paused, runnerAvailable=available,
+            attemptCount=attempts.len(), callCount=calls.len(),
+            attemptIds=?attempt_ids, callPairs=?pairs,
+            omittedAttempts=attempts.len()-attempt_ids.len(), omittedCalls=calls.len()-pairs.len(),
+            stage="selection",outcome="selected");
+    }
     Ok(json!({"paused":paused,"attempts":attempts,"runnerAvailable":available,"toolCalls":calls}))
 }
 #[derive(Deserialize, Serialize)]

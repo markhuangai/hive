@@ -196,3 +196,51 @@ runtimeTest(
     expect((await settings(page, live)).keys).toHaveLength(0);
   },
 );
+
+runtimeTest(
+  'empty Claude support points to the action that can change it',
+  async ({ page, live, runner }) => {
+    await company(page, live);
+    await page.goto(live.url);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await createShared(page, runner);
+    await button('Approve Company Claude').click();
+    await grant(page, 'Rowan');
+    await button('Model support for Company Claude').click();
+    await page.getByLabel('Model ID or alias').fill('declared');
+    await button('Save model support').click();
+    await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
+    await profile(page, 'Rowan');
+    const model = page.getByLabel('Model ID', { exact: true });
+    const settingsHint = page.getByText(/Set model support for this connection in Settings/);
+    const lookupHint = page.getByText(/Use Look up model support to refresh/);
+    const selectModel = async () => {
+      await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+      await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
+      await model.fill('model-a');
+    };
+    await selectModel();
+    await expect(settingsHint).toBeVisible();
+    await model.fill('declared');
+    await expect(settingsHint).toBeVisible();
+    await model.fill('model-a');
+    await runner.script([{ capabilities: null }]);
+    await button('Look up model support').click();
+    await expect(page.getByText('The provider reported no supported levels.')).toBeVisible();
+    await expect(lookupHint).toBeVisible();
+    await expect(settingsHint).toHaveCount(0);
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveText([
+      'Provider default',
+    ]);
+    await model.fill('unknown');
+    await expect(settingsHint).toBeVisible();
+    await page.reload();
+    await selectModel();
+    await expect(lookupHint).toBeVisible();
+    await expect(settingsHint).toHaveCount(0);
+    await button('Look up model support').click();
+    await expect(page.getByText('Model metadata received.')).toBeVisible();
+    await expect(lookupHint).toHaveCount(0);
+    await expect(settingsHint).toHaveCount(0);
+  },
+);

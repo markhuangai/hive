@@ -1,13 +1,12 @@
 import type { ToolCall } from './RunHistory';
 
-export function ToolHistory({ attemptId, calls }: { attemptId: string; calls: ToolCall[] }) {
-  const entries = calls.filter((call) => call.attemptId === attemptId);
-  if (!entries.length) return null;
+export function ToolHistory({ calls }: { calls: ToolCall[] }) {
+  if (!calls.length) return null;
   return (
     <details>
-      <summary>Tool activity ({entries.length})</summary>
+      <summary>Tool activity ({calls.length})</summary>
       <ol>
-        {entries.map((call) => (
+        {calls.map((call) => (
           <li key={call.callId}>
             <strong>
               {call.tool.replace('_', ' ')} · {call.target}

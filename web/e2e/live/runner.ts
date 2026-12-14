@@ -17,6 +17,7 @@ const providerCall = z.object({
 });
 
 type Step =
+  | { capabilities: null }
   | { tool: string; input: Record<string, unknown> }
   | { text: string }
   | { status: number; location?: string }

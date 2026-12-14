@@ -76,6 +76,7 @@ export async function request<T>(
   path: string,
   schema: z.ZodType<T>,
   body?: Record<string, unknown>,
+  query = '',
 ): Promise<T> {
   const ticketWrite = path === '/api/tickets' || path.startsWith('/api/tickets/');
   const sessionWrite =
@@ -125,7 +126,7 @@ export async function request<T>(
   event('started', 'info');
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await fetch(query ? path + '?' + query : path, {
       method: body ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',

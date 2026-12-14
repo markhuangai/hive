@@ -65,7 +65,7 @@ test('the owner downloads only the selected handoff after delegation and restart
       await expect(history).toContainText('ticket_delegate', { timeout: 1000 });
     }).toPass({ timeout: 20000 });
     await history.getByText(/Tool activity/).click();
-    await expect(history).toContainText('file write');
+    await expect(history.getByRole('listitem')).toHaveText([/file read/, /file write/]);
     await live.stop();
     await live.start();
     await page.goto(live.url + '/owner/tickets/NS-1');

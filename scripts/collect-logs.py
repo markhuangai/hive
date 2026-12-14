@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 
 FIELDS = {
+    "limitBytes", "attemptCount", "callCount", "attemptIds", "callPairs", "omittedAttempts",
+    "omittedCalls", "runnerAvailable",
     "provider", "connectionRevision", "priceSource", "priceRevision", "rates", "source",
     "catalogProvider", "catalogModel", "cacheRead", "cacheWrite", "reasoningTokens", "durationMs",
     "runnerId", "runnerEpoch", "expectedGeneration", "observedGeneration", "capabilities",

@@ -39,7 +39,9 @@ export function ProviderForm({
   const price = prices.find((item) => item.model === model.trim())?.price;
   const ids = new Set([...matches, ...prices].map((item) => item.model));
   const [discovered, setDiscovered] = useState<Effort[]>();
-  const levels = discovered ?? matches.find((item) => item.model === model.trim())?.levels ?? [];
+  const support = matches.find((item) => item.model === model.trim());
+  const levels = discovered ?? support?.levels ?? [];
+  const verified = discovered !== undefined || support?.verified;
   const [effort, setEffort] = useState<Effort | null>(current ? (binding?.effort ?? null) : null);
   const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
@@ -253,8 +255,10 @@ export function ProviderForm({
             )}
             {!levels.length && (
               <small>
-                Only Provider default is available. Set model support for this connection in
-                Settings.
+                Only Provider default is available.{' '}
+                {connection.provider === 'claude' && verified
+                  ? 'Use Look up model support to refresh the available levels.'
+                  : 'Set model support for this connection in Settings.'}
               </small>
             )}
             <div className="provider-row">

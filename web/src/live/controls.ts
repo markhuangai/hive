@@ -68,6 +68,7 @@ export function useControls<T>(
   companyId: CompanyId,
   path: '/api/providers' | '/api/tool-policy' | '/api/runtime',
   schema: z.ZodType<T>,
+  readQuery = '',
 ) {
   const key = 'hive.operation.' + companyId + path;
   const [pending, setPending] = useState(() => readPending(key));
@@ -83,7 +84,7 @@ export function useControls<T>(
   useEffect(() => {
     let active = true;
     window.addEventListener('hive:reconnected', refresh);
-    void request(path, schema)
+    void request(path, schema, undefined, readQuery)
       .then((value) => {
         if (active) setData(value);
       })
@@ -94,7 +95,7 @@ export function useControls<T>(
       active = false;
       window.removeEventListener('hive:reconnected', refresh);
     };
-  }, [path, schema, generation]);
+  }, [path, schema, generation, readQuery]);
 
   async function run(operation: Pending, payload?: Record<string, unknown>, cancel = false) {
     const { operationId, expectedRevision } = operation;
