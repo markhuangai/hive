@@ -70,6 +70,13 @@ async fn grants_are_per_identity_and_destination_even_after_rotation() {
         .await;
     }
     edit(&c, profile(rowan, private), 403).await;
+    edit(&c, profile(ben, private), 422).await;
+    edit(
+        &c,
+        json!({"kind":"support","connectionId":endpoint,"model":"model-a","levels":["high"]}),
+        200,
+    )
+    .await;
     for who in [ben, rowan] {
         edit(&c, grant(shared, who, true), 200).await;
         edit(&c, profile(who, shared), 200).await;
@@ -168,6 +175,26 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
         200,
     )
     .await;
+    let directory = log.parent().unwrap();
+    std::fs::write(directory.join("script.json"), r#"[{"hold":true}]"#).unwrap();
+    let (stale, ()) = tokio::join!(c.service.post(model, lookup.clone()), async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while sends() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        edit(
+            &c,
+            json!({"kind":"support","connectionId":connection,"model":"model-a","levels":["low"]}),
+            200,
+        )
+        .await;
+        std::fs::write(directory.join("release"), "").unwrap();
+    });
+    assert_eq!(stale.status(), 409);
+    assert_eq!(state(&c).await["capabilities"][0]["levels"], json!(["low"]));
     let found = c
         .service
         .post(model, lookup.clone())
@@ -176,7 +203,7 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
         .await
         .unwrap();
     assert!(found["levels"].as_array().unwrap().contains(&json!("high")));
-    assert_eq!(sends(), 1);
+    assert_eq!(sends(), 2);
     assert_eq!(c.work("Ben").await["now"], json!([]));
     let mut profile = json!({"kind":"binding","agentId":ben,"connectionId":connection,"keyId":shared,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
     edit(&c, profile.clone(), 200).await;
@@ -209,13 +236,30 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
     edit(&c,json!({"kind":"approve","id":shared,"connectionId":connection,"destinationRevision":revision}),200).await;
     profile["levels"] = json!(["none"]);
     profile["effort"] = json!("none");
+    edit(&c, profile.clone(), 422).await;
+    edit(
+        &c,
+        json!({"kind":"support","connectionId":connection,"model":"model-a","levels":["none"]}),
+        200,
+    )
+    .await;
     edit(&c, profile, 200).await;
-    assert_eq!(
-        state(&c).await["bindings"][0]["reason"],
-        "openai-unavailable"
-    );
+    assert_eq!(state(&c).await["bindings"][0]["reason"], "price-required");
+    for rates in [
+        json!({"input":-1,"output":5}),
+        json!({"input":1,"output":2,"tiers":[{"size":10,"input":3,"output":3},{"size":5,"input":4,"output":6}]}),
+    ] {
+        edit(
+            &c,
+            json!({"kind":"price","connectionId":connection,"model":"model-a","rates":rates}),
+            422,
+        )
+        .await;
+    }
+    edit(&c,json!({"kind":"price","connectionId":connection,"model":"model-a","rates":{"input":0,"output":0}}),200).await;
+    assert!(state(&c).await["bindings"][0]["reason"].is_null());
     assert_eq!(c.service.post(model, lookup).await.status(), 409);
-    assert_eq!(sends(), 1);
+    assert_eq!(sends(), 2);
 }
 
 async fn denied_agent_settings(c: &Company, edits: [Value; 2], before: &Value) {
@@ -336,4 +380,88 @@ async fn max_key_envelope_fits_only_the_provider_write_route() {
         413
     );
     assert_eq!(c.service.post("/api/providers",json!({"kind":"off","agentId":"x".repeat(48*1024),"operationId":Uuid::new_v4(),"expectedRevision":2})).await.status(),413);
+}
+
+#[tokio::test]
+async fn prices_follow_the_accepted_alias_and_destination_without_removing_overrides_on_refresh() {
+    let mut runner = Runner::start();
+    let ready = runner.read();
+    let mut c = Company::new().await;
+    c.service
+        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
+        .await;
+    let id = Uuid::new_v4();
+    let connection = |base: &str| json!({"kind":"connection","id":id,"name":"Gateway","baseUrl":base,"provider":"openai","enabled":true});
+    let base = ready["url"].as_str().unwrap();
+    edit(&c, connection(base), 200).await;
+    let lookup = "/api/providers/pricing";
+    let request = |model: &str| json!({"connectionId":id,"model":"wire/alias","catalogProvider":"vendor","catalogModel":model});
+    let owner = || c.service.post(lookup, request("actual-model"));
+    let denied = reqwest::Client::new()
+        .post(c.service.url(lookup))
+        .header("Origin", &c.service.base)
+        .bearer_auth(&c.tokens["Ben"])
+        .json(&request("actual-model"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let legacy = c
+        .service
+        .post(lookup, request("legacy"))
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(legacy["catalog"]["rates"]["tiers"][0]["size"], 200000);
+    let quote = owner()
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(quote["catalog"]["rates"]["input"], 2.0);
+    assert_eq!(quote["catalog"]["rates"]["tiers"][0]["size"], 272000);
+    assert_eq!(
+        quote["catalog"]["rates"]["tiers"].as_array().unwrap().len(),
+        1
+    );
+    let price = |quote: &Value, model: &str| json!({"kind":"price","connectionId":id,"model":model,"quoteId":quote["quoteId"]});
+    assert_eq!(state(&c).await["prices"], json!([]));
+    edit(&c, price(&quote, "unrelated"), 409).await;
+    edit(&c, price(&quote, "wire/alias"), 200).await;
+    let override_price = json!({"kind":"price","connectionId":id,"model":"wire/alias","rates":{"input":0,"output":1,"reasoning":3}});
+    edit(&c, override_price, 200).await;
+    let refreshed = owner()
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    edit(&c, price(&quote, "wire/alias"), 409).await;
+    edit(&c, price(&refreshed, "wire/alias"), 200).await;
+    assert_eq!(
+        c.service.post(lookup, request("missing")).await.status(),
+        422
+    );
+    let saved = state(&c).await;
+    assert_eq!(saved["prices"][0]["price"]["source"], "override");
+    assert_eq!(saved["prices"][0]["price"]["rates"]["input"], 0.0);
+    edit(
+        &c,
+        json!({"kind":"price","connectionId":id,"model":"wire/alias","reset":true}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        state(&c).await["prices"][0]["price"]["source"],
+        "models.dev"
+    );
+    edit(&c, connection(&format!("{base}/replacement")), 200).await;
+    assert_eq!(state(&c).await["prices"], json!([]));
+    edit(&c, price(&refreshed, "wire/alias"), 409).await;
 }

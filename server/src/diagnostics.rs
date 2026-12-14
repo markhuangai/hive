@@ -368,7 +368,7 @@ macro_rules! runtime_event {
             sequence=crate::diagnostics::SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1,
             elapsedMs=operation.started.elapsed().as_millis() as u64,
             appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=crate::db::SCHEMA_VERSION,
-            uiBuild=env!("HIVE_UI_BUILD"),transport=operation.transport,adapter="claude",
+            uiBuild=env!("HIVE_UI_BUILD"),transport=operation.transport,
             $($fields)*);
     }};
 }

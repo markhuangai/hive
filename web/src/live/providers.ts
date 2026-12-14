@@ -52,7 +52,37 @@ const BindingSchema = z.object({
   levels: z.array(Effort),
   reason: z.string().nullable(),
 });
+const Rate = z.number().nonnegative();
+const TextRates = z.object({
+  input: Rate,
+  output: Rate,
+  cacheRead: Rate.optional(),
+  cacheWrite: Rate.optional(),
+  reasoning: Rate.optional(),
+});
+const Rates = TextRates.extend({ tiers: z.array(TextRates.extend({ size: Revision })).max(64) });
+const Quote = z.object({
+  catalogProvider: Name,
+  catalogModel: Name,
+  fetchedAt: Revision,
+  rates: Rates,
+});
+export const Preview = z.object({ quoteId: Id, catalog: Quote });
+export type RateSheet = z.infer<typeof Rates>;
+const Match = z.object({ connectionId: Id, destinationRevision: Revision, model: Name });
 export const CatalogSchema = z.object({
+  capabilities: z.array(Match.extend({ levels: z.array(Effort), verified: z.boolean() })),
+  prices: z.array(
+    Match.extend({
+      catalog: Quote.nullable(),
+      price: z.object({
+        source: z.enum(['models.dev', 'override', 'manual']),
+        revision: Revision,
+        rates: Rates,
+      }),
+    }),
+  ),
+
   revision: Revision,
   companyId: CompanyIdSchema,
   vaultId: z.string().regex(/^[0-9a-f]{32}$/u),
@@ -80,6 +110,10 @@ export type ProviderChange =
   | { kind: 'grant'; id: string; agentId: AgentId; grant: boolean }
   | { kind: 'approve'; id: string; connectionId: string; destinationRevision: number }
   | ({ kind: 'binding' } & Omit<Binding, 'reason' | 'destinationRevision'>)
+  | { kind: 'support'; connectionId: string; model: string; levels: Effort[] }
+  | ({ kind: 'price'; connectionId: string; model: string } & (
+      { quoteId: string } | { rates: z.infer<typeof TextRates> } | { reset: true }
+    ))
   | { kind: 'off'; agentId: AgentId };
 export type SaveProvider = (change: ProviderChange) => Promise<boolean>;
 

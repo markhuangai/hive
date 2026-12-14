@@ -1,7 +1,14 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { decision } from './hive.ts';
-import { log, sdkVersion, RunFailure, type Receipt, type Result, type Start } from './contract.ts';
+import {
+  log,
+  adapterVersion,
+  RunFailure,
+  type Receipt,
+  type Result,
+  type Start,
+} from './contract.ts';
 import type { Vault } from './vault.ts';
 import { execute } from './sdk.ts';
 
@@ -12,7 +19,7 @@ type Job = {
   abort?: AbortController;
 };
 
-export function attempts(socket: string, vault: Vault, capacity = 4096) {
+export function attempts(socket: string, vault: Vault | undefined, capacity = 4096) {
   const jobs = new Map<string, Job>();
   function status(attemptId: string, after = 0) {
     const job = jobs.get(attemptId);
@@ -20,7 +27,11 @@ export function attempts(socket: string, vault: Vault, capacity = 4096) {
   }
   async function run(input: Start, job: Job, controller: AbortController) {
     const { signal } = controller;
-    const timer = setTimeout(() => controller.abort('timeout'), input.seconds * 1000);
+    const deadline = input.leaseUntil ? input.leaseUntil * 1000 - Date.now() : Infinity;
+    const timer = setTimeout(
+      () => controller.abort('timeout'),
+      Math.max(1, Math.min(deadline, input.seconds * 1000)),
+    );
     let result: Result;
     try {
       const response = await decision(socket, input, signal, 'launch');
@@ -40,7 +51,19 @@ export function attempts(socket: string, vault: Vault, capacity = 4096) {
       result = { kind: 'failure', reason };
     } finally {
       clearTimeout(timer);
+      if (
+        process.env.HIVE_TOOL_SOCKET &&
+        (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
+      ) {
+        try {
+          await (await import('./tools.ts')).releaseWorkspace(input);
+        } catch {
+          log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
+          result = { kind: 'failure', reason: 'workspace-cleanup-failed' };
+        }
+      }
     }
+    const sdkVersion = adapterVersion(input);
     job.events.push(
       { ...result, sequence: 1, sdkVersion },
       { kind: 'exit', reason: 'exited', sequence: 2, sdkVersion },

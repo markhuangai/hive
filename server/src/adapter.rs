@@ -8,6 +8,10 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    #[serde(default)]
+    pub workspace: bool,
+    #[serde(default)]
+    pub shell: bool,
     pub instance_id: String,
     pub key_id: String,
     pub public_key: String,
@@ -61,6 +65,9 @@ impl Adapter {
                 format!("http://localhost/v1/{path}"),
             )
             .bearer_auth(self.service.trim());
+        if path == "pricing" {
+            req = req.timeout(Duration::from_secs(17));
+        }
         if let Some(input) = body {
             req = req.json(input)
         }
@@ -94,5 +101,25 @@ impl Adapter {
             return Err("recovery-key-mismatch");
         }
         Ok(status)
+    }
+    pub async fn relay(
+        &self,
+        attempt: &str,
+        body: axum::body::Bytes,
+        beta: Option<&str>,
+        timeout: Duration,
+    ) -> reqwest::Result<reqwest::Response> {
+        let mut req = self
+            .client
+            .post("http://localhost/v1/relay")
+            .header("x-hive-attempt", attempt)
+            .bearer_auth(self.service.trim())
+            .timeout(timeout)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(value) = beta {
+            req = req.header("anthropic-beta", value);
+        }
+        req.send().await
     }
 }

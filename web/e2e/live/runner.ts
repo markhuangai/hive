@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -55,7 +55,7 @@ async function stop(child: MonitoredProcess | null) {
   }
 }
 
-export async function startRunner() {
+export async function startRunner(withWorkspace = false) {
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-sdk-'));
   const path = directory.path;
   const service = join(path, 'service');
@@ -70,19 +70,28 @@ export async function startRunner() {
     HIVE_RECOVERY_KEY_ID: fingerprint,
   };
   const key = randomUUID();
+  let catalogPort = '';
   let runner: MonitoredProcess | null = null;
   let provider: MonitoredProcess | null = null;
+  let workspace: MonitoredProcess | null = null;
+  const toolSocket = join(path, 'tools.sock');
   const env = { PATH: process.env.PATH, HOME: path };
   async function start() {
-    const child = spawn(process.execPath, [join(root, 'src/main.ts')], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-      env: {
-        ...env,
-        ...environment,
-        HIVE_RECOVERY_KEY_FILE: recovery,
-        NODE_EXTRA_CA_CERTS: join(path, 'ca.pem'),
+    const child = spawn(
+      process.execPath,
+      ['--import', join(import.meta.dirname, 'catalog-https.mjs'), join(root, 'src/main.ts')],
+      {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: {
+          ...env,
+          ...environment,
+          ...(withWorkspace ? { HIVE_TOOL_SOCKET: toolSocket } : {}),
+          CATALOG_FIXTURE_PORT: catalogPort,
+          HIVE_RECOVERY_KEY_FILE: recovery,
+          NODE_EXTRA_CA_CERTS: join(path, 'ca.pem'),
+        },
       },
-    });
+    );
     runner = monitorProcess(child, 'Claude runner');
     const first = await ready(runner, 'stderr');
     if (!first.includes('"runner.listening"')) throw new Error('Runner did not announce readiness');
@@ -92,7 +101,7 @@ export async function startRunner() {
     runner = null;
   }
   async function close() {
-    const closed = await Promise.allSettled([pause(), stop(provider)]);
+    const closed = await Promise.allSettled([pause(), stop(provider), stop(workspace)]);
     await directory.remove();
     const failures = closed.filter((result) => result.status === 'rejected');
     if (failures.length)
@@ -108,6 +117,24 @@ export async function startRunner() {
     await writeFile(service, randomBytes(32).toString('base64url'), { mode: 0o600 });
     await writeFile(recovery, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     await expectKey(key);
+    if (withWorkspace) {
+      const scratch = join(path, 'scratch');
+      await mkdir(scratch, { mode: 0o700 });
+      workspace = monitorProcess(
+        spawn(process.execPath, [join(root, 'src/workspace.ts')], {
+          env: {
+            PATH: process.env.PATH,
+            HIVE_TOOL_MODE: 'files',
+            HIVE_WORKSPACE_ROOT: scratch,
+            HIVE_TOOL_SOCKET: toolSocket,
+          },
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+        'File workspace',
+      );
+      if (!(await ready(workspace, 'stdout')).includes('"workspace.ready"'))
+        throw new Error('Workspace did not announce readiness');
+    }
     const child = spawn(process.execPath, [join(root, 'test/provider.ts'), path], {
       env,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -116,6 +143,7 @@ export async function startRunner() {
     const url = await ready(provider, 'stdout');
     if (!/^https:\/\/127\.0\.0\.1:\d+$/u.test(url))
       throw new Error('Expected a loopback HTTPS provider');
+    catalogPort = new URL(url).port;
     await start();
     return {
       url,

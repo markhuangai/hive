@@ -305,14 +305,14 @@ pub async fn execute_scoped(
             op,
             f: &mut f,
         };
-        let response = ctx.run(&cmd).await?;
+        let mut response = ctx.run(&cmd).await?;
         if let Some(scope) = scope
             && cmd.operation().is_some()
         {
             if response.outcome != "committed" {
                 return Err(Error::Conflict("operation-id-conflict"));
             }
-            scope.record(&mut tx, op).await?;
+            response.data["attemptFinished"] = json!(scope.record(&mut tx, op).await?);
         }
         f.stage = "commit";
         tx.commit().await?;

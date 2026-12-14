@@ -1,0 +1,533 @@
+use crate::{
+    adapter::Adapter,
+    api::{AppState, Principal},
+    db,
+    diagnostics::{Operation, runtime_event},
+    providers::{self, Error, Provider},
+    runtime, tickets,
+};
+use axum::{
+    Json, Router,
+    extract::{Extension, Request, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{Next, from_fn_with_state},
+    response::Response,
+    routing::post,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{SqliteConnection, SqlitePool};
+use uuid::Uuid;
+
+const LEASE: i64 = 15;
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Inventory {
+    id: String,
+    name: String,
+    revoked: bool,
+    available: bool,
+    epoch: i64,
+    capacity: i64,
+    workspace: bool,
+    shell: bool,
+    claude: bool,
+    openai: bool,
+    assignments: sqlx::types::Json<Vec<String>>,
+}
+
+pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
+    providers::owner(principal)?;
+    let runners = sqlx::query_as::<_, Inventory>(
+        "SELECT id,name,token_digest IS NULL revoked,
+        token_digest IS NOT NULL AND lease_until>unixepoch() available,
+        epoch,capacity,workspace,shell,claude,openai,
+        (SELECT json_group_array(r.ticket_key) FROM runtime_attempts r WHERE r.runner_id=w.id
+         AND r.status IN ('starting','running','cancelling')) assignments
+        FROM remote_runners w ORDER BY w.rowid DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(json!({"runners":runners}))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Edit {
+    Enroll { operation_id: Uuid, name: String },
+    Revoke { operation_id: Uuid, id: Uuid },
+}
+
+pub async fn edit(
+    pool: &SqlitePool,
+    principal: &Principal,
+    input: Edit,
+    op: &Operation,
+) -> Result<Value> {
+    providers::owner(principal)?;
+    let key = match &input {
+        Edit::Enroll { operation_id, .. } | Edit::Revoke { operation_id, .. } => {
+            operation_id.to_string()
+        }
+    };
+    let intent = db::digest(&json!(input).to_string());
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some((id, prior)) = sqlx::query_as::<_, (String, Vec<u8>)>(
+        "SELECT runner_id,intent FROM runner_changes WHERE operation_id=?",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if prior != intent {
+            return Err(Error("operation-id-conflict"));
+        }
+        return Ok(json!({"id":id}));
+    }
+    let mut response = json!({});
+    let mut receipts = vec![];
+    let (id, outcome) = match input {
+        Edit::Enroll { name, .. } => {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 80 || name.contains(char::is_control) {
+                return Err(Error("invalid-input"));
+            }
+            if providers::state(&mut tx).await?.paused {
+                return Err(Error("paused"));
+            }
+            let id = Uuid::new_v4().to_string();
+            let credential = db::secret().map_err(|_| Error("entropy-failed"))?;
+            sqlx::query("INSERT INTO remote_runners(id,name,token_digest) VALUES(?,?,?)")
+                .bind(&id)
+                .bind(name)
+                .bind(db::digest(&credential))
+                .execute(&mut *tx)
+                .await?;
+            response["token"] = json!(credential.as_str());
+            (id, "enrolled")
+        }
+        Edit::Revoke { id, .. } => {
+            let id = id.to_string();
+            if sqlx::query(
+                "UPDATE remote_runners SET token_digest=NULL,instance=NULL,lease_until=0,
+                epoch=epoch+1 WHERE id=? AND token_digest IS NOT NULL",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 1
+            {
+                return Err(Error("not-found"));
+            }
+            receipts = fence(&mut tx, &id, "runner-revoked").await?;
+            (id, "revoked")
+        }
+    };
+    sqlx::query("INSERT INTO runner_changes VALUES(?,?,?)")
+        .bind(&key)
+        .bind(&id)
+        .bind(intent)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for receipt in receipts {
+        receipt.log(op);
+    }
+    response["id"] = json!(id);
+    runtime_event!(op,tracing::Level::INFO,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),outcome,committed=true);
+    Ok(response)
+}
+
+async fn fence(
+    db: &mut SqliteConnection,
+    id: &str,
+    reason: &str,
+) -> Result<Vec<runtime::ExitReceipt>> {
+    Ok(sqlx::query_as(
+        "UPDATE runtime_attempts SET token_digest=NULL,cancel_generation=cancel_generation+1,
+         status=CASE WHEN tool IS NOT NULL THEN 'completed' WHEN runner_instance IS NULL THEN 'failed' ELSE 'uncertain' END,
+         reason=CASE WHEN tool IS NOT NULL THEN 'tool-committed' WHEN runner_instance IS NULL THEN 'not-started' ELSE ? END
+         WHERE runner_id=? AND status IN ('starting','running','cancelling')
+         RETURNING id,operation_id,runner_id,runner_epoch,generation,tool,status,reason,
+         coalesce(config->>'$.provider','claude') provider",
+    ).bind(reason).bind(id).fetch_all(db).await?)
+}
+
+pub async fn expire(app: &AppState, restart: bool) -> Result<()> {
+    let mut tx = app.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let expired = sqlx::query_as::<_, (String, i64)>(
+        "UPDATE remote_runners SET instance=NULL,lease_until=0 WHERE instance IS NOT NULL AND
+         (? OR lease_until<=unixepoch()) RETURNING id,epoch",
+    )
+    .bind(restart)
+    .fetch_all(&mut *tx)
+    .await?;
+    let reason = if restart {
+        "backend-restarted"
+    } else {
+        "heartbeat-lost"
+    };
+    let mut receipts = vec![];
+    for (id, _) in &expired {
+        receipts.extend(fence(&mut tx, id, reason).await?);
+    }
+    sqlx::query(
+        "UPDATE runtime_attempts SET status='cancelling',reason='expired',
+        token_digest=NULL,cancel_generation=cancel_generation+1 WHERE runner_id IS NOT NULL
+        AND lease_until<=unixepoch() AND status IN ('starting','running')",
+    )
+    .execute(&mut *tx)
+    .await?;
+    receipts.extend(sqlx::query_as::<_,runtime::ExitReceipt>(
+        "UPDATE runtime_attempts SET status=CASE WHEN tool IS NULL THEN 'uncertain' ELSE 'completed' END,
+         reason=CASE WHEN tool IS NULL THEN 'cancel-timeout' ELSE 'tool-committed' END
+         WHERE runner_id IS NOT NULL AND status='cancelling' AND lease_until<=unixepoch()-5
+         RETURNING id,operation_id,runner_id,runner_epoch,generation,tool,status,reason,
+         coalesce(config->>'$.provider','claude') provider",
+    ).fetch_all(&mut *tx).await?);
+    tx.commit().await?;
+    if !expired.is_empty() || !receipts.is_empty() {
+        let op = Operation::new(app.instance_id.clone(), None, "runner", "lease");
+        for receipt in receipts {
+            receipt.log(&op);
+        }
+        for (id, epoch) in expired {
+            runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%id,runnerEpoch=epoch,reason,outcome="offline",committed=true);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Worker {
+    pub id: String,
+    pub instance: String,
+    pub epoch: i64,
+}
+
+fn header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(key).iter();
+    let v = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(v)
+}
+
+async fn authenticate(
+    State(app): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> std::result::Result<Response, StatusCode> {
+    let h = req.headers();
+    if h.contains_key("cookie") || !header(h, "origin").is_some_and(|v| v.starts_with("https://")) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let secret = header(h, "x-hive-runner")
+        .filter(|s| db::valid_secret(s))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let id = sqlx::query_scalar::<_, String>("SELECT id FROM remote_runners WHERE token_digest=?")
+        .bind(db::digest(secret))
+        .fetch_optional(&app.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let instance = header(h, "x-hive-instance")
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_string();
+    let epoch = header(h, "x-hive-epoch")
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    req.extensions_mut().insert(Worker {
+        id,
+        instance,
+        epoch,
+    });
+    Ok(next.run(req).await)
+}
+
+pub fn routes(app: AppState) -> Router<AppState> {
+    Router::new().nest(
+        "/runner",
+        runtime::callbacks(&app, true)
+            .route("/v1/poll", post(poll))
+            .route_layer(from_fn_with_state(app, authenticate)),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Exit {
+    attempt_id: Uuid,
+    generation: i64,
+    events: Vec<runtime::RunnerEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Heartbeat {
+    capacity: i64,
+    claude: bool,
+    openai: bool,
+    workspace: bool,
+    shell: bool,
+    active: Vec<Uuid>,
+    reports: Vec<Exit>,
+}
+
+async fn poll(
+    State(app): State<AppState>,
+    Extension(mut worker): Extension<Worker>,
+    Extension(op): Extension<Operation>,
+    Json(input): Json<Heartbeat>,
+) -> std::result::Result<Json<Value>, StatusCode> {
+    let result = heartbeat(&app, &mut worker, &op, input).await;
+    result.map(Json).map_err(|error|{
+        runtime_event!(op,tracing::Level::WARN,event="runner.status",operationId=%op.id,runnerId=%worker.id,
+            runnerInstance=%worker.instance,runnerEpoch=worker.epoch,outcome="denied",reason=error.0);
+        error.status()
+    })
+}
+
+async fn heartbeat(
+    app: &AppState,
+    worker: &mut Worker,
+    op: &Operation,
+    input: Heartbeat,
+) -> Result<Value> {
+    if !(0..=256).contains(&input.capacity)
+        || input.active.len() > 256
+        || input.reports.len() > 256
+        || input.shell && !input.workspace
+        || !input.claude && !input.openai
+    {
+        return Err(Error("invalid-input"));
+    }
+    let mut tx = app.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = db::now();
+    let saved=sqlx::query_as::<_,(Option<String>,i64,i64,i64,bool,bool,bool,bool)>(
+        "SELECT instance,epoch,lease_until,capacity,claude,openai,workspace,shell FROM remote_runners
+         WHERE id=? AND token_digest IS NOT NULL AND NOT (SELECT paused FROM hive_runtime)",
+    ).bind(&worker.id).fetch_optional(&mut *tx).await?.ok_or(Error("runner-disabled"))?;
+    let mut receipts = vec![];
+    let expired = saved.2 <= now;
+    if expired {
+        if worker.epoch != 0 {
+            return Err(Error("runner-expired"));
+        }
+        receipts = fence(&mut tx, &worker.id, "heartbeat-lost").await?;
+        worker.epoch = saved.1 + 1;
+    } else if saved.0.as_ref() != Some(&worker.instance)
+        || (worker.epoch != saved.1 && worker.epoch != 0)
+    {
+        runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%worker.id,
+            expectedGeneration=saved.1,observedGeneration=worker.epoch,reason="stale-worker",outcome="denied");
+        return Err(Error("stale-worker"));
+    } else {
+        worker.epoch = saved.1;
+    }
+    let until = now + LEASE;
+    sqlx::query(
+        "UPDATE remote_runners SET instance=?,epoch=?,lease_until=?,capacity=?,claude=?,openai=?,
+        workspace=?,shell=? WHERE id=?",
+    )
+    .bind(&worker.instance)
+    .bind(worker.epoch)
+    .bind(until)
+    .bind(input.capacity)
+    .bind(input.claude)
+    .bind(input.openai)
+    .bind(input.workspace)
+    .bind(input.shell)
+    .bind(&worker.id)
+    .execute(&mut *tx)
+    .await?;
+    let changed = (saved.3, saved.4, saved.5, saved.6, saved.7)
+        != (
+            input.capacity,
+            input.claude,
+            input.openai,
+            input.workspace,
+            input.shell,
+        );
+    for report in input.reports {
+        let id = report.attempt_id.to_string();
+        let valid=sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE id=? AND generation=? AND runner_id=? AND runner_epoch=?)",
+        ).bind(&id).bind(report.generation).bind(&worker.id).bind(worker.epoch).fetch_one(&mut *tx).await?;
+        if !valid {
+            return Err(Error("stale-report"));
+        }
+        receipts.extend(
+            runtime::finish(
+                &mut tx,
+                &id,
+                runtime::Report {
+                    status: "exited".into(),
+                    events: report.events,
+                },
+            )
+            .await?,
+        );
+    }
+    let active = sqlx::query_as::<_, (String, String)>(
+        "SELECT id,status FROM runtime_attempts WHERE runner_id=? AND runner_epoch=?
+         AND status IN ('starting','running','cancelling')",
+    )
+    .bind(&worker.id)
+    .bind(worker.epoch)
+    .fetch_all(&mut *tx)
+    .await?;
+    let known = input.active.iter().map(Uuid::to_string).collect::<Vec<_>>();
+    let cancel = known
+        .iter()
+        .filter(|id| !active.iter().any(|(a, s)| a == *id && s != "cancelling"))
+        .collect::<Vec<_>>();
+    for (id, _) in &active {
+        if !known.contains(id) {
+            receipts.extend(
+                runtime::finish(
+                    &mut tx,
+                    id,
+                    runtime::Report {
+                        status: "unknown".into(),
+                        events: vec![],
+                    },
+                )
+                .await?,
+            );
+        }
+    }
+    tx.commit().await?;
+    for receipt in receipts {
+        receipt.log(op);
+    }
+    if expired || changed {
+        runtime_event!(op,tracing::Level::INFO,event="runner.status",operationId=%op.id,runnerId=%worker.id,
+            runnerInstance=%worker.instance,runnerEpoch=worker.epoch,leaseUntil=until,runnerCapacity=input.capacity,
+            activeCount=input.active.len(),capabilities=%json!({"claude":input.claude,"openai":input.openai,"workspace":input.workspace,"shell":input.shell}),outcome="online");
+    }
+    let mut job = None;
+    if (input.active.len() as i64) < input.capacity
+        && let Some(adapter) = Adapter::configured()
+        && adapter.status().await.is_ok()
+    {
+        let op = Operation::new(app.instance_id.clone(), None, "runner", "claim");
+        if let Some(assignment) =
+            tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), &op).await?
+        {
+            if !matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true)
+            {
+                runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,executionAttemptId=%assignment["attemptId"],reason="relay-unconfirmed");
+                return Err(Error("runner-offline"));
+            }
+            let mut tx = app.pool.begin().await?;
+            let scope =
+                sqlx::query_as::<_, runtime::Scope>("SELECT * FROM runtime_attempts WHERE id=?")
+                    .bind(assignment["attemptId"].as_str())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Err(error) = scope.check(&mut tx).await {
+                runtime_event!(op,tracing::Level::WARN,event="runtime.start",runnerId=%worker.id,executionAttemptId=%scope.id,reason=error.0,outcome="denied");
+            } else {
+                job = Some(assignment);
+            }
+        }
+    }
+    Ok(
+        json!({"runnerId":worker.id,"epoch":worker.epoch,"leaseSeconds":LEASE,"cancel":cancel,"job":job}),
+    )
+}
+
+impl Worker {
+    async fn live(&self, db: &mut SqliteConnection) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM remote_runners WHERE id=? AND instance=?
+            AND epoch=? AND token_digest IS NOT NULL AND lease_until>unixepoch())",
+        )
+        .bind(&self.id)
+        .bind(&self.instance)
+        .bind(self.epoch)
+        .fetch_one(db)
+        .await?)
+    }
+}
+
+pub fn local_capacity() -> Result<i64> {
+    match std::env::var("HIVE_LOCAL_CAPACITY") {
+        Ok(raw) => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (0..=4096).contains(n))
+            .ok_or(Error("invalid-runner-configuration")),
+        Err(std::env::VarError::NotPresent) => Ok(4096),
+        Err(_) => Err(Error("invalid-runner-configuration")),
+    }
+}
+
+pub enum Target<'a> {
+    Local(&'a crate::adapter::Status, i64),
+    Remote(&'a Worker),
+}
+
+impl Target<'_> {
+    pub fn worker(&self) -> Option<&Worker> {
+        match self {
+            Self::Remote(w) => Some(w),
+            Self::Local(..) => None,
+        }
+    }
+    pub fn instance(&self) -> &str {
+        match self {
+            Self::Remote(w) => &w.instance,
+            Self::Local(a, _) => &a.instance_id,
+        }
+    }
+
+    pub async fn available(
+        &self,
+        db: &mut SqliteConnection,
+        provider: &Provider,
+        workspace: bool,
+        shell: bool,
+    ) -> Result<bool> {
+        let winner = sqlx::query_scalar::<_, String>(
+            "WITH workers AS (
+                SELECT id,capacity FROM remote_runners
+                WHERE token_digest IS NOT NULL AND lease_until>unixepoch()
+                AND (CASE ? WHEN 'claude' THEN claude ELSE openai END)
+                AND (NOT ? OR workspace) AND (NOT ? OR shell)
+            ), slots AS (
+                SELECT id,capacity,(SELECT count(*) FROM runtime_attempts r WHERE r.runner_id=w.id
+                    AND r.status IN ('starting','running','cancelling')) used FROM workers w
+            )
+            SELECT id FROM slots WHERE used<capacity ORDER BY used*1.0/capacity,id LIMIT 1",
+        )
+        .bind(provider)
+        .bind(workspace)
+        .bind(shell)
+        .fetch_optional(&mut *db)
+        .await?;
+        match self {
+            Self::Remote(w) => Ok(winner.as_ref() == Some(&w.id) && w.live(db).await?),
+            Self::Local(status, capacity) => {
+                if winner.is_some() || workspace && !status.workspace || shell && !status.shell {
+                    return Ok(false);
+                }
+                let used = sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM runtime_attempts WHERE runner_id IS NULL AND
+                    status IN ('starting','running','cancelling')",
+                )
+                .fetch_one(db)
+                .await?;
+                Ok(used < *capacity)
+            }
+        }
+    }
+}

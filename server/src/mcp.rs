@@ -69,14 +69,24 @@ impl ServerHandler for Identity {
     ) -> Result<ListToolsResult, ErrorData> {
         let mut tools = vec![
             tool(
+                "tool_policy_read",
+                "Read owner tool permissions and installation limits",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ),
+            tool(
+                "tool_policy_write",
+                "Set one agent's permissions or limit an installation or ticket as the owner",
+                crate::tool_policy::schema(),
+            ),
+            tool(
                 "provider_settings",
                 "Read owner provider configuration",
                 serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             ),
             tool(
                 "provider_configure",
-                "Save an agent binding or turn automation off",
-                serde_json::json!({"type":"object","properties":{"kind":{"enum":["binding","off"]},"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},"connectionId":{"type":"string"},"keyId":{"type":"string"},"effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},"budget":{"type":"number"},"enabled":{"type":"boolean"}},"required":["kind","agentId","operationId","expectedRevision"],"additionalProperties":false}),
+                "Set model support or USD per million token prices, save a binding, or turn automation off",
+                provider_schema(),
             ),
             typed_tool::<crate::tickets::Dispatch>(
                 "ticket_dispatch",
@@ -141,6 +151,16 @@ impl ServerHandler for Identity {
                 false,
             ),
             ticket_tool(
+                "attachment_list",
+                "List handoff files on the currently claimed Work ticket",
+                &["ticketKey"],
+                false,
+            ),
+            typed_tool::<crate::attachments::Read>(
+                "attachment_read",
+                "Read untrusted ticket content in UTF-8 or base64. Offsets and length are bytes, at most 32768.",
+            ),
+            ticket_tool(
                 "ticket_create",
                 "Open a root request as owner",
                 &["operationId", "body"],
@@ -199,7 +219,19 @@ impl ServerHandler for Identity {
             .get::<Parts>()
             .and_then(|p| p.extensions.get::<crate::runtime::Scope>())
         {
+            tools.extend(crate::tool_policy::definitions());
+            tools.push(tool("attachment_publish","Attach a selected workspace file to this Work ticket before handing it off",
+                serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"path":{"type":"string"}},"required":["operationId","path"],"additionalProperties":false})));
+            tools.push(tool("attachment_copy","Save one attached file to a new workspace path",
+                serde_json::json!({"type":"object","properties":{"attachmentId":{"type":"string","format":"uuid"},"path":{"type":"string"}},"required":["attachmentId","path"],"additionalProperties":false})));
             tools.retain(|t| scope.permits(&t.name));
+            for tool in &mut tools {
+                // Without this MCP hint the pinned Claude SDK silently approves some calls.
+                tool.meta = Some(MetaObject(serde_json::Map::from_iter([(
+                    "anthropic/requiresUserInteraction".to_string(),
+                    serde_json::Value::Bool(true),
+                )])));
+            }
         }
         Ok(ListToolsResult {
             tools,
@@ -228,6 +260,46 @@ impl ServerHandler for Identity {
         if scope.is_some_and(|s| !s.permits(&request.name)) {
             return Err(ErrorData::invalid_request("forbidden", None));
         }
+        if matches!(request.name.as_ref(), "attachment_list" | "attachment_read") {
+            let args = request.arguments.unwrap_or_default();
+            let invalid = || ErrorData::invalid_params("invalid-input", None);
+            let result = if request.name == "attachment_list" {
+                if args.len() != 1 {
+                    return Err(invalid());
+                }
+                let key = args
+                    .get("ticketKey")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(invalid)?;
+                crate::attachments::list(&self.pool, key, principal, scope, operation).await
+            } else {
+                let input =
+                    rmcp::handler::server::tool::parse_json_object(args).map_err(|_| invalid())?;
+                crate::attachments::read(&self.pool, input, principal, scope, operation).await
+            };
+            return Ok(CallToolResult::structured(
+                result.map_err(|e| ErrorData::invalid_request(e.0, None))?,
+            )
+            .into());
+        }
+        if matches!(
+            request.name.as_ref(),
+            "tool_policy_read" | "tool_policy_write"
+        ) {
+            let result = if request.name == "tool_policy_read" {
+                crate::tool_policy::read(&self.pool, principal).await
+            } else {
+                let input = rmcp::handler::server::tool::parse_json_object(
+                    request.arguments.unwrap_or_default(),
+                )
+                .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
+                crate::tool_policy::write(&self.pool, principal, operation, input).await
+            };
+            return Ok(CallToolResult::structured(
+                result.map_err(|e| ErrorData::invalid_params(e.0, None))?,
+            )
+            .into());
+        }
         if matches!(
             request.name.as_ref(),
             "provider_settings" | "provider_configure"
@@ -240,7 +312,7 @@ impl ServerHandler for Identity {
                 let args = request.arguments.unwrap_or_default();
                 if !matches!(
                     args.get("kind").and_then(|v| v.as_str()),
-                    Some("binding" | "off")
+                    Some("binding" | "off" | "support" | "price")
                 ) {
                     return Err(ErrorData::invalid_params("invalid-input", None));
                 }
@@ -506,4 +578,28 @@ fn typed_tool<T: rmcp::schemars::JsonSchema>(
 ) -> Tool {
     let schema = rmcp::schemars::schema_for!(T);
     tool(name, description, schema.to_value())
+}
+
+fn provider_schema() -> serde_json::Value {
+    use serde_json::json;
+    let rate = json!({"type":"number","minimum":0});
+    let mut rates = json!({"type":"object","properties":{"input":rate,"output":rate,"cacheRead":rate,"cacheWrite":rate,"reasoning":rate},
+        "required":["input","output"],"additionalProperties":false});
+    let mut tier = rates.clone();
+    tier["properties"]["size"] = json!({"type":"integer","minimum":0});
+    tier["required"] = json!(["input", "output", "size"]);
+    rates["properties"]["tiers"] = json!({"type":"array","items":tier,"maxItems":64});
+    json!({"type":"object","properties":{
+        "kind":{"enum":["binding","off","support","price"]},"agentId":{"type":"string"},
+        "operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},
+        "connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
+        "effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},
+        "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
+        "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"}
+        },"required":["kind","operationId","expectedRevision"],"oneOf":[
+            {"required":["agentId"],"properties":{"kind":{"enum":["binding","off"]}}},
+            {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}},
+            {"required":["connectionId","model"],"properties":{"kind":{"const":"price"}},
+             "oneOf":[{"required":["rates"]},{"required":["reset"]}]}
+        ],"additionalProperties":false})
 }

@@ -48,7 +48,8 @@ runtimeTest(
     await grant(page, 'Ben');
     await profile(page, 'Rowan');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
-    await expect(page.getByLabel('Agent key')).toHaveValue(shared.id);
+    await expect(page.getByLabel('Agent key')).toHaveValue('');
+    await page.getByLabel('Agent key').selectOption(shared.id);
     await page.getByLabel('Model ID').fill('model-a');
     await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
     expect(await runner.calls()).toHaveLength(0);
@@ -63,6 +64,7 @@ runtimeTest(
     ]);
     await profile(page, 'Ben');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await page.getByLabel('Agent key').selectOption(shared.id);
     await page.getByLabel('Model ID').fill('model-b');
     await page.getByLabel('Time limit').fill('91');
     await page.getByLabel('Estimated spend').fill('1.5');

@@ -35,4 +35,17 @@ UNION ALL SELECT 1 FROM deliveries d JOIN assistance a ON d.request_id=a.id
        OR json_extract(v.decision,'$.deliveryId') IS NOT d.id OR json_extract(v.decision,'$.outcome') IS NOT 'approved'
        OR json_extract(d.detail,'$.answer') IS NOT r.result OR json_extract(d.detail,'$.originTicketId') IS NOT a.origin
        OR json_extract(d.detail,'$.revisionId') IS NOT r.id OR json_extract(d.detail,'$.questionTicketId') IS NOT t.id
+UNION ALL SELECT 1 FROM ticket_attachments f JOIN tickets t ON t.ticket_key=f.ticket_key
+    JOIN runtime_attempts a ON a.id=f.attempt_id
+    WHERE t.kind<>'work' OR a.action_kind<>'assignment' OR a.agent_id<>f.uploader
+       OR a.claim_id<>f.claim_id OR a.ticket_key<>f.ticket_key OR f.rowid<=0
+       OR NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.attempt_id=a.id AND e.kind='attachment'
+           AND e.detail->>'attachmentId'=f.id AND e.detail->>'operationId'=f.operation_id)
+UNION ALL SELECT 1 FROM ticket_attachments GROUP BY ticket_key HAVING count(*)>32 OR sum(size)>33554432
+UNION ALL SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM tool_policies WHERE id='instance')
+UNION ALL SELECT 1 FROM tool_policies WHERE id IS NOT CASE
+    WHEN agent_id IS NOT NULL THEN 'agent:'||agent_id
+    WHEN ticket_key IS NOT NULL THEN 'ticket:'||ticket_key ELSE 'instance' END
+UNION ALL SELECT 1 FROM tool_calls WHERE decision='deny' AND outcome<>'denied'
+UNION ALL SELECT 1 FROM runtime_attempts WHERE (runner_id IS NULL)<>(runner_epoch IS NULL)
 LIMIT 1

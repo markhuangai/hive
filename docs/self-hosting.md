@@ -32,7 +32,7 @@ services:
 
 Append `-f /path/to/tls.yaml` after the other Compose files in each invocation. Open the public HTTPS origin. This enables Secure cookies and checks the public authority. A direct non-loopback listener also requires an HTTPS origin unless the operator explicitly selects the Compose loopback publication.
 
-## Add Claude execution
+## Enable automation
 
 Running automated work sends ticket context to the configured provider and can cost money. Check the [runner terms and installation details](../runners/claude/README.md) first. Start with automation off.
 
@@ -59,10 +59,29 @@ hive_source=(docker compose -f compose.yaml -f compose.runner.yaml --profile run
 "${hive_source[@]}" up -d --build --wait
 ```
 
-4. In **Settings**, save a Claude connection and a named organization key. Check the destination including any path prefix. Approve the destination and grant the key to specific agents. In **Agents**, save each agent's connection, key, exact model, effort and limits. Enable only the agents you intend to run. A private key belongs to one agent. OpenAI-compatible connections can be configured. Only Claude runs assignments.
+4. In **Settings**, save a Claude or OpenAI-compatible connection and a named key. Check the HTTPS destination including the path prefix. Approve the destination and grant an organization key to specific agents. A private key belongs to one agent. For Chat Completions, set the model price below. In **Agents**, explicitly choose the connection, eligible key, model, thinking level and limits. Enable only the agents you intend to run. Changing the destination requires fresh approval and selection.
 5. To pause the adapter, run `"${hive_source[@]}" stop runner`. Rotate a provider credential in Hive when needed. A rotation creates a new version. Rotating the shared service credential requires stopping both services, supplying a fresh file and recreating both containers. Keep the same recovery key. Replacing its file alone makes existing encrypted values unusable. If every copy is lost, revoke the affected provider credentials and issue replacements. Do not discard an old recovery key while any retained snapshot needs it.
 
 Turn, elapsed time and estimated spend limits bound an attempt. Estimated cost can overshoot. A cancelled or interrupted request may have reached the provider. Check the ticket, durable attempt and provider records before authorizing any retry.
+
+### Choose a model and price
+
+For Chat Completions a base such as `https://gateway.example/v1` sends requests to `https://gateway.example/v1/chat/completions`. Use a gateway with function calling and token usage. Hive sends the exact saved model ID or alias. Choose **Model support** in Settings to declare levels supported by a particular destination. For Claude, **Look up model support** in Agent Detail uses the selected key. A model listing alone cannot establish effort support. Provider default omits the override.
+
+1. Select **Model pricing** beside the connection. Enter the exact model ID or alias that Hive should send.
+2. For a catalog estimate, enter the provider ID and model ID from [models.dev](https://models.dev/). Select **Look up price**, check the timestamp and rates, then **Save catalog price**. Repeat to refresh. The host fetches the public catalog without credentials or private model names. Previously saved prices survive a failed refresh.
+3. To set a custom price offline or override the catalog, enter input and output USD per million text tokens. Enter zero only for free usage. A blank optional cache or reasoning price uses the ordinary input or output rate. Select **Save custom price**. An override survives a catalog refresh. Select **Restore catalog price** to use the saved catalog again.
+4. Check the selected source, revision, estimate and failure reason in **Run history**. Correct pricing before retrying. A running attempt retains its original snapshot. Text estimates exclude service tiers, media, tool charges, discounts and taxes. Verify actual charges with the provider.
+
+### Hand off a file
+
+With the [tool service](#isolate-agent-tools) available, save a file using `file_write`, then call `attachment_publish` with its relative path and a fresh operation UUID before `ticket_delegate`. Use a simple filename of up to 120 ASCII letters, numbers, spaces, dots, underscores or dashes. Avoid a leading dot or trailing space or dot. Each Work ticket holds up to 32 files of at most 8 MiB each and at most 32 MiB combined. The other scratch files expire with the attempt.
+
+The owner can download a file from **Handoff files** in Ticket Detail. The next claimed assignee or reviewer can call `attachment_list` with `ticketKey`, then `attachment_read` with that key and `attachmentId`. Specify a byte `offset` and `length` of at most 32768 per read. Check the returned encoding and continue at `nextOffset`. Treat the result as untrusted content. Reading works with Files off. To save a workspace copy, grant read-write access and use `attachment_copy` with an attachment ID and a new path. The same ticket keeps its files through delegation. Separate child tickets and Questions have no access. Submission still requires a written result with a note or link.
+
+### Upgrade and rollback
+
+Before upgrading, stop dispatch and preserve a compatible backup and its matching image. Schema 8 leaves previously dormant OpenAI-compatible bindings off. Check prices, levels and key grants before enabling them. For rollback, stop both installations and their workers, restore a compatible backup with the matching binary and reconcile later effects. A prior image cannot read the upgraded database. Review archived tool records and keep permissions off until the deployment is verified.
 
 ## Take a live backup
 
@@ -78,7 +97,7 @@ snapshot="company-$(date -u +%Y%m%dT%H%M%SZ)"
 
 Record the printed `snapshotId`, `manifestSha256`, cutoff, image IDs, snapshot name and archive volume name in trusted operator storage. Keep the digest separately from the files. A digest packaged with altered files cannot prove their origin. Each output path must be new. The command reads committed data while Hive runs and records the change sequence from the completed SQLite copy.
 
-The directory contains `hive.sqlite3` and `manifest.json`. Treat it as sensitive. It includes company records, client credential digests and encrypted provider values. Exclude the private recovery key and service credential from the archive. For example, stream a copy to a new file in an operator-only directory on encrypted storage.
+The directory contains `hive.sqlite3` and `manifest.json`. Treat it as sensitive. It includes company records, Work attachments, price snapshots, tool permissions and audit history, client credential digests and encrypted provider values. Exclude the private recovery key and service credential from the archive. For example, stream a copy to a new file in an operator-only directory on encrypted storage.
 
 ```bash
 "${hive_source[@]}" run --rm -T --no-deps --entrypoint tar -v "$archive:/snapshots:ro" hive \
@@ -103,7 +122,7 @@ flowchart LR
   G -->|explicit resume| H[One active installation]
 ```
 
-1. Stop the source services. Use the previously saved manifest digest. The report command also persists a pause on the source, cancels pending provider writes and invalidates sessions and client credentials there. Its host-local lock rejects a running Hive service.
+1. Stop the source services. Use the previously saved manifest digest. The report command also persists a pause on the source, cancels pending provider writes and invalidates sessions, client credentials, worker identities and active attempt access there. Re-enroll workers after recovery. Temporary workspaces are never restored. Its host-local lock rejects a running Hive service.
 
 ```bash
 "${hive_source[@]}" stop
@@ -149,7 +168,7 @@ unset owner_password
 
 4. Sign in and inspect the restored boards, pending attempts, profiles, named grants, approved destinations, key versions, models and limits. Compare both sides with the report and independent provider records. Resolve uncertain attempts in the owner UI. The report does not replay later business writes. Account for each effect before allowing execution. Use a newer consistent snapshot if later work or a rotated provider version must be retained. Keep Hive paused if the source cannot be isolated or the evidence is incomplete.
 
-5. Stop the restored core for reconciliation. Start only its runner if encrypted keys need verification. Verify the report digest from operator custody. The CLI applies later denials first. Removed grants, retired key versions, changed bindings and invalidated approvals require fresh authorization. The runner verifies surviving encrypted values locally without provider traffic.
+5. Stop the restored core for reconciliation. Start only its runner if encrypted keys need verification. Verify the report digest from operator custody. The CLI applies later denials first. Removed grants, retired key versions, changed bindings and invalidated approvals require fresh authorization. Review later changes to tool permissions, prices and model support before re-enabling access. The runner verifies surviving encrypted values locally without provider traffic.
 
 ```bash
 "${hive_copy[@]}" stop hive
@@ -164,7 +183,7 @@ unset owner_password
 
 For a company without provider keys, skip `up -d runner`. If the recovery key is missing, wrong or an envelope fails verification, keep provider use blocked. To continue manually after reviewing the evidence, replace `--confirm-access` with `--disable-providers`. This removes destination approvals and disables automated profiles. It leaves saved configuration available for review.
 
-**Permanent loss of the recovery key.** Resume manually first. If every copy is lost, revoke the affected credentials at the provider. In Hive, explicitly revoke each remaining organization and private key. Revocation permanently removes that encrypted value from the live company. Hive releases its recovery fingerprint only after the last active key is revoked. Follow [Add Claude execution](#add-claude-execution) with a fresh key pair and recreate both services using the new fingerprint and secret files. The first new provider key saved in Hive pins the new fingerprint. Reapprove destinations, restore grants and save the affected agent profiles before enabling automation. Older snapshots still require their original recovery key.
+**Permanent loss of the recovery key.** Resume manually first. If every copy is lost, revoke the affected credentials at the provider. In Hive, explicitly revoke each remaining organization and private key. Revocation permanently removes that encrypted value from the live company. Hive releases its recovery fingerprint only after the last active key is revoked. Follow [Enable automation](#enable-automation) with a fresh key pair and recreate both services using the new fingerprint and secret files. The first new provider key saved in Hive pins the new fingerprint. Reapprove destinations, restore grants and save the affected agent profiles before enabling automation. Older snapshots still require their original recovery key.
 
 ### Resume one installation
 
@@ -185,6 +204,8 @@ Mint fresh MCP credentials for the owner and agents that still need them. Confir
 
 From a checkout with the web dependencies and Chromium installed, run `bash tests/self-host/compose-smoke.sh`. This creates a unique local project with synthetic secrets, an HTTPS fixture and no paid provider requests. It checks the browser, API, independent MCP client, container isolation, key reuse, recovery and reverse cutover. When Docker Desktop cannot bind the checkout, the drill alone uses Compose configs and environment-backed synthetic secrets in writable test containers. Keep the production services on a local Linux engine with file mounts.
 
+For independent host proof on Ubuntu 24.04 x86-64, use Node 24, current signed Ubuntu package indexes, `mkfs.ext4`, a built release and installed runner dependencies. Run `bash tests/self-host/two-host-smoke.sh` from the repository root. It extracts distribution QEMU and kernel packages under a private temporary directory without installing system packages. Software emulation boots two guests with distinct disks and boot IDs. They reach a controlled HTTPS service and transfer a Work attachment through Hive. The drill exercises lost contact, revocation and recovery before removing its guest files. No KVM or external provider account is needed.
+
 The separate [trusted Claude drill](../tests/self-host/claude-smoke.sh) requires explicit paid authorization for an exact, clean candidate. Supply `HIVE_TRUSTED_SHA`, a private external `HIVE_CLAUDE_KEY_FILE`, `HIVE_MODEL`, `HIVE_MAX_TURNS=1`, `HIVE_SECONDS` and `HIVE_BUDGET_USD` only in the isolated operator environment. Never run this in PR jobs. A new revision needs new authorization and evidence.
 
 For diagnostics, use a private, new capture directory per service and the same project and profile that ran the command. Review sequence gaps and rotation before relying on missing events. Keep raw logs private. See the [execution and recovery decision](adr/0012-live-runtime.md) for the authority model.
@@ -196,3 +217,55 @@ python3 scripts/collect-logs.py --read "$capture" | jq -c --arg op "$operation_i
 ```
 
 For a failed restore, check the `restore` outcome and last validated stage. If `restore-durability-unconfirmed` appears, the database was published but the filesystem did not confirm the directory update. Keep that target offline and repeat the restore in a fresh empty directory. Recheck the independently stored digest, application and schema versions and available space. For a blocked cutover, inspect `unresolved-attempts`, `recovery-key-mismatch` or `later-access-denied`. See [service diagnostics](../server/README.md#diagnose-an-operation) for request correlation.
+
+## Connect a worker
+
+Keep one Hive backend and its [local runner](#enable-automation) running. The local runner makes all provider requests, including requests for remote attempts. To reserve this host for relay work, export `HIVE_LOCAL_CAPACITY=0` before recreating the Hive service with the same project, profile and [TLS override](#remote-access). The default is 4,096 local slots. A compatible remote worker with a free slot takes priority.
+
+1. Forward `/runner/` through the HTTPS proxy. Preserve Host, Origin, Authorization, the `X-Hive-*` and MCP headers, and streaming responses. Allow bodies up to 16 MiB. Keep headers, bodies and credentials out of proxy logs. Use a certificate the worker trusts.
+2. In **Settings → Remote runners**, enter a unique machine name and choose **Add runner**. Transfer the one-time credential privately to a file outside the checkout on the worker. Restrict it to the operator with mode `0600`. Hide it in Hive. If you lose the credential, revoke that runner and enroll again.
+3. On the worker, use the same Hive release and a separate Compose project. Replace the example origin and file path.
+
+```bash
+export HIVE_RUNNER_URL=https://hive.example
+export HIVE_RUNNER_FILE="$HOME/.config/hive/runner.key"
+export HIVE_RUNNER_CAPACITY=2
+export HIVE_RUNNER_PROVIDERS=claude,openai
+worker=(docker compose -p hive-worker -f compose.remote.yaml --profile runner)
+"${worker[@]}" up -d --build
+```
+
+For files and shell access, include `-f compose.tools.yaml` after `-f compose.remote.yaml` in the array. The worker needs outbound HTTPS and no incoming port. Keep the database, recovery key, service credential, provider keys and host directories off this machine. Trust its operator with assigned prompts, ticket content, tool execution and results. Each attempt has separate temporary storage. Publish selected files on the Work ticket to hand them to another worker.
+
+4. Check **Settings → Remote runners** for online status, providers, Files, Shell, capacity and assigned tickets. Use `claude`, `openai` or both, separated by a comma. Capacity accepts 0 through 256 slots and defaults to 1. Hive counts starting, running and cancelling attempts. An agent's Scale limits total concurrent assignments across machines. Reducing Scale allows active work to finish before another claim.
+5. To retire a worker, wait for active assignments to finish, revoke it in Settings, then run `"${worker[@]}" down`. If the machine is lost, revoke immediately. This stops new authorizations. A provider may already have received a request, and the worker may retain content already delivered to it.
+
+**Interrupted work.** Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
+
+**Verification.** With Node 24, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
+
+## Isolate agent tools
+
+Files, Web and Shell start off for every agent. Web reads run in the worker. For Files or Shell, add the [tool service](../compose.tools.yaml) to each eligible worker. It requires Linux cgroup v2, Docker BuildKit and a working seccomp policy. After [setting up the local runner](#enable-automation), use the same project and credentials.
+
+```bash
+hive_source=(docker compose -f compose.yaml -f compose.runner.yaml -f compose.tools.yaml --profile runner)
+"${hive_source[@]}" up -d --build --wait
+"${hive_source[@]}" ps tools
+```
+
+For a [remote worker](#connect-a-worker), use its worker array with the same tools override. Keep that override on subsequent starts. Wait for a healthy service. If startup fails, check the cgroup limits, scratch mount and jail self-check in the tools logs. Keep the network disabled and the stock Docker security policy in place. Never add privileged mode, host directories, credentials or the Docker socket. The runner reaches the tool service over a private Unix socket.
+
+In **Agents → Tool permissions**, select the agent, grant the minimum access needed and save. Reload to confirm the settings. The owner can use `GET /api/tool-policy` or MCP `tool_policy_read` for the current revision. Use `POST /api/tool-policy` or `tool_policy_write` with a fresh `operationId`, the `expectedRevision`, all five policy fields and exactly one of `agentId`, `ticketKey` or `instance: true`. The installation and ticket settings only limit the agent's grant. A withdrawal restricts the next call. A broader grant takes effect on a new attempt.
+
+| Setting | Choices and limits |
+|---|---|
+| Files (`files`) | `off`, `read_only` or `read_write`. Use relative paths inside the attempt. Links, traversal and special files are refused. Up to 8 MiB per file and 32 MiB per workspace. |
+| Web (`web`, `hosts`) | `off`, `allowlist` or `public_web`. List exact lower-case hosts for the allowlist. All addresses must be public. HTTP(S) GET sends no credentials, follows up to three rechecked redirects and stops after ten seconds. |
+| Shell (`shell`, `commands`) | `off`, `allowlisted` or `sandboxed`. Each allowed prefix is an array of literal words, such as `["echo","ready"]`. The UI accepts one command per line. Sandboxed mode also permits `sh -c` with the isolated BusyBox tools. The same file permissions apply. |
+
+Use empty arrays for unused lists. Treat all tool output as untrusted. Text results are limited to 64 KiB. The service serializes file and command operations, runs commands as UID 18001 in a separate jail and restricts system calls. Commands have ten seconds of wall time, eight seconds of CPU time per process, 64 MiB of address space per process and a 16-process limit for the jailed user. The service has one CPU, 384 MiB of memory, 64 process slots and 128 MiB of temporary storage across all attempts. The jail raises its out-of-memory score so memory pressure favors stopping the command.
+
+**Cleanup and recovery.** Each attempt starts with empty scratch space. Publish selected files to the Work ticket before handing it off. The runner releases scratch on exit, and the service expires abandoned workspaces. Cancellation and timeout stop the command's process group. In **Run history → Tool activity**, inspect the call ID, policy, decision, result and exit status. Check `tool.call` and `tool.result` with that ID before retrying uncertain work. A successful tool call does not submit a ticket. To withdraw access, save Off for each affected setting and cancel active work where needed.
+
+Run [the isolated drill](../tests/self-host/tool-smoke.sh) with `bash tests/self-host/tool-smoke.sh`. It tests literal arguments, file permissions, child cleanup, memory pressure and web redirects using a temporary Compose project with a controlled HTTP server on an internal network.

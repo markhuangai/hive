@@ -105,14 +105,18 @@ runtimeTest(
     await page.getByLabel('Base URL').fill(base);
     await page.getByLabel('Shared key').selectOption({ label: 'Company key' });
     await button('Save connection').click();
+    await button('Model support for Planning').click();
+    await page.getByLabel('Model ID or alias').fill('planning-model');
+    await page.getByLabel('none', { exact: true }).check();
+    await button('Save model support').click();
+    await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
     await button('Approve Planning').click();
     await expect(page.getByText('Approved', { exact: true })).toBeVisible();
     await profile(page, 'Rowan');
     await page.getByLabel('Saved connection').selectOption({ label: 'Planning' });
+    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('planning-model');
     await expect(button('Look up model support')).toHaveCount(0);
-    await page.getByText('Specify supported levels').click();
-    await page.getByLabel('None', { exact: true }).check();
     await page.getByLabel('Thinking level').selectOption('none');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
@@ -122,7 +126,7 @@ runtimeTest(
     expect(binding).toMatchObject({
       model: 'planning-model',
       effort: 'none',
-      reason: 'openai-unavailable',
+      reason: 'price-required',
     });
     await page.getByRole('link', { name: 'Settings' }).click();
     await button('Edit Planning').click();
@@ -141,7 +145,8 @@ runtimeTest(
       await expect(page.getByText('Approved', { exact: true })).toBeVisible();
     }
     await profile(page, 'Rowan');
-    await expect(page.getByLabel('Agent key')).toHaveValue(binding.keyId);
+    await expect(page.getByLabel('Agent key')).toHaveValue('');
+    await page.getByLabel('Agent key').selectOption(binding.keyId);
     await expect(page.getByLabel('Model ID')).toHaveValue(binding.model);
     await expect(page.getByLabel('Thinking level')).toHaveValue('');
     await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
@@ -149,7 +154,7 @@ runtimeTest(
     await expect(page.getByText(/Confirmed revision/)).toBeVisible();
     expect((await settings(page, live)).bindings[0]).toMatchObject({
       effort: null,
-      reason: 'openai-unavailable',
+      reason: 'price-required',
     });
     expect(await runner.calls()).toHaveLength(0);
   },

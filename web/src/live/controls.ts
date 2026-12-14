@@ -13,7 +13,31 @@ const messages: Readonly<Record<string, string>> = {
   'invalid-url': 'Enter an HTTPS base URL without credentials, a query or a fragment.',
   paused: 'Execution is paused for recovery. Review access before resuming on the host.',
   'attempt-uncertain': 'Check for work already performed and record the outcome before retrying.',
-  'openai-unavailable': 'OpenAI-compatible execution is unavailable.',
+  'price-required': 'Set a price for this exact model in Settings before running it.',
+  'verified-model': 'This provider supplied model metadata. Look it up again to refresh it.',
+  'invalid-price': 'Use nonnegative prices per million tokens.',
+  'no-catalog-price':
+    'No catalog price for this provider and model. Check the IDs or enter custom prices.',
+  'catalog-unavailable': 'The pricing catalog is unavailable. Try again or enter custom prices.',
+  'provider-authentication':
+    'The provider rejected the selected key. Check its access or rotate it.',
+  'authorize-denied': 'Provider access changed. Check the grant, selected key and connection.',
+  'relay-unavailable':
+    'The provider relay is unavailable. Check the local runner on the Hive host.',
+  'provider-rate-limit': 'The provider rate limit was reached. Check capacity before retrying.',
+  'unexpected-tools': 'The provider requested a tool outside this assignment.',
+  'invalid-provider-response':
+    'The provider returned an unsupported response. Check Chat Completions support.',
+  'provider-unavailable': 'The provider is unavailable. Check the selected service.',
+  'unsupported-model': 'The provider does not support the selected model.',
+  'unsupported-parameter': 'The provider rejected a request parameter.',
+  'missing-tool-support': 'The provider must support function calls.',
+  'missing-usage': 'The provider omitted usage. Check charges before retrying.',
+  'invalid-usage':
+    'The provider returned inconsistent token counts. Check charges before retrying.',
+  'provider-transport': 'Could not reach the provider. Check the connection and TLS.',
+  'provider-redirect': 'The provider returned a redirect. Verify the saved destination.',
+  'budget-limit': 'The estimated spend limit was reached.',
   'pending-write': 'Hive is still checking this change. Check its status again.',
   'cancelled-write': 'Hive cancelled the change. Refresh before editing again.',
   'recovery-storage': 'Allow session storage to confirm changes in this tab.',
@@ -42,7 +66,7 @@ function readPending(key: string) {
 
 export function useControls<T>(
   companyId: CompanyId,
-  path: '/api/providers' | '/api/runtime',
+  path: '/api/providers' | '/api/tool-policy' | '/api/runtime',
   schema: z.ZodType<T>,
 ) {
   const key = 'hive.operation.' + companyId + path;

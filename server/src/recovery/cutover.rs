@@ -258,6 +258,25 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
+        if change.kind.starts_with("tool_policy.") {
+            if let Some(key) = change.subject.strip_prefix("ticket:") {
+                count+=sqlx::query(r#"INSERT OR IGNORE INTO tool_policies(id,ticket_key,policy)
+                    SELECT ?,ticket_key,'{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
+                    FROM tickets WHERE ticket_key=?"#).bind(&change.subject).bind(key).execute(&mut *tx).await?.rows_affected();
+            }
+            count += sqlx::query(r#"UPDATE tool_policies SET policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
+              WHERE id=? AND (policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
+                .bind(&change.subject).execute(&mut *tx).await?.rows_affected();
+        }
+        if change.kind.starts_with("model_prices.") || change.kind.starts_with("capabilities.") {
+            count += sqlx::query(
+                "UPDATE agent_bindings SET enabled=0 WHERE connection_id=? AND enabled",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if change.kind.starts_with("agent_bindings.") {
             count +=
                 sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id=? AND enabled")

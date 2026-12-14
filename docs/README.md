@@ -7,3 +7,5 @@ Paperclip’s task assignments and n8n’s agent tools informed the design. [Pap
 [Architecture decisions](adr/README.md) · [Agent guide](../AGENTS.md)
 
 [Self-hosting and recovery](self-hosting.md) · [Live UI journey map](live-parity.md) · [Runtime and recovery decision](adr/0012-live-runtime.md)
+
+[Provider selection, workers and Work attachments](adr/0013-agent-execution.md)

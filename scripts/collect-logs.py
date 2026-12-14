@@ -9,6 +9,12 @@ from pathlib import Path
 import sys
 
 FIELDS = {
+    "provider", "connectionRevision", "priceSource", "priceRevision", "rates", "source",
+    "catalogProvider", "catalogModel", "cacheRead", "cacheWrite", "reasoningTokens", "durationMs",
+    "runnerId", "runnerEpoch", "expectedGeneration", "observedGeneration", "capabilities",
+    "runnerCapacity", "runnerStatus", "workspace", "shell", "workspaceId", "policyId", "callId",
+    "policyMode", "toolKind", "toolTarget", "decision", "hop", "addressClass", "exitStatus",
+    "attachmentId", "byteCount", "observedAttemptId", "rule", "price", "adapterVersion",
     "snapshotId", "cutoff", "sourceInstallationId", "manifestSha256", "databaseSha256", "credentialCount",
     "outstandingCount", "paused", "firstSequence", "lastSequence", "reportSha256", "installationId",
     "vaultId", "recoveryKeyId", "connectionId", "destinationRevision", "keyId", "keyVersion", "scope",

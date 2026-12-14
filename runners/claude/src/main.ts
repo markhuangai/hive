@@ -1,39 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { createConnection } from 'node:net';
-import { readFileSync, chmodSync, lstatSync, unlinkSync } from 'node:fs';
+import { readFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { attempts } from './attempts.ts';
-import { start, cancel, instanceId, log } from './contract.ts';
-import { json, matches, parse } from './http.ts';
+import { assignment, cancel, instanceId, log } from './contract.ts';
+import { checkSocket, json, matches, parse } from './http.ts';
 import { lookup, capabilities, ProviderFailure } from './provider.ts';
 import { loadVault, validate } from './vault.ts';
-
-async function checkSocket(socket: string) {
-  const previous = lstatSync(socket, { throwIfNoEntry: false });
-  if (!previous) return;
-  if (!previous.isSocket() || previous.uid !== process.getuid?.())
-    throw new Error('socket-occupied');
-  const client = createConnection(socket);
-  client.setTimeout(1000, () => client.destroy(new Error('socket-timeout')));
-  try {
-    await once(client, 'connect');
-    throw new Error('socket-active');
-  } catch (error) {
-    const current = lstatSync(socket, { throwIfNoEntry: false });
-    if (
-      (error as NodeJS.ErrnoException).code !== 'ECONNREFUSED' ||
-      !current?.isSocket() ||
-      current.dev !== previous.dev ||
-      current.ino !== previous.ino
-    )
-      throw error;
-    unlinkSync(socket);
-  } finally {
-    client.destroy();
-  }
-}
+import { pricing } from './pricing.ts';
+import { providerSession } from './gateway.ts';
 
 async function listen() {
   const dir = process.env.HIVE_SOCKET_DIR!;
@@ -45,21 +20,70 @@ async function listen() {
   const vault = loadVault(process.env.HIVE_RECOVERY_KEY_FILE!);
   const status = { instanceId, publicKey: vault.publicKey, keyId: vault.keyId };
   await checkSocket(socket);
-  const jobs = attempts(join(dir, 'hive.sock'), vault);
+  const hiveSocket = join(dir, 'hive.sock');
+  const jobs = attempts(hiveSocket, vault);
+  const sessions = new Map<
+    string,
+    { digest: string; abort: AbortController; session: ReturnType<typeof providerSession> }
+  >();
   const server = createServer({ requestTimeout: 8000, headersTimeout: 5000 }, async (req, res) => {
     const requestId = randomUUID();
     if (!matches(req.headers.authorization, 'Bearer ' + service)) return json(res, 401);
     try {
       if (req.method === 'GET') {
-        if (req.url === '/v1/status') return json(res, 200, status);
+        if (req.url === '/v1/status') {
+          const capabilities = process.env.HIVE_TOOL_SOCKET
+            ? await (await import('./tools.ts')).workspaceCapabilities()
+            : { files: false, shell: false };
+          return json(res, 200, {
+            ...status,
+            workspace: capabilities.files,
+            shell: capabilities.shell,
+          });
+        }
         const match = /^\/v1\/status\/([A-Za-z0-9_.:-]{1,160})(?:\?after=(\d+))?$/.exec(req.url!);
         if (match) return json(res, 200, jobs.status(match[1]!, Number(match[2] ?? 0)));
       }
       if (req.method === 'POST') {
+        if (req.url === '/v1/relay') {
+          const id = req.headers['x-hive-attempt'];
+          const entry = typeof id === 'string' && sessions.get(id);
+          if (!entry) return json(res, 403, { reason: 'relay-unavailable' });
+          return await entry.session.serve(req, res);
+        }
         const data = await parse(req);
         switch (req.url) {
+          case '/v1/reserve': {
+            const job = assignment.parse(data);
+            if (!job.runnerId || !job.instance) return json(res, 422);
+            const digest = createHash('sha256').update(JSON.stringify(job)).digest('hex');
+            const prior = sessions.get(job.attemptId);
+            if (prior)
+              return prior.digest === digest ? json(res, 200, { ok: true }) : json(res, 409);
+            if (sessions.size >= 4096) return json(res, 503);
+            const abort = new AbortController();
+            const ms = Math.min(
+              job.seconds * 1000,
+              job.leaseUntil ? job.leaseUntil * 1000 - Date.now() : Infinity,
+            );
+            if (ms <= 0) return json(res, 409);
+            const session = providerSession(
+              hiveSocket,
+              { ...job, prompt: '' },
+              vault,
+              abort.signal,
+            );
+            sessions.set(job.attemptId, { digest, abort, session });
+            setTimeout(() => {
+              sessions.delete(job.attemptId);
+              abort.abort();
+            }, ms).unref();
+            return json(res, 200, { ok: true });
+          }
+          case '/v1/pricing':
+            return json(res, 200, await pricing(data));
           case '/v1/start': {
-            const state = jobs.begin(start.parse(data));
+            const state = jobs.begin(assignment.parse(data));
             if (state === 'full') return json(res, 503);
             return state ? json(res, 200, { status: state }) : json(res, 409);
           }
@@ -129,6 +153,7 @@ async function listen() {
     log('info', 'runner.listening', { outcome: 'ready', recoveryKeyId: vault.keyId });
   });
   const stop = () => {
+    for (const entry of sessions.values()) entry.abort.abort();
     server.close();
     server.closeAllConnections();
     jobs.close();

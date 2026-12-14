@@ -1,0 +1,180 @@
+import { useEffect, useRef, useState } from 'react';
+import { z } from 'zod';
+import { request } from './api';
+
+const Runner = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  revoked: z.boolean(),
+  available: z.boolean(),
+  capacity: z.int().nonnegative(),
+  workspace: z.boolean(),
+  shell: z.boolean(),
+  claude: z.boolean(),
+  openai: z.boolean(),
+  assignments: z.array(z.string()),
+});
+const Inventory = z.object({ runners: z.array(Runner) });
+const Receipt = z.object({
+  id: z.uuid(),
+  token: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+});
+
+export function RemoteRunners() {
+  const [rows, setRows] = useState<z.infer<typeof Runner>[]>();
+  const [issued, setIssued] = useState<z.infer<typeof Receipt> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const [offline, setOffline] = useState(false);
+  const stamp = useRef(0);
+
+  async function refresh() {
+    const revision = ++stamp.current;
+    try {
+      const { runners } = await request('/api/runners', Inventory);
+      if (stamp.current !== revision) return;
+      setOffline(false);
+      setRows(runners);
+      setIssued((item) => (runners.some((r) => r.id === item?.id && !r.revoked) ? item : null));
+    } catch {
+      if (stamp.current === revision) setOffline(true);
+    }
+  }
+  useEffect(() => {
+    let stopped = false;
+    let timer = 0;
+    async function poll() {
+      await refresh();
+      if (!stopped) timer = window.setTimeout(() => void poll(), 5000);
+    }
+    const hide = () => {
+      setIssued(null);
+    };
+    void poll();
+    window.addEventListener('pagehide', hide);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', hide);
+    };
+  }, []);
+
+  async function change(
+    edit: { action: 'enroll'; name: string } | { action: 'revoke'; id: string },
+  ) {
+    if (busy) return;
+    setBusy(true);
+    setProblem('');
+    setIssued(null);
+    stamp.current++;
+    try {
+      const receipt = await request('/api/runners', Receipt, {
+        ...edit,
+        operationId: crypto.randomUUID(),
+      });
+      if (edit.action === 'enroll') setIssued(receipt);
+    } catch {
+      setProblem(
+        'Hive could not confirm this change. Check the list and revoke any runner whose credential you did not receive.',
+      );
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="provider-area" aria-label="Remote runners">
+      <h2>Remote runners</h2>
+      <p>
+        Enroll a trusted machine to run assignments. It receives assigned ticket content. Provider
+        keys stay on this Hive host.
+      </p>
+      <form
+        className="agent-form"
+        autoComplete="off"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const name = z.string().trim().parse(new FormData(form).get('name'));
+          if (!name) return;
+          form.reset();
+          void change({ action: 'enroll', name });
+        }}
+      >
+        <label className="field">
+          Runner name
+          <input required name="name" maxLength={80} />
+        </label>
+        <button className="btn" disabled={busy || Boolean(issued)}>
+          Add runner
+        </button>
+      </form>
+      {problem && <p role="alert">{problem}</p>}
+      {offline && (
+        <p role="alert">Runner status is unavailable. Hive will reconnect automatically.</p>
+      )}
+      {issued?.token && (
+        <>
+          <label className="field">
+            Runner credential
+            <textarea readOnly spellCheck={false} value={issued.token} />
+          </label>
+          <p>Save this once in the worker’s private credential file.</p>
+          <button
+            className="btn"
+            onClick={() => {
+              setIssued(null);
+            }}
+          >
+            Hide credential
+          </button>
+        </>
+      )}
+      {rows?.length === 0 && <p>No remote runners yet.</p>}
+      {rows?.map((row) => (
+        <article className="agent-work-panel" key={row.id}>
+          <h3>{row.name}</h3>
+          <small>{row.id}</small>
+          <p>
+            {row.revoked
+              ? 'Revoked'
+              : offline
+                ? 'Status unknown'
+                : row.available
+                  ? 'Online'
+                  : 'Offline'}
+          </p>
+          {!row.revoked && (
+            <>
+              <p>
+                {row.assignments.length} active · {row.capacity} slots
+              </p>
+              <p>
+                {[
+                  row.claude && 'Claude',
+                  row.openai && 'Chat Completions',
+                  row.workspace && 'Files',
+                  row.shell && 'Shell',
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || 'Waiting for capabilities'}
+              </p>
+              {row.assignments.length > 0 && <p>Assigned tickets · {row.assignments.join(', ')}</p>}
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => void change({ action: 'revoke', id: row.id })}
+              >
+                Revoke {row.name}
+              </button>
+            </>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}

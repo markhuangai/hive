@@ -1,4 +1,4 @@
-use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation};
+use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation, pricing};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +17,9 @@ impl Error {
             }
             "not-found" => StatusCode::NOT_FOUND,
             "invalid-input" | "invalid-url" | "unsupported-effort" | "invalid-envelope"
-            | "invalid-limits" => StatusCode::UNPROCESSABLE_ENTITY,
+            | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             "storage-failed" | "corrupt-settings" => StatusCode::INTERNAL_SERVER_ERROR,
             "runner-offline" | "runner-timeout" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
@@ -127,6 +129,12 @@ enum Change {
         id: Uuid,
         connection_id: Uuid,
         destination_revision: i64,
+    },
+    Price(pricing::Edit),
+    Support {
+        connection_id: Uuid,
+        model: String,
+        levels: Vec<String>,
     },
     Binding {
         agent_id: String,
@@ -325,32 +333,57 @@ async fn permission(
     Ok(k)
 }
 
-async fn validate(db: &mut SqliteConnection, b: &Binding, provider: &Provider) -> Result<()> {
-    if matches!(b.model.as_str(), "." | "..") {
+pub(crate) fn model_id(model: &str) -> Result<()> {
+    label(model)?;
+    if matches!(model, "." | "..")
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@".contains(&c))
+    {
         return Err(Error("invalid-input"));
     }
-    let known: Option<Json<Vec<String>>> = sqlx::query_scalar(
-        "SELECT levels FROM model_capabilities WHERE connection_id=? AND destination_revision=?
-             AND model=?",
-    )
-    .bind(&b.connection_id)
-    .bind(b.destination_revision)
-    .bind(&b.model)
-    .fetch_optional(db)
-    .await?;
-    if let Some(levels) = known
-        && b.levels.iter().any(|level| !levels.contains(level))
+    Ok(())
+}
+
+fn check_levels(levels: &[String], provider: &Provider) -> Result<()> {
+    if levels.iter().collect::<HashSet<_>>().len() != levels.len()
+        || levels.iter().any(|v| {
+            !matches!(v.as_str(), "low" | "medium" | "high" | "xhigh")
+                && !(*provider == Provider::Claude && v == "max")
+                && !(*provider == Provider::Openai && matches!(v.as_str(), "none" | "minimal"))
+        })
     {
         return Err(Error("unsupported-effort"));
     }
-    label(&b.model)?;
-    if !b
-        .model
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@".contains(&c))
-    {
-        return Err(Error("invalid-input"));
-    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Capability {
+    connection_id: String,
+    destination_revision: i64,
+    model: String,
+    levels: Json<Vec<String>>,
+    verified: bool,
+}
+
+async fn capability(
+    db: &mut SqliteConnection,
+    c: &Connection,
+    model: &str,
+) -> Result<Option<Capability>> {
+    Ok(sqlx::query_as("SELECT * FROM model_capabilities WHERE connection_id=? AND destination_revision=? AND model=?")
+        .bind(&c.id).bind(c.destination_revision).bind(model).fetch_optional(db).await?)
+}
+
+async fn validate(
+    db: &mut SqliteConnection,
+    b: &Binding,
+    c: &Connection,
+    writing: bool,
+) -> Result<()> {
+    model_id(&b.model)?;
     if !(1..=10000).contains(&b.max_turns)
         || !(1..=86400).contains(&b.seconds)
         || b.budget <= 0.
@@ -358,14 +391,13 @@ async fn validate(db: &mut SqliteConnection, b: &Binding, provider: &Provider) -
     {
         return Err(Error("invalid-limits"));
     }
-    let levels = &b.levels.0;
-    if levels.iter().collect::<HashSet<_>>().len() != levels.len()
-        || levels.iter().any(|v| {
-            !matches!(v.as_str(), "low" | "medium" | "high" | "xhigh")
-                && !(*provider == Provider::Claude && v == "max")
-                && !(*provider == Provider::Openai && matches!(v.as_str(), "none" | "minimal"))
-        })
-        || b.effort.as_ref().is_some_and(|e| !levels.contains(e))
+    check_levels(&b.levels, &c.provider)?;
+    let known = capability(db, c, &b.model).await?;
+    let supported = known.as_ref().map_or(&[][..], |row| row.levels.as_slice());
+    if (writing && b.levels.iter().any(|level| !supported.contains(level)))
+        || b.effort
+            .as_ref()
+            .is_some_and(|level| !supported.contains(level))
     {
         return Err(Error("unsupported-effort"));
     }
@@ -373,6 +405,8 @@ async fn validate(db: &mut SqliteConnection, b: &Binding, provider: &Provider) -
 }
 
 pub struct Access {
+    pub provider: Provider,
+    pub price: Option<pricing::Price>,
     pub version: i64,
     pub revision: i64,
     pub payload: Value,
@@ -393,12 +427,15 @@ pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access>
     if state.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
         return Err(Error("recovery-key-mismatch"));
     }
-    if c.provider != Provider::Claude {
-        return Err(Error("openai-unavailable"));
-    }
-    validate(db, b, &c.provider).await?;
+    validate(db, b, &c, false).await?;
+    let price = match c.provider {
+        Provider::Openai => Some(pricing::for_binding(db, b).await?),
+        Provider::Claude => None,
+    };
     url(&c.base_url)?;
     Ok(Access {
+        provider: c.provider,
+        price,
         version: k.version,
         revision: c.revision,
         payload: json!({"context":context(&state,&k),"baseUrl":c.base_url,"ciphertext":k.ciphertext}),
@@ -440,6 +477,9 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         item["approved"] = json!(approved);
         keys.push(item);
     }
+    let capabilities = sqlx::query_as::<_,Capability>("SELECT m.* FROM model_capabilities m JOIN provider_connections c ON m.connection_id=c.id AND m.destination_revision=c.destination_revision ORDER BY m.model")
+        .fetch_all(&mut *tx).await?;
+    let prices = pricing::read(&mut tx).await?;
     let mut bindings = vec![];
     for b in sqlx::query_as::<_, Binding>("SELECT * FROM agent_bindings ORDER BY agent_id")
         .fetch_all(&mut *tx)
@@ -467,6 +507,8 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         "connections":connections,
         "keys":keys,
         "bindings":bindings,
+        "capabilities":capabilities,
+        "prices":prices,
     }))
 }
 
@@ -522,26 +564,30 @@ pub async fn lookup(
     let c = connection(&mut tx, &input.connection_id.to_string()).await?;
     let k = permission(&mut tx, &input.agent_id, &input.key_id.to_string(), &c).await?;
     if c.provider != Provider::Claude {
-        return Err(Error("openai-unavailable"));
+        return Err(Error("lookup-unsupported"));
     }
     if s.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
         return Err(Error("recovery-key-mismatch"));
     }
+    model_id(&input.model)?;
     let operation = &op.id;
-    sqlx::query("INSERT INTO change_log(kind,subject) VALUES('provider.discovery',?)")
-        .bind(
-            json!([
-                operation,
-                input.agent_id,
-                c.id,
-                c.destination_revision,
-                k.id,
-                k.version
-            ])
-            .to_string(),
-        )
-        .execute(&mut *tx)
-        .await?;
+    let admission =
+        sqlx::query("INSERT INTO change_log(kind,subject) VALUES('provider.discovery',?)")
+            .bind(
+                json!([
+                    operation,
+                    input.agent_id,
+                    c.id,
+                    c.destination_revision,
+                    k.id,
+                    k.version,
+                    input.model
+                ])
+                .to_string(),
+            )
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid();
     let request = json!({
         "operationId":operation,
         "connectionId":c.id,
@@ -557,15 +603,28 @@ pub async fn lookup(
     struct Model {
         levels: Vec<String>,
     }
-    crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="provider.discovery",operationId=%operation,
+    crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="provider.discovery",adapter="claude",operationId=%operation,
         connectionId=%c.id,agentId=%input.agent_id,keyId=%k.id,keyVersion=k.version,destinationRevision=c.destination_revision,
         outcome="authorized",admitted=true,committed=true);
     let model: Model = adapter.call("model", Some(&request)).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let current = state(&mut tx).await?;
     let destination = connection(&mut tx, &c.id).await?;
-    if current.paused
+    // Another lookup can supersede this response without changing the owner's settings revision.
+    let superseded = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM change_log WHERE seq>? AND kind='provider.discovery'
+         AND subject->>'$[2]'=? AND subject->>'$[3]'=? AND subject->>'$[6]'=?)",
+    )
+    .bind(admission)
+    .bind(&c.id)
+    .bind(c.destination_revision)
+    .bind(&input.model)
+    .fetch_one(&mut *tx)
+    .await?;
+    if superseded
+        || current.paused
         || current.installation_id != s.installation_id
+        || current.revision != s.revision
         || destination.destination_revision != c.destination_revision
         || permission(&mut tx, &input.agent_id, &k.id, &destination)
             .await?
@@ -574,9 +633,10 @@ pub async fn lookup(
     {
         return Err(Error("stale-revision"));
     }
+    check_levels(&model.levels, &c.provider)?;
     sqlx::query(
-        "INSERT INTO model_capabilities VALUES(?,?,?,?) ON CONFLICT(connection_id,
-         destination_revision, model) DO UPDATE SET levels=excluded.levels",
+        "INSERT INTO model_capabilities(connection_id,destination_revision,model,levels) VALUES(?,?,?,?) ON CONFLICT(connection_id,
+         destination_revision, model) DO UPDATE SET levels=excluded.levels,verified=1",
     )
     .bind(c.id)
     .bind(c.destination_revision)
@@ -588,7 +648,11 @@ pub async fn lookup(
     Ok(json!({"levels":model.levels}))
 }
 
-async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Result<()> {
+async fn save(
+    db: &mut SqliteConnection,
+    change: Change,
+    revision: i64,
+) -> Result<Option<pricing::Saved>> {
     match change {
         Change::Connection {
             id,
@@ -655,6 +719,25 @@ async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Resul
             }
         }
         Change::Key(_) => {}
+        Change::Price(price) => return pricing::save(db, price, revision).await.map(Some),
+        Change::Support {
+            connection_id,
+            model,
+            levels,
+        } => {
+            let c = connection(db, &connection_id.to_string()).await?;
+            model_id(&model)?;
+            check_levels(&levels, &c.provider)?;
+            if capability(db, &c, &model)
+                .await?
+                .is_some_and(|record| record.verified)
+            {
+                return Err(Error("verified-model"));
+            }
+            sqlx::query("INSERT INTO model_capabilities VALUES(?,?,?,?,0) ON CONFLICT(connection_id,destination_revision,model)
+                DO UPDATE SET levels=excluded.levels")
+                .bind(c.id).bind(c.destination_revision).bind(model).bind(Json(levels)).execute(db).await?;
+        }
         Change::Grant {
             id,
             agent_id,
@@ -717,7 +800,7 @@ async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Resul
             permission(db, &agent_id, &key_id.to_string(), &c).await?;
             let b = Binding {
                 agent_id,
-                connection_id: c.id,
+                connection_id: c.id.clone(),
                 key_id: key_id.to_string(),
                 destination_revision: c.destination_revision,
                 model,
@@ -728,7 +811,7 @@ async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Resul
                 enabled,
                 levels: Json(levels),
             };
-            validate(db, &b, &c.provider).await?;
+            validate(db, &b, &c, true).await?;
             sqlx::query(
                 "INSERT INTO agent_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
                  UPDATE SET connection_id=excluded.connection_id, key_id=excluded.key_id,
@@ -758,7 +841,7 @@ async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Resul
                 .await?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub async fn receipt(pool: &SqlitePool, p: &Principal, id: &str) -> Result<Value> {
@@ -919,7 +1002,7 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     }
-    save(&mut tx, change, revision).await?;
+    let price = save(&mut tx, change, revision).await?;
     sqlx::query("UPDATE hive_runtime SET revision=?")
         .bind(revision)
         .execute(&mut *tx)
@@ -929,6 +1012,9 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(saved) = price {
+        saved.record(operation, &op, owner_id, &s.company_id);
+    }
     crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",operationId=%op,ownerId=owner_id,companyId=%s.company_id,resultingRevision=revision,outcome="committed",committed=true);
     Ok(json!({"operationId":op,"revision":revision}))
 }

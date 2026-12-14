@@ -21,6 +21,7 @@ import {
   type TicketKey,
 } from './ticket';
 import { RunHistory } from './RunHistory';
+import { HandoffFiles } from './HandoffFiles';
 import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
 
 type DetailTab = 'overview' | 'conversation' | 'history';
@@ -257,6 +258,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 </div>
               )}
             </dl>
+            {ticket.kind === 'work' && <HandoffFiles key={ticket.key} ticketKey={ticket.key} />}
             <RunHistory ticketKey={ticket.key} organization={organization} />
             {ticket.brief && (
               <dl className="overview-facts">

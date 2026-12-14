@@ -4,47 +4,127 @@ use crate::{
     providers::{self, Binding},
     runtime::Scope,
 };
-use sqlx::types::Json;
+use sqlx::{Acquire, types::Json};
+
+// Within one agent, an explicit retry or a new reply on an existing claim still takes precedence.
+async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<(String, String, String)>> {
+    sqlx::query_as(
+        "WITH ranked AS (
+         SELECT a.actor,a.id,t.ticket_key,a.ready_ms,t.number,a.kind,
+           row_number() OVER (PARTITION BY a.actor ORDER BY a.slot IS NULL,
+               a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS priority
+         FROM ticket_actions a
+         JOIN tickets t ON t.id=a.ticket_id
+         JOIN agent_bindings b ON b.agent_id=a.actor AND b.enabled
+         JOIN hive_runtime h ON NOT h.paused
+         JOIN provider_connections c ON c.id=b.connection_id AND c.enabled
+         AND (c.provider='claude' OR EXISTS(SELECT 1 FROM model_prices p WHERE p.connection_id=c.id
+             AND p.destination_revision=c.destination_revision AND p.model=b.model))
+         JOIN provider_keys k ON k.id=b.key_id AND NOT k.revoked AND k.recovery_key_id=h.recovery_key_id
+         JOIN provider_approvals p ON p.connection_id=c.id AND p.key_id=k.id
+            AND p.destination_revision=c.destination_revision AND b.destination_revision=c.destination_revision
+         WHERE (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
+            SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=a.actor)))
+         AND a.paused=0 AND (a.slot IS NULL OR (
+           SELECT r.status='retry' OR (r.status='completed' AND r.tool='ticket_message_append'
+             AND EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=a.ticket_id
+               AND m.owner_id IS NOT NULL AND m.position>(SELECT max(position) FROM ticket_messages
+                 WHERE ticket_id=a.ticket_id AND agent_id=a.actor)))
+           FROM runtime_attempts r WHERE r.claim_id=a.attempt_id ORDER BY r.generation DESC LIMIT 1))
+         )
+         SELECT actor,id,ticket_key FROM ranked WHERE priority=1
+         ORDER BY ready_ms,number,ticket_key,kind,id",
+    )
+    .fetch_all(db)
+    .await
+}
 
 pub async fn reserve(
     pool: &SqlitePool,
-    agent_id: &str,
-    instance: &str,
+    target: &crate::workers::Target<'_>,
     op: &Operation,
 ) -> std::result::Result<Option<Value>, providers::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let candidates = ready(&mut tx).await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
     let state = providers::state(&mut tx).await?;
-    let binding = providers::binding(&mut tx, agent_id).await?;
-    let access = providers::authorize(&mut tx, &binding).await?;
     let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM owners")
         .fetch_one(&mut *tx)
         .await?;
-    let actor = Principal::Agent {
-        owner_id,
-        agent_id: agent_id.into(),
-    };
-    let snapshot = organization::read_from(&mut tx, actor.owner_id())
+    let snapshot = organization::read_from(&mut tx, &owner_id)
         .await
         .map_err(|_| providers::Error("storage-failed"))?
         .ok_or(providers::Error("workspace-not-set-up"))?;
-    let mut fields = TicketFields::default();
-    let mut ctx = Context {
-        db: &mut tx,
-        org: &snapshot.organization,
-        principal: &actor,
-        op,
-        f: &mut fields,
-        scope: None,
-    };
-    let Some((action, detail)) = ctx
-        .pick(agent_id)
-        .await
-        .map_err(|e| providers::Error(e.code()))?
-    else {
+    let mut selected = None;
+    for (agent_id, id, key) in candidates {
+        let binding = providers::binding(&mut tx, &agent_id).await?;
+        let access = match providers::authorize(&mut tx, &binding).await {
+            Ok(access) => access,
+            Err(error) => {
+                crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,reason=error.0);
+                continue;
+            }
+        };
+        let policy = crate::tool_policy::snapshot(&mut tx, &agent_id, &key).await?;
+        if !target
+            .available(
+                &mut tx,
+                &access.provider,
+                policy.workspace(),
+                policy.shell(),
+            )
+            .await?
+        {
+            continue;
+        }
+        let actor = Principal::Agent {
+            owner_id: owner_id.clone(),
+            agent_id: agent_id.clone(),
+        };
+        // A rejected pickup must leave no partial claim when we try the next agent.
+        let mut pickup = tx.begin().await?;
+        let mut fields = TicketFields::default();
+        let mut ctx = Context {
+            db: &mut pickup,
+            org: &snapshot.organization,
+            principal: &actor,
+            op,
+            f: &mut fields,
+            scope: None,
+        };
+        let (action, detail) = match ctx.pick(&agent_id, &id).await {
+            Ok(Some(chosen)) => chosen,
+            Ok(None) => continue,
+            Err(error) => {
+                crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,reason=error.code());
+                continue;
+            }
+        };
+        let slot = action.slot.ok_or(providers::Error("missing-slot"))?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE agent_id=? AND slot=? AND
+             status IN ('starting','running','cancelling','uncertain'))",
+        )
+        .bind(&agent_id)
+        .bind(slot)
+        .fetch_one(&mut *pickup)
+        .await?
+        {
+            continue;
+        }
+        pickup.commit().await?;
+        selected = Some((binding, access, policy, actor, action, detail, slot));
+        break;
+    }
+    let Some((binding, access, policy, actor, action, detail, slot)) = selected else {
         return Ok(None);
     };
+    let agent_id = binding.agent_id.as_str();
+    let worker = target.worker();
+    let instance = target.instance();
     let claim = action.attempt_id.ok_or(providers::Error("missing-claim"))?;
-    let slot = action.slot.ok_or(providers::Error("missing-slot"))?;
     let attempt = Uuid::new_v4().to_string();
     let token = db::secret().map_err(|_| providers::Error("entropy-failed"))?;
     let now = db::now();
@@ -53,11 +133,18 @@ pub async fn reserve(
             .bind(&action.id)
             .fetch_one(&mut *tx)
             .await?;
-    let tools = Scope::tools(
+    let mut tools = Scope::tools(
         &action.kind,
         snapshot.organization.root_agent_id.0 == agent_id,
     );
+    tools.extend(policy.tools());
+    tools.extend(
+        crate::attachments::tools(&mut tx, &action.ticket_key, &action.kind, &policy).await?,
+    );
     let mut config = json!(binding);
+    config["toolPolicy"] = json!(policy);
+    config["provider"] = json!(access.provider);
+    config["price"] = json!(access.price);
     config["keyVersion"] = json!(access.version);
     config["revision"] = json!(state.revision);
     config["connectionRevision"] = json!(access.revision);
@@ -66,8 +153,8 @@ pub async fn reserve(
     sqlx::query(
         "INSERT INTO runtime_attempts(id, installation_id, agent_id, ticket_key, action_id,
          action_kind, claim_id, slot, status, reason, operation_id, started_at, lease_until,
-         token_digest, config, generation)
-         VALUES(?,?,?,?,?,?,?,?,'starting','reserved',?,?,?,?,?,?)",
+         token_digest, config, generation,runner_id,runner_epoch)
+         VALUES(?,?,?,?,?,?,?,?,'starting','reserved',?,?,?,?,?,?,?,?)",
     )
     .bind(&attempt)
     .bind(&state.installation_id)
@@ -83,6 +170,8 @@ pub async fn reserve(
     .bind(db::digest(&token))
     .bind(Json(config))
     .bind(generation)
+    .bind(worker.map(|w| &w.id))
+    .bind(worker.map(|w| w.epoch))
     .execute(&mut *tx)
     .await?;
     let agent = snapshot
@@ -107,10 +196,16 @@ pub async fn reserve(
         "ticket":detail,
     });
     tx.commit().await?;
-    crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="runtime.claim",installationId=%state.installation_id,companyId=%state.company_id,actionKind=%action.kind,maxTurns=binding.max_turns,seconds=binding.seconds,budget=binding.budget,executionAttemptId=%attempt,operationId=%op.id,agentId=agent_id,ticketKey=%action.ticket_key,actionId=%action.id,slot,generation,committed=true);
-    Ok(Some(start(
+    crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="runtime.claim",adapter=match access.provider {providers::Provider::Claude=>"claude",providers::Provider::Openai=>"openai"},runnerId=worker.map(|w|w.id.as_str()),runnerEpoch=worker.map(|w|w.epoch),
+        runnerInstance=instance,leaseUntil=now+binding.seconds,installationId=%state.installation_id,companyId=%state.company_id,actionKind=%action.kind,maxTurns=binding.max_turns,seconds=binding.seconds,budget=binding.budget,executionAttemptId=%attempt,operationId=%op.id,agentId=agent_id,ticketKey=%action.ticket_key,actionId=%action.id,slot,generation,committed=true);
+    let mut job = start(
         &binding,
         json!({
+            "provider":access.provider,
+            "price":access.price,
+            "toolPolicy":policy,
+            "connectionRevision":access.revision,
+            "leaseUntil":now+binding.seconds,
             "slot":slot,
             "generation":generation,
             "attemptId":attempt,
@@ -125,7 +220,13 @@ pub async fn reserve(
             "token":token.as_str(),
             "keyVersion":access.version,
         }),
-    )))
+    );
+    if let Some(worker) = worker {
+        job["instance"] = json!(worker.instance);
+        job["runnerId"] = json!(worker.id);
+        job["runnerEpoch"] = json!(worker.epoch);
+    }
+    Ok(Some(job))
 }
 
 fn start(binding: &Binding, mut payload: Value) -> Value {
@@ -146,37 +247,13 @@ fn start(binding: &Binding, mut payload: Value) -> Value {
     payload
 }
 impl Context<'_> {
-    async fn pick(&mut self, agent: &str) -> Result<Option<(board::Action, Value)>> {
+    async fn pick(&mut self, agent: &str, id: &str) -> Result<Option<(board::Action, Value)>> {
         let queue = self.queue(agent).await?;
-        let mut chosen = None;
-        for a in queue.iter().filter(|a| a.slot.is_some()) {
-            let requested: bool = sqlx::query_scalar(
-                "SELECT coalesce((SELECT status='retry' OR (
-                    status='completed' AND tool='ticket_message_append' AND EXISTS(
-                        SELECT 1 FROM ticket_messages m WHERE m.ticket_id=? AND m.owner_id IS NOT NULL
-                        AND m.position>(SELECT max(position) FROM ticket_messages WHERE ticket_id=? AND agent_id=?)))
-                 FROM runtime_attempts WHERE claim_id=? ORDER BY generation DESC LIMIT 1),0)",
-            )
-            .bind(&a.ticket_id)
-            .bind(&a.ticket_id)
-            .bind(agent)
-            .bind(&a.attempt_id)
-            .fetch_one(&mut *self.db)
-            .await?;
-            if requested {
-                chosen = Some(a);
-                break;
-            }
-        }
-        let a = if let Some(a) = chosen {
-            a
-        } else {
+        let a = queue.iter().find(|a| a.id == id).ok_or(Error::Corrupt)?;
+        if a.slot.is_none() {
             if queue.iter().filter(|a| a.slot.is_some()).count() as i64 >= self.capacity(agent)? {
                 return Ok(None);
             }
-            let Some(a) = queue.iter().find(|a| a.slot.is_none() && !a.paused) else {
-                return Ok(None);
-            };
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE ticket_key=? AND status IN
                  ('starting','running','cancelling','uncertain'))",
@@ -227,8 +304,7 @@ impl Context<'_> {
                 }
                 _ => return Err(Error::Corrupt),
             }
-            a
-        };
+        }
         let row = self.find(&a.ticket_key).await?;
         let detail = self.detail(&row).await?;
         let action = self

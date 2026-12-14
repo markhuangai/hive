@@ -1,0 +1,29 @@
+# Docker Desktop may not see checkout files. Stage only this drill's synthetic identity.
+services:
+  bootstrap:
+    image: node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+    network_mode: none
+    cap_drop: [ALL]
+    secrets: [identity]
+    configs: [ca]
+    command: ["sh", "-ec", "umask 077 && cp /run/secrets/identity /ca /private/"]
+    volumes:
+      - private:/private
+  runner:
+    environment:
+      NODE_EXTRA_CA_CERTS: /run/secrets/ca
+    secrets: !override []
+    volumes:
+      - private:/run/secrets:ro
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    extra_hosts: ["host.docker.internal:host-gateway"]
+configs:
+  ca:
+    environment: DRILL_CA
+secrets:
+  identity: !override
+    environment: DRILL_IDENTITY
+volumes:
+  private:

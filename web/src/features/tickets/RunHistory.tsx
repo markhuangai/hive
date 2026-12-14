@@ -4,10 +4,26 @@ import { TicketKeySchema, type TicketKey } from './ticket';
 import type { Organization } from '../organization/reporting';
 import { ControlFeedback } from '../../live/ControlFeedback';
 import { explain, useControls } from '../../live/controls';
+import { ToolHistory } from './ToolHistory';
+
+const ToolCall = z.object({
+  callId: z.uuid(),
+  attemptId: z.uuid(),
+  tool: z.enum(['file_read', 'file_write', 'web_read', 'shell_run']),
+  target: z.string(),
+  mode: z.string(),
+  decision: z.enum(['allow', 'deny']),
+  outcome: z.enum(['uncertain', 'denied', 'failed', 'completed']),
+  reason: z.string(),
+  durationMs: z.int().nonnegative().nullable(),
+  exitStatus: z.int().nullable(),
+});
+export type ToolCall = z.infer<typeof ToolCall>;
 
 const Runtime = z.object({
   paused: z.boolean(),
   runnerAvailable: z.boolean(),
+  toolCalls: z.array(ToolCall),
   attempts: z.array(
     z.object({
       id: z.uuid(),
@@ -27,6 +43,16 @@ const Runtime = z.object({
       ]),
       reason: z.string(),
       model: z.string(),
+      provider: z.enum(['claude', 'openai']),
+      connectionId: z.uuid(),
+      runnerId: z.uuid().nullable(),
+      costUsd: z.number().nonnegative().nullable(),
+      price: z
+        .object({
+          source: z.enum(['models.dev', 'manual', 'override']),
+          revision: z.int().positive(),
+        })
+        .nullable(),
       effort: z.string().nullable(),
       slot: z.int().nonnegative(),
       startedAt: z.int(),
@@ -68,9 +94,28 @@ export function RunHistory(props: Props) {
             Attempt {run.id} · Slot {run.slot} · {new Date(run.startedAt * 1000).toLocaleString()}
           </small>
           <p>
-            {run.model} · {run.effort ?? 'Provider default'}
+            {run.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} · {run.model} ·{' '}
+            {run.effort ?? 'Provider default'}
             {run.tool ? ' · Tool ' + run.tool : ''}
           </p>
+          <small>
+            Connection {run.connectionId} ·{' '}
+            {run.runnerId ? 'Runner ' + run.runnerId : 'Local runner'}
+          </small>
+          {run.costUsd !== null && (
+            <p>
+              Estimated spend ·{' '}
+              {run.costUsd.toLocaleString('en-US', {
+                style: 'currency',
+                currency: 'USD',
+                maximumFractionDigits: 10,
+              })}
+              {run.price
+                ? ' · ' + run.price.source + ' · revision ' + String(run.price.revision)
+                : ' · Claude SDK'}
+            </p>
+          )}
+          <ToolHistory calls={runtime?.toolCalls ?? []} attemptId={run.id} />
           {(run.status === 'running' || run.status === 'starting') && (
             <button
               className="btn"

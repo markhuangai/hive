@@ -119,6 +119,7 @@ jobs:
         working-directory: server
         run: |
           cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
+          cargo test --locked --test agent_tool_permissions --test ticket_attachments --test remote_runners
           cargo test --locked --test owner_access
           cargo test --locked
 

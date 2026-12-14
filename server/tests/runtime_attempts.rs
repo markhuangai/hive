@@ -34,7 +34,7 @@ fn native_sdk_uses_the_instrumented_hive_binary() {
         .args([
             "--test",
             "--test-name-pattern",
-            "native SDK assignment",
+            "(native SDK|OpenAI) assignment",
             "test/runner.test.ts",
         ])
         .output()
@@ -42,6 +42,7 @@ fn native_sdk_uses_the_instrumented_hive_binary() {
     let report = String::from_utf8_lossy(&output.stdout);
     for line in report.lines().filter(|l| {
         l.contains("native SDK assignment")
+            || l.contains("OpenAI assignment")
             || l.starts_with("  Error:")
             || l.starts_with("  AssertionError")
     }) {
@@ -56,13 +57,24 @@ fn native_sdk_uses_the_instrumented_hive_binary() {
         );
     }
     assert!(
-        report.contains("native SDK assignment") && output.status.success(),
+        report.contains("native SDK assignment")
+            && report.contains("OpenAI assignment")
+            && output.status.success(),
         "Native SDK integration failed. Run the focused runner test with HIVE_TEST_BINARY pointing at the current Hive binary."
     );
 }
 
 #[tokio::test]
 async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
+    upgrade_from(5).await;
+}
+
+#[tokio::test]
+async fn schema_seven_upgrade_preserves_claim_limits_and_common_effort_but_disables_openai() {
+    upgrade_from(7).await;
+}
+
+async fn upgrade_from(version: i64) {
     use uuid::Uuid;
     let mut c = Company::new().await;
     c.create().await;
@@ -79,7 +91,7 @@ async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
         )
         .await
         .unwrap();
-    sqlx::migrate!().run_to(5, &pool).await.unwrap();
+    sqlx::migrate!().run_to(version, &pool).await.unwrap();
     tower_sessions_sqlx_store::SqliteStore::new(pool.clone())
         .migrate()
         .await
@@ -117,6 +129,44 @@ async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
     .execute(&mut *tx)
     .await
     .unwrap();
+    if version == 7 {
+        let key = Uuid::new_v4().to_string();
+        let claude = Uuid::new_v4().to_string();
+        let openai = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO provider_keys VALUES(?,'Retired',NULL,1,1,NULL,?,?)")
+            .bind(&key)
+            .bind(Uuid::new_v4().to_string())
+            .bind(Uuid::new_v4().to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (connection, kind) in [(&claude, "claude"), (&openai, "openai")] {
+            sqlx::query(
+                "INSERT INTO provider_connections VALUES(?,?,?,'https://example.org',1,1,1,?)",
+            )
+            .bind(connection)
+            .bind(kind)
+            .bind(kind)
+            .bind(&key)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        for (agent, connection, levels) in [
+            ("Rowan", &claude, json!(["low", "high"])),
+            ("Maya", &claude, json!(["medium", "low"])),
+            ("Ben", &openai, json!(["high"])),
+        ] {
+            sqlx::query("INSERT INTO agent_bindings VALUES(?,?,?,1,'alias',NULL,8,75,2.5,1,?)")
+                .bind(&c.ids[agent])
+                .bind(connection)
+                .bind(&key)
+                .bind(levels)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+    }
     tx.commit().await.unwrap();
     pool.close().await;
     c.service.directory = destination;
@@ -139,7 +189,34 @@ async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
         .json::<serde_json::Value>()
         .await
         .unwrap();
-    assert_eq!(catalog["bindings"], json!([]));
+    if version == 5 {
+        assert_eq!(catalog["bindings"], json!([]));
+        return;
+    }
+    let profiles = catalog["bindings"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3);
+    for profile in profiles {
+        let dormant = profile["agentId"] == c.ids["Ben"];
+        assert_eq!(profile["enabled"], !dormant);
+        assert_eq!(profile["maxTurns"], 8);
+        assert_eq!(profile["seconds"], 75);
+        assert_eq!(profile["budget"], 2.5);
+        let support = catalog["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["connectionId"] == profile["connectionId"])
+            .unwrap();
+        assert_eq!(support["verified"], false);
+        assert_eq!(
+            support["levels"],
+            if dormant {
+                json!(["high"])
+            } else {
+                json!(["low"])
+            }
+        );
+    }
 }
 
 #[path = "support/provider.rs"]
@@ -155,7 +232,15 @@ async fn automation(
     who: &str,
     steps: Value,
 ) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
-    let mut runner = Runner::start();
+    automation_with_runner(c, who, steps, Runner::start()).await
+}
+
+async fn automation_with_runner(
+    c: &mut Company,
+    who: &str,
+    steps: Value,
+    mut runner: Runner,
+) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
     let ready = runner.read();
     let dir = std::path::PathBuf::from(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
     std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
@@ -387,4 +472,123 @@ async fn manual_claim_races_enabled_scheduler_for_one_slot() {
     } else {
         assert_eq!(body["executionAttemptId"], claims[0]);
     }
+}
+
+async fn tool_policy(c: &Company, revision: i64, mut edit: Value) {
+    edit["operationId"] = json!(Uuid::new_v4());
+    edit["expectedRevision"] = json!(revision);
+    assert_eq!(c.service.post("/api/tool-policy", edit).await.status(), 200);
+}
+
+#[tokio::test]
+async fn external_tool_calls_require_live_admission_and_never_submit_work() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Avery").await;
+    tool_policy(&c,0,json!({"agentId":c.ids["Avery"],"files":"read_write","web":"public_web","hosts":[],"shell":"sandboxed","commands":[]})).await;
+    tool_policy(&c,1,json!({"instance":true,"files":"read_write","web":"allowlist","hosts":["localhost","example.com"],"shell":"allowlisted","commands":[["echo"]]})).await;
+    tool_policy(&c,2,json!({"ticketKey":"NS-1","files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"allowlisted","commands":[["ls"]]})).await;
+    let sensitive = "tool-private-fixture";
+    let steps = json!([
+        {"tool":"file_write","input":{"path":"draft.txt","content":sensitive}},
+        {"tool":"file_read","input":{"path":"draft.txt"}},
+        {"tool":"file_read","input":{"path":"../outside.txt"}},
+        {"tool":"web_read","input":{"url":"http://localhost:1/private"}},
+        {"tool":"web_read","input":{"url":"https://example.com/private"}},
+        {"text":"No submission"}
+    ]);
+    let (_runner, pool, dir) =
+        automation_with_runner(&mut c, "Avery", steps, Runner::with_args(&["--workspace"])).await;
+    let result = settled(&c).await;
+    let calls: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT tool,outcome,reason,byte_count FROM tool_calls WHERE attempt_id=? ORDER BY rowid",
+    )
+    .bind(result["id"].as_str().unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let size = Some(sensitive.len() as i64);
+    assert_eq!(
+        calls,
+        [
+            ("file_write".into(), "completed".into(), "ok".into(), size),
+            ("file_read".into(), "completed".into(), "ok".into(), size),
+            (
+                "file_read".into(),
+                "denied".into(),
+                "path-escape".into(),
+                None
+            ),
+            (
+                "web_read".into(),
+                "denied".into(),
+                "non-public-address".into(),
+                Some(0)
+            ),
+            (
+                "web_read".into(),
+                "denied".into(),
+                "host-not-allowed".into(),
+                None
+            ),
+        ]
+    );
+    assert_ne!(result["status"], "completed");
+    assert!(result["tool"].is_null());
+    assert!(
+        std::fs::read_dir(dir.join("scratch"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let history = c
+        .service
+        .client
+        .get(c.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(history["toolCalls"].as_array().unwrap().len(), 5);
+    for raw in [sensitive, "draft.txt", "outside.txt", "/private"] {
+        assert!(!history.to_string().contains(raw));
+    }
+}
+
+#[tokio::test]
+async fn a_new_grant_cannot_widen_a_running_attempt_and_withdrawal_applies_before_use() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Avery").await;
+    tool_policy(&c,0,json!({"agentId":c.ids["Avery"],"files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"off","commands":[]})).await;
+    let steps = json!([
+        {"hold":true,"tool":"file_write","input":{"path":"late","content":"denied"}},
+        {"tool":"web_read","input":{"url":"http://127.0.0.1:1"}},
+        {"text":"No submission"}
+    ]);
+    let (_runner, pool, dir) =
+        automation_with_runner(&mut c, "Avery", steps, Runner::with_args(&["--workspace"])).await;
+    timeout(Duration::from_secs(20), async {
+        while std::fs::metadata(dir.join("requests.jsonl")).unwrap().len() == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tool_policy(&c,1,json!({"agentId":c.ids["Avery"],"files":"read_only","web":"public_web","hosts":[],"shell":"off","commands":[]})).await;
+    std::fs::write(dir.join("release"), "").unwrap();
+    settled(&c).await;
+    let reasons: Vec<String> = sqlx::query_scalar("SELECT reason FROM tool_calls ORDER BY rowid")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reasons, ["files-denied", "host-not-allowed"]);
+    assert!(
+        std::fs::read_dir(dir.join("scratch"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
