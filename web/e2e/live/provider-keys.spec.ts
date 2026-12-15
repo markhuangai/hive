@@ -322,7 +322,7 @@ runtimeTest(
     await expect(page.getByText(/Model refresh failed/)).toBeVisible();
     await page.reload();
     await choose();
-    await expect(page.getByText(/The relay rejected the model request/)).toBeVisible();
+    await expect(page.getByText(/The relay rejected the request/)).toBeVisible();
     await expect(option).toHaveCount(1);
   },
 );

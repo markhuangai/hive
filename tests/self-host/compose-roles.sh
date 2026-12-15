@@ -21,6 +21,7 @@ check() {
       ($s.runner.environment.HIVE_WORKER_SOCKET == null)
     end)' >/dev/null
 }
+(unset HIVE_RUNNER_FILE; docker compose --env-file /dev/null -f compose.yaml -f compose.runner.yaml config --services | grep -qx relay)
 check -f compose.yaml -f compose.runner.yaml
 check -f compose.remote.yaml
 for mode in local remote; do

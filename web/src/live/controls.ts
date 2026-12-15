@@ -8,7 +8,7 @@ const messages: Readonly<Record<string, string>> = {
   'key-access-denied': 'This agent needs a named grant or a private key.',
   'destination-unapproved': 'Approve this key for the current destination before use.',
   'connection-in-use': 'An agent uses this connection. Change their settings before removing it.',
-  'runner-rejected': 'The relay rejected the model request.',
+  'runner-rejected': 'The relay rejected the request.',
   'refresh-interrupted': 'Refresh did not finish.',
   'runner-offline': 'The host relay is offline. Check the relay and its recovery key.',
   'unsupported-effort': 'Choose a supported thinking level for this model.',
@@ -24,8 +24,7 @@ const messages: Readonly<Record<string, string>> = {
   'provider-authentication':
     'The provider rejected the selected key. Check its access or rotate it.',
   'authorize-denied': 'Provider access changed. Check the grant, selected key and connection.',
-  'relay-unavailable':
-    'The provider relay is unavailable. Check the local runner on the Hive host.',
+  'relay-unavailable': 'The provider relay is unavailable. Check the relay on the Hive host.',
   'provider-rate-limit': 'The provider rate limit was reached. Check capacity before retrying.',
   'unexpected-tools': 'The provider requested a tool outside this assignment.',
   'invalid-provider-response':
@@ -34,6 +33,8 @@ const messages: Readonly<Record<string, string>> = {
   'unsupported-model': 'The provider does not support the selected model.',
   'unsupported-parameter': 'The provider rejected a request parameter.',
   'missing-tool-support': 'The provider must support function calls.',
+  'usage-unconfirmed': 'Usage could not be confirmed. Check charges before retrying.',
+  'session-access-denied': 'Check the runner enrollment and session secret before granting access.',
   'missing-usage': 'The provider omitted usage. Check charges before retrying.',
   'invalid-usage':
     'The provider returned inconsistent token counts. Check charges before retrying.',

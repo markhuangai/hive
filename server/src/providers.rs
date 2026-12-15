@@ -13,9 +13,10 @@ type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn status(&self) -> StatusCode {
         match self.0 {
-            "owner-required" | "key-access-denied" | "destination-unapproved" => {
-                StatusCode::FORBIDDEN
-            }
+            "owner-required"
+            | "session-access-denied"
+            | "key-access-denied"
+            | "destination-unapproved" => StatusCode::FORBIDDEN,
             "not-found" => StatusCode::NOT_FOUND,
             "invalid-input" | "invalid-url" | "unsupported-effort" | "invalid-envelope"
             | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
@@ -280,7 +281,7 @@ pub(crate) async fn retire_key(
     release_unused_key(db).await
 }
 
-async fn release_unused_key(db: &mut SqliteConnection) -> sqlx::Result<()> {
+pub(super) async fn release_unused_key(db: &mut SqliteConnection) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE hive_runtime SET recovery_key_id=NULL
         WHERE NOT EXISTS (SELECT 1 FROM provider_keys WHERE NOT revoked)
@@ -367,7 +368,8 @@ async fn permission(
 
 pub(crate) fn model_id(model: &str) -> Result<()> {
     label(model)?;
-    if matches!(model, "." | "..")
+    if model.starts_with('-')
+        || matches!(model, "." | "..")
         || !model
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@".contains(&c))
@@ -892,7 +894,7 @@ async fn save(
             let secret = id.to_string();
             if grant {
                 if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM environment_secrets s,remote_runners r WHERE s.id=? AND NOT s.revoked AND r.id=? AND r.token_digest IS NOT NULL)")
-                    .bind(&secret).bind(&runner).fetch_one(&mut *db).await? {return Err(Error("key-access-denied"));}
+                    .bind(&secret).bind(&runner).fetch_one(&mut *db).await? {return Err(Error("session-access-denied"));}
                 if sqlx::query("INSERT OR IGNORE INTO environment_grants(agent_id,runner_id,secret_id,variable,revision)
                     SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM environment_grants WHERE agent_id=?1 AND runner_id<>?2)
                     AND (SELECT count(*) FROM environment_grants WHERE agent_id=?1)<16")
@@ -1166,6 +1168,11 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if !affected.is_empty() {
+        crate::workers::release_relays(
+            affected.iter().map(|(scope, _)| scope.id.clone()).collect(),
+        );
+    }
     for (attempt, id) in affected {
         crate::runtime::log_withdrawal(operation, &attempt, &id);
     }

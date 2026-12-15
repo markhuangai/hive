@@ -221,6 +221,7 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
                     .rows_affected();
         }
     }
+    providers::release_unused_key(&mut tx).await?;
     let destinations: Vec<Destination> =
         sqlx::query_as("SELECT * FROM provider_connections WHERE enabled")
             .fetch_all(&mut *tx)

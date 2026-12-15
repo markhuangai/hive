@@ -30,7 +30,8 @@ Use the owner session or one bearer credential on the ticket API. Every HTTP wri
 | HTTP | MCP | Caller and input |
 | --- | --- | --- |
 | GET /api/tickets | `ticket_list` | Owner or root, in issue order |
-| GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity |
+| GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity. Use MCP `ticket_read` with `historyPage` for older history. |
+| POST /api/tickets/{key}/progress | `ticket_progress` | Current Work handler records progress and next steps for the active claim |
 | GET /api/tickets/{key}/attachments | `attachment_list` | Owner or current claimed Work assignee or reviewer |
 | GET /api/tickets/{key}/attachments/{id} | `attachment_read` | Download bytes or read a bounded range with MCP on the same Work ticket |
 | POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |

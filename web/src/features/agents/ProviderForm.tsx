@@ -29,6 +29,7 @@ export function ProviderForm({
   save: SaveProvider;
 }) {
   const binding = catalog.bindings.find((item) => item.agentId === agent.id);
+  const [automate, setAutomate] = useState(binding?.enabled ?? false);
   const [harness, setHarness] = useState(binding?.harness ?? 'claude');
   const compatible = catalog.connections.filter(
     (item) => item.protocol === (harness === 'claude' ? 'messages' : 'responses'),
@@ -45,7 +46,7 @@ export function ProviderForm({
   const price = prices.find((item) => item.model === model.trim())?.price;
   const ids = new Set([...matches, ...prices].map((item) => item.model));
   const [discovery, setDiscovery] = useState<{ catalog: Catalog; levels: Map<string, Effort[]> }>();
-  const lookups = discovery?.catalog === catalog ? discovery.levels : undefined;
+  const lookups = discovery?.catalog.revision === catalog.revision ? discovery.levels : undefined;
   const lookupKey = JSON.stringify([connectionId, connection?.destinationRevision, model.trim()]);
   const discovered = lookups?.get(lookupKey);
   const support = matches.find((item) => item.model === model.trim());
@@ -63,7 +64,7 @@ export function ProviderForm({
       { models: string[]; stale: boolean; staleReason?: string | null | undefined }
     >;
   }>();
-  const lists = updates?.catalog === catalog ? updates.lists : undefined;
+  const lists = updates?.catalog.revision === catalog.revision ? updates.lists : undefined;
   const listKey = JSON.stringify([connectionId, keyId]);
   const saved = catalog.catalogs?.find(
     (item) => item.connectionId === connectionId && item.keyId === keyId,
@@ -94,6 +95,7 @@ export function ProviderForm({
   const original = catalog.keys.find((key) => key.id === binding?.keyId);
 
   function resetSelection() {
+    setAutomate(false);
     setEffort(null);
     setMessage('');
   }
@@ -380,8 +382,11 @@ export function ProviderForm({
               <input
                 type="checkbox"
                 name="automate"
-                disabled={!price}
-                defaultChecked={binding?.enabled ?? false}
+                disabled={!price || !authorized}
+                checked={automate && !!price && authorized}
+                onChange={(event) => {
+                  setAutomate(event.target.checked);
+                }}
               />{' '}
               Enable automation
             </label>

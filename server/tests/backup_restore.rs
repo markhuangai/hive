@@ -336,6 +336,32 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
         assert!(sqlx::query_scalar::<_,bool>("SELECT token_digest IS NULL AND instance IS NULL AND epoch=2 AND lease_until=0 FROM remote_runners").fetch_one(&db).await.unwrap());
         db.close().await;
     }
+    let target = restored.path();
+    let report = tmp.path().join("report.json");
+    let proof = sha(&fs::read(&report).unwrap());
+    let password = Uuid::new_v4().to_string();
+    checked(cli("recover-owner", target, &[], &password));
+    checked(cli(
+        "reconcile",
+        target,
+        &[
+            "--report",
+            report.to_str().unwrap(),
+            "--report-sha256",
+            &proof,
+            "--source-isolated",
+            "--effects-settled",
+            "--disable-providers",
+        ],
+        &password,
+    ));
+    let db = database(target).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT recovery_key_id IS NULL FROM hive_runtime")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

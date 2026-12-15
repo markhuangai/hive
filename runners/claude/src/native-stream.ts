@@ -6,15 +6,15 @@ import { RunFailure, type Start } from './contract.ts';
 const count = z.int().nonnegative();
 const messages = z.object({
   input_tokens: count,
-  cache_read_input_tokens: count.default(0),
-  cache_creation_input_tokens: count.default(0),
+  cache_read_input_tokens: count.nullish().transform((value) => value ?? 0),
+  cache_creation_input_tokens: count.nullish().transform((value) => value ?? 0),
 });
 const responses = z.object({
   input_tokens: count,
   output_tokens: count,
   total_tokens: count,
-  input_tokens_details: z.object({ cached_tokens: count.optional() }).nullish(),
-  output_tokens_details: z.object({ reasoning_tokens: count.optional() }).nullish(),
+  input_tokens_details: z.object({ cached_tokens: count.nullish() }).nullish(),
+  output_tokens_details: z.object({ reasoning_tokens: count.nullish() }).nullish(),
 });
 
 function parseUsage<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -48,7 +48,7 @@ export async function* nativeStream(
       if (data.type === 'error' || data.type === 'response.failed')
         throw new RunFailure('provider-stream-error');
       if (job.harness === 'codex') {
-        if (data.type !== 'response.completed') return;
+        if (data.type !== 'response.completed' && data.type !== 'response.incomplete') return;
         const v = parseUsage(responses, data.response?.usage);
         usage = estimate(price, {
           prompt_tokens: v.input_tokens,
@@ -57,14 +57,20 @@ export async function* nativeStream(
           prompt_tokens_details: v.input_tokens_details,
           completion_tokens_details: v.output_tokens_details,
         });
-        terminal = !data.response.output?.some((item: { type: string }) =>
-          item.type.endsWith('_call'),
-        );
+        terminal =
+          data.type === 'response.incomplete' ||
+          !data.response.output?.some((item: { type: string }) => item.type.endsWith('_call'));
         complete = true;
       } else if (data.type === 'message_start') {
         start = parseUsage(messages, data.message?.usage);
       } else if (data.type === 'message_delta' && start && data.delta?.stop_reason) {
-        const v = parseUsage(messages, { ...start, ...data.usage });
+        const v = parseUsage(messages, {
+          input_tokens: data.usage?.input_tokens ?? start.input_tokens,
+          cache_read_input_tokens:
+            data.usage?.cache_read_input_tokens ?? start.cache_read_input_tokens,
+          cache_creation_input_tokens:
+            data.usage?.cache_creation_input_tokens ?? start.cache_creation_input_tokens,
+        });
         const cache = v.cache_read_input_tokens,
           write = v.cache_creation_input_tokens;
         usage = estimate(price, {
@@ -91,5 +97,6 @@ export async function* nativeStream(
     yield chunk;
   }
   parser.feed(decoder.decode());
+  if (complete && usage) await record(usage, terminal);
   if (!complete) throw new RunFailure('missing-usage');
 }

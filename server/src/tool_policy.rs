@@ -311,10 +311,11 @@ pub async fn write(
     };
     sqlx::query("INSERT INTO tool_policies(id,agent_id,ticket_key,policy,native_allowed) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy,native_allowed=excluded.native_allowed")
         .bind(&id).bind(&input.agent_id).bind(&input.ticket_key).bind(sqlx::types::Json(&policy)).bind(native_allowed).execute(&mut *tx).await?;
+    let mut cancelled = Vec::new();
     if !native_allowed {
-        sqlx::query("UPDATE runtime_attempts SET status='cancelling', reason='native-revoked', token_digest=NULL, cancel_generation=cancel_generation+1
-          WHERE status IN ('starting','running') AND (? OR agent_id=? OR ticket_key=?)")
-          .bind(input.instance).bind(&input.agent_id).bind(&input.ticket_key).execute(&mut *tx).await?;
+        cancelled = sqlx::query_scalar("UPDATE runtime_attempts SET lease_until=min(lease_until,unixepoch()), status='cancelling', reason='native-revoked', token_digest=NULL, cancel_generation=cancel_generation+1
+          WHERE status IN ('starting','running') AND (? OR agent_id=? OR ticket_key=?) RETURNING id")
+          .bind(input.instance).bind(&input.agent_id).bind(&input.ticket_key).fetch_all(&mut *tx).await?;
     }
     sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
         .bind(&op)
@@ -323,6 +324,9 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if !cancelled.is_empty() {
+        crate::workers::release_relays(cancelled);
+    }
     runtime_event!(operation,tracing::Level::INFO,event="tool.policy",operationId=%op,ownerId=%owner,companyId=%state.company_id,policyId=%id,
         expectedRevision=rev,resultingRevision=rev+1,policyMode="native",grant=native_allowed,outcome="committed",committed=true);
     Ok(json!({"operationId":op,"revision":rev+1}))

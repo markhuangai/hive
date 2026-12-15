@@ -19,8 +19,8 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, KILL, SETGID, SETUID]
     tmpfs:
-      - /tmp:mode=0700
-      - /scratch:rw,exec,nodev,nosuid,mode=0711
+      - /tmp:mode=0700,size=${HIVE_RUNNER_TMP_SIZE:-64m}
+      - /scratch:rw,exec,nodev,nosuid,mode=0711,size=${HIVE_RUNNER_SCRATCH_SIZE:-1g}
     security_opt: [no-new-privileges:true]
     stop_grace_period: 30s
     logging:

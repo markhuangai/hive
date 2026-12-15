@@ -51,9 +51,11 @@ export HIVE_CLAUDE_BINARY="$HOME/hive-claude-2.1.347/claude"
 export HIVE_CLAUDE_SHA256="$(cut -d' ' -f1 "$HOME/hive-claude-2.1.347/sha256")"
 ```
 
-For a newer build, pass `latest` and a new directory. The [installer](../scripts/install-claude.sh) resolves it once, verifies the [official signature and checksum](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing), and records the version and digest. Keep the recorded digest in trusted deployment configuration. The worker refuses a missing or changed executable with `claude-integrity-failed`. Mount only the verified executable read-only at `/usr/local/bin/claude`. Keep the previous pin for rollback. If a CLI fails the startup check, redeploy the tested pin. Review [Anthropic’s terms](https://code.claude.com/docs/en/legal-and-compliance) and use the configured API for billing. Keep personal login directories off workers.
+Pin an explicit version for repeatable deployments. A valid signature authenticates a build but cannot prove that the download service offered its newest version. For a newer build, pass `latest` and a new directory. The [installer](../scripts/install-claude.sh) resolves it once, verifies the [official signature and checksum](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing), and records the version and digest. Keep the recorded digest in trusted deployment configuration. The worker refuses a missing or changed executable with `claude-integrity-failed`. Mount only the verified executable read-only at `/usr/local/bin/claude`. Keep the previous pin for rollback. If a CLI fails the startup check, redeploy the tested pin. Review [Anthropic’s terms](https://code.claude.com/docs/en/legal-and-compliance) and use the configured API for billing. Keep personal login directories off workers.
 
 ## Enable automation
+
+Worker containers share a 1 GiB scratch volume and 64 MiB temporary volume by default. Set `HIVE_RUNNER_SCRATCH_SIZE` and `HIVE_RUNNER_TMP_SIZE` for the deployed capacity and configure a container memory limit on the host. A full volume can interrupt sibling sessions.
 
 Running automated work sends ticket context to the configured provider and can cost money. Check the [runner terms and installation details](../runners/claude/README.md) first. Start with automation off.
 
@@ -68,7 +70,7 @@ export HIVE_RECOVERY_FILE="$key_dir/recovery.pem"
 export HIVE_SERVICE_FILE="$key_dir/service"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$HIVE_RECOVERY_FILE"
 openssl rand -hex 32 > "$HIVE_SERVICE_FILE"
-chmod 0400 "$HIVE_RECOVERY_FILE"
+chmod 0440 "$HIVE_RECOVERY_FILE"
 chmod 0440 "$HIVE_SERVICE_FILE"
 export HIVE_RECOVERY_KEY_ID="$(openssl pkey -in "$HIVE_RECOVERY_FILE" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
 ```
@@ -82,7 +84,7 @@ hive_source=(docker compose -f compose.yaml -f compose.runner.yaml)
 "${hive_source[@]}" up -d --build --wait hive relay
 ```
 
-4. In **Settings → Remote runners**, add a runner. Save its one-time credential privately at `$HIVE_RUNNER_FILE` with mode `0600`. Use one identity for each worker. For Codex run `"${hive_source[@]}" --profile runner up -d --build runner`. For Claude Code first export `HIVE_CLAUDE_BINARY="$HOME/hive-claude-2.1.347/claude"` and append `-f compose.claude.yaml` to the Compose array. For remote-only work, leave the local worker stopped and follow [Connect a worker](#connect-a-worker).
+4. In **Settings → Remote runners**, add a runner. Save its one-time credential privately at `$HIVE_RUNNER_FILE` with mode `0600`. Use one identity for each worker. For Codex run `"${hive_source[@]}" --profile runner up -d --build runner`. For Claude Code first export both `HIVE_CLAUDE_BINARY` and `HIVE_CLAUDE_SHA256` as shown above and append `-f compose.claude.yaml` to the Compose array. For remote-only work, leave the local worker stopped and follow [Connect a worker](#connect-a-worker).
 5. Save a named connection, protocol and API key. Check the effective destination, approve it and grant the key to the intended agents. In **Agents**, select the CLI, compatible connection, eligible key, model, effort and limits. Save a price before enabling automation. Review native permissions for the installation, agent and any restricted ticket.
 
 Native sessions run Bash, file commands and network requests without prompts. In **Session secrets**, bind only required non-provider secrets to one agent and enrolled runner. Hive encrypts them in SQLite and injects approved variables at launch. The agent can send these values elsewhere. Rotate exposed credentials upstream. Revoking access cannot undo prior disclosure. Replace worker grants after enrollment changes.
@@ -108,7 +110,7 @@ The owner can download a file from **Handoff files** in Ticket Detail. The next 
 
 ### Upgrade and rollback
 
-After successful main CI and CodeQL, eligible changes produce a paired prerelease. An operator promotes the latest tested candidate manually. Read all three digests from one complete release. Select the worker digest for the deployed CLI. Use the same pinned server image for Hive and the relay. For example, with the two selected `sha256:…` values exported as `SERVER_DIGEST` and `CODEX_DIGEST`, use the local Compose array above.
+After successful main CI and CodeQL, eligible changes produce a paired prerelease. An operator promotes the latest tested candidate manually. Registry aliases move separately. If promotion stops midway, keep using the prior release digests and retry with the same candidate. A denied registry preflight requires correcting package access before reserving a tag. Recover a partial upload with the original workflow artifacts within seven days. Read all three digests from one complete release. Select the worker digest for the deployed CLI. Use the same pinned server image for Hive and the relay. For example, with the two selected `sha256:…` values exported as `SERVER_DIGEST` and `CODEX_DIGEST`, use the local Compose array above.
 
 ```bash
 export HIVE_SERVER_IMAGE="ghcr.io/markhuangai/hive-server@${SERVER_DIGEST:?}"
@@ -219,9 +221,9 @@ printf '%s\n' "$owner_password" | "${hive_copy[@]}" run --rm -T --no-deps -v "$a
 unset owner_password
 ```
 
-For a company without provider keys, skip `up -d relay`. If the recovery key is missing, wrong or an envelope fails verification, keep provider use blocked. To continue manually after reviewing the evidence, replace `--confirm-access` with `--disable-providers`. This removes destination approvals and disables automated profiles. It leaves saved configuration available for review.
+For a company without provider keys or session secrets, skip `up -d relay`. If the recovery key is missing, wrong or an envelope fails verification, keep provider use blocked. To continue manually after reviewing the evidence, replace `--confirm-access` with `--disable-providers`. This permanently revokes all session secrets and removes their grants, removes destination approvals and disables automated profiles. It leaves saved configuration available for review.
 
-**Permanent loss of the recovery key.** Resume manually first. If every copy is lost, revoke the affected credentials at the provider. In Hive, explicitly revoke each remaining organization and private key. Revocation permanently removes that encrypted value from the live company. Hive releases its recovery fingerprint only after the last active key is revoked. Follow [Enable automation](#enable-automation) with a fresh key pair and recreate both services using the new fingerprint and secret files. The first new provider key saved in Hive pins the new fingerprint. Reapprove destinations, restore grants and save the affected agent profiles before enabling automation. Older snapshots still require their original recovery key.
+**Permanent loss of the recovery key.** Resume manually first. If every copy is lost, revoke the affected credentials at the provider. In Hive, explicitly revoke each remaining organization key, private key and session secret. Revocation permanently removes that encrypted value from the live company. Hive releases its recovery fingerprint only after the last active key is revoked. Follow [Enable automation](#enable-automation) with a fresh key pair and recreate both services using the new fingerprint and secret files. The first new provider key saved in Hive pins the new fingerprint. Reapprove destinations, restore grants and save the affected agent profiles before enabling automation. Older snapshots still require their original recovery key.
 
 ### Resume one installation
 
@@ -244,7 +246,7 @@ Use Node 24.5 or newer and OpenSSL. Install the web and runner dependencies, ins
 
 For independent host proof on Ubuntu 24.04 x86-64, use Node 24.5 or newer, current signed Ubuntu package indexes, `mkfs.ext4`, a built release and installed runner dependencies. Run `bash tests/self-host/two-host-smoke.sh` from the repository root. It extracts distribution QEMU and kernel packages under a private temporary directory without installing system packages. Software emulation boots two guests with distinct disks and boot IDs. They reach a controlled HTTPS service and transfer a Work attachment through Hive. The drill exercises lost contact, revocation and recovery before removing its guest files. No KVM or external provider account is needed.
 
-The separate [trusted Claude drill](../tests/self-host/claude-smoke.sh) requires explicit paid authorization for an exact, clean candidate. Supply `HIVE_TRUSTED_SHA`, a private external `HIVE_CLAUDE_KEY_FILE`, `HIVE_MODEL`, `HIVE_MAX_TURNS=1`, `HIVE_SECONDS` and `HIVE_BUDGET_USD` only in the isolated operator environment. Never run this in PR jobs. A new revision needs new authorization and evidence.
+The separate [trusted Claude drill](../tests/self-host/claude-smoke.sh) requires explicit paid authorization for an exact, clean candidate. Supply `HIVE_CLAUDE_BINARY`, `HIVE_CLAUDE_SHA256`, `HIVE_TRUSTED_SHA`, a private external `HIVE_CLAUDE_KEY_FILE`, `HIVE_MODEL`, `HIVE_MAX_TURNS=1`, `HIVE_SECONDS` and `HIVE_BUDGET_USD` only in the isolated operator environment. Never run this in PR jobs. A new revision needs new authorization and evidence.
 
 For diagnostics, use a private, new capture directory per service and the same project and profile that ran the command. Review sequence gaps and rotation before relying on missing events. Keep raw logs private. See the [execution and recovery decision](adr/0012-live-runtime.md) for the authority model.
 
@@ -272,7 +274,7 @@ worker=(docker compose -p hive-worker -f compose.remote.yaml --profile runner)
 "${worker[@]}" up -d --build
 ```
 
-For Claude Code use the deployment mount and append `-f compose.claude.yaml` to the worker command before starting. For released images use a pinned runner digest and `--no-build`.
+For Claude Code export `HIVE_CLAUDE_BINARY` and `HIVE_CLAUDE_SHA256` from the verified installation, use the deployment mount and append `-f compose.claude.yaml` to the worker command before starting. For released images use a pinned runner digest and `--no-build`.
 
 4. Check **Settings → Remote runners** for the installed harness, version, revision, status and occupied or quarantined slots. Capacity accepts 0 through 256 slots and defaults to 1. Hive counts starting, running and cancelling attempts. An agent's Scale limits total concurrent assignments across machines. Reducing Scale allows active work to finish before another claim.
 5. To retire a worker, wait for active assignments to finish, revoke it in Settings, then run `"${worker[@]}" down`. If the machine is lost, revoke immediately. This stops new authorizations. A provider may already have received a request, and the worker may retain content already delivered to it.

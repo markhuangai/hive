@@ -900,7 +900,11 @@ pub async fn finish(
                 ("completed", "tool-committed")
             } else if matches!(
                 result.reason.as_str(),
-                "missing-usage" | "usage-unconfirmed" | "tool-unconfirmed"
+                "missing-usage"
+                    | "usage-unconfirmed"
+                    | "invalid-usage"
+                    | "tool-unconfirmed"
+                    | "unconfirmed-cleanup"
             ) {
                 ("uncertain", result.reason.as_str())
             } else if expired || result.reason == "timeout" {

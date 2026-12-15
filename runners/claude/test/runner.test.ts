@@ -237,7 +237,7 @@ function assignment(): Start {
   return {
     provider: 'claude',
     harness: 'claude',
-    price: null,
+    price: { source: 'manual', revision: 1, rates: { input: 1, output: 1, tiers: [] } },
     toolPolicy: { files: 'off', web: 'off', hosts: [], shell: 'off', commands: [] },
     attemptId: randomUUID(),
     operationId: randomUUID(),
@@ -273,6 +273,8 @@ test('the host reserves a native ticket prompt larger than one MiB', async (t) =
     instance: randomUUID(),
     runnerId: randomUUID(),
   };
+  assert.equal((await call('/v1/reserve', { ...job, price: null })).status, 422);
+  assert.equal((await call('/v1/reserve', { ...job, model: '-bad' })).status, 422);
   assert.equal((await call('/v1/reserve', job)).status, 200);
 });
 

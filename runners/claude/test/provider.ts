@@ -18,6 +18,7 @@ type Step = {
   calls?: unknown[];
   usage?: unknown;
   location?: string;
+  keepOpen?: boolean;
   oversizedStream?: boolean;
   stall?: boolean;
   hold?: boolean;
@@ -272,6 +273,11 @@ const server = createServer(
               : { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
         },
       });
+      if (current.keepOpen) {
+        const timer = setInterval(() => res.write(': keepalive\n\n'), 20);
+        res.on('close', () => clearInterval(timer));
+        return;
+      }
       res.end();
       return;
     }

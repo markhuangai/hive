@@ -4,21 +4,23 @@ cd "$(dirname "$0")/../.."
 helper=${HIVE_SESSION_BINARY:-"$PWD/server/target/debug/hive-session"}
 flags=(--rm --init --network none --read-only --security-opt=no-new-privileges
   --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL
-  --tmpfs /scratch:mode=0711 --ipc=none --pids-limit 2048
+  --tmpfs /scratch:rw,exec,nodev,nosuid,mode=0711 --ipc=none --pids-limit 2048
   --mount "type=bind,src=$helper,dst=/bin/hive-session,readonly")
-docker run -i "${flags[@]}" --mount "type=bind,src=$PWD/README.md,dst=/etc/hive-test-private,readonly" debian:trixie-slim bash -eu <<'DRILL'
+docker run -i "${flags[@]}" --mount "type=bind,src=$PWD/README.md,dst=/etc/hive-test-private,readonly" debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 bash -eu <<'DRILL'
 for uid in 20000 20001; do
   mkdir -m 700 "/scratch/$uid"
-  mkdir -m 700 "/scratch/$uid/work"
-  chown "$uid:$uid" "/scratch/$uid" "/scratch/$uid/work"
+  chown "0:$uid" "/scratch/$uid"
+  chmod 710 "/scratch/$uid"
+  mkdir -m 700 "/scratch/$uid"/{work,home,config,cache,tmp}
+  chown "$uid:$uid" "/scratch/$uid"/*
 done
 for uid in 20000 20001; do
   other=$((40001-uid))
-  hive-session "$other" bash -c 'echo $$ > "/scratch/$1/live"; exec -a public-marker sleep 30' bash "$other" &
+  hive-session "$other" bash -c 'echo $$ > "/scratch/$1/work/live"; exec -a public-marker sleep 30' bash "$other" &
   sibling=$!
   for i in {1..100}; do
-    if [[ -s /scratch/$other/live ]]; then
-      pid=$(cat "/scratch/$other/live")
+    if [[ -s /scratch/$other/work/live ]]; then
+      pid=$(cat "/scratch/$other/work/live")
       if grep -aq public-marker "/proc/$pid/cmdline"; then break; fi
     fi
     sleep 0.03
@@ -37,9 +39,9 @@ for uid in 20000 20001; do
       exit 1
     fi
     setsid sleep 45 </dev/null >/dev/null 2>&1 &
-    echo $! > "/scratch/$1/pid"
+    echo $! > "/scratch/$1/work/pid"
     sleep 0.1' bash "$uid" "$other" "$pid"
-  detached=$(cat "/scratch/$uid/pid")
+  detached=$(cat "/scratch/$uid/work/pid")
   if kill -0 "$detached" 2>/dev/null; then echo "detached child survived CLI exit" >&2; exit 1; fi
   kill -0 "$pid"
   kill -TERM "$sibling"
@@ -48,6 +50,10 @@ for uid in 20000 20001; do
   test "$result" = 2
   if kill -0 "$pid" 2>/dev/null; then echo "cancelled child survived" >&2; exit 1; fi
 done
+rc=0
+hive-session 20000 bash -c 'exit 78' || rc=$?
+test "$rc" = 2
+hive-session 20000 bash -c '! chmod 0755 /scratch/20000'
 echo "Both sessions isolated, detached and cancelled children reaped"
 hive-session 20000 bash -euc '
   printf selected > valid
@@ -77,7 +83,7 @@ output=$(docker run "${flags[@]}" --security-opt "seccomp=$profile" \
   --mount "type=bind,src=$PWD/runners/claude,dst=/app,readonly" \
   -w /app -e HIVE_HARNESS=codex -e HIVE_BUILD_REVISION=fixture -e HIVE_RUNNER_CAPACITY="$capacity" \
   -e HIVE_WORKER_SOCKET=/run/worker.sock -e HIVE_RUNNER_FILE=/run/identity \
-  node:24-bookworm-slim node src/remote.ts 2>&1) || result=$?
+  node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 node src/remote.ts 2>&1) || result=$?
 if [[ $result != 1 || $output != *'"event":"runner.slot"'* || $output != *'"reason":"isolation-unavailable"'* ||
       $output != *'"level":"ERROR"'* || $output != *'"runnerCapacity":0'* ]]; then
   echo "Missing zero-capacity refusal when Landlock is blocked (exit $result)" >&2
@@ -85,14 +91,13 @@ if [[ $result != 1 || $output != *'"event":"runner.slot"'* || $output != *'"reas
 fi
 echo "Unavailable Landlock stopped admission at capacity $capacity"
 done
-if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
   codex="$PWD/runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
   docker run "${flags[@]}" \
     --mount "type=bind,src=$PWD/runners/claude,dst=/app,readonly" \
     --mount "type=bind,src=$codex,dst=/usr/local/bin/codex,readonly" \
     -w /app -e HIVE_HARNESS=codex -e HIVE_BUILD_REVISION=fixture \
     -e HIVE_RUNNER_CAPACITY=2 -e HIVE_WORKER_SOCKET=/run/worker.sock -e HIVE_RUNNER_FILE=/run/identity \
-    node:24-bookworm-slim bash -euc '
+    node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 bash -euc '
       mkdir /scratch/20001
       touch /scratch/20001/retain
       ln -s /scratch/20001 /scratch/unowned
@@ -106,11 +111,12 @@ if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
         exit 1
       fi'
   echo "Unverified scratch stopped admission without modifying existing entries"
+if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
   docker run "${flags[@]}" \
     --mount "type=bind,src=$PWD/runners/claude,dst=/app,readonly" \
     --mount "type=bind,src=$codex,dst=/usr/local/bin/codex,readonly" \
     --mount "type=bind,src=$HIVE_TEST_CLAUDE,dst=/usr/local/bin/claude,readonly" \
-    node:24-bookworm-slim node /app/test/native.mjs
+    node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 node /app/test/native.mjs
 fi
 if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
   result=0
@@ -120,7 +126,7 @@ if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
     -w /app -e HIVE_HARNESS=claude -e HIVE_BUILD_REVISION=fixture \
     -e HIVE_CLAUDE_SHA256="$(sha256sum "$codex" | cut -d' ' -f1)" \
     -e HIVE_WORKER_SOCKET=/run/worker.sock -e HIVE_RUNNER_FILE=/run/identity \
-    node:24-bookworm-slim node src/remote.ts 2>&1) || result=$?
+    node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 node src/remote.ts 2>&1) || result=$?
   if [[ $result != 1 || $output != *'"reason":"incompatible-cli"'* || $output != *'"runnerCapacity":0'* ]]; then
     echo 'Worker accepted an incompatible CLI version or flag set' >&2
     exit 1
@@ -136,7 +142,7 @@ if [[ -n ${HIVE_TEST_CLAUDE:-} ]]; then
       -w /app -e HIVE_HARNESS=claude -e HIVE_BUILD_REVISION=fixture \
       -e HIVE_CLAUDE_SHA256="$(printf %064d 0)" \
       -e HIVE_WORKER_SOCKET=/run/worker.sock -e HIVE_RUNNER_FILE=/run/identity \
-      node:24-bookworm-slim node src/remote.ts 2>&1) || result=$?
+      node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 node src/remote.ts 2>&1) || result=$?
     if [[ $result != 1 || $output != *'"reason":"claude-integrity-failed"'* || $output != *'"runnerCapacity":0'* ]]; then
       echo "Missing refusal for Claude binary $check" >&2
       exit 1

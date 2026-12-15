@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import {
   currentCandidate,
   verifyReservation,
+  verifyPromotionRuns,
   history,
   candidate,
   promotion,
@@ -71,23 +71,22 @@ function complete(tag) {
   assert.deepEqual(JSON.parse(release.body.split('~~~json\n').at(-1).split('\n~~~')[0]), record);
   return record;
 }
-async function checks(source, ci) {
+function checks(source, trigger) {
   const runs = {};
   for (const workflow of ['ci', 'codeql']) {
     const path =
       'actions/workflows/' + workflow + '.yml/runs?event=push&branch=main&head_sha=' + source;
-    for (let i = 0; ; i++) {
-      const run = api(path).workflow_runs[0];
-      if (run?.status === 'completed') {
-        if (workflow === 'ci') assert.equal(run.id, ci);
-        const jobs = list('actions/runs/' + run.id + '/jobs?filter=latest', 'jobs');
-        assert.ok(verified(run, jobs, repo, source, workflow), 'Incomplete or failed ' + workflow);
-        runs[workflow] = [run.id, run.run_attempt];
-        break;
-      }
-      assert.ok(i < 60, 'Missing required run');
-      await delay(15000);
-    }
+    const run = api(path).workflow_runs[0];
+    if (trigger && run?.status !== 'completed') return null;
+    assert.equal(run?.status, 'completed', 'Missing completed ' + workflow);
+    if (
+      trigger?.path === run.path &&
+      (trigger.id !== run.id || trigger.run_attempt !== run.run_attempt)
+    )
+      return null;
+    const jobs = list('actions/runs/' + run.id + '/jobs?filter=all', 'jobs');
+    assert.ok(verified(run, jobs, repo, source, workflow), 'Incomplete or failed ' + workflow);
+    runs[workflow] = [run.id, run.run_attempt];
   }
   return runs;
 }
@@ -104,7 +103,8 @@ async function select() {
   const base = JSON.parse(readFileSync('runners/claude/package.json')).version;
   assert.equal(/^version = "([^"]+)"/m.exec(readFileSync('server/Cargo.toml', 'utf8'))[1], base);
   const tag = candidate(versions, base);
-  const runs = await checks(source, event.workflow_run.id);
+  const runs = checks(source, event.workflow_run);
+  if (!runs) return console.log('Waiting for current main validation', source);
   const record = {
     source,
     tag,
@@ -136,7 +136,9 @@ async function publish() {
     assert.equal(producer.repository.full_name, repo);
     git('merge-base', '--is-ancestor', rc.source, 'HEAD');
     images(prefix, rc, 'verify');
-    record = { ...rc, tag, from: rc.tag, runId, previous: previous[0] };
+    const priorStable = previous.find((version) => !version.includes('-rc.'));
+    const baseline = priorStable ? complete(priorStable).source : null;
+    record = { ...rc, tag, baseline, from: rc.tag, runId, previous: previous[0] };
   } else {
     assert.equal(mode, 'publish');
     record = JSON.parse(readFileSync(join(dir, 'plan.json')));
@@ -154,7 +156,10 @@ async function publish() {
   }
   assert.equal(record.previous, previous[0] ?? null);
   const reserved = all.includes(tag) ? receipt(tag) : undefined;
-  verifyReservation(record, reserved?.source ?? source, await checks(source, runs.ci[0]), reserved);
+  const validated = checks(source);
+  if (stable) verifyPromotionRuns(runs, validated);
+  verifyReservation(record, reserved?.source ?? source, stable ? runs : validated, reserved);
+  images(prefix, record, 'preflight');
   if (stable) assert.equal(main(), git('rev-parse', 'HEAD'));
   else if (!currentCandidate(main(), source, reserved))
     return console.log('Skipped superseded main', source);

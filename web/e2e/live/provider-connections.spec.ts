@@ -128,6 +128,10 @@ runtimeTest(
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     await expect(page.getByText('Automation enabled', { exact: true })).toBeVisible();
+    await page.getByLabel('Model ID').fill('unpriced-model');
+    await expect(page.getByLabel('Enable automation')).not.toBeChecked();
+    await page.getByLabel('Model ID').fill('planning-model');
+    await expect(page.getByLabel('Enable automation')).not.toBeChecked();
     const binding = (await settings(page, live)).bindings[0];
     if (!binding) throw new Error('Missing saved binding');
     expect(binding).toMatchObject({

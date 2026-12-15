@@ -15,7 +15,7 @@ Open [Hive](http://127.0.0.1:4183), enroll, sign in, and name the company and ro
 
 Automation starts off. [Connect a worker](docs/self-hosting.md#enable-automation) to run Claude Code or Codex. Hive keeps provider keys on the server and saves progress, review decisions and published files on each ticket. Workers need Linux with Landlock. Each session has network access and unattended shell permissions, so use a trusted host.
 
-Files, Web and Shell start off for every agent. With file access, an agent can attach a selected handoff file to a Work ticket. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
+Native execution requires approval for the installation and the agent. An approved agent can publish a selected handoff file to a Work ticket before its temporary workspace is removed. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
 
 Keep the operator recovery key separately from [company backups](docs/self-hosting.md). A restored company starts paused so you can review later work and permission changes before resuming.
 

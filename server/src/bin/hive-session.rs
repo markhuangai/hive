@@ -59,7 +59,12 @@ fn restrict(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     let root = format!("/scratch/{uid}");
     let meta = fs::symlink_metadata(&root)?;
     use std::os::unix::fs::MetadataExt;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 || !no_new_privs()? {
+    if !meta.is_dir()
+        || meta.uid() != 0
+        || meta.gid() != uid
+        || meta.mode() & 0o777 != 0o710
+        || !no_new_privs()?
+    {
         return Err("invalid session root".into());
     }
     let read = AccessFs::from_read(ABI::V1);
@@ -97,7 +102,10 @@ fn restrict(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
             ["/dev/null"],
             AccessFs::ReadFile | AccessFs::WriteFile,
         ))?
-        .add_rules(path_beneath_rules([&root], all))?
+        .add_rules(path_beneath_rules(
+            ["work", "home", "tmp", "cache", "config"].map(|name| format!("{root}/{name}")),
+            all,
+        ))?
         .restrict_self()?;
     if status.ruleset != RulesetStatus::FullyEnforced
         || !status.no_new_privs
@@ -126,7 +134,11 @@ fn transfer(uid: u32, path: &str, write: bool) -> io::Result<()> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let root = fs::File::open(format!("/scratch/{uid}"))?;
+    let root = rustix::fs::open(
+        format!("/scratch/{uid}"),
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
     let flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
     let work = openat2(
         root,
@@ -187,6 +199,7 @@ fn main() -> io::Result<ExitCode> {
         if !(20000..=20255).contains(&uid) || restrict(uid).is_err() {
             return Ok(ExitCode::from(78));
         }
+        eprintln!("restricted");
         let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
         if matches!(program.as_str(), "--read" | "--write") {
             let path = args.next().ok_or(io::ErrorKind::InvalidInput)?;
@@ -196,7 +209,10 @@ fn main() -> io::Result<ExitCode> {
                 ExitCode::from(2)
             });
         }
-        return Err(Command::new(program).args(args).exec());
+        return Err(Command::new(program)
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .exec());
     }
     supervise(args)
 }
@@ -220,18 +236,25 @@ async fn supervise(mut args: impl Iterator<Item = String>) -> io::Result<ExitCod
         .arg("--child")
         .arg(program)
         .args(args)
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .uid(uid)
         .gid(uid)
         .spawn()?;
+    use std::io::{BufRead, BufReader};
+    // The loader can emit warnings before this marker. The CLI receives a fresh stderr at exec.
+    let restricted = BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line == "restricted");
+    eprintln!("ready");
     let mut count = 0;
     let outcome = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 count = 1;
                 break Ok(match status.code() {
+                    _ if !restricted => ExitCode::from(78),
                     Some(0) => ExitCode::SUCCESS,
-                    Some(78) => ExitCode::from(78),
                     _ => ExitCode::from(2),
                 });
             }

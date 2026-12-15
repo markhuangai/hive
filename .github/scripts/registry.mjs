@@ -41,7 +41,7 @@ function existing(ref) {
 }
 
 export function images(prefix, record, action, dir) {
-  assert.ok(['import', 'verify', 'promote', 'stable'].includes(action));
+  assert.ok(['preflight', 'import', 'verify', 'promote', 'stable'].includes(action));
   const { tag, source, images } = record;
   const refs = variants.map((variant) => {
     const server = variant === 'server';
@@ -71,6 +71,7 @@ export function images(prefix, record, action, dir) {
       );
     return { variant, target, digest, pinned, observed };
   });
+  if (action === 'preflight') return;
   for (const { variant, target, digest, pinned, observed } of refs) {
     if (observed !== digest) {
       if (action === 'import') reg('image', 'import', target, join(dir, variant + '.tar'));

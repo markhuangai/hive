@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { chown, lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { stringify } from 'smol-toml';
 import { log, RunFailure, type Start, type Result } from './contract.ts';
@@ -57,7 +57,10 @@ export async function createSession(slot: number) {
       child.stdin.end(data);
       try {
         const [code] = await stopped;
-        if (code !== 0 && code !== 2) unsafe = true;
+        if (code !== 0 && code !== 2) {
+          unsafe = true;
+          throw new RunFailure('tool-unconfirmed');
+        }
         if (code !== 0) throw new RunFailure('invalid-input');
         signal.throwIfAborted();
         return Buffer.concat(chunks);
@@ -79,7 +82,8 @@ export async function createSession(slot: number) {
       await mkdir(path, { mode: 0o700 });
       await chown(path, uid, uid);
     }
-    await chown(root, uid, uid);
+    await chown(root, 0, uid);
+    await chmod(root, 0o710);
     return {
       root,
       reapedCount: 0,
@@ -244,12 +248,17 @@ export async function runCli(
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  let pendingStop = false;
   let count = '';
   child.stderr.setEncoding('utf8').on('data', (value: string) => {
     count += value;
+    if (pendingStop && count.includes('ready\n')) child.kill('SIGTERM');
   });
   const stopped = once(child, 'close');
-  const stop = () => child.kill('SIGTERM');
+  const stop = () => {
+    pendingStop = true;
+    if (count.includes('ready\n')) child.kill('SIGTERM');
+  };
   signal.addEventListener('abort', stop, { once: true });
   let completed = false;
   let invalid = false;

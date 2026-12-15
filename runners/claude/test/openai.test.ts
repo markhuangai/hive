@@ -244,3 +244,172 @@ test('CLI disconnect after confirmed usage keeps the next turn eligible', async 
     relay.close();
   }
 });
+
+test('nullable delta preserves initial Anthropic usage and confirms a tool turn', async () => {
+  async function* events() {
+    for (const event of [
+      {
+        type: 'message_start',
+        message: {
+          usage: { input_tokens: 9, cache_read_input_tokens: 4, cache_creation_input_tokens: null },
+        },
+      },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { input_tokens: null, cache_read_input_tokens: null, output_tokens: 2 },
+      },
+      { type: 'message_stop' },
+    ])
+      yield Buffer.from('data: ' + JSON.stringify(event) + '\n\n');
+  }
+  const recorded: number[] = [];
+  await buffer(
+    nativeStream(events(), { ...job, harness: 'claude', provider: 'claude' }, ({ usage }, done) => {
+      assert.equal(done, false);
+      recorded.push(usage.inputTokens);
+    }),
+  );
+  assert.deepEqual(recorded, [13]);
+});
+
+test('incomplete Responses still records billed usage once', async () => {
+  async function* events() {
+    yield Buffer.from(
+      'data: ' +
+        JSON.stringify({
+          type: 'response.incomplete',
+          response: {
+            usage: {
+              input_tokens: 8,
+              output_tokens: 4,
+              total_tokens: 12,
+              input_tokens_details: { cached_tokens: null },
+              output_tokens_details: { reasoning_tokens: null },
+            },
+          },
+        }) +
+        '\n\n',
+    );
+  }
+  const recorded: number[] = [];
+  await buffer(
+    nativeStream(events(), job, ({ usage }, done) => {
+      assert.equal(done, true);
+      recorded.push(usage.outputTokens);
+    }),
+  );
+  assert.deepEqual(recorded, [4]);
+});
+
+test('host relay accepts the next turn after a confirmed tool stream is closed', async (t) => {
+  const { createServer } = await import('node:http');
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { CompactEncrypt } = await import('jose');
+  const { providerSession } = await import('../src/gateway.ts');
+  const { loadVault } = await import('../src/vault.ts');
+  const provider = await endpoint(t);
+  await provider.script([{ tool: 'ticket_read', keepOpen: true }, {}]);
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-host-turn-'));
+  const file = join(dir.path, 'recovery');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  await writeFile(file, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  const vault = loadVault(file);
+  const context = {
+    vaultId: randomUUID(),
+    companyId: randomUUID(),
+    secretId: job.keyId,
+    privateOwner: null,
+    version: job.keyVersion,
+    operationId: randomUUID(),
+    recoveryKeyId: vault.keyId,
+  };
+  const ciphertext = await new CompactEncrypt(Buffer.from(provider.key))
+    .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', kid: vault.keyId, hive: context })
+    .encrypt(publicKey);
+  const socket = join(dir.path, 'host.sock');
+  let receipts = 0;
+  const host = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/authorize')
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ context, ciphertext, baseUrl: provider.origin }));
+    else if (req.url === '/v1/usage') {
+      receipts++;
+      res.writeHead(204).end();
+    } else res.writeHead(404).end();
+  });
+  host.listen(socket);
+  await once(host, 'listening');
+  const session = providerSession(socket, job, vault, AbortSignal.timeout(10000));
+  const finished = Promise.withResolvers<void>();
+  const relay = createServer(async (req, res) => {
+    await session.serve(req, res);
+    finished.resolve();
+  });
+  relay.listen(0, '127.0.0.1');
+  await once(relay, 'listening');
+  try {
+    const addr = relay.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const turn = () =>
+      fetch('http://127.0.0.1:' + addr.port, {
+        method: 'POST',
+        body: JSON.stringify({
+          model: job.model,
+          stream: true,
+          input: [],
+          tools: [{ name: 'mcp__hive__ticket_read' }],
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+    const first = await turn();
+    assert.equal(first.status, 200);
+    const reader = first.body!.getReader();
+    let stream = '';
+    while (!stream.includes('response.completed')) {
+      const chunk = await reader.read();
+      assert.ok(!chunk.done);
+      stream += Buffer.from(chunk.value).toString();
+    }
+    await reader.cancel();
+    await finished.promise;
+    const second = await turn();
+    assert.equal(second.status, 200);
+    await second.text();
+    assert.equal(receipts, 2);
+  } finally {
+    for (const server of [relay, host]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});
+
+test('a plain-text upstream rejection leaves a terminal relay reason', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-rejected-'));
+  const socket = join(dir.path, 'relay.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(413, { 'content-type': 'text/plain' }).end('Request too large');
+  });
+  relay.listen(socket);
+  await once(relay, 'listening');
+  const bridge = await gateway(socket, job, new AbortController().signal);
+  try {
+    const response = await fetch(bridge.url + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + bridge.apiKey },
+      body: JSON.stringify({ tools: [] }),
+    });
+    assert.equal(response.status, 413);
+    assert.equal(bridge.failure(), 'relay-unavailable');
+  } finally {
+    bridge.close();
+    relay.closeAllConnections();
+    relay.close();
+  }
+});

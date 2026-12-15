@@ -60,10 +60,11 @@ export const start = z.object({
 export type Start = z.infer<typeof start>;
 export const assignment = start.refine(
   (job) =>
+    job.price !== null &&
     new Set(job.tools).size === job.tools.length &&
     (job.provider === 'claude'
       ? job.effort === null || effort.safeParse(job.effort).success
-      : job.price !== null && job.effort !== 'max'),
+      : job.effort !== 'max'),
 );
 export function adapterVersion(job?: Start) {
   return job?.harness ? installedVersion : manifest.version;

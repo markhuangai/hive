@@ -130,10 +130,16 @@ export function attempts(socket: string, capacity: number) {
       } catch (error) {
         const failure = bridge.failure();
         if (
-          signal.aborted ||
+          error instanceof RunFailure &&
+          ['unconfirmed-cleanup', 'isolation-unavailable'].includes(error.message)
+        )
+          quarantine = error.message;
+        if (
           !failure ||
-          !(error instanceof RunFailure) ||
-          error.message !== 'cli-failed'
+          (!['missing-usage', 'usage-unconfirmed', 'invalid-usage', 'tool-unconfirmed'].includes(
+            failure,
+          ) &&
+            (signal.aborted || !(error instanceof RunFailure) || error.message !== 'cli-failed'))
         )
           throw error;
         result = { kind: 'failure', reason: failure, usage: bridge.totals };
@@ -147,6 +153,7 @@ export function attempts(socket: string, capacity: number) {
       )
         quarantine = error.message;
       const reason =
+        !quarantine &&
         signal.aborted &&
         typeof signal.reason === 'string' &&
         ['cancelled', 'timeout', 'runner-stopping', 'mcp-unavailable'].includes(signal.reason)

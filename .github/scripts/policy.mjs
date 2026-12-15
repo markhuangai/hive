@@ -64,7 +64,9 @@ export function verified(run, jobs, repo, sha, workflow) {
     run.head_repository?.full_name === repo &&
     run.repository?.full_name === repo &&
     names.every((name) => {
-      const matches = jobs.filter((job) => job.name === name);
+      const named = jobs.filter((job) => job.name === name);
+      const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
+      const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
       return (
         matches.length === 1 && matches[0].head_sha === sha && matches[0].conclusion === 'success'
       );
@@ -80,4 +82,13 @@ export function verifyReservation(record, target, runs, reserved) {
   assert.equal(target, record.source, 'Release tag moved');
   assert.deepEqual(runs, record.runs, 'Stale validation receipts');
   if (reserved) assert.deepEqual(reserved, record, 'Conflicting reservation');
+}
+
+export function verifyPromotionRuns(recorded, validated) {
+  for (const workflow of ['ci', 'codeql']) {
+    const [id, attempt] = recorded[workflow];
+    const [current, latest] = validated[workflow];
+    assert.equal(current, id, 'Validation run changed');
+    assert.ok(latest >= attempt, 'Validation attempt regressed');
+  }
 }

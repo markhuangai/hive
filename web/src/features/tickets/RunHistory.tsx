@@ -70,6 +70,8 @@ const Runtime = z.object({
 });
 type Props = { organization: Organization } & ({ agentId: AgentId } | { ticketKey: TicketKey });
 
+const unknownSpend = new Set(['missing-usage', 'usage-unconfirmed', 'invalid-usage']);
+
 export function RunHistory(props: Props) {
   const { organization } = props;
   const query = new URLSearchParams(
@@ -111,12 +113,12 @@ export function RunHistory(props: Props) {
             Connection {run.connectionId} ·{' '}
             {run.runnerId ? 'Runner ' + run.runnerId : 'Local runner'}
           </small>
-          {run.reason === 'missing-usage' && (
+          {unknownSpend.has(run.reason) && (
             <p>Total spend unknown. Reconcile provider charges before retrying.</p>
           )}
           {run.costUsd !== null && (
             <p>
-              {run.reason === 'missing-usage' ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
+              {unknownSpend.has(run.reason) ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
               {run.costUsd.toLocaleString('en-US', {
                 style: 'currency',
                 currency: 'USD',

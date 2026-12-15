@@ -550,11 +550,12 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
             autoComplete="off"
             onSubmit={(event) => {
               event.preventDefault();
+              if (!canEncrypt(catalog)) return;
               void save({ kind: 'environment', key: readKey(event.currentTarget, null, rotation) });
             }}
           >
             {rotation && <strong>Rotate {rotation.name}</strong>}
-            <KeyFields environment rotation={!!rotation} />
+            {canEncrypt(catalog) && <KeyFields environment rotation={!!rotation} />}
             <div className="provider-actions">
               <button className="btn btn-primary" disabled={!canEncrypt(catalog)}>
                 Save session secret

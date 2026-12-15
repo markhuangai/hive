@@ -105,6 +105,9 @@ const relayError = z.object({
     message: z.enum([
       'authorize-denied',
       'authorize-unconfirmed',
+      'missing-usage',
+      'invalid-usage',
+      'usage-unconfirmed',
       'envelope-mismatch',
       'budget-limit',
       'unexpected-retry',
@@ -290,7 +293,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
       }
     } catch (error) {
       if (closed.signal.aborted && !parent.aborted && !(error instanceof RunFailure)) {
-        terminal = true;
+        if (streamStage !== 'confirmed') terminal = true;
         log(
           'warn',
           'provider.use',
@@ -362,7 +365,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
       if (req.url === '/mcp') {
         if (!matches(req.headers.authorization, 'Bearer ' + mcpToken)) return json(res, 401);
         const reason = await mcp(socket, job, signal, req, res, approved, session);
-        if (reason) failure ??= reason;
+        if (reason === 'tool-unconfirmed') failure = reason;
         return;
       }
       const codex = job.harness === 'codex';
@@ -447,7 +450,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
               job,
             );
           } else {
-            failure = 'missing-usage';
+            failure ??= 'missing-usage';
             log(
               'error',
               'provider.use',
@@ -466,7 +469,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
       }
       if (response.statusCode === 502 || response.statusCode === 504) {
         response.resume();
-        failure = 'missing-usage';
+        failure ??= 'missing-usage';
         log(
           'error',
           'provider.use',
@@ -479,10 +482,14 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         if (!response.headers['retry-after']) {
           const body = await read(response);
           const status = response.statusCode!;
-          const error = relayError.safeParse(
-            body.length ? JSON.parse(body.toString('utf8')) : null,
-          );
-          failure = error.success
+          let payload: unknown;
+          try {
+            if (body.length) payload = JSON.parse(body.toString('utf8'));
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+          }
+          const error = relayError.safeParse(payload);
+          failure ??= error.success
             ? error.data.error.message
             : !body.length && (status === 401 || status === 403)
               ? 'authorize-denied'

@@ -74,6 +74,10 @@ test('retain unshipped product changes across skipped heads', () => {
     () => policy.verifyReservation(record, target(), record.runs, { ...record, runId: '8' }),
     /conflict/i,
   );
+  const newer = { ...record.runs, ci: [record.runs.ci[0], record.runs.ci[1] + 1] };
+  assert.doesNotThrow(() => policy.verifyPromotionRuns(record.runs, newer));
+  assert.throws(() => policy.verifyPromotionRuns(record.runs, { ...newer, ci: [99, 1] }));
+  assert.throws(() => policy.verifyPromotionRuns(newer, record.runs));
   git('update-ref', 'refs/tags/' + tag, head, product);
   assert.throws(() => policy.verifyReservation(record, target(), record.runs, record), /moved/i);
   git('update-ref', 'refs/tags/v0.1.0', product);
@@ -107,6 +111,17 @@ test('require a successful push and matching analyses for the exact source', asy
     assert.equal(verified(run, [jobs[0], { ...jobs[1], conclusion }], repo, sha, 'ci'), false);
   }
   assert.equal(verified(run, jobs, repo, sha, 'ci'), true);
+  const retry = { ...run, run_attempt: 2 };
+  const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
+  const second = { ...jobs[1], run_attempt: 2 };
+  assert.equal(
+    verified(retry, [first[0], { ...first[1], conclusion: 'failure' }, second], repo, sha, 'ci'),
+    true,
+  );
+  assert.equal(
+    verified(retry, [...first, { ...second, conclusion: 'failure' }], repo, sha, 'ci'),
+    false,
+  );
   for (const patch of [
     { event: 'pull_request' },
     { head_branch: 'other' },

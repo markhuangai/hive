@@ -10,7 +10,7 @@ export const model = z
   .min(1)
   .max(200)
   .regex(/^[a-zA-Z0-9_@./:-]+$/)
-  .refine((value) => value !== '.' && value !== '..');
+  .refine((value) => !value.startsWith('-') && value !== '.' && value !== '..');
 const destination = z.url({ protocol: /^https$/ }).refine((value) => {
   const url = new URL(value);
   return value.length <= 2048 && !url.username && !url.password && !/[?#\\\s]/.test(value);
@@ -102,7 +102,15 @@ export function send(
       },
     );
     req.on('error', () =>
-      reject(new ProviderFailure(signal.aborted ? 'timeout' : 'provider-transport')),
+      reject(
+        new ProviderFailure(
+          signal.aborted
+            ? signal.reason?.name === 'TimeoutError'
+              ? 'timeout'
+              : 'cancelled'
+            : 'provider-transport',
+        ),
+      ),
     );
     req.end(body);
   });

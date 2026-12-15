@@ -1,7 +1,7 @@
 name: Paired release candidate
 on:
   workflow_run:
-    workflows: [Pull request checks]
+    workflows: [Pull request checks, CodeQL]
     branches: [main]
     types: [completed]
 
@@ -19,19 +19,19 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      (github.event.workflow_run.path == '.github/workflows/ci.yml' || github.event.workflow_run.path == '.github/workflows/codeql.yml') &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.select.outputs.tag }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - run: npm ci --prefix .github/scripts --ignore-scripts
@@ -40,12 +40,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/release.mjs select "$RUNNER_TEMP/plan.json"
       - if: steps.select.outputs.tag
-        uses: docker/setup-docker-action@v4
+        uses: docker/setup-docker-action@e43656e248c0bd0647d3f5c195d116aacf6fcaf4 # v4
         with:
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - if: steps.select.outputs.tag
         run: |
-          npm ci --prefix web
+          npm ci --prefix web --ignore-scripts
           (cd web && npx playwright install --with-deps chromium)
           bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude"
           export HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude/claude"
@@ -53,11 +53,11 @@ jobs:
           cp "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/images/"
       - id: upload
         if: steps.select.outputs.tag
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tested-images-${{ github.run_attempt }}
           path: ${{ runner.temp }}/images
-          retention-days: 1
+          retention-days: 7
           compression-level: 0
           if-no-files-found: error
 
@@ -70,15 +70,15 @@ jobs:
       packages: write
       actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact }}
           merge-multiple: true

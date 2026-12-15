@@ -27,4 +27,4 @@ case "$variant" in
   claude) flags+=(--mount "type=bind,src=${HIVE_TEST_CLAUDE:?verified Claude executable},dst=/usr/local/bin/claude,readonly") ;;
   *) exit 2 ;;
 esac
-docker run "${flags[@]}" --ipc=none --pids-limit 2048 --tmpfs /scratch:mode=0711 --tmpfs /tmp:mode=0700   --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL   --mount "type=bind,src=$PWD/runners/claude/test/native.mjs,dst=/opt/hive/test/native.mjs,readonly"   --entrypoint node "$image" test/native.mjs
+docker run "${flags[@]}" --ipc=none --pids-limit 2048 --tmpfs /scratch:rw,exec,nodev,nosuid,mode=0711 --tmpfs /tmp:mode=0700   --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL   --mount "type=bind,src=$PWD/runners/claude/test/native.mjs,dst=/opt/hive/test/native.mjs,readonly"   --entrypoint node "$image" test/native.mjs

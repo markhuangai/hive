@@ -173,7 +173,7 @@ function invoke(stack, args, input, expectedFailure) {
       .map((line) => line.slice(0, 150))
       .join(' ');
     const category = result.stderr.match(
-      /(permission denied|no such file|unhealthy|cannot connect|cannot start|address already in use|failed to build|failed to solve|exit code: \d+)/i,
+      /(read-only file system|permission denied|no such file|unhealthy|cannot connect|cannot start|address already in use|failed to build|failed to solve|exit code: \d+)/i,
     )?.[0];
     throw new Error(
       'Docker ' +
@@ -493,8 +493,25 @@ async function enrollWorker(call, stack) {
     operationId: randomUUID(),
   });
   hidden.push(registration.token);
+  if (remote) {
+    env.DRILL_IDENTITY = registration.token;
+    if (!candidate) service(stack, 'build', 'runner');
+    invoke(
+      stack,
+      ['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'bootstrap'],
+      codex ? undefined : readFileSync(env.HIVE_CLAUDE_BINARY),
+    );
+  }
   writeFileSync(env.HIVE_RUNNER_FILE, registration.token, { mode: 0o400, flag: 'wx' });
-  service(stack, 'up', '-d', '--no-deps', '--force-recreate', buildFlag, 'runner');
+  service(
+    stack,
+    'up',
+    '-d',
+    '--no-deps',
+    '--force-recreate',
+    remote ? '--no-build' : buildFlag,
+    'runner',
+  );
 }
 
 async function verifyHandoff(call, page, handoff) {
@@ -602,7 +619,7 @@ async function runSource(browser) {
     'runner',
     'sh',
     '-ec',
-    'test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
+    'test ! -r /run/secrets/identity && test ! -x /run/workers && test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
   );
   const config = await configure(call, agentId, destination);
   const answer = 'Confirmed ' + randomUUID();
@@ -647,6 +664,7 @@ async function runSource(browser) {
     console.log('Trusted SHA ' + operator.HIVE_TRUSTED_SHA + ' limits ' + JSON.stringify(limits));
     checkLogs(source, 'hive', 'trusted');
     checkLogs(source, 'runner', 'trusted');
+    checkLogs(source, 'relay', 'trusted');
     return;
   }
   const before = await call('providers');
@@ -750,6 +768,7 @@ async function recover(browser, config, input, report, before, oldToken) {
   service(restored, 'stop', 'hive', 'runner', 'relay');
   checkLogs(restored, 'hive', 'restored');
   checkLogs(restored, 'runner', 'restored');
+  checkLogs(restored, 'relay', 'restored');
   const reverse = JSON.parse(
     cli(restored, ['source-report', ...input, '--output', '/snapshots/reverse.json']),
   );
@@ -810,6 +829,7 @@ try {
     console.log(
       'Remote Docker engine, supplying synthetic fixtures through Compose secrets and configs',
     );
+    env.DRILL_IDENTITY = 'pending-enrollment';
     env.DRILL_CA = 'waiting-for-controlled-provider';
     env.DRILL_PROVIDER = readFileSync('runners/claude/test/provider.ts', 'utf8');
     env.DRILL_EXPECTED = value;

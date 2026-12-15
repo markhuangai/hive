@@ -64,7 +64,7 @@ CREATE TABLE environment_grants (
     PRIMARY KEY(agent_id,variable)
 );
 CREATE TRIGGER environment_rotation AFTER UPDATE ON environment_secrets BEGIN
-    UPDATE runtime_attempts SET status='cancelling',token_digest=NULL,reason='environment-changed',
+    UPDATE runtime_attempts SET status='cancelling',lease_until=min(lease_until,unixepoch()),token_digest=NULL,reason='environment-changed',
         cancel_generation=cancel_generation+1 WHERE status IN ('starting','running') AND EXISTS(
         SELECT 1 FROM environment_grants g WHERE g.secret_id=NEW.id
         AND g.agent_id=runtime_attempts.agent_id AND g.runner_id=runtime_attempts.runner_id);
@@ -72,7 +72,7 @@ CREATE TRIGGER environment_rotation AFTER UPDATE ON environment_secrets BEGIN
     INSERT INTO change_log(kind,subject) VALUES('environment.update',NEW.id);
 END;
 CREATE TRIGGER environment_removal AFTER DELETE ON environment_grants BEGIN
-    UPDATE runtime_attempts SET status='cancelling',token_digest=NULL,reason='environment-removed',
+    UPDATE runtime_attempts SET status='cancelling',lease_until=min(lease_until,unixepoch()),token_digest=NULL,reason='environment-removed',
         cancel_generation=cancel_generation+1 WHERE status IN ('starting','running')
         AND runner_id=OLD.runner_id AND agent_id=OLD.agent_id;
     INSERT INTO change_log(kind,subject) VALUES('environment.removed',OLD.secret_id);
