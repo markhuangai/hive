@@ -11,7 +11,7 @@ use sqlx::{
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -40,6 +40,15 @@ pub fn hash_password(password: &str) -> Result<String, &'static str> {
         .hash_password(password.as_bytes())
         .map(|v| v.to_string())
         .map_err(|_| "password-hash")
+}
+
+pub fn password_matches(password: &str, hash: &str) -> Result<bool, &'static str> {
+    let parsed = PasswordHash::new(hash).map_err(|_| "invalid-portal-hash")?;
+    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
+        Ok(()) => Ok(true),
+        Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
+        Err(_) => Err("invalid-portal-hash"),
+    }
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {

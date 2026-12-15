@@ -18,3 +18,13 @@ it('accepts HTTPS prefixes and rejects malformed, insecure and credential-bearin
     expect(Destination.safeParse(invalid).success, invalid).toBe(false);
   }
 });
+
+it('parses unpriced portable bindings and keeps exact case-sensitive IDs', async () => {
+  const { CatalogSchema } = await import('./providers');
+  const id = crypto.randomUUID();
+  const result = CatalogSchema.shape.configured.parse([
+    { id, auth: 'bearer', models: ['Model', 'model'], allowedModels: ['Model'] },
+  ]);
+  expect(result?.[0]?.models).toEqual(['Model', 'model']);
+  expect(CatalogSchema.shape.bindings.element.shape.budget.parse(null)).toBeNull();
+});

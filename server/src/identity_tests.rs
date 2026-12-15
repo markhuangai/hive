@@ -1,6 +1,24 @@
 use crate::{config, db};
 
 #[test]
+fn container_keeps_the_local_worker_with_an_https_origin() {
+    use clap::Parser;
+    let cli = config::Cli::try_parse_from([
+        "hive",
+        "serve",
+        "--container",
+        "--config",
+        "config.yaml",
+        "--public-origin",
+        "https://runners.test",
+    ])
+    .unwrap();
+    assert!(matches!(cli.command, config::Command::Serve {
+        container: true, public_origin, ..
+    } if public_origin == ["https://runners.test"]));
+}
+
+#[test]
 fn origin_policy_matches_scheme_host_port_and_requires_browser_origin() {
     let allowed = vec![
         "http://127.0.0.1:4183".into(),
@@ -56,6 +74,8 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
     store.migrate().await.unwrap();
     let origins = config::origins("127.0.0.1:80".parse().unwrap(), &[]);
     let state = crate::api::AppState {
+        portable: None,
+        local_transport: false,
         pool: pool.clone(),
         origins: Arc::new(origins),
         loopback_http: true,
@@ -162,6 +182,8 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
     inner.migrate().await.unwrap();
     let gate = Arc::new(Gate::default());
     let state = crate::api::AppState {
+        portable: None,
+        local_transport: false,
         pool: pool.clone(),
         origins: Arc::new(vec![
             "http://localhost".into(),
@@ -319,6 +341,8 @@ fn cancelled_password_requests_retain_the_worker_permit() {
         for path in ["/api/enroll", "/api/sign-in"] {
             let permits = Arc::new(tokio::sync::Semaphore::new(1));
             let state = api::AppState {
+                portable: None,
+                local_transport: false,
                 pool: pool.clone(),
                 origins: Arc::new(vec!["http://localhost".into()]),
                 loopback_http: true,
@@ -445,4 +469,124 @@ fn company_prefix_matches_the_browser() {
     ] {
         assert_eq!(crate::organization::derive_prefix(name), expected);
     }
+}
+
+#[tokio::test]
+async fn local_pairing_recovers_an_interrupted_publication_and_respects_revocation() {
+    use crate::{diagnostics::Operation, portable};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let link = tempfile::tempdir().unwrap();
+    let config = data.path().join("config.yaml");
+    fs::write(
+        &config,
+        format!(
+            "portal:\n  secret: \"{}\"\n",
+            db::secret().unwrap().as_str()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let host = portable::Host::new(
+        portable::Settings::load(&config).unwrap(),
+        Some(link.path().into()),
+    )
+    .unwrap();
+    let op = Operation::new("test".into(), None, "cli", "serve");
+    let pool = db::open(data.path()).await.unwrap();
+    portable::initialize(&pool, Some(&host), true, &op)
+        .await
+        .unwrap();
+    let identity = link.path().join("identity");
+    assert!(!identity.exists());
+    portable::initialize(&pool, Some(&host), false, &op)
+        .await
+        .unwrap();
+    let token = zeroize::Zeroizing::new(fs::read_to_string(&identity).unwrap());
+    let proof: Vec<u8> =
+        sqlx::query_scalar("SELECT token_digest FROM remote_runners WHERE local_only")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(db::digest(&token) == proof);
+    assert_eq!(
+        fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    portable::initialize(&pool, Some(&host), false, &op)
+        .await
+        .unwrap();
+    assert!(fs::read_to_string(&identity).unwrap() == *token);
+    sqlx::query("UPDATE remote_runners SET token_digest=NULL WHERE local_only")
+        .execute(&pool)
+        .await
+        .unwrap();
+    fs::remove_file(&identity).unwrap();
+    portable::initialize(&pool, Some(&host), false, &op)
+        .await
+        .unwrap();
+    assert!(!identity.exists());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_runners")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    use crate::{api::Principal, organization, workers};
+    use uuid::Uuid;
+    let owner = Principal::Owner {
+        owner_id: sqlx::query_scalar("SELECT owner_id FROM owners")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    };
+    organization::setup(
+        &pool,
+        &owner,
+        organization::SetupInput {
+            operation_id: Uuid::new_v4(),
+            company_name: "Studio".into(),
+            root_manager_name: "Rowan".into(),
+        },
+        &op,
+    )
+    .await
+    .unwrap();
+    let replace = |operation_id| {
+        workers::edit(
+            Some(link.path()),
+            &pool,
+            &owner,
+            workers::Edit::Replace { operation_id },
+            &op,
+        )
+    };
+    let operation = Uuid::new_v4();
+    fs::create_dir(&identity).unwrap();
+    assert!(replace(operation).await.is_err());
+    fs::remove_dir(&identity).unwrap();
+    let receipt = replace(operation).await.unwrap();
+    assert!(identity.is_file());
+    let id = Uuid::parse_str(receipt["id"].as_str().unwrap()).unwrap();
+    let revoke = || {
+        workers::edit(
+            None,
+            &pool,
+            &owner,
+            workers::Edit::Revoke {
+                operation_id: Uuid::new_v4(),
+                id,
+            },
+            &op,
+        )
+    };
+    revoke().await.unwrap();
+    fs::remove_file(&identity).unwrap();
+    fs::create_dir(&identity).unwrap();
+    assert!(replace(Uuid::new_v4()).await.is_err());
+    revoke().await.unwrap();
+    assert!(workers::read(&pool, &owner).await.unwrap()["runners"][0]["revoked"] == true);
 }

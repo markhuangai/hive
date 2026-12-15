@@ -132,6 +132,12 @@ pub(super) async fn report(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let directory = File::open(parent)?;
     let mut tx = pool.begin().await?;
+    require(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM local_publication)")
+            .fetch_one(&mut *tx)
+            .await?,
+        "pending-local-pairing",
+    )?;
     let invalidated = snapshot::pause(&mut tx).await?;
     let last_sequence = sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM change_log")
         .fetch_one(&mut *tx)
@@ -230,6 +236,10 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         if !report.destinations.iter().any(|d| {
             d.id == dest.id && d.destination_revision == dest.destination_revision && d.enabled
         }) {
+            sqlx::query("UPDATE portable_providers SET review_denied=1 WHERE connection_id=?")
+                .bind(&dest.id)
+                .execute(&mut *tx)
+                .await?;
             count += sqlx::query(
                 "UPDATE provider_connections SET enabled=0,revision=revision+1 WHERE id=?",
             )
@@ -372,6 +382,10 @@ pub(super) async fn reconcile(
     if !disable {
         providers::verify_keys(pool).await.map_err(Error)?;
     }
+    sqlx::query("UPDATE portable_store SET providers_disabled=?")
+        .bind(disable)
+        .execute(pool)
+        .await?;
     sqlx::query("UPDATE recovery SET peer_report_sha256=?,reviewed_seq=(SELECT coalesce(max(seq),0) FROM change_log)")
         .bind(digest).execute(pool).await?;
     log_stage!(op,tracing::Level::INFO,"reconcile","reviewed",true,

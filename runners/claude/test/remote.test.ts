@@ -31,6 +31,7 @@ type Runner = {
 };
 type Attempt = {
   id: string;
+  actionKind: string;
   runnerId: string;
   agentId: string;
   costUsd: number | null;
@@ -871,12 +872,24 @@ test(
     await control('retry', 409);
     await control('resolve');
     await control('retry');
+    let lastState = 'waiting for dispatch';
     await until(
       'Manager approved the same revision',
-      async () =>
-        (await attempts()).some(
-          (row) => row.status === 'completed' && row.tool === 'ticket_review_decide',
-        ),
+      async () => {
+        const retry = (await attempts()).find(
+          (row) => row.actionKind === 'review' && row.id !== review.id,
+        );
+        if (retry) {
+          lastState = `${retry.status} (${retry.reason})`;
+          if (!['starting', 'running', 'cancelling'].includes(retry.status)) {
+            assert.equal(retry.status, 'completed', 'Review retry ended as ' + lastState);
+            assert.equal(retry.tool, 'ticket_review_decide');
+            return true;
+          }
+        }
+        diagnostics.push('Review retry ' + lastState);
+        return false;
+      },
       mode === 'guest' ? 120000 : 30000,
     );
     const final = await attempts();

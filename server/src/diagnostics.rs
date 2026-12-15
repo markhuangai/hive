@@ -261,8 +261,13 @@ impl Operation {
 }
 
 static LOG_LEVEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-pub fn initialize() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let level = std::env::var("HIVE_LOG").unwrap_or_else(|_| "info".into());
+pub fn initialize(
+    configured: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let level = configured
+        .map(str::to_owned)
+        .or_else(|| std::env::var("HIVE_LOG").ok())
+        .unwrap_or_else(|| "info".into());
     let parsed = level.parse::<tracing::Level>()?;
     LOG_LEVEL.get_or_init(|| parsed.as_str());
     let filter = tracing_subscriber::filter::Targets::new().with_target("hive", parsed);

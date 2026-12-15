@@ -2,6 +2,108 @@
 
 Use Linux with a local Docker Engine, Docker Compose v2.24.4 or newer, Bash and a private host account. Run the commands from the same Hive checkout. Keep the Compose project name stable. Changing it selects a different set of named volumes.
 
+## Private server and Claude worker
+
+For a **new** Linux x86-64 installation use Docker Engine 28 or newer, Compose v2.24.4 or newer and a kernel with Landlock. Use a release containing both [compose.local.yaml](../compose.local.yaml) and [config.example.yaml](../config.example.yaml). Older images do not implement this mode. Keep the encrypted installation procedure below for existing databases.
+
+1. In an empty deployment directory save the Compose file as `docker-compose.yml`. Set `HIVE_RELEASE` in the shell or in a private `.env` to the exact release tag, including the leading `v`. The two images must come from the same release.
+2. Create private directories and edit the example. The only required value is a unique `portal.secret` of 12–256 UTF-8 bytes. Use a long random string. Use the mapped UID and GID instead of 10001 for a remapped daemon.
+
+   ```sh
+   umask 077
+   mkdir -m 700 config data
+   cp /path/to/config.example.yaml config/config.yaml
+   chmod 600 config/config.yaml
+   "${EDITOR:-vi}" config/config.yaml
+   sudo chown 10001:10001 config config/config.yaml data
+   docker compose run --rm --no-deps hive-server check-config --config /etc/hive/config.yaml
+   docker compose up -d
+   docker compose ps
+   ```
+
+3. On your laptop run `ssh -N -L 127.0.0.1:4183:127.0.0.1:4183 user@server`. Open [Hive](http://127.0.0.1:4183), enter the portal secret in **Password**, and name your company and manager. Changing the secret and restarting the server signs out all browser sessions. Runner and API credentials remain independent.
+4. In **Settings**, save the provider name, HTTPS base URL, protocol and key. Select the saved provider and choose **Load models**. Check exact IDs and save. Messages appends `/v1/models` and `/v1/messages` and defaults to `x-api-key`. Responses appends `/models` and `/responses` and defaults to bearer authentication. Include `/v1` in the Responses base where required. Gateway prefixes are preserved. A gateway can select either header. Chat Completions, aliases and protocol translation are unavailable.
+5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. Enable paid automation only when ready. Approve native execution separately for the instance and agent. **Set spending limits upstream.** A fresh instance has no grants. A missing model, changed key or changed destination can disable work until reviewed.
+
+Hive writes canonical YAML and can discard comments. Stop the server before editing the file yourself. The whole configuration directory must be writable for atomic replacement. Protect its contents and backups like passwords. Only the server receives this directory and the SQLite directory. A provider entry has `name`, `protocol` (`messages` or `responses`), `base_url`, `api_key`, optional `auth` (`bearer` or `x-api-key`) and `allowed_models`. An empty list permits no models. Set `logging.level` to error, warn, info, debug or trace.
+
+Rename a provider in **Settings** to keep its connection ID, discovered models and agent bindings. Changing the name directly in YAML removes the old connection and creates a new one. **Remove provider** deletes the YAML entry and disables its agent bindings. A provider disabled during recovery stays disabled even if its key changes. To restore access, remove it in Settings, add it again with the reviewed destination and key, then select models and enable each agent explicitly.
+
+If a save is unconfirmed, keep the tab open. Check the configuration directory permissions and free space, then choose **Cancel if uncommitted**. Hive confirms the change if the new file was published or cancels it if the original file is still present. If neither version matches, restore the intended file before trying again.
+
+The runner downloads Claude Code 2.1.347 and verifies the signed manifest on first start. It rechecks the cached binary without downloading on restart. Keep the worker volume across restarts. If pairing is lost, revoke **Local Claude**, choose **Replace local pairing** and restart the worker. Inspect `docker compose logs --no-log-prefix hive-runner` for isolation and verification failures. For `claude-download-failed`, check network access and availability of the pinned release. For `claude-integrity-failed`, check the signed files and cache permissions. A damaged cache requires a clean CLI volume. Preserve the worker link and company data. Review [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance).
+
+For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. The supplied private Compose publication serves the local installation only. To keep the local worker and add remote runners, append `--public-origin https://hive.example.org` to the server command, keeping `--container` and substituting your HTTPS origin. Use a TLS reverse proxy preserving the Host header for `/runner/`, `/v1/messages` and `/v1/responses`. With a public origin Hive sets secure cookies, so use HTTPS for portal access too. Keep the default SSH setup for a local worker alone. MCP and API clients retain separate bearer credentials.
+
+### Move a portable company
+
+Copying only `config.yaml` starts a new company. To keep an existing company, use the same matched release on both hosts. Use the original Compose project on the source and a fresh project, empty data directory and new worker volumes on the target. Keep the source stopped once you take its final report. Never run both companies at once.
+
+These steps apply to an installation created with the two-service Compose file. A standalone portable database has no local runner registration. Keep running it with standalone `hive serve --config` and separately enrolled runners. If startup reports `standalone-store-requires-standalone-server`, return to that setup.
+
+1. On the source, finish active work and stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash and the default container UID.
+
+   ```bash
+   set -eo pipefail
+   umask 077
+   docker compose -f docker-compose.yml stop hive-runner hive-server
+   mkdir -m 700 archive
+   sudo cp -p config/config.yaml archive/config.yaml
+   sudo chown 10001:10001 archive
+   source_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+     -v "$PWD/archive:/snapshots" hive-server --config /etc/hive/config.yaml)
+   "${source_hive[@]}" backup --output /snapshots/company
+   ```
+
+2. Record the printed `manifestSha256` separately. With the source still isolated, export the report and retain its `reportSha256` separately too. The report pauses the source and invalidates access. For a previous snapshot use its original YAML for the target and the current YAML for the source.
+
+   ```bash
+   read -r -p 'Manifest SHA-256 ' manifest
+   "${source_hive[@]}" source-report --input /snapshots/company \
+     --manifest-sha256 "$manifest" --output /snapshots/source.json
+   ```
+
+   If the command stops with `pending-local-pairing`, start the source server with its original worker volume to finish pairing, then stop it and retry the report.
+
+   Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the trusted digests independently.
+
+3. In a new target directory place `docker-compose.yml` and the transferred `archive/`. Set `HIVE_RELEASE` to the source tag. Give the target a unique project name. Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+
+   ```bash
+   set -eo pipefail
+   umask 077
+   export COMPOSE_PROJECT_NAME=hive-recovered
+   mkdir -m 700 config data
+   sudo cp -p archive/config.yaml config/config.yaml
+   sudoedit config/config.yaml
+   sudo chown 10001:10001 config config/config.yaml data
+   sudo chmod 600 config/config.yaml
+   target_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+     -v "$PWD/archive:/snapshots:ro" hive-server --config /etc/hive/config.yaml)
+   read -r -p 'Trusted manifest SHA-256 ' manifest
+   read -r -p 'Trusted report SHA-256 ' report
+   "${target_hive[@]}" restore --input /snapshots/company --manifest-sha256 "$manifest"
+   read -rs -p 'New target portal secret ' portal_secret
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" recover-owner
+   ```
+
+4. Confirm that the source is isolated and all outstanding effects have been reviewed before running these commands. Leave the target paused if either condition is uncertain. A changed or removed source destination stays disabled. For a configuration mismatch, restore the matching provider settings or explicitly replace `--confirm-access` with `--disable-providers` to continue with provider access disabled.
+
+   ```bash
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" reconcile \
+     --report /snapshots/source.json --report-sha256 "$report" \
+     --source-isolated --effects-settled --confirm-access
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" resume --report-sha256 "$report"
+   unset portal_secret
+   docker compose -f docker-compose.yml up -d --wait hive-server
+   ```
+
+5. Sign in through the target SSH tunnel. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `docker compose -f docker-compose.yml up -d hive-runner` in the same target project. Reissue any needed agent, MCP and additional runner credentials. Review provider access and enable automation explicitly. Keep the source offline.
+
+If a provider save is interrupted, restart with the original directory. Hive cancels an unpublished edit or completes a published edit once. A third version blocks settlement. Restore the matching old or new file before restarting. Collect each service's JSON logs separately with [the collector](../scripts/collect-logs.py). Share only sanitized diagnostics. See [the design decision](adr/0015-portable-host.md).
+
+## Existing and manual installations
+
 ## Start the company
 
 ```bash
@@ -242,7 +344,7 @@ Mint fresh MCP credentials for the owner and agents that still need them. Confir
 
 ## Verify the installation
 
-Use Node 24.5 or newer and OpenSSL. Install the web and runner dependencies, install Chromium for Playwright and build the host release binary at `server/target/release/hive`. From the repository root, export `HIVE_TEST_CLAUDE` as the absolute path to the verified executable and `HIVE_SESSION_BINARY="$PWD/server/target/release/hive-session"`. Run `bash tests/self-host/compose-smoke.sh`. This creates a unique local project with synthetic secrets, an HTTPS fixture and no paid provider requests. It checks the browser, API, independent MCP client, container isolation, key reuse, recovery and reverse cutover. When Docker Desktop cannot bind the checkout, the drill alone uses Compose configs and environment-backed synthetic secrets in writable test containers. Keep the production services on a local Linux engine with file mounts.
+Use Node 24.5 or newer and OpenSSL. Install the web and runner dependencies, install Chromium for Playwright and build the host release binary at `server/target/release/hive`. From the repository root run `bash scripts/install-claude.sh 2.1.347 "$HOME/hive-test-cli"` with a new private output directory. Keep the complete signed installer output together, including `signer.asc`, `manifest.json`, `manifest.json.sig` and `claude`. Export `HIVE_TEST_CLAUDE="$HOME/hive-test-cli/claude"` and `HIVE_SESSION_BINARY="$PWD/server/target/release/hive-session"`. Run `bash tests/self-host/compose-smoke.sh`. This creates a unique local project with synthetic secrets, an HTTPS fixture and no paid provider requests. It checks the browser, API, independent MCP client, container isolation, key reuse, recovery and reverse cutover. When Docker Desktop cannot bind the checkout, the drill alone uses Compose configs and environment-backed synthetic secrets in writable test containers. Keep the production services on a local Linux engine with file mounts.
 
 For independent host proof on Ubuntu 24.04 x86-64, use Node 24.5 or newer, current signed Ubuntu package indexes, `mkfs.ext4`, a built release and installed runner dependencies. Run `bash tests/self-host/two-host-smoke.sh` from the repository root. It extracts distribution QEMU and kernel packages under a private temporary directory without installing system packages. Software emulation boots two guests with distinct disks and boot IDs. They reach a controlled HTTPS service and transfer a Work attachment through Hive. The drill exercises lost contact, revocation and recovery before removing its guest files. No KVM or external provider account is needed.
 

@@ -17,3 +17,5 @@ Compile the live assets into the executable and validate references during the b
 The owner requires automated validation before release. [The testing decision](0004-test-driven-development-and-ci.md) now includes separate 90% executable-line floors across all production frontend and backend code. Unit and integration coverage supports that gate. Production browser and MCP journeys remain required. Coverage cannot establish that all possible behavior is correct, so concurrency, failure and recovery cases have explicit acceptance tests.
 
 [Service setup and diagnosis](../../server/README.md) · [Source issue #6](https://github.com/markhuangai/hive/issues/6)
+
+[Portable hosting](0015-portable-host.md) qualifies this decision for new YAML installations.

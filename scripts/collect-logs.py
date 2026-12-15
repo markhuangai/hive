@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 FIELDS = {
-    "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
+    "upstreamRequestId", "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
     "compatible", "toolCount", "hiveToolCount", "streamStage", "reapedCount",
     "bindingId", "bindingVersion", "grantRevision", "modelCount", "page", "protocol",
     "cliVersion", "buildRevision", "protocolVersion", "occupied", "quarantined",

@@ -59,7 +59,7 @@ async function listen() {
         switch (req.url) {
           case '/v1/reserve': {
             const job = assignment.parse(data);
-            if (!job.harness || !job.runnerId || !job.instance) return json(res, 422);
+            if (job.direct || !job.harness || !job.runnerId || !job.instance) return json(res, 422);
             const digest = createHash('sha256').update(JSON.stringify(job)).digest('hex');
             const prior = sessions.get(job.attemptId);
             if (prior)

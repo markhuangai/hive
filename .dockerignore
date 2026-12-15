@@ -32,3 +32,6 @@ runners/**
 !runners/claude/src/*.ts
 !runners/claude/CODEX-LICENSE
 !runners/claude/CODEX-NOTICE
+!scripts/
+scripts/**
+!scripts/install-claude.sh

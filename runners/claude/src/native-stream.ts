@@ -29,7 +29,7 @@ export async function* nativeStream(
   job: Start,
   record: (cost: ReturnType<typeof estimate>, terminal: boolean) => void | Promise<void>,
 ) {
-  if (!job.price) throw new RunFailure('price-required');
+  if (!job.price && !job.direct) throw new RunFailure('price-required');
   const price = job.price;
   let bytes = 0;
   let start: z.infer<typeof messages> | undefined;
@@ -76,7 +76,10 @@ export async function* nativeStream(
         usage = estimate(price, {
           prompt_tokens: v.input_tokens + cache + write,
           completion_tokens: parseUsage(count, data.usage?.output_tokens),
-          prompt_tokens_details: { cached_tokens: cache, cache_write_tokens: write },
+          prompt_tokens_details: {
+            cached_tokens: cache,
+            cache_write_tokens: write,
+          },
         });
         terminal = data.delta.stop_reason !== 'tool_use';
       } else if (data.type === 'message_stop') complete = true;

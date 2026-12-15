@@ -16,9 +16,14 @@ const Runner = z.object({
   compatible: z.boolean(),
   occupied: z.int().nonnegative(),
   quarantined: z.int().nonnegative(),
+  localOnly: z.boolean().optional(),
+  assignedAgents: z.array(z.string()).optional(),
   assignments: z.array(z.string()),
 });
-const Inventory = z.object({ runners: z.array(Runner) });
+const Inventory = z.object({
+  runners: z.array(Runner),
+  canReplaceLocal: z.boolean().default(false),
+});
 const Receipt = z.object({
   id: z.uuid(),
   token: z
@@ -28,7 +33,8 @@ const Receipt = z.object({
 });
 
 export function RemoteRunners() {
-  const [rows, setRows] = useState<z.infer<typeof Runner>[]>();
+  const [inventory, setInventory] = useState<z.infer<typeof Inventory>>();
+  const rows = inventory?.runners;
   const [issued, setIssued] = useState<z.infer<typeof Receipt> | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
@@ -38,11 +44,13 @@ export function RemoteRunners() {
   async function refresh() {
     const revision = ++stamp.current;
     try {
-      const { runners } = await request('/api/runners', Inventory);
+      const result = await request('/api/runners', Inventory);
       if (stamp.current !== revision) return;
       setOffline(false);
-      setRows(runners);
-      setIssued((item) => (runners.some((r) => r.id === item?.id && !r.revoked) ? item : null));
+      setInventory(result);
+      setIssued((item) =>
+        result.runners.some((r) => r.id === item?.id && !r.revoked) ? item : null,
+      );
     } catch {
       if (stamp.current === revision) setOffline(true);
     }
@@ -67,7 +75,8 @@ export function RemoteRunners() {
   }, []);
 
   async function change(
-    edit: { action: 'enroll'; name: string } | { action: 'revoke'; id: string },
+    edit:
+      { action: 'replace' } | { action: 'enroll'; name: string } | { action: 'revoke'; id: string },
   ) {
     if (busy) return;
     setBusy(true);
@@ -82,7 +91,9 @@ export function RemoteRunners() {
       if (edit.action === 'enroll') setIssued(receipt);
     } catch (error) {
       if (error instanceof AccessFailure && !error.unconfirmed) {
-        const action = edit.action === 'enroll' ? 'enrollment' : 'revocation';
+        const action = { enroll: 'enrollment', replace: 'pairing', revoke: 'revocation' }[
+          edit.action
+        ];
         const reason =
           error.code === 'unauthenticated'
             ? 'Sign in again to manage runners.'
@@ -167,6 +178,15 @@ export function RemoteRunners() {
                     ? 'Online'
                     : 'Offline'}
           </p>
+          {row.revoked && row.localOnly && inventory?.canReplaceLocal && (
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => void change({ action: 'replace' })}
+            >
+              Replace local pairing
+            </button>
+          )}
           {!row.revoked && (
             <>
               <p>
@@ -182,7 +202,9 @@ export function RemoteRunners() {
                   'Waiting for capabilities'
                 )}
               </p>
-              {row.assignments.length > 0 && <p>Assigned tickets · {row.assignments.join(', ')}</p>}
+              {row.assignments.length > 0 && (
+                <p>Assigned tickets · {(row.assignedAgents ?? row.assignments).join(', ')}</p>
+              )}
               <button
                 className="btn"
                 disabled={busy}

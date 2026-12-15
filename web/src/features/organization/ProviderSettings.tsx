@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { z } from 'zod';
 import type { Agent, AgentId } from '../agents/agent';
+import { PortableSettings } from './PortableSettings';
 import { ModelSettings } from './ModelSettings';
 import { ProviderForm } from '../agents/ProviderForm';
 import type { Organization } from './reporting';
@@ -635,7 +636,26 @@ export function ProviderSettings({
     <section className="provider-area" aria-label={agent ? 'Provider settings' : 'Settings'}>
       {agent ? <h2>Provider settings</h2> : <h1>Settings</h1>}
       <ControlFeedback controls={controls} label="settings" />
-      {catalog && catalog.companyId === organization.companyId && (
+      {catalog?.portable && catalog.companyId === organization.companyId && (
+        <fieldset
+          className="provider-area"
+          key={
+            agent
+              ? catalog.revision
+              : JSON.stringify(catalog.connections.map((c) => [c.id, c.revision]))
+          }
+          disabled={controls.locked || catalog.paused}
+        >
+          {catalog.paused && <p>{explain('paused')}</p>}
+          <PortableSettings
+            catalog={catalog}
+            agent={agent}
+            save={save}
+            refresh={controls.refresh}
+          />
+        </fieldset>
+      )}
+      {catalog && !catalog.portable && catalog.companyId === organization.companyId && (
         <>
           <div>
             Host relay · {catalog.runnerAvailable ? 'Online' : 'Offline'}

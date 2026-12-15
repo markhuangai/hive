@@ -38,3 +38,5 @@ For v2, verify the v1 schema and migration history before writing. Apply the rem
 Refuse a v1 database on v3 before any write. Tell the operator to upgrade through v2 first. Keep the current SQLx chain intact until the first major transition.
 
 Take a stopped backup before upgrading. Restore snapshots with the matching application, schema and migration history. For rollback, restore the pre-upgrade backup with its original images in an isolated target. Keep automation paused during recovery, reconcile uncertain work and later denials, and require fresh enrollment and grants.
+
+[Portable hosting](0015-portable-host.md) qualifies this decision for new YAML installations.

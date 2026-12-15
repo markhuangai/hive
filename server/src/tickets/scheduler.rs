@@ -23,16 +23,18 @@ async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<Candidate>> {
                a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS priority
          FROM ticket_actions a
          JOIN tickets t ON t.id=a.ticket_id
-         JOIN agent_bindings b ON b.agent_id=a.actor AND b.enabled
+         JOIN effective_bindings b ON b.agent_id=a.actor AND b.enabled
          JOIN hive_runtime h ON NOT h.paused
          JOIN provider_connections c ON c.id=b.connection_id AND c.enabled
-         AND EXISTS(SELECT 1 FROM model_prices p WHERE p.connection_id=c.id
-             AND p.destination_revision=c.destination_revision AND p.model=b.model)
-         JOIN provider_keys k ON k.id=b.key_id AND NOT k.revoked AND k.recovery_key_id=h.recovery_key_id
-         JOIN provider_approvals p ON p.connection_id=c.id AND p.key_id=k.id
-            AND p.destination_revision=c.destination_revision AND b.destination_revision=c.destination_revision
-         WHERE (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
-            SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=a.actor)))
+         AND b.destination_revision=c.destination_revision
+         WHERE NOT EXISTS(SELECT 1 FROM portable_pending) AND (
+           EXISTS(SELECT 1 FROM eligible_models m WHERE m.connection_id=c.id AND m.model=b.model)
+           OR EXISTS(SELECT 1 FROM provider_keys k JOIN provider_approvals p ON p.key_id=k.id
+             JOIN model_prices m ON m.connection_id=c.id AND m.destination_revision=c.destination_revision AND m.model=b.model
+             WHERE k.id=b.key_id AND NOT k.revoked AND k.recovery_key_id=h.recovery_key_id
+             AND p.connection_id=c.id AND p.destination_revision=c.destination_revision
+             AND (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
+               SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=a.actor)))))
          AND a.paused=0 AND (a.slot IS NULL OR (
            SELECT r.status='retry' OR (r.status='completed' AND r.tool='ticket_message_append'
              AND EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=a.ticket_id
@@ -84,7 +86,7 @@ pub async fn reserve(
             Err(error) => {
                 let connection = providers::connection(&mut tx, &binding.connection_id).await?;
                 let version: i64 =
-                    sqlx::query_scalar("SELECT version FROM provider_keys WHERE id=?")
+                    sqlx::query_scalar("SELECT version FROM provider_keys WHERE id=?1 UNION ALL SELECT destination_revision FROM provider_connections WHERE id=?1")
                         .bind(&binding.key_id)
                         .fetch_one(&mut *tx)
                         .await?;
@@ -288,6 +290,9 @@ pub async fn reserve(
                 "keyVersion":access.version,
             }),
         );
+        if binding.budget.is_none() {
+            job["direct"] = json!(true);
+        }
         job["instance"] = json!(worker.instance);
         job["runnerId"] = json!(worker.id);
         job["runnerEpoch"] = json!(worker.epoch);

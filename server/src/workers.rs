@@ -42,13 +42,16 @@ struct Inventory {
     shell: bool,
     claude: bool,
     openai: bool,
+    local_only: bool,
+    assigned_agents: sqlx::types::Json<Vec<String>>,
     assignments: sqlx::types::Json<Vec<String>>,
 }
 
 pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
     providers::owner(principal)?;
     let runners = sqlx::query_as::<_, Inventory>(
-        "SELECT id,name,token_digest IS NULL revoked,
+        "SELECT id,name,local_only,token_digest IS NULL revoked,
+        (SELECT json_group_array(a.name || ' · ' || r.ticket_key) FROM runtime_attempts r JOIN agents a ON a.id=r.agent_id WHERE r.runner_id=w.id AND r.status IN ('starting','running','cancelling')) assigned_agents,
         token_digest IS NOT NULL AND lease_until>unixepoch() available,
         epoch,capacity,occupied,quarantined,compatible,harness,cli_version,build_revision,protocol_version,workspace,shell,claude,openai,
         (SELECT json_group_array(r.ticket_key) FROM runtime_attempts r WHERE r.runner_id=w.id
@@ -69,10 +72,12 @@ pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
 )]
 pub enum Edit {
     Enroll { operation_id: Uuid, name: String },
+    Replace { operation_id: Uuid },
     Revoke { operation_id: Uuid, id: Uuid },
 }
 
 pub async fn edit(
+    link: Option<&std::path::Path>,
     pool: &SqlitePool,
     principal: &Principal,
     input: Edit,
@@ -80,9 +85,9 @@ pub async fn edit(
 ) -> Result<Value> {
     providers::owner(principal)?;
     let key = match &input {
-        Edit::Enroll { operation_id, .. } | Edit::Revoke { operation_id, .. } => {
-            operation_id.to_string()
-        }
+        Edit::Replace { operation_id }
+        | Edit::Enroll { operation_id, .. }
+        | Edit::Revoke { operation_id, .. } => operation_id.to_string(),
     };
     let intent = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -96,12 +101,33 @@ pub async fn edit(
         if prior != intent {
             return Err(Error("operation-id-conflict"));
         }
+        if matches!(input, Edit::Replace { .. }) {
+            tx.commit().await?;
+            publish_local(pool, link.ok_or(Error("owner-required"))?, op).await?;
+        }
         return Ok(json!({"id":id}));
     }
     let mut response = json!({});
     let mut receipts = vec![];
     let mut revoked = None;
+    let mut cleanup = None;
     let (id, outcome) = match input {
+        Edit::Replace { .. } => {
+            if providers::state(&mut tx).await?.paused {
+                return Err(Error("paused"));
+            }
+            (
+                pair_local(
+                    &mut tx,
+                    link.ok_or(Error("owner-required"))?,
+                    false,
+                    true,
+                    op,
+                )
+                .await?,
+                "paired",
+            )
+        }
         Edit::Enroll { name, .. } => {
             let name = name.trim();
             if name.is_empty() || name.chars().count() > 80 || name.contains(char::is_control) {
@@ -112,7 +138,7 @@ pub async fn edit(
             }
             let id = Uuid::new_v4().to_string();
             let credential = db::secret().map_err(|_| Error("entropy-failed"))?;
-            sqlx::query("INSERT INTO remote_runners(id,name,token_digest) VALUES(?,?,?)")
+            sqlx::query("INSERT INTO remote_runners(id,name,token_digest,name_pending) VALUES(?,?,?,EXISTS(SELECT 1 FROM portable_store))")
                 .bind(&id)
                 .bind(name)
                 .bind(db::digest(&credential))
@@ -123,6 +149,9 @@ pub async fn edit(
         }
         Edit::Revoke { id, .. } => {
             let id = id.to_string();
+            cleanup = sqlx::query_as::<_, (String, Vec<u8>)>(
+                "SELECT p.staging,w.token_digest FROM local_publication p JOIN remote_runners w ON w.id=p.runner_id WHERE w.id=? AND w.local_only AND w.token_digest IS NOT NULL",
+            ).bind(&id).fetch_optional(&mut *tx).await?;
             revoked = sqlx::query_as::<_, (i64, i64)>(
                 "SELECT epoch,lease_until FROM remote_runners WHERE id=?",
             )
@@ -141,6 +170,10 @@ pub async fn edit(
             {
                 return Err(Error("not-found"));
             }
+            sqlx::query("DELETE FROM local_publication WHERE runner_id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
             receipts = fence(&mut tx, &id, "runner-revoked").await?;
             (id, "revoked")
         }
@@ -153,6 +186,23 @@ pub async fn edit(
         .await?;
     tx.commit().await?;
     finish_relays(receipts, op);
+    if let Some((staging, digest)) = cleanup {
+        let cleaned = link.is_some_and(|dir| {
+            let path = dir.join(&staging);
+            staging.starts_with(".tmp")
+                && !staging.contains('/')
+                && valid_link(&path, &digest)
+                && std::fs::remove_file(path)
+                    .and_then(|_| std::fs::File::open(dir)?.sync_all())
+                    .is_ok()
+        });
+        if !cleaned {
+            runtime_event!(op,tracing::Level::WARN,event="runner.pair",runnerId=%id,operationId=%key,reason="link-cleanup",outcome="revoked",committed=true);
+        }
+    }
+    if outcome == "paired" {
+        publish_local(pool, link.ok_or(Error("owner-required"))?, op).await?;
+    }
     response["id"] = json!(id);
     if let Some((epoch, lease)) = revoked {
         runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),runnerEpoch=epoch,leaseUntil=lease,reason="runner-revoked",outcome,committed=true);
@@ -175,11 +225,10 @@ fn finish_relays(receipts: Vec<runtime::ExitReceipt>, op: &Operation) {
 
 pub(super) fn release_relays(ids: Vec<String>) {
     // A slow adapter must not hold up lease expiry or the next heartbeat.
+    let Some(adapter) = Adapter::configured() else {
+        return;
+    };
     tokio::spawn(async move {
-        let Some(adapter) = Adapter::configured() else {
-            tracing::warn!(target:"hive",event="runtime.exit",reason="runner-offline");
-            return;
-        };
         for batch in ids.chunks(4096) {
             if !matches!(adapter.call::<Value>("release", Some(&json!(batch))).await, Ok(r) if r["ok"]==true)
             {
@@ -272,12 +321,15 @@ async fn authenticate(
     let secret = header(h, "x-hive-runner")
         .filter(|s| db::valid_secret(s))
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let id = sqlx::query_scalar::<_, String>("SELECT id FROM remote_runners WHERE token_digest=?")
-        .bind(db::digest(secret))
-        .fetch_optional(&app.pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM remote_runners WHERE token_digest=? AND (local_only=0 OR ?)",
+    )
+    .bind(db::digest(secret))
+    .bind(app.local_transport)
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
     let instance = header(h, "x-hive-instance")
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or(StatusCode::BAD_REQUEST)?
@@ -297,7 +349,12 @@ pub fn routes(
     app: AppState,
     config: rmcp::transport::streamable_http_server::StreamableHttpServerConfig,
 ) -> Router<AppState> {
-    Router::new().nest(
+    let routes = if app.portable.is_some() {
+        crate::inference::routes(&app).route_layer(from_fn_with_state(app.clone(), authenticate))
+    } else {
+        Router::new()
+    };
+    routes.nest(
         "/runner",
         runtime::callbacks(&app, Some(config))
             .route("/v1/poll", post(poll))
@@ -324,6 +381,7 @@ pub enum Harness {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Heartbeat {
+    name: Option<String>,
     capacity: i64,
     occupied: i64,
     quarantined: i64,
@@ -395,7 +453,34 @@ async fn heartbeat(
     }
     let configured = std::env::var("HIVE_BUILD_REVISION").ok();
     let revision = option_env!("HIVE_BUILD_REVISION").or(configured.as_deref());
-    let compatible = input.protocol_version == 1 && revision == Some(input.build_revision.as_str());
+    let direct = app.portable.is_some();
+    if direct {
+        let name = input
+            .name
+            .as_deref()
+            .filter(|n| {
+                !n.is_empty()
+                    && n.trim() == *n
+                    && n.chars().count() <= 80
+                    && !n.contains(char::is_control)
+            })
+            .ok_or(Error("invalid-runner-name"))?;
+        if sqlx::query(
+            "UPDATE remote_runners SET name_pending=0 WHERE id=? AND name=? AND local_only=?",
+        )
+        .bind(&worker.id)
+        .bind(name)
+        .bind(app.local_transport)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            != 1
+        {
+            return Err(Error("runner-name-mismatch"));
+        }
+    }
+    let compatible = input.protocol_version == (if direct { 2 } else { 1 })
+        && revision == Some(input.build_revision.as_str());
     let until = if compatible { now + LEASE } else { 0 };
     let capacity = if compatible { input.capacity } else { 0 };
     let claude = input.harness == Harness::Claude;
@@ -484,13 +569,18 @@ async fn heartbeat(
             buildRevision=%input.build_revision,cliVersion=%input.cli_version,protocolVersion=input.protocol_version,activeCount=input.active.len(),capabilities=%json!({"harness":input.harness,"occupied":input.occupied,"quarantined":input.quarantined}),outcome="online");
     }
     let mut job = None;
+    let adapter = if direct { None } else { Adapter::configured() };
     if input.occupied + input.quarantined < input.capacity
-        && let Some(adapter) = Adapter::configured()
-        && adapter.status().await.is_ok()
+        && (direct
+            || if let Some(a) = &adapter {
+                a.status().await.is_ok()
+            } else {
+                false
+            })
     {
         let op = Operation::new(app.instance_id.clone(), None, "runner", "claim");
         // A failed dispatch must not discard the committed lease, reports or cancellation list.
-        match assign(app, worker, &adapter, &op, poll_started_ms).await {
+        match assign(app, worker, adapter.as_ref(), &op, poll_started_ms).await {
             Ok(assignment) => job = assignment,
             Err(error) => {
                 runtime_event!(op,tracing::Level::ERROR,event="runtime.start",runnerId=%worker.id,reason=error.0,outcome="failed")
@@ -505,7 +595,7 @@ async fn heartbeat(
 async fn assign(
     app: &AppState,
     worker: &Worker,
-    adapter: &Adapter,
+    adapter: Option<&Adapter>,
     op: &Operation,
     poll_started_ms: i128,
 ) -> Result<Option<Value>> {
@@ -518,8 +608,11 @@ async fn assign(
     let deadline = assignment["leaseUntil"]
         .as_i64()
         .ok_or(Error("invalid-assignment"))?;
-    let reserved =
-        matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true);
+    let reserved = if let Some(adapter) = adapter {
+        matches!(adapter.call::<Value>("reserve",Some(&assignment)).await,Ok(r) if r["ok"]==true)
+    } else {
+        app.portable.is_some()
+    };
     let mut tx = app.pool.begin_with("BEGIN IMMEDIATE").await?;
     let admission = if reserved {
         let scope =
@@ -624,4 +717,149 @@ async fn cleaning_load_and_quarantine_prefer_the_idle_worker() {
             .await
             .unwrap()
     );
+}
+
+pub async fn pair_local(
+    tx: &mut SqliteConnection,
+    dir: &std::path::Path,
+    fresh: bool,
+    replace: bool,
+    op: &Operation,
+) -> Result<String> {
+    use std::io::Write;
+    let id: Option<String> = sqlx::query_scalar("SELECT local_runner FROM portable_store")
+        .fetch_one(&mut *tx)
+        .await?;
+    let path = dir.join("identity");
+    let id = match id {
+        Some(id) => id,
+        None if fresh || replace => {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO remote_runners(id,name,local_only) VALUES(?,'Local Claude',1)",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE portable_store SET local_runner=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            id
+        }
+        None => return Err(Error("standalone-store-requires-standalone-server")),
+    };
+    if !fresh && !replace {
+        return Ok(id);
+    }
+    if fresh && path.try_exists().map_err(|_| Error("link-unavailable"))? {
+        return Err(Error("occupied-worker-link"));
+    }
+    let credential = db::secret().map_err(|_| Error("entropy-failed"))?;
+    let mut staging =
+        tempfile::NamedTempFile::new_in(dir).map_err(|_| Error("link-unavailable"))?;
+    staging
+        .write_all(credential.as_bytes())
+        .and_then(|_| staging.as_file().sync_all())
+        .map_err(|_| Error("link-write"))?;
+    let name = staging
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error("link-write"))?
+        .to_owned();
+    if sqlx::query("UPDATE remote_runners SET token_digest=?,epoch=epoch+1,instance=NULL,lease_until=0 WHERE id=? AND local_only AND token_digest IS NULL")
+        .bind(db::digest(&credential)).bind(&id).execute(&mut *tx).await?.rows_affected()!=1{return Err(Error("revoke-local-first"))}
+    sqlx::query("INSERT INTO local_publication VALUES(1,?,?)")
+        .bind(&id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    staging.keep().map_err(|_| Error("link-write"))?;
+    std::fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| Error("link-sync"))?;
+    runtime_event!(op,tracing::Level::INFO,event="runner.pair",runnerId=%id,outcome="pending");
+    Ok(id)
+}
+
+fn valid_link(path: &std::path::Path, proof: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() == 43 && m.mode() & 0o077 == 0)
+        && std::fs::read_to_string(path)
+            .is_ok_and(|s| db::digest(&zeroize::Zeroizing::new(s)) == proof)
+}
+pub async fn publish_local(pool: &SqlitePool, dir: &std::path::Path, op: &Operation) -> Result<()> {
+    use std::fs;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (id,proof,staging)=sqlx::query_as::<_,(String,Option<Vec<u8>>,Option<String>)>(
+        "SELECT w.id,w.token_digest,p.staging FROM portable_store s JOIN remote_runners w ON w.id=s.local_runner AND w.local_only LEFT JOIN local_publication p ON p.runner_id=w.id"
+    ).fetch_one(&mut *tx).await?;
+    let Some(proof) = proof else { return Ok(()) };
+    let target = dir.join("identity");
+    let valid = |path: &std::path::Path| valid_link(path, &proof);
+    if let Some(name) = staging {
+        if !name.starts_with(".tmp") || name.contains('/') {
+            return Err(Error("link-write"));
+        }
+        let source = dir.join(name);
+        if valid(&source) {
+            fs::rename(source, &target).map_err(|_| Error("link-write"))?;
+        }
+        if !valid(&target) {
+            return Err(Error("link-unavailable"));
+        }
+        fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error("link-sync"))?;
+        sqlx::query("DELETE FROM local_publication")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if valid(&target) {
+        runtime_event!(op,tracing::Level::INFO,event="runner.pair",runnerId=%id,outcome="ready",committed=true);
+    } else {
+        runtime_event!(op,tracing::Level::WARN,event="runner.pair",runnerId=%id,outcome="offline",reason="link-mismatch");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoke_interrupted_local_publication_removes_only_its_private_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open(dir.path()).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO portable_store(singleton,document_hash) VALUES(1,randomblob(32))")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let op = Operation::new("test".into(), None, "runner", "pair");
+    let id = pair_local(&mut tx, dir.path(), true, false, &op)
+        .await
+        .unwrap();
+    let file: String = sqlx::query_scalar("SELECT staging FROM local_publication")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let other = dir.path().join(".tmp-unrelated");
+    std::fs::write(&other, []).unwrap();
+    assert!(dir.path().join(&file).exists());
+    edit(
+        Some(dir.path()),
+        &pool,
+        &Principal::Owner {
+            owner_id: "owner".into(),
+        },
+        Edit::Revoke {
+            operation_id: Uuid::new_v4(),
+            id: Uuid::parse_str(&id).unwrap(),
+        },
+        &op,
+    )
+    .await
+    .unwrap();
+    assert!(other.exists() && !dir.path().join(file).exists());
 }

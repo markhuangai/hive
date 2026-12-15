@@ -1,3 +1,13 @@
+SELECT 1 FROM portable_pending
+UNION ALL SELECT 1 FROM local_publication
+UNION ALL SELECT 1 FROM portable_providers WHERE length(verifier)<>32 OR NOT EXISTS(SELECT 1 FROM portable_store)
+UNION ALL SELECT 1 FROM portable_bindings b JOIN provider_connections c ON c.id=b.connection_id WHERE b.enabled AND
+    (NOT c.enabled OR b.destination_revision<>c.destination_revision OR (b.harness='claude')<>(c.protocol='messages')
+    OR NOT EXISTS(SELECT 1 FROM eligible_models m WHERE m.connection_id=b.connection_id AND m.model=b.model))
+UNION ALL SELECT 1 FROM remote_runners w WHERE local_only AND id IS NOT (SELECT local_runner FROM portable_store)
+UNION ALL SELECT 1 FROM portable_store WHERE length(document_hash)<>32 OR EXISTS (SELECT 1 FROM environment_secrets)
+UNION ALL SELECT 1 FROM portable_store WHERE EXISTS (SELECT 1 FROM provider_keys) OR EXISTS (SELECT 1 FROM agent_bindings)
+UNION ALL
 SELECT 1 FROM ticket_messages GROUP BY ticket_id HAVING max(position) <> count(*)
 UNION ALL SELECT 1 FROM ticket_activity GROUP BY ticket_id HAVING max(position) <> count(*)
 UNION ALL SELECT 1 FROM revisions GROUP BY ticket_id HAVING max(number) <> count(*)

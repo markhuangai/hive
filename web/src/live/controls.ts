@@ -108,9 +108,11 @@ export function useControls<T>(
         (expectedRevision === null || value.revision === expectedRevision + 1),
     );
     try {
+      const file = path === '/api/providers' && payload?.kind === 'file';
       const receipt = payload
-        ? await request(path, confirmation, {
+        ? await request(file ? '/api/providers/file' : path, confirmation, {
             ...payload,
+            ...(file ? { kind: undefined } : {}),
             operationId,
             ...(expectedRevision === null ? {} : { expectedRevision }),
           })

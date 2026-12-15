@@ -50,7 +50,7 @@ const BindingSchema = z.object({
   effort: Effort.nullable(),
   maxTurns: z.int().positive(),
   seconds: z.int().positive(),
-  budget: z.number().positive(),
+  budget: z.number().positive().nullable(),
   enabled: z.boolean(),
   destinationRevision: Revision,
   levels: z.array(Effort),
@@ -76,6 +76,17 @@ export type RateSheet = z.infer<typeof Rates>;
 const Match = z.object({ connectionId: Id, destinationRevision: Revision, model: Name });
 const ModelList = z.object({ models: z.array(Name).max(4096) });
 export const CatalogSchema = z.object({
+  portable: z.boolean().optional(),
+  configured: z
+    .array(
+      z.object({
+        id: Id,
+        auth: z.enum(['bearer', 'x-api-key']),
+        allowedModels: z.array(z.string()),
+        models: z.array(z.string()).nullable(),
+      }),
+    )
+    .optional(),
   environment: z.array(z.object({ id: Id, name: Name, version: Revision })).optional(),
   environmentGrants: z
     .array(z.object({ id: Id, agentId: AgentIdSchema, runnerId: Id, variable: Name }))
@@ -124,6 +135,21 @@ export type Binding = z.infer<typeof BindingSchema>;
 export type Effort = z.infer<typeof Effort>;
 type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { value: string };
 export type ProviderChange =
+  | { kind: 'file'; removeId: string }
+  | {
+      kind: 'file';
+      id: string | null;
+      name: string;
+      protocol: 'messages' | 'responses';
+      baseUrl: string;
+      apiKey?: string;
+      auth: 'bearer' | 'x-api-key';
+      allowedModels: string[];
+    }
+  | ({ kind: 'direct' } & Pick<
+      Binding,
+      'agentId' | 'connectionId' | 'model' | 'effort' | 'enabled' | 'maxTurns' | 'seconds'
+    >)
   | ({ kind: 'connection'; key?: NewKey } & Omit<Connection, 'revision' | 'destinationRevision'>)
   | { kind: 'remove' | 'revoke'; id: string }
   | { kind: 'key' | 'environment'; key: NewKey }

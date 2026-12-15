@@ -106,6 +106,12 @@ export async function createSession(slot: number) {
   }
 }
 
+export function claudePath() {
+  const version = process.argv[2] === '--claude-version' ? process.argv[3] : undefined;
+  return version && /^\d+\.\d+\.\d+$/.test(version)
+    ? '/usr/local/share/hive-cli/' + version + '/claude'
+    : '/usr/local/bin/claude';
+}
 export async function probe(harness: 'codex' | 'claude', slot = 1) {
   const session = await createSession(slot);
   try {
@@ -129,8 +135,11 @@ export async function probe(harness: 'codex' | 'claude', slot = 1) {
     }
     try {
       return {
-        version: run(harness, ['--version']).trim(),
-        help: run(harness, harness === 'codex' ? ['exec', '--help'] : ['--help']),
+        version: run(harness === 'claude' ? claudePath() : harness, ['--version']).trim(),
+        help: run(
+          harness === 'claude' ? claudePath() : harness,
+          harness === 'codex' ? ['exec', '--help'] : ['--help'],
+        ),
       };
     } catch {
       throw new RunFailure('incompatible-cli');
@@ -173,7 +182,7 @@ export async function runCli(
       CLAUDE_CODE_EFFORT_LEVEL: job.effort ?? 'auto',
     });
     args = [
-      'claude',
+      claudePath(),
       '-p',
       '--verbose',
       '--output-format',

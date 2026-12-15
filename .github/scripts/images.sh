@@ -23,4 +23,5 @@ done
 for harness in codex claude; do
   node tests/self-host/drill.mjs --candidate "$revision" "$harness"
 done
+node tests/self-host/local.mjs "$revision"
 (cd "$dest" && sha256sum --check checksums)

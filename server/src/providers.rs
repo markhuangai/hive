@@ -22,7 +22,9 @@ impl Error {
             | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            "storage-failed" | "corrupt-settings" => StatusCode::INTERNAL_SERVER_ERROR,
+            "storage-failed" | "corrupt-settings" | "config-publication-unconfirmed" => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             "runner-offline" | "runner-timeout" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
         }
@@ -80,7 +82,7 @@ pub struct Binding {
     pub effort: Option<String>,
     pub max_turns: i64,
     pub seconds: i64,
-    pub budget: f64,
+    pub budget: Option<f64>,
     pub enabled: bool,
     pub levels: Json<Vec<String>>,
 }
@@ -162,6 +164,15 @@ enum Change {
         model: String,
         levels: Vec<String>,
     },
+    Direct {
+        agent_id: String,
+        connection_id: Uuid,
+        model: String,
+        effort: Option<String>,
+        max_turns: i64,
+        seconds: i64,
+        enabled: bool,
+    },
     Binding {
         #[serde(skip_serializing_if = "Option::is_none")]
         harness: Option<Harness>,
@@ -204,14 +215,14 @@ pub fn owner(p: &Principal) -> Result<&str> {
         _ => Err(Error("owner-required")),
     }
 }
-fn label(value: &str) -> Result<&str> {
+pub(crate) fn label(value: &str) -> Result<&str> {
     if value.trim().is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
         Err(Error("invalid-input"))
     } else {
         Ok(value.trim())
     }
 }
-fn url(value: &str) -> Result<&str> {
+pub(crate) fn url(value: &str) -> Result<&str> {
     let parsed = url::Url::parse(value).map_err(|_| Error("invalid-url"))?;
     if value.len() > 2048
         || value
@@ -293,7 +304,7 @@ pub(super) async fn release_unused_key(db: &mut SqliteConnection) -> sqlx::Resul
 }
 
 pub async fn binding(db: &mut SqliteConnection, agent: &str) -> Result<Binding> {
-    sqlx::query_as("SELECT * FROM agent_bindings WHERE agent_id=?")
+    sqlx::query_as("SELECT * FROM effective_bindings WHERE agent_id=?")
         .bind(agent)
         .fetch_optional(db)
         .await?
@@ -426,8 +437,8 @@ async fn validate(
     model_id(&b.model)?;
     if !(1..=10000).contains(&b.max_turns)
         || !(1..=86400).contains(&b.seconds)
-        || b.budget <= 0.
-        || !b.budget.is_finite()
+        || b.budget.is_some_and(|v| v <= 0. || !v.is_finite())
+        || b.budget.is_none() != crate::portable::active(db).await?
     {
         return Err(Error("invalid-limits"));
     }
@@ -463,6 +474,21 @@ pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access>
     let c = connection(db, &b.connection_id).await?;
     if c.destination_revision != b.destination_revision {
         return Err(Error("destination-unapproved"));
+    }
+    if crate::portable::active(db).await? {
+        crate::portable::settled(db).await?;
+        validate(db, b, &c, false).await?;
+        if b.key_id != c.id || !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
+            return Err(Error("model-not-allowed"));
+        }
+        return Ok(Access {
+            destination_revision: c.destination_revision,
+            provider: c.provider,
+            price: None,
+            version: c.destination_revision,
+            revision: c.revision,
+            payload: Value::Null,
+        });
     }
     let k = permission(db, &b.agent_id, &b.key_id, &c).await?;
     if state.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
@@ -544,14 +570,18 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         json!({"connectionId":connection,"keyId":key,"models":models.0,"stale":stale,"staleReason":reason})
     ).collect::<Vec<_>>();
     let prices = pricing::read(&mut tx).await?;
+    let portable = crate::portable::active(&mut tx).await?;
+    let configured=sqlx::query_as::<_,(String,String,Json<Vec<String>>,Option<Json<Vec<String>>>)>("SELECT connection_id,auth,allowed,discovered FROM portable_providers JOIN provider_connections ON id=connection_id WHERE enabled OR review_denied")
+        .fetch_all(&mut *tx).await?.into_iter().map(|(id,auth,allowed,models)|json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models})).collect::<Vec<_>>();
+    let available = status.is_some() || (portable && crate::portable::online(&mut tx).await?);
     let mut bindings = vec![];
-    for b in sqlx::query_as::<_, Binding>("SELECT * FROM agent_bindings ORDER BY agent_id")
+    for b in sqlx::query_as::<_, Binding>("SELECT * FROM effective_bindings ORDER BY agent_id")
         .fetch_all(&mut *tx)
         .await?
     {
         let mut item = json!(b);
         let reason = match authorize(&mut tx, &b).await {
-            Ok(_) if status.is_none() => Some("runner-offline"),
+            Ok(_) if !available => Some("runner-offline"),
             Ok(_) => None,
             Err(e) if e.status().is_server_error() => return Err(e),
             Err(e) => Some(e.0),
@@ -565,7 +595,7 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         "vaultId":s.vault_id,
         "revision":s.revision,
         "paused":s.paused,
-        "runnerAvailable":status.is_some(),
+        "runnerAvailable":available,"portable":portable,"configured":configured,
         "publicKey":status.as_ref().map(|v|&v.public_key),
         "recoveryKeyId":status.as_ref().map(|v|&v.key_id),
         "connections":connections,
@@ -907,6 +937,44 @@ async fn save(
             key(db, &id).await?;
             retire_key(db, &id).await?;
         }
+        Change::Direct {
+            agent_id,
+            connection_id,
+            model,
+            effort,
+            max_turns,
+            seconds,
+            enabled,
+        } => {
+            agent(db, &agent_id).await?;
+            let c = connection(db, &connection_id.to_string()).await?;
+            let harness = if c.protocol == Protocol::Messages {
+                Harness::Claude
+            } else {
+                Harness::Codex
+            };
+            let b = Binding {
+                harness: Some(harness),
+                agent_id,
+                connection_id: c.id.clone(),
+                key_id: c.id.clone(),
+                destination_revision: c.destination_revision,
+                model,
+                effort,
+                max_turns,
+                seconds,
+                budget: None,
+                enabled,
+                levels: Json(vec![]),
+            };
+            validate(db, &b, &c, true).await?;
+            if !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
+                return Err(Error("model-not-allowed"));
+            }
+            sqlx::query("INSERT INTO portable_bindings(agent_id,connection_id,destination_revision,model,effort,enabled,harness,max_turns,seconds) VALUES(?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(agent_id) DO UPDATE SET connection_id=excluded.connection_id,destination_revision=excluded.destination_revision,model=excluded.model,effort=excluded.effort,enabled=excluded.enabled,harness=excluded.harness,max_turns=excluded.max_turns,seconds=excluded.seconds")
+              .bind(b.agent_id).bind(c.id).bind(c.destination_revision).bind(b.model).bind(b.effort).bind(enabled).bind(harness).bind(max_turns).bind(seconds).execute(db).await?;
+        }
         Change::Binding {
             harness,
             agent_id,
@@ -933,7 +1001,7 @@ async fn save(
                 effort,
                 max_turns,
                 seconds,
-                budget,
+                budget: Some(budget),
                 enabled,
                 levels: Json(levels),
             };
@@ -965,10 +1033,14 @@ async fn save(
         }
         Change::Off { agent_id } => {
             agent(db, &agent_id).await?;
-            sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id=?")
-                .bind(agent_id)
-                .execute(db)
-                .await?;
+            sqlx::query(if crate::portable::active(db).await? {
+                "UPDATE portable_bindings SET enabled=0 WHERE agent_id=?"
+            } else {
+                "UPDATE agent_bindings SET enabled=0 WHERE agent_id=?"
+            })
+            .bind(agent_id)
+            .execute(db)
+            .await?;
         }
     }
     Ok(None)
@@ -1028,6 +1100,12 @@ pub async fn write(
     }
     if s.revision != expected_revision {
         return Err(Error("stale-revision"));
+    }
+    crate::portable::settled(&mut tx).await?;
+    if !matches!(change, Change::Off { .. })
+        && crate::portable::active(&mut tx).await? != matches!(change, Change::Direct { .. })
+    {
+        return Err(Error("configuration-mode-mismatch"));
     }
     let revision = s.revision + 1;
     if let Change::Connection { name, base_url, .. } = &change {
@@ -1205,7 +1283,7 @@ pub async fn settle(pool: &SqlitePool, p: &Principal, id: Uuid) -> Result<Value>
     let id = id.to_string();
     sqlx::query(
         "INSERT INTO provider_writes VALUES(?,0, x'','cancelled') ON CONFLICT(operation_id) DO
-         UPDATE SET status='cancelled' WHERE status='pending'",
+         UPDATE SET status='cancelled' WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM portable_pending)",
     )
     .bind(&id)
     .execute(pool)

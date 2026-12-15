@@ -2,6 +2,13 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../.."
+fixture=$(dirname "${HIVE_TEST_CLAUDE:?Set HIVE_TEST_CLAUDE to the signed installer output binary}")
+for file in claude signer.asc manifest.json manifest.json.sig; do
+  if [[ ! -r "$fixture/$file" ]]; then
+    echo "Missing signed Claude fixture $file. Run scripts/install-claude.sh first." >&2
+    exit 1
+  fi
+done
 HIVE_PORT=4183 docker compose --env-file /dev/null -f compose.yaml config --format json | python3 -c '
 import json,sys
 app=json.load(sys.stdin)
@@ -16,3 +23,4 @@ node tests/self-host/drill.mjs
 bash tests/self-host/remote-smoke.sh
 bash tests/self-host/compose-roles.sh
 bash tests/self-host/session-smoke.sh
+node tests/self-host/local.mjs

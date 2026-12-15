@@ -265,6 +265,9 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
         .await?;
     sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id IN (SELECT agent_id FROM environment_grants)")
         .execute(&mut *tx).await?;
+    sqlx::query("UPDATE portable_bindings SET enabled=0 WHERE enabled")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM environment_grants")
         .execute(&mut *tx)
         .await?;

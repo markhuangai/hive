@@ -217,6 +217,7 @@ export async function startRunner() {
     await start();
     return {
       url,
+      ca: join(path, 'ca.pem'),
       key,
       environment,
       expectKey,

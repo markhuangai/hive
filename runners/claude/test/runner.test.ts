@@ -273,6 +273,10 @@ test('the host reserves a native ticket prompt larger than one MiB', async (t) =
     instance: randomUUID(),
     runnerId: randomUUID(),
   };
+  assert.equal(
+    (await call('/v1/reserve', { ...job, direct: true, price: null, budget: null })).status,
+    422,
+  );
   assert.equal((await call('/v1/reserve', { ...job, price: null })).status, 422);
   assert.equal((await call('/v1/reserve', { ...job, model: '-bad' })).status, 422);
   assert.equal((await call('/v1/reserve', job)).status, 200);

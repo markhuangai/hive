@@ -33,7 +33,10 @@ const catalogRates = cost.extend({
   tiers: z
     .array(
       cost.extend({
-        tier: z.object({ type: z.literal('context'), size: z.int().nonnegative() }),
+        tier: z.object({
+          type: z.literal('context'),
+          size: z.int().nonnegative(),
+        }),
       }),
     )
     .max(64)
@@ -95,7 +98,10 @@ export async function pricing(data: unknown) {
         .sort((a, b) => a.size - b.size),
     };
     if (!prices.tiers.length && model.cost.context_over_200k)
-      prices.tiers.push({ ...rates(model.cost.context_over_200k), size: 200_000 });
+      prices.tiers.push({
+        ...rates(model.cost.context_over_200k),
+        size: 200_000,
+      });
     tiers.parse(prices.tiers);
     log('info', 'pricing.lookup', {
       ...ids,
@@ -135,7 +141,7 @@ const reported = z.object({
   completion_tokens_details: z.object({ reasoning_tokens: tokens.nullish() }).nullish(),
 });
 
-export function estimate(price: z.infer<typeof priceSchema>, raw: unknown) {
+export function estimate(price: z.infer<typeof priceSchema> | null, raw: unknown) {
   const result = reported.safeParse(raw);
   if (!result.success) throw new ProviderFailure(raw == null ? 'missing-usage' : 'invalid-usage');
   const {
@@ -153,6 +159,11 @@ export function estimate(price: z.infer<typeof priceSchema>, raw: unknown) {
     (total !== undefined && total !== inputTokens + outputTokens)
   )
     throw new ProviderFailure('invalid-usage');
+  if (!price)
+    return {
+      usage: { inputTokens, outputTokens, costUsd: null },
+      details: { cacheRead, cacheWrite, reasoningTokens },
+    };
   const { tiers, ...standard } = price.rates;
   const row = tiers.findLast((tier) => inputTokens >= tier.size) ?? standard;
   const charge = (scale: number) =>

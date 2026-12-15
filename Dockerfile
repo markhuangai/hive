@@ -44,6 +44,9 @@ ENTRYPOINT ["node","src/remote.ts"]
 FROM worker AS claude
 LABEL ai.hive.variant="claude"
 ENV HIVE_HARNESS=claude
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg gpgv jq coreutils && \
+    find /var/lib/apt/lists -mindepth 1 -delete && install -d -m 0755 /usr/local/share/hive-cli
+COPY scripts/install-claude.sh /opt/hive/install-claude.sh
 
 FROM worker AS codex
 LABEL ai.hive.variant="codex"
@@ -53,7 +56,8 @@ COPY runners/claude/CODEX-LICENSE runners/claude/CODEX-NOTICE /usr/share/doc/cod
 
 FROM runtime AS server
 LABEL ai.hive.variant="server"
-RUN install -d -m 0700 -o 10001 -g 10001 /data /snapshots && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && find /var/lib/apt/lists -mindepth 1 -delete && \
+    install -d -m 0700 -o 10001 -g 10001 /data /snapshots && \
     install -d -m 0770 -o 10001 -g 10001 /run/hive /run/workers
 COPY --from=compiled /hive /usr/local/bin/hive
 COPY runners/claude/src/main.ts runners/claude/src/health.ts ./src/

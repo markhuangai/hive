@@ -159,6 +159,8 @@ test('Responses keeps the HTTPS prefix and records usage only after completion',
   const response = await call();
   await buffer(
     nativeStream(response, job, ({ usage }) => {
+      assert.notEqual(usage.costUsd, null);
+      if (usage.costUsd === null) throw new Error('Expected priced usage');
       recorded.push(usage.costUsd);
     }),
   );
@@ -412,4 +414,63 @@ test('a plain-text upstream rejection leaves a terminal relay reason', async () 
     relay.closeAllConnections();
     relay.close();
   }
+});
+
+test('direct native jobs use only the matching Hive endpoint and record unpriced usage', async (t) => {
+  const { gateway } = await import('../src/gateway.ts');
+  const { createServer } = await import('node:http');
+  const directory = await mkdtempDisposable(join(tmpdir(), 'hive-direct-'));
+  t.after(() => directory.remove());
+  const path = join(directory.path, 'worker.sock');
+  const paths: string[] = [];
+  const socket = createServer(async (req, res) => {
+    await buffer(req);
+    paths.push(req.url ?? '');
+    const usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 };
+    const events =
+      req.url === '/v1/messages'
+        ? [
+            { type: 'message_start', message: { usage } },
+            { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage },
+            { type: 'message_stop' },
+          ]
+        : [{ type: 'response.completed', response: { usage, output: [] } }];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+  });
+  socket.listen(path);
+  await once(socket, 'listening');
+  t.after(() => {
+    socket.close();
+    socket.closeAllConnections();
+  });
+  assert.throws(() => assignment.parse({ ...job, price: null, budget: null }));
+  assert.equal(estimate(null, { prompt_tokens: 3, completion_tokens: 4 }).usage.costUsd, null);
+  for (const harness of ['claude', 'codex']) {
+    const codex = harness === 'codex';
+    const direct = assignment.parse({
+      ...job,
+      harness,
+      provider: codex ? 'openai' : 'claude',
+      direct: true,
+      price: null,
+      budget: null,
+    });
+    const bridge = await gateway(path, direct, new AbortController().signal);
+    try {
+      const response = await fetch(bridge.url + (codex ? '/responses' : '/v1/messages'), {
+        method: 'POST',
+        headers: codex
+          ? { authorization: 'Bearer ' + bridge.apiKey }
+          : { 'x-api-key': bridge.apiKey },
+        body: JSON.stringify({ model: job.model, tools: [], stream: true }),
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.deepEqual(bridge.totals, { inputTokens: 3, outputTokens: 4, costUsd: null });
+    } finally {
+      bridge.close();
+    }
+  }
+  assert.deepEqual(paths, ['/v1/messages', '/v1/responses']);
 });
