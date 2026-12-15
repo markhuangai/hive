@@ -18,7 +18,10 @@ export class LiveService {
   collector: ChildProcess | null = null;
   private serviceProcess: MonitoredProcess | null = null;
   private collectorProcess: MonitoredProcess | null = null;
-  constructor(readonly directory: string) {}
+  constructor(
+    readonly directory: string,
+    readonly config?: string,
+  ) {}
 
   private environment: NodeJS.ProcessEnv = {};
   async start(environment = this.environment) {
@@ -34,6 +37,7 @@ export class LiveService {
       this.binary,
       [
         'serve',
+        ...(this.config ? ['--config', this.config] : []),
         '--data-dir',
         this.directory,
         '--listen',

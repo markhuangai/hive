@@ -190,7 +190,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         hiveToolCount = hiveTools.length;
         if (!exactTools(hiveTools, job.tools)) throw new RunFailure('unexpected-tools');
       } else throw new RunFailure('invalid-assignment');
-      if (spent >= job.budget) throw new RunFailure('budget-limit');
+      if (job.budget === null || spent >= job.budget) throw new RunFailure('budget-limit');
       if (inFlight || terminal || turns >= job.maxTurns) throw new RunFailure('unexpected-retry');
       inFlight = true;
       submitting = true;
@@ -264,6 +264,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
             );
             receipt.resume();
             if (receipt.statusCode !== 204) throw new RunFailure('usage-unconfirmed');
+            if (usage.costUsd === null) throw new RunFailure('price-required');
             spent += usage.costUsd;
             confirmedInputTokens += usage.inputTokens;
             confirmedOutputTokens += usage.outputTokens;
@@ -351,7 +352,11 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
   const apiKey = randomBytes(32).toString('base64url');
   const mcpToken = randomBytes(32).toString('base64url');
   let failure: string | undefined;
-  const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  const totals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    costUsd: job.direct ? null : 0,
+  };
   const approved = () => !failure;
   const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
     try {
@@ -359,7 +364,10 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         log(
           'info',
           'runner.bridge',
-          { stage: req.url === '/mcp' ? 'mcp' : 'inference', outcome: 'received' },
+          {
+            stage: req.url === '/mcp' ? 'mcp' : 'inference',
+            outcome: 'received',
+          },
           job,
         );
       if (req.url === '/mcp') {
@@ -405,7 +413,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         job.token,
         signal,
         'POST',
-        '/v1/relay',
+        job.direct ? (codex ? '/v1/responses' : '/v1/messages') : '/v1/relay',
         body,
         headers(req, ['anthropic-beta']),
       );
@@ -413,7 +421,11 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         log(
           response.statusCode === 200 ? 'info' : 'warn',
           'provider.use',
-          { stage: 'worker', status: response.statusCode, outcome: 'response' },
+          {
+            stage: 'worker',
+            status: response.statusCode,
+            outcome: 'response',
+          },
           job,
         );
       if (job.harness && response.statusCode === 200) {
@@ -423,7 +435,8 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
           await pipeline(
             nativeStream(response, job, ({ usage }) => {
               confirmed = true;
-              totals.costUsd += usage.costUsd;
+              if (totals.costUsd !== null && usage.costUsd !== null)
+                totals.costUsd += usage.costUsd;
               totals.inputTokens += usage.inputTokens;
               totals.outputTokens += usage.outputTokens;
             }),
@@ -473,10 +486,17 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         log(
           'error',
           'provider.use',
-          { stage: 'worker', status: response.statusCode, outcome: 'interrupted', reason: failure },
+          {
+            stage: 'worker',
+            status: response.statusCode,
+            outcome: 'interrupted',
+            reason: failure,
+          },
           job,
         );
-        return json(res, 400, { error: { type: 'invalid_request_error', message: failure } });
+        return json(res, 400, {
+          error: { type: 'invalid_request_error', message: failure },
+        });
       }
       {
         if (!response.headers['retry-after']) {

@@ -35,7 +35,8 @@ export const start = z.object({
   generation: z.int().positive(),
   maxTurns: z.int().positive().max(10000),
   seconds: z.int().positive().max(86400),
-  budget: z.number().positive(),
+  direct: z.literal(true).optional(),
+  budget: z.number().positive().nullable(),
   tools: z
     .array(
       z
@@ -60,7 +61,9 @@ export const start = z.object({
 export type Start = z.infer<typeof start>;
 export const assignment = start.refine(
   (job) =>
-    job.price !== null &&
+    (job.direct
+      ? !!job.harness && job.price === null && job.budget === null
+      : job.price !== null && job.budget !== null) &&
     new Set(job.tools).size === job.tools.length &&
     (job.provider === 'claude'
       ? job.effort === null || effort.safeParse(job.effort).success
@@ -74,7 +77,7 @@ export type Result = {
   kind: 'result' | 'failure';
   reason: string;
   subtype?: string;
-  usage?: { inputTokens: number; outputTokens: number; costUsd: number };
+  usage?: { inputTokens: number; outputTokens: number; costUsd: number | null };
 };
 export type Receipt = (Result | { kind: 'exit'; reason: string }) & {
   sequence: number;

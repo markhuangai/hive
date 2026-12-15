@@ -186,13 +186,20 @@ fn password() -> Result<Zeroizing<String>> {
     Ok(password)
 }
 
-async fn recover_owner(pool: &SqlitePool) -> Result<()> {
+async fn recover_owner(
+    pool: &SqlitePool,
+    settings: Option<&crate::portable::Settings>,
+) -> Result<()> {
     let previous: Option<String> =
         sqlx::query_scalar("SELECT previous_password_hash FROM recovery WHERE singleton=1")
             .fetch_one(pool)
             .await?;
     let previous = previous.ok_or(Error("owner-already-recovered"))?;
     let password = password()?;
+    require(
+        settings.is_none_or(|s| s.matches_secret(&password)),
+        "recovery-portal-mismatch",
+    )?;
     require(
         !db::verify_password(&password, &previous),
         "choose-a-new-password",
@@ -258,7 +265,11 @@ macro_rules! log_stage {
 }
 use log_stage;
 
-pub async fn run(command: Command, op: &Operation) -> RuntimeResult {
+pub async fn run(
+    command: Command,
+    op: &Operation,
+    settings: Option<&crate::portable::Settings>,
+) -> RuntimeResult {
     let stage = match command {
         Command::Backup { .. } => "backup",
         Command::Restore { .. } => "restore",
@@ -267,7 +278,7 @@ pub async fn run(command: Command, op: &Operation) -> RuntimeResult {
         Command::Reconcile { .. } => "reconcile",
         Command::Resume { .. } => "resume",
     };
-    if let Err(Error(reason)) = execute(command, op).await {
+    if let Err(Error(reason)) = execute(command, op, settings).await {
         let level = if matches!(stage, "resume" | "reconcile" | "recover-owner") {
             tracing::Level::WARN
         } else {
@@ -304,7 +315,11 @@ pub async fn run(command: Command, op: &Operation) -> RuntimeResult {
     Ok(())
 }
 
-async fn execute(command: Command, op: &Operation) -> Result<()> {
+async fn execute(
+    command: Command,
+    op: &Operation,
+    settings: Option<&crate::portable::Settings>,
+) -> Result<()> {
     let path = match &command {
         Command::Backup { store, output } => {
             return snapshot::backup(&store.data_dir, output, op).await;
@@ -320,8 +335,47 @@ async fn execute(command: Command, op: &Operation) -> Result<()> {
         return snapshot::restore(&path, &snapshot, op).await;
     }
     let pool = open(&path.join(DATABASE), false).await?;
+    let portable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM portable_store)")
+        .fetch_one(&pool)
+        .await?;
+    require(
+        portable == settings.is_some(),
+        "configuration-mode-mismatch",
+    )?;
+    if let Some(settings) = settings {
+        require(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM portable_pending)")
+                .fetch_one(&pool)
+                .await?,
+            "pending-config-write",
+        )?;
+        if !matches!(command, Command::RecoverOwner { .. }) {
+            let hash: String = sqlx::query_scalar("SELECT password_hash FROM owners")
+                .fetch_one(&pool)
+                .await?;
+            require(
+                db::verify_password(&settings.document.portal.secret, &hash),
+                "recovery-portal-mismatch",
+            )?;
+        }
+        if !matches!(
+            command,
+            Command::Reconcile {
+                disable_providers: true,
+                ..
+            } | Command::RecoverOwner { .. }
+        ) {
+            let disabled: bool =
+                sqlx::query_scalar("SELECT providers_disabled FROM portable_store")
+                    .fetch_one(&pool)
+                    .await?;
+            if !disabled || !matches!(command, Command::Resume { .. }) {
+                settings.verify(&pool).await.map_err(|e| Error(e.0))?
+            }
+        }
+    }
     let result = match command {
-        Command::RecoverOwner { .. } => recover_owner(&pool).await,
+        Command::RecoverOwner { .. } => recover_owner(&pool, settings).await,
         Command::SourceReport {
             snapshot, output, ..
         } => cutover::report(&pool, &snapshot, &output, op).await,

@@ -372,6 +372,10 @@ pub(super) async fn reconcile(
     if !disable {
         providers::verify_keys(pool).await.map_err(Error)?;
     }
+    sqlx::query("UPDATE portable_store SET providers_disabled=?")
+        .bind(disable)
+        .execute(pool)
+        .await?;
     sqlx::query("UPDATE recovery SET peer_report_sha256=?,reviewed_seq=(SELECT coalesce(max(seq),0) FROM change_log)")
         .bind(digest).execute(pool).await?;
     log_stage!(op,tracing::Level::INFO,"reconcile","reviewed",true,

@@ -1,0 +1,56 @@
+x-defaults: &defaults
+  read_only: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: 1m
+      max-file: "4"
+
+services:
+  hive-server:
+    <<: *defaults
+    image: ghcr.io/markhuangai/hive-server:${HIVE_RELEASE:?Set the matched release tag}
+    command: ["serve", "--container", "--config", "/etc/hive/config.yaml"]
+    ports: ["127.0.0.1:4183:4183"]
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./config
+        target: /etc/hive
+        bind: { create_host_path: false }
+      - workers:/run/workers
+    tmpfs: ["/tmp:mode=1777"]
+    healthcheck:
+      test: ["CMD", "hive", "health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      start_interval: 1s
+      retries: 3
+  hive-runner:
+    <<: *defaults
+    image: ghcr.io/markhuangai/hive-runner:${HIVE_RELEASE:?Set the matched release tag}-claude
+    command: ["--claude-version", "2.1.347"]
+    depends_on:
+      hive-server:
+        condition: service_healthy
+    init: true
+    ipc: none
+    pids_limit: 2048
+    cap_add: [CHOWN, DAC_OVERRIDE, KILL, SETGID, SETUID]
+    tmpfs:
+      - /tmp:mode=0700,size=64m
+      - /scratch:rw,exec,nodev,nosuid,mode=0711,size=1g
+    volumes:
+      - workers:/run/workers:ro
+      - cli:/usr/local/share/hive-cli
+volumes:
+  workers:
+  cli:

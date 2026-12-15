@@ -39,3 +39,5 @@ An assignee may explicitly attach a selected file before delegation. Immutable b
 Liveness, process generation, claim and attempt authority are checked independently. A report describes execution. Only the authorized ticket transaction can submit work. A committed outcome survives a lost exit report. Where execution remains uncertain, the owner must inspect the evidence, record a resolution and explicitly request a retry.
 
 Schema 8 preserves historical Claude work and leaves dormant Chat Completions bindings off. Backup verifies file digests and stored settings. Source pause and restore invalidate worker credentials, sessions and live attempt authority. Reconciliation applies later restrictions before the owner resumes and enrolls workers again. Use the [operator procedure](../self-hosting.md) and a matching stopped backup for rollback.
+
+[Portable hosting](0015-portable-host.md) qualifies this decision for new YAML installations.

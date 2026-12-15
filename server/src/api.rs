@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub portable: Option<Arc<crate::portable::Host>>,
+    pub local_transport: bool,
     pub pool: SqlitePool,
     pub origins: Arc<Vec<String>>,
     pub loopback_http: bool,
@@ -148,6 +150,11 @@ pub fn routes() -> Router<AppState> {
             "/api/providers",
             get(catalog).merge(post(configure).layer(DefaultBodyLimit::max(48 * 1024))),
         )
+        .route(
+            "/api/providers/file",
+            post(save_file).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route("/api/providers/discover", post(discover))
         .route("/api/providers/model", post(model))
         .route("/api/providers/models", post(models))
         .route("/api/providers/pricing", post(pricing))
@@ -309,6 +316,8 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
         "/runner".into()
     } else if mcp {
         "/mcp".into()
+    } else if matches!(path, "/v1/messages" | "/v1/responses") {
+        path.to_owned()
     } else if path.starts_with("/assets/") {
         "/assets".into()
     } else {
@@ -1331,9 +1340,23 @@ async fn attempts(
 async fn runners(c: TicketCaller) -> ApiResult {
     c.settings(crate::workers::read(&c.pool, &c.principal).await, false)
 }
-async fn manage_runner(c: TicketCaller, Json(input): Json<crate::workers::Edit>) -> ApiResult {
+async fn manage_runner(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Json(input): Json<crate::workers::Edit>,
+) -> ApiResult {
     c.settings(
-        crate::workers::edit(&c.pool, &c.principal, input, &c.operation).await,
+        crate::workers::edit(
+            app.portable
+                .as_ref()
+                .filter(|_| c.browser)
+                .and_then(|h| h.link.as_deref()),
+            &c.pool,
+            &c.principal,
+            input,
+            &c.operation,
+        )
+        .await,
         true,
     )
 }
@@ -1343,6 +1366,57 @@ async fn control(c: TicketCaller, Json(input): Json<runtime::Control>) -> ApiRes
         true,
     )
 }
-async fn settle_write(c: TicketCaller, Path(id): Path<Uuid>) -> ApiResult {
+async fn settle_write(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    if let Some(host) = &app.portable {
+        if !c.browser {
+            return Err(Failure::new(StatusCode::FORBIDDEN, "owner-required"));
+        }
+        host.settle(&c.pool, id, &c.operation)
+            .await
+            .map_err(|e| Failure::new(e.status(), e.0))?;
+    }
     c.settings(providers::settle(&c.pool, &c.principal, id).await, true)
+}
+
+fn file_host<'a>(
+    app: &'a AppState,
+    c: &TicketCaller,
+) -> Result<&'a crate::portable::Host, Failure> {
+    app.portable
+        .as_deref()
+        .filter(|_| c.browser && providers::owner(&c.principal).is_ok())
+        .ok_or_else(|| Failure::new(StatusCode::FORBIDDEN, "owner-required"))
+}
+async fn save_file(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    input: Result<Json<crate::portable::Edit>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let Json(edit) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+    let result = file_host(&app, &c)?.save(&c.pool, edit, &c.operation).await;
+    if let Err(e) = &result {
+        if matches!(e.0, "config-changed" | "stale-revision" | "pending-write") {
+            crate::diagnostics::runtime_event!(c.operation,tracing::Level::WARN,event="config.save",operationId=%c.operation.id,reason=e.0,outcome="conflict");
+        } else {
+            crate::diagnostics::runtime_event!(c.operation,tracing::Level::ERROR,event="config.save",operationId=%c.operation.id,reason=e.0,outcome="failed");
+        }
+    }
+    c.settings(result, true)
+}
+async fn discover(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Json(input): Json<crate::portable::Discovery>,
+) -> ApiResult {
+    let result = file_host(&app, &c)?
+        .discover(&c.pool, input, &c.operation)
+        .await;
+    if let Err(e) = &result {
+        crate::diagnostics::runtime_event!(c.operation,tracing::Level::WARN,event="provider.discovery",operationId=%c.operation.id,reason=e.0,outcome="failed");
+    }
+    c.settings(result, true)
 }

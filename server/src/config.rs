@@ -5,6 +5,8 @@ use url::Url;
 #[derive(Parser)]
 #[command(version, about = "Run your Hive instance")]
 pub struct Cli {
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -22,7 +24,10 @@ pub enum Command {
         #[arg(long, value_parser = public_origin)]
         public_origin: Option<String>,
     },
+    CheckConfig,
     Serve {
+        #[arg(long, conflicts_with_all=["compose_port","public_origin"])]
+        container: bool,
         #[arg(long, default_value = "./hive-data", env = "HIVE_DATA_DIR")]
         data_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:4183", env = "HIVE_LISTEN")]

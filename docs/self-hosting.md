@@ -2,6 +2,43 @@
 
 Use Linux with a local Docker Engine, Docker Compose v2.24.4 or newer, Bash and a private host account. Run the commands from the same Hive checkout. Keep the Compose project name stable. Changing it selects a different set of named volumes.
 
+## Private server and Claude worker
+
+For a **new** Linux x86-64 installation use Docker Engine 28 or newer, Compose v2.24.4 or newer and a kernel with Landlock. Use a release containing both [compose.local.yaml](../compose.local.yaml) and [config.example.yaml](../config.example.yaml). Older images do not implement this mode. Keep the encrypted installation procedure below for existing databases.
+
+1. In an empty deployment directory save the Compose file as `docker-compose.yml`. Set `HIVE_RELEASE` in the shell or in a private `.env` to the exact release tag, including the leading `v`. The two images must come from the same release.
+2. Create private directories and edit the example. The only required value is a unique `portal.secret` of 12–256 UTF-8 bytes. Use a long random string. Use the mapped UID and GID instead of 10001 for a remapped daemon.
+
+   ```sh
+   umask 077
+   mkdir -m 700 config data
+   cp /path/to/config.example.yaml config/config.yaml
+   chmod 600 config/config.yaml
+   "${EDITOR:-vi}" config/config.yaml
+   sudo chown 10001:10001 config config/config.yaml data
+   docker compose run --rm --no-deps hive-server check-config --config /etc/hive/config.yaml
+   docker compose up -d
+   docker compose ps
+   ```
+
+3. On your laptop run `ssh -N -L 127.0.0.1:4183:127.0.0.1:4183 user@server`. Open [Hive](http://127.0.0.1:4183), enter the portal secret in **Password**, and name your company and manager. Changing the secret and restarting the server signs out all browser sessions. Runner and API credentials remain independent.
+4. In **Settings**, save the provider name, HTTPS base URL, protocol and key. Select the saved provider and choose **Load models**. Check exact IDs and save. Messages appends `/v1/models` and `/v1/messages` and defaults to `x-api-key`. Responses appends `/models` and `/responses` and defaults to bearer authentication. Include `/v1` in the Responses base where required. Gateway prefixes are preserved. A gateway can select either header. Chat Completions, aliases and protocol translation are unavailable.
+5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. Enable paid automation only when ready. Approve native execution separately for the instance and agent. **Set spending limits upstream.** A fresh instance has no grants. A missing model, changed key or changed destination can disable work until reviewed.
+
+Hive writes canonical YAML and can discard comments. Stop the server before editing the file yourself. The whole configuration directory must be writable for atomic replacement. Protect its contents and backups like passwords. Only the server receives this directory and the SQLite directory. A provider entry has `name`, `protocol` (`messages` or `responses`), `base_url`, `api_key`, optional `auth` (`bearer` or `x-api-key`) and `allowed_models`. An empty list permits no models. Set `logging.level` to error, warn, info, debug or trace.
+
+The runner downloads Claude Code 2.1.347 and verifies the signed manifest on first start. It rechecks the cached binary without downloading on restart. Keep the worker volume across restarts. If pairing is lost, revoke **Local Claude**, choose **Replace local pairing** and restart the worker. Inspect `docker compose logs --no-log-prefix hive-runner` for isolation and verification failures. A damaged cache requires a clean CLI volume. Preserve the worker link and company data. Review [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance).
+
+For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. Additional machines need a separately configured HTTPS entry point with `--public-origin` permitting `/runner/`, `/v1/messages` and `/v1/responses`. The supplied private Compose publication serves the local installation only. MCP and API clients retain separate bearer credentials.
+
+### Move a portable company
+
+Copying the YAML alone creates a new company with the same settings. For an existing company follow the [recovery procedure below](#recover-to-an-empty-volume) using the same schema and build. Run the CLI against the actual data and snapshot directories. The two-file SQLite backup excludes YAML. Keep a matching private copy, isolate the source, and pass `--config /etc/hive/config.yaml` to source-report, recover-owner, reconcile and resume. Set a fresh target portal secret before recover-owner and supply that value on stdin. An unmatched provider configuration requires correcting the file or explicitly choosing `--disable-providers` during reconciliation. Check pending effects before resume. Replace revoked runner pairings, reissue client credentials and explicitly enable the desired agents.
+
+If a provider save is interrupted, restart with the original directory. Hive cancels an unpublished edit or completes a published edit once. A third version blocks settlement. Restore the matching old or new file before restarting. Collect each service's JSON logs separately with [the collector](../scripts/collect-logs.py). Share only sanitized diagnostics. See [the design decision](adr/0015-portable-host.md).
+
+## Existing and manual installations
+
 ## Start the company
 
 ```bash

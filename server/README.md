@@ -1,5 +1,7 @@
 # Hive service
 
+Use `hive check-config --config PATH` to validate portable settings without opening SQLite. Start with `hive serve --config PATH`. See [private hosting](../docs/self-hosting.md#private-server-and-claude-worker).
+
 Use Rust 1.100.1 and Node 24. Build the browser assets before compiling the service.
 
 ```sh

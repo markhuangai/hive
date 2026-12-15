@@ -34,3 +34,5 @@ The browser encrypts write-only provider values with JOSE compact JWE using RSA-
 Generate the operator key as described in the [self-hosting guide](../self-hosting.md). Keep a protected offline copy separate from each snapshot. Rotate provider credentials through Settings and retire old versions at the provider. Keep the operator key for every retained backup that depends on it. Changing the operator key requires planned re-encryption or replacement of dependent credentials. Replacing a mount alone cannot recover them. Loss of every matching copy makes those encrypted values unusable.
 
 Restore to a fresh installation with execution paused and fresh Hive authentication. Compare the isolated source with the snapshot cutoff. Apply later denials, check outstanding work and validate surviving envelopes locally. Confirm access before explicit resume. Unchanged eligible profiles reuse the saved key. Repeat reconciliation before switching back. Separate hosts cannot fence each other through independent SQLite files.
+
+[Portable hosting](0015-portable-host.md) qualifies this decision for new YAML installations.

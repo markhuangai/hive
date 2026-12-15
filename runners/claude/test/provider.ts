@@ -51,6 +51,8 @@ execFileSync(
     '-subj',
     '/CN=Hive controlled HTTPS provider',
     '-addext',
+    'basicConstraints=critical,CA:FALSE',
+    '-addext',
     'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:models.dev,DNS:' + name,
   ],
   { stdio: 'ignore' },

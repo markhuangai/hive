@@ -1,0 +1,7 @@
+# Choose a unique secret of 12 to 256 bytes before starting Hive.
+portal:
+  secret: ""
+logging:
+  level: info
+# Add providers in Settings. Hive writes approved settings here.
+providers: []

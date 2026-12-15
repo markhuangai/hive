@@ -1,5 +1,7 @@
 # Hive host relay and CLI workers
 
+[Portable installations](../../docs/self-hosting.md#private-server-and-claude-worker) send assignment requests to the Rust server directly. The worker command `--claude-version 2.1.347` installs and verifies the signed CLI. The relay instructions below cover existing installations.
+
 The [server image](../../Dockerfile) includes the private Node 24 relay. It holds the recovery key and authenticates requests to approved HTTPS destinations. Workers connect through the local worker socket or remote HTTPS. A worker runs one CLI variant with one or more physical slots. Each assignment launches a new CLI with its own temporary directories and local authenticated provider and MCP endpoints.
 
 | Worker | Saved base | Provider requests |

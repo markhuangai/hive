@@ -19,5 +19,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0012 · Run claimed actions and restore provider access](0012-live-runtime.md)
 - [0013 · Keep provider access on the Hive host and hand off files on Work tickets](0013-agent-execution.md)
 - [0014 · Run fresh CLI sessions on enrolled workers](0014-native-runners.md)
+- [0015 · Run a private server and a paired Claude worker](0015-portable-host.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

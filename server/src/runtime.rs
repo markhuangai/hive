@@ -27,6 +27,8 @@ struct Summary {
     connection_id: String,
     provider: String,
     runner_id: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
 }
@@ -75,6 +77,8 @@ pub async fn read(
         "SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
+         (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
+         (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
          CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
             (SELECT SUM(e.detail->>'$.usage.costUsd') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage')
          ELSE (SELECT CAST(e.detail->>'$.usage.costUsd' AS REAL) FROM runtime_events e WHERE e.attempt_id=r.id
@@ -89,11 +93,14 @@ pub async fn read(
     .await?;
     let ids = rule.map(|_| attempts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
     let calls = crate::tool_policy::history(&mut tx, ids.as_deref()).await?;
+    let portable = crate::portable::active(&mut tx).await?;
+    let online = portable && crate::portable::online(&mut tx).await?;
     tx.commit().await?;
-    let available = match Adapter::configured() {
-        Some(a) => a.status().await.is_ok(),
-        None => false,
-    };
+    let available = online
+        || match Adapter::configured() {
+            Some(a) => a.status().await.is_ok(),
+            None => false,
+        };
     if let Some(rule) = rule {
         const SAMPLE: usize = 16;
         let attempt_ids: Vec<_> = attempts
@@ -117,7 +124,9 @@ pub async fn read(
             omittedAttempts=attempts.len()-attempt_ids.len(), omittedCalls=calls.len()-pairs.len(),
             stage="selection",outcome="selected");
     }
-    Ok(json!({"paused":paused,"attempts":attempts,"runnerAvailable":available,"toolCalls":calls}))
+    Ok(
+        json!({"portable":portable,"paused":paused,"attempts":attempts,"runnerAvailable":available,"toolCalls":calls}),
+    )
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -151,6 +160,7 @@ pub async fn control(
         }
         return Ok(json!({"operationId":op,"revision":revision}));
     }
+    crate::portable::settled(&mut tx).await?;
     let s = providers::state(&mut tx).await?;
     let (status, remote): (String, bool) =
         sqlx::query_as("SELECT status,runner_id IS NOT NULL FROM runtime_attempts WHERE id=?")
@@ -265,6 +275,9 @@ pub struct Scope {
     pub generation: i64,
 }
 impl Scope {
+    pub fn request_config(&self) -> (&Binding, &[String]) {
+        (&self.config.binding, &self.config.tools)
+    }
     pub fn tools(kind: &str, root: bool) -> Vec<&'static str> {
         let mut tools = vec!["ticket_read"];
         match kind {
@@ -357,7 +370,7 @@ impl Scope {
         self.check_active(db).await?;
         // Ordinary edits are pinned, but switching automation off withdraws live access.
         if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM agent_bindings WHERE agent_id=? AND enabled)",
+            "SELECT EXISTS(SELECT 1 FROM effective_bindings WHERE agent_id=? AND enabled)",
         )
         .bind(&self.agent_id)
         .fetch_one(&mut *db)
@@ -404,7 +417,7 @@ impl Scope {
         Ok(finished)
     }
 }
-async fn event(
+pub(crate) async fn event(
     db: &mut SqliteConnection,
     id: &str,
     kind: &str,
@@ -588,7 +601,7 @@ async fn admit(
         payload
     }))
 }
-async fn authenticate(
+pub(crate) async fn authenticate(
     State(app): State<AppState>,
     mut req: Request,
     next: Next,
@@ -648,7 +661,11 @@ async fn record_usage(
     headers: HeaderMap,
     Body(receipt): Body<UsageReceipt>,
 ) -> std::result::Result<StatusCode, StatusCode> {
-    if receipt.usage.cost_usd < 0.0 || !receipt.usage.cost_usd.is_finite() {
+    if receipt
+        .usage
+        .cost_usd
+        .is_none_or(|v| v < 0.0 || !v.is_finite())
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut tx = app
@@ -705,12 +722,17 @@ pub fn callbacks(
     let routes = Router::new()
         .route_service("/mcp", mcp)
         .merge(crate::tool_policy::attempt_routes())
-        .merge(crate::attachments::attempt_routes())
-        .route(
+        .merge(crate::attachments::attempt_routes());
+    let routes = if app.portable.is_some() {
+        routes
+    } else {
+        routes.route(
             "/v1/relay",
             post(crate::relay::inference)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+    };
+    let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             app.clone(),
             authenticate,
@@ -747,8 +769,15 @@ fn serve_socket(path: std::path::PathBuf, router: Router) -> crate::RuntimeResul
 
 pub async fn start(app: AppState) -> crate::RuntimeResult {
     workers::expire(&app, true).await.map_err(|e| e.0)?;
-    if let Some(path) = std::env::var_os("HIVE_WORKER_SOCKET") {
+    if let Some(path) = app
+        .portable
+        .as_ref()
+        .and_then(|h| h.link.as_ref())
+        .map(|d| d.join("hive.sock").into_os_string())
+        .or_else(|| std::env::var_os("HIVE_WORKER_SOCKET"))
+    {
         let mut local = app.clone();
+        local.local_transport = true;
         local.origins = Arc::new(vec!["https://localhost".into()]);
         let config = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
             .with_allowed_origins(local.origins.as_ref().clone())
@@ -771,6 +800,9 @@ pub async fn start(app: AppState) -> crate::RuntimeResult {
             }
         }
     });
+    if app.portable.is_some() {
+        return Ok(());
+    }
     let Some(adapter) = Adapter::configured() else {
         if std::env::var_os("HIVE_SOCKET_DIR").is_some() {
             tracing::warn!(target:"hive",event="runtime.socket",reason="invalid-runner-configuration");
@@ -803,7 +835,7 @@ pub struct RunnerEvent {
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
-    cost_usd: f64,
+    cost_usd: Option<f64>,
 }
 
 async fn settle_unconfirmed(
@@ -883,7 +915,7 @@ pub async fn finish(
                 && result
                     .usage
                     .as_ref()
-                    .is_none_or(|u| u.cost_usd >= 0. && u.cost_usd.is_finite())
+                    .is_none_or(|u| u.cost_usd.is_none_or(|v| v >= 0. && v.is_finite()))
                 && exit.reason == "exited"
                 && exit.subtype.is_none()
                 && exit.usage.is_none()

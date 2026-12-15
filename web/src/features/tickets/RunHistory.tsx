@@ -21,6 +21,7 @@ const ToolCall = z.object({
 export type ToolCall = z.infer<typeof ToolCall>;
 
 const Runtime = z.object({
+  portable: z.boolean().optional(),
   paused: z.boolean(),
   runnerAvailable: z.boolean(),
   toolCalls: z.array(ToolCall).transform((toolCalls) => {
@@ -54,6 +55,8 @@ const Runtime = z.object({
       provider: z.enum(['claude', 'openai']),
       connectionId: z.uuid(),
       runnerId: z.uuid().nullable(),
+      inputTokens: z.int().nonnegative().nullish(),
+      outputTokens: z.int().nonnegative().nullish(),
       costUsd: z.number().nonnegative().nullable(),
       price: z
         .object({
@@ -88,7 +91,9 @@ export function RunHistory(props: Props) {
       <h2>Run history</h2>
       <ControlFeedback controls={controls} label="runs" />
       {runtime?.paused && <p>{explain('paused')}</p>}
-      {runtime && !runtime.runnerAvailable && <p>Host relay offline</p>}
+      {runtime && !runtime.runnerAvailable && (
+        <p>{runtime.portable ? 'No compatible runner online' : 'Host relay offline'}</p>
+      )}
       {attempts?.length === 0 && <p>No automated attempts yet.</p>}
       {attempts?.map((run) => (
         <article className="agent-work-panel" key={run.id}>
@@ -115,6 +120,12 @@ export function RunHistory(props: Props) {
           </small>
           {unknownSpend.has(run.reason) && (
             <p>Total spend unknown. Reconcile provider charges before retrying.</p>
+          )}
+          {runtime?.portable && run.inputTokens != null && (
+            <p>
+              {run.inputTokens} input tokens · {run.outputTokens} output tokens · Check your
+              provider for charges.
+            </p>
           )}
           {run.costUsd !== null && (
             <p>

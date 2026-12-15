@@ -4,6 +4,8 @@ Run a company with a team of AI agents. One Linux host keeps the company records
 
 ## Start a company
 
+For a new private installation, [run Hive and one Claude worker](docs/self-hosting.md#private-server-and-claude-worker) with an SSH tunnel and one portable YAML file. The following setup is for manual enrollment.
+
 With Docker Engine and Compose installed, run these commands from the repository root. Keep the enrollment code private.
 
 ```sh

@@ -5,8 +5,10 @@ mod attachments;
 mod config;
 mod db;
 mod diagnostics;
+mod inference;
 mod mcp;
 mod organization;
+mod portable;
 mod pricing;
 mod providers;
 mod recovery;
@@ -30,20 +32,55 @@ const INACTIVITY: time::Duration = time::Duration::days(7);
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = diagnostics::initialize() {
+    let cli = config::Cli::parse();
+    let loaded = cli
+        .config
+        .as_deref()
+        .map(portable::Settings::load)
+        .transpose();
+    if let Err(error) = diagnostics::initialize(
+        loaded
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(portable::Settings::level),
+    ) {
         eprintln!("Cannot initialize Hive logging: {error}");
         std::process::exit(1)
     }
     let instance: Arc<str> = uuid::Uuid::new_v4().to_string().into();
     let operation = Operation::new(instance.clone(), None, "cli", "startup");
-    let result = match config::Cli::parse().command {
-        config::Command::Recovery(command) => recovery::run(command, &operation).await,
+    let settings = match loaded {
+        Ok(value) => value,
+        Err(reason) => {
+            operation.emit(
+                tracing::Level::ERROR,
+                Event {
+                    name: "config.load",
+                    outcome: "failed",
+                },
+                &reason,
+                None,
+                500,
+                false,
+            );
+            std::process::exit(1);
+        }
+    };
+    let result: RuntimeResult = match cli.command {
+        config::Command::CheckConfig => {
+            settings.map(|_| ()).ok_or_else(|| "config-required".into())
+        }
+        config::Command::Recovery(command) => {
+            recovery::run(command, &operation, settings.as_ref()).await
+        }
         config::Command::Health {
             listen,
             compose_port,
             public_origin,
         } => config::health(listen, compose_port, public_origin).await,
         config::Command::Serve {
+            container,
             data_dir,
             listen,
             public_origin,
@@ -51,9 +88,14 @@ async fn main() {
         } => {
             serve(
                 &data_dir,
-                listen,
+                if container {
+                    ([0, 0, 0, 0], 4183).into()
+                } else {
+                    listen
+                },
                 public_origin,
-                compose_port,
+                if container { Some(4183) } else { compose_port },
+                (settings, container),
                 instance,
                 &operation,
             )
@@ -80,7 +122,7 @@ async fn main() {
     }
 }
 
-type RuntimeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type RuntimeResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 async fn issue_code(path: &Path, valid_seconds: u64, operation: &Operation) -> RuntimeResult {
     let pool = db::open(path).await?;
@@ -117,18 +159,62 @@ async fn serve(
     address: std::net::SocketAddr,
     public: Vec<String>,
     compose_port: Option<u16>,
+    mode: (Option<portable::Settings>, bool),
     instance: Arc<str>,
     operation: &Operation,
 ) -> RuntimeResult {
     if !address.ip().is_loopback() && public.is_empty() && compose_port.is_none() {
         return Err("Remote listening requires --public-origin with TLS reverse proxy".into());
     }
+    let (settings, container) = mode;
+    if container && settings.is_none() {
+        return Err("config-required".into());
+    }
+    let portable = settings
+        .map(|s| portable::Host::new(s, container.then(|| "/run/workers".into())))
+        .transpose()?
+        .map(Arc::new);
+    if portable.is_some()
+        && [
+            "HIVE_WORKER_SOCKET",
+            "HIVE_SOCKET_DIR",
+            "HIVE_SERVICE_KEY_FILE",
+            "HIVE_RECOVERY_KEY_ID",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return Err("conflicting-configuration".into());
+    }
     std::fs::create_dir_all(path)?;
     let _guard = recovery::offline(path)?;
+    let fresh = !path.join("hive.sqlite3").try_exists()?;
+    if fresh && portable.is_some() {
+        let stage = tempfile::Builder::new()
+            .prefix(".hive-init-")
+            .tempdir_in(path)?;
+        let staged = db::open(stage.path()).await?;
+        recovery::require_recovered(&staged).await?;
+        SqliteStore::new(staged.clone()).migrate().await?;
+        portable::initialize(&staged, portable.as_deref(), true, operation)
+            .await
+            .map_err(|e| e.0)?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&staged)
+            .await?;
+        staged.close().await;
+        let file = stage.path().join("hive.sqlite3");
+        std::fs::File::open(&file)?.sync_all()?;
+        std::fs::hard_link(file, path.join("hive.sqlite3"))?;
+        std::fs::File::open(path)?.sync_all()?;
+    }
     let pool = db::open(path).await?;
     recovery::require_recovered(&pool).await?;
     let store = SqliteStore::new(pool.clone());
     store.migrate().await?;
+    portable::initialize(&pool, portable.as_deref(), false, operation)
+        .await
+        .map_err(|e| e.0)?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
     let origins = config::origins(config::browser_address(bound, compose_port), &public);
@@ -138,6 +224,8 @@ async fn serve(
         .collect::<Vec<_>>();
     let loopback_http = (bound.ip().is_loopback() || compose_port.is_some()) && public.is_empty();
     let state = api::AppState {
+        portable,
+        local_transport: false,
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
         loopback_http,
@@ -207,10 +295,14 @@ async fn serve(
         0,
         false,
     );
+    let shutdown = state.portable.clone();
     let terminate = async move {
         let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=signal.recv()=>{} }
+        if let Some(host) = shutdown {
+            host.shutdown.send_replace(true);
+        }
         cancellation.cancel();
     };
     axum::serve(listener, api::observed(app, state))

@@ -32,3 +32,14 @@ for mode in local remote; do
     jq -e '.services.runner | .build.target == "claude" and
       ([.volumes[] | select(.target == "/usr/local/bin/claude" and .read_only and .bind.create_host_path != true)] | length == 1)' >/dev/null
 done
+HIVE_RELEASE=fixture docker compose --env-file /dev/null -f compose.local.yaml config --format json | jq -e '
+  .services as $s | $s["hive-server"] as $h | $s["hive-runner"] as $w |
+  ($s|keys)==["hive-runner","hive-server"] and
+  ($h.ports|length)==1 and $h.ports[0].host_ip=="127.0.0.1" and $h.ports[0].published=="4183" and
+  $h.ports[0].target==4183 and $h.read_only and $w.read_only and
+  ($h.volumes|map(select(.type=="bind" and .bind.create_host_path!=true)|.target)|sort)==["/data","/etc/hive"] and
+  ($w.volumes|map(.target)|sort)==["/run/workers","/usr/local/share/hive-cli"] and
+  ($w.volumes|any(.target=="/run/workers" and .read_only)) and
+  ($w.environment==null) and ($h.environment==null) and ($w.ports==null) and
+  $w.command==["--claude-version","2.1.347"] and
+  $w.depends_on["hive-server"].condition=="service_healthy"' >/dev/null

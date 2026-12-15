@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { probe, verifyScratch } from './session.ts';
@@ -23,6 +24,7 @@ import { json, read } from './http.ts';
 
 const config = z
   .object({
+    HIVE_RUNNER_NAME: z.string().min(1).max(80).optional(),
     HIVE_RUNNER_URL: z
       .url({ protocol: /^https$/ })
       .transform((raw) => new URL(raw))
@@ -44,6 +46,7 @@ const reply = z.object({
   cancel: z.array(z.uuid()).max(256),
   job: assignment.safeExtend({ remainingMs: z.int().nonnegative() }).nullable(),
 });
+const inference = new Set(['/v1/messages', '/v1/responses']);
 const callbacks = new Set(['/mcp', '/v1/launch', '/v1/relay', '/v1/tool', '/v1/attachments']);
 const headers = (message: IncomingMessage, names: string[]) =>
   Object.fromEntries(
@@ -60,8 +63,23 @@ async function remote() {
       throw error;
     },
   );
+  const pin =
+    process.argv[2] === '--claude-version'
+      ? z
+          .string()
+          .regex(/^\d+\.\d+\.\d+$/)
+          .parse(process.argv[3])
+      : undefined;
+  const local = pin && !process.env.HIVE_RUNNER_URL && !process.env.HIVE_WORKER_SOCKET;
   const settings = config.parse({
     ...process.env,
+    ...(local
+      ? {
+          HIVE_RUNNER_NAME: 'Local Claude',
+          HIVE_RUNNER_FILE: '/run/workers/identity',
+          HIVE_WORKER_SOCKET: '/run/workers/hive.sock',
+        }
+      : {}),
     HIVE_BUILD_REVISION: revision,
   });
   const {
@@ -72,7 +90,29 @@ async function remote() {
   } = settings;
   const origin = settings.HIVE_RUNNER_URL ?? new URL('https://localhost');
   await verifyScratch();
-  if (harness === 'claude') {
+  const direct = settings.HIVE_RUNNER_NAME !== undefined;
+  if (pin) {
+    if (harness !== 'claude' || !direct) throw new RunFailure('invalid-worker-configuration');
+    try {
+      log('info', 'runner.install', {
+        stage: 'verification',
+        cliVersion: pin,
+        outcome: 'started',
+      });
+      execFileSync(
+        '/bin/bash',
+        ['/opt/hive/install-claude.sh', pin, '/usr/local/share/hive-cli', '--cache'],
+        { stdio: 'ignore', timeout: 1600000 },
+      );
+      log('info', 'runner.install', {
+        stage: 'verification',
+        cliVersion: pin,
+        outcome: 'verified',
+      });
+    } catch {
+      throw new RunFailure('claude-integrity-failed');
+    }
+  } else if (harness === 'claude') {
     try {
       const expected = z.hash('sha256').parse(process.env.HIVE_CLAUDE_SHA256);
       const hash = createHash('sha256');
@@ -90,7 +130,7 @@ async function remote() {
     harness === 'codex'
       ? ['--ephemeral', '--json', '--dangerously-bypass-approvals-and-sandbox']
       : ['--strict-mcp-config', '--no-session-persistence', '--dangerously-skip-permissions'];
-  if (!cliVersion || !required.every((flag) => help.includes(flag)))
+  if ((pin && pin !== cliVersion) || !cliVersion || !required.every((flag) => help.includes(flag)))
     throw new RunFailure('incompatible-cli');
   setCliVersion(cliVersion);
   const credential = z
@@ -115,7 +155,10 @@ async function remote() {
     return new Promise((resolve, reject) => {
       const transport = workerSocket ? localRequest : request;
       const req = transport(
-        new URL('/runner' + path, workerSocket ? 'http://localhost' : origin),
+        new URL(
+          direct && inference.has(path) ? path : '/runner' + path,
+          workerSocket ? 'http://localhost' : origin,
+        ),
         {
           ...(workerSocket ? { socketPath: workerSocket, agent: false } : {}),
           method: incoming?.method ?? 'POST',
@@ -152,7 +195,12 @@ async function remote() {
   }
   const bridge = createServer({ requestTimeout: 15000 }, async (req, res) => {
     const path = req.url ?? '';
-    if (!epoch || !callbacks.has(path)) return json(res, 403);
+    if (
+      !epoch ||
+      !(callbacks.has(path) || (direct && inference.has(path))) ||
+      (direct && path === '/v1/relay')
+    )
+      return json(res, 403);
     const abort = new AbortController();
     res.on('close', () => abort.abort());
     try {
@@ -167,7 +215,8 @@ async function remote() {
           'retry-after',
         ]),
       );
-      if (path === '/v1/relay' && response.statusCode === 200) res.flushHeaders();
+      if ((path === '/v1/relay' || inference.has(path)) && response.statusCode === 200)
+        res.flushHeaders();
       await pipeline(response, res);
     } catch {
       if (!res.headersSent) json(res, 502);
@@ -219,10 +268,11 @@ async function remote() {
           Buffer.from(
             JSON.stringify({
               capacity,
+              name: settings.HIVE_RUNNER_NAME,
               harness,
               cliVersion,
               buildRevision,
-              protocolVersion: 1,
+              protocolVersion: direct ? 2 : 1,
               ...jobs.inventory(),
               active,
               reports,
@@ -266,7 +316,7 @@ async function remote() {
             leaseUntil,
             buildRevision,
             cliVersion,
-            protocolVersion: 1,
+            protocolVersion: direct ? 2 : 1,
             ...jobs.inventory(),
             runnerCapacity: capacity,
             activeCount: active.length,
@@ -289,6 +339,7 @@ async function remote() {
             job.runnerId !== runnerId ||
             job.runnerEpoch !== epoch ||
             running.size >= capacity ||
+            Boolean(job.direct) !== direct ||
             (harness === 'claude') !== (job.provider === 'claude')
           ) {
             throw new Error('invalid-assignment');

@@ -309,7 +309,7 @@ impl ServerHandler for Identity {
                 let args = request.arguments.unwrap_or_default();
                 if !matches!(
                     args.get("kind").and_then(|v| v.as_str()),
-                    Some("binding" | "off" | "support" | "price")
+                    Some("binding" | "direct" | "off" | "support" | "price")
                 ) {
                     return Err(ErrorData::invalid_params("invalid-input", None));
                 }
@@ -591,13 +591,14 @@ fn provider_schema() -> serde_json::Value {
     tier["required"] = json!(["input", "output", "size"]);
     rates["properties"]["tiers"] = json!({"type":"array","items":tier,"maxItems":64});
     json!({"type":"object","properties":{
-        "kind":{"enum":["binding","off","support","price"]},"agentId":{"type":"string"},
+        "kind":{"enum":["binding","direct","off","support","price"]},"agentId":{"type":"string"},
         "operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},
         "harness":{"enum":["claude","codex"]},"connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
         "effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},
         "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
         "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"}
         },"required":["kind","operationId","expectedRevision"],"oneOf":[
+            {"required":["agentId","model","connectionId","maxTurns","seconds","enabled"],"properties":{"kind":{"const":"direct"}}},
             {"required":["agentId"],"properties":{"kind":{"enum":["binding","off"]}}},
             {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}},
             {"required":["connectionId","model"],"properties":{"kind":{"const":"price"}},
