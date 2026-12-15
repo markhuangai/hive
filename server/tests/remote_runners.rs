@@ -2,6 +2,7 @@ mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 use workflow::Company;
 
@@ -154,6 +155,20 @@ fn two_remote_workers_use_the_instrumented_hive_binary() {
 #[path = "support/provider.rs"]
 mod provider;
 
+fn ready_before(first: &str, second: &str) -> bool {
+    let parse = |value: &str| OffsetDateTime::parse(value, &Rfc3339).expect("RFC 3339 readyAt");
+    parse(first) < parse(second)
+}
+
+#[test]
+fn ready_order_is_strict_across_fractional_second_precisions() {
+    let early = "2026-12-15T13:15:28.9Z";
+    let late = "2026-12-15T13:15:28.912Z";
+    assert!(ready_before(early, late));
+    assert!(!ready_before(late, early));
+    assert!(!ready_before(early, "2026-12-15T13:15:28.900Z"));
+}
+
 #[tokio::test]
 async fn one_runner_slot_goes_to_the_oldest_ready_action_across_agents() {
     exercise_slots(1, "cancel").await;
@@ -213,7 +228,12 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
     let late = company.work(newer).await;
     assert_eq!(early["next"]["key"], first);
     assert_eq!(late["next"]["key"], second);
-    assert!(early["next"]["readyAt"].as_str().unwrap() < late["next"]["readyAt"].as_str().unwrap());
+    let early_at = early["next"]["readyAt"].as_str().unwrap();
+    let late_at = late["next"]["readyAt"].as_str().unwrap();
+    assert!(
+        ready_before(early_at, late_at),
+        "{early_at} must precede {late_at}"
+    );
 
     let mut runner = Runner::start();
     let ready = runner.read();
