@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempDisposableSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as policy from './policy.mjs';
+import { candidate, promotion, changed } from './policy.mjs';
+
+test('allocate numeric candidates and only promote a complete, advancing pair', () => {
+  const tags = ['v0.1.0-rc.10', 'v0.1.0-rc.9'];
+  assert.equal(candidate([], '0.1.0'), 'v0.1.0-rc.0');
+  assert.equal(candidate(tags, '0.1.0'), 'v0.1.0-rc.11');
+  assert.equal(candidate([...tags, 'v0.1.0'], '0.1.0'), 'v0.1.1-rc.0');
+  assert.equal(candidate(tags, '1.0.0'), 'v1.0.0-rc.0');
+  assert.throws(() => candidate(['v0.1.0-beta'], '0.1.0'));
+  assert.throws(() => promotion(tags, tags[1]));
+  assert.equal(promotion(tags, tags[0]), 'v0.1.0');
+  assert.throws(() => promotion([...tags, 'v0.1.0'], tags[0]));
+});
+
+test('retain unshipped product changes across skipped heads', () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'hive-history-'));
+  const git = (...args) => execFileSync('git', args, { cwd: dir.path, encoding: 'utf8' }).trim();
+  git('init', '--quiet', '-b', 'main');
+  const headers = execFileSync('git', ['cat-file', 'commit', 'HEAD'], { encoding: 'utf8' })
+    .split('\n\n')[0]
+    .split('\n')
+    .filter((line) => /^(author|committer) /.test(line));
+  let parent;
+  const commit = (file) => {
+    writeFileSync(join(dir.path, file), file);
+    git('add', file);
+    const input = [
+      'tree ' + git('write-tree'),
+      ...(parent ? ['parent ' + parent] : []),
+      ...headers,
+      '',
+      file,
+      '',
+    ].join('\n');
+    parent = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], {
+      cwd: dir.path,
+      encoding: 'utf8',
+      input,
+    }).trim();
+    return parent;
+  };
+  const first = commit('Dockerfile');
+  const docs = commit('README.md');
+  assert.equal(changed(dir.path, first, docs), false);
+  mkdirSync(join(dir.path, 'server', 'src'), { recursive: true });
+  const product = commit('server/src/main.rs');
+  const head = commit('AGENTS.md');
+  assert.equal(changed(dir.path, first, head), true);
+  assert.equal(changed(dir.path, product, head), false);
+  assert.throws(() => changed(dir.path, head, product));
+  const tag = 'v0.1.0-rc.0';
+  const record = { tag, source: product, runId: '7', runs: { ci: [3, 1], codeql: [4, 1] } };
+  git('update-ref', 'refs/heads/main', product);
+  const main = () => git('rev-parse', 'main');
+  assert.equal(policy.currentCandidate(main(), product), true);
+  git('update-ref', 'refs/heads/main', head, product);
+  assert.equal(policy.currentCandidate(main(), product), false);
+  git('update-ref', 'refs/tags/' + tag, product);
+  const target = () => git('rev-parse', tag + '^{commit}');
+  assert.equal(policy.currentCandidate(main(), product, record), true);
+  assert.doesNotThrow(() => policy.verifyReservation(record, target(), record.runs, record));
+  assert.throws(
+    () => policy.verifyReservation(record, target(), { ...record.runs, ci: [3, 2] }, record),
+    /stale/i,
+  );
+  assert.throws(
+    () => policy.verifyReservation(record, target(), record.runs, { ...record, runId: '8' }),
+    /conflict/i,
+  );
+  git('update-ref', 'refs/tags/' + tag, head, product);
+  assert.throws(() => policy.verifyReservation(record, target(), record.runs, record), /moved/i);
+  git('update-ref', 'refs/tags/v0.1.0', product);
+  git('update-ref', 'refs/tags/v0.1.1-rc.0', head);
+  const history = git('tag', '--list').split('\n');
+  assert.throws(() => promotion(history, tag));
+  assert.equal(promotion(history, 'v0.1.1-rc.0'), 'v0.1.1');
+  assert.equal(git('rev-parse', 'v0.1.0^{commit}'), product);
+});
+
+test('require a successful push and matching analyses for the exact source', async () => {
+  const { verified } = await import('./policy.mjs');
+  const repo = 'markhuangai/hive';
+  const sha = 'a'.repeat(40);
+  const run = {
+    path: '.github/workflows/ci.yml',
+    event: 'push',
+    head_branch: 'main',
+    head_sha: sha,
+    conclusion: 'success',
+    head_repository: { full_name: repo },
+    repository: { full_name: repo },
+  };
+  const jobs = ['Hive CI', 'Matched images'].map((name) => ({
+    name,
+    conclusion: 'success',
+    head_sha: sha,
+  }));
+  assert.equal(verified(run, jobs.slice(0, 1), repo, sha, 'ci'), false);
+  for (const conclusion of ['failure', 'skipped', 'cancelled']) {
+    assert.equal(verified(run, [jobs[0], { ...jobs[1], conclusion }], repo, sha, 'ci'), false);
+  }
+  assert.equal(verified(run, jobs, repo, sha, 'ci'), true);
+  for (const patch of [
+    { event: 'pull_request' },
+    { head_branch: 'other' },
+    { head_sha: 'b'.repeat(40) },
+    { path: 'other' },
+    { conclusion: 'skipped' },
+    { head_repository: { full_name: 'fork' } },
+  ])
+    assert.equal(verified({ ...run, ...patch }, jobs, repo, sha, 'ci'), false);
+  assert.equal(verified(run, [], repo, sha, 'ci'), false);
+  assert.equal(
+    verified({ ...run, path: '.github/workflows/codeql.yml' }, jobs, repo, sha, 'codeql'),
+    false,
+  );
+});

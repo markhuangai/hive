@@ -1,3 +1,5 @@
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/provider.rs"]
 mod provider;
 use provider::{Runner, edit, state};
@@ -276,10 +278,39 @@ async fn database(dir: &Path) -> sqlx::SqlitePool {
 #[tokio::test]
 async fn pausing_and_restoring_invalidate_remote_workers() {
     let mut c = Company::new().await;
+    let mut r = Runner::start();
+    let ready = r.read();
+    c.service
+        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
+        .await;
+    let secret = Uuid::new_v4();
+    edit(&c, r.environment(&state(&c).await, secret, 1), 200).await;
+    let runner = Uuid::new_v4();
     let dir = c.service.directory.path().to_owned();
     let pool = database(&dir).await;
+    let invalid = tempfile::tempdir().unwrap();
+    sqlx::query("UPDATE environment_secrets SET recovery_key_id='mismatch'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    rejected(
+        cli(
+            "backup",
+            &dir,
+            &["--output", invalid.path().join("wrong").to_str().unwrap()],
+            "",
+        ),
+        "invalid-order-or-relationship",
+    );
+    sqlx::query(
+        "UPDATE environment_secrets SET recovery_key_id=(SELECT recovery_key_id FROM hive_runtime)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO remote_runners(id,name,token_digest,instance,epoch,lease_until) VALUES(?, 'Worker',randomblob(32),?,1,unixepoch()+60)")
-        .bind(Uuid::new_v4().to_string()).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+        .bind(runner.to_string()).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+    edit(&c,json!({"kind":"environmentGrant","agentId":c.ids["Ben"],"runnerId":runner,"id":secret,"variable":"PROJECT_TOKEN","grant":true}),200).await;
     pool.close().await;
     let tmp = tempfile::tempdir().unwrap();
     let snapshot = tmp.path().join("before");
@@ -295,6 +326,13 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
     checked(restore(restored.path(), &snapshot, &digest));
     for path in [dir.as_path(), restored.path()] {
         let db = database(path).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM environment_grants")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
         assert!(sqlx::query_scalar::<_,bool>("SELECT token_digest IS NULL AND instance IS NULL AND epoch=2 AND lease_until=0 FROM remote_runners").fetch_one(&db).await.unwrap());
         db.close().await;
     }
@@ -302,64 +340,67 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
 
 #[tokio::test]
 async fn restore_preserves_admission_and_execution_denials_as_distinct_tool_outcomes() {
-    use tokio::time::{Duration, sleep, timeout};
-    let mut company = Company::new().await;
-    let mut runner = Runner::with_args(&["--workspace"]);
-    let fixture = runner.read();
-    let env: HashMap<String, String> = serde_json::from_value(fixture["env"].clone()).unwrap();
-    let steps = json!([
-        {"tool":"file_write","input":{"path":"note","content":"Handoff"}},
-        {"tool":"file_read","input":{"path":"../outside"}},
-        {"tool":"web_read","input":{"url":"http://localhost:1/"}},
-        {"text":"No submission"}
-    ]);
-    fs::write(
-        Path::new(&env["HIVE_SOCKET_DIR"]).join("script.json"),
-        steps.to_string(),
-    )
-    .unwrap();
-    company.service.restart_with(&env).await;
-    let rowan = &company.ids["Rowan"];
-    let settings = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":rowan,
-        "files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"off","commands":[]});
-    assert_eq!(
-        company
-            .service
-            .post("/api/tool-policy", settings)
-            .await
-            .status(),
-        200
-    );
-    let key = Uuid::new_v4();
-    let dest = Uuid::new_v4();
-    for change in [
-        runner.envelope(&state(&company).await, key, None, 1),
-        json!({"kind":"connection","id":dest,"name":"Gateway","provider":"claude","baseUrl":fixture["url"],"enabled":true,"sharedKeyId":key}),
-        json!({"kind":"approve","id":key,"connectionId":dest,"destinationRevision":2}),
-        json!({"kind":"grant","id":key,"agentId":rowan,"grant":true}),
-        json!({"kind":"binding","agentId":rowan,"keyId":key,"connectionId":dest,
-            "enabled":true,"maxTurns":5,"seconds":40,"budget":1,"model":"model-a"}),
-    ] {
-        edit(&company, change, 200).await;
-    }
+    let company = Company::new().await;
     company.create().await;
     let source = company.service.directory.path();
     let db = database(source).await;
+    let agent = &company.ids["Rowan"];
+    let id = Uuid::new_v4().to_string();
     let audit = "SELECT call_id,decision,outcome,reason FROM tool_calls ORDER BY tool";
-    timeout(Duration::from_secs(35), async {
-        while sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM tool_calls WHERE outcome<>'uncertain'",
-        )
-        .fetch_one(&db)
+    let policy = json!({"files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"off","commands":[]});
+    sqlx::query("INSERT INTO tool_policies(id,agent_id,policy) VALUES(?,?,?)")
+        .bind(format!("agent:{agent}"))
+        .bind(agent)
+        .bind(policy)
+        .execute(&db)
         .await
-        .unwrap()
-            != 3
-        {
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runtime_attempts
+        (id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,status,
+         reason,operation_id,started_at,lease_until,config,generation)
+        SELECT ?,installation_id,?,'NS-1',?,'assignment',?,1,'failed','no-submission',?,1,1,
+         json_object('model','model-a','connectionId',?),1 FROM hive_runtime",
+    )
+    .bind(&id)
+    .bind(agent)
+    .bind(&id)
+    .bind(&id)
+    .bind(&id)
+    .bind(Uuid::new_v4().to_string())
+    .execute(&db)
     .await
     .unwrap();
+    for (tool, target, mode, decision, outcome, reason) in [
+        (
+            "file_write",
+            "workspace-file",
+            "file",
+            "allow",
+            "completed",
+            "ok",
+        ),
+        (
+            "file_read",
+            "workspace-file",
+            "file",
+            "deny",
+            "denied",
+            "path-escape",
+        ),
+        (
+            "web_read",
+            "http-document",
+            "web",
+            "allow",
+            "denied",
+            "non-public-address",
+        ),
+    ] {
+        sqlx::query("INSERT INTO tool_calls(call_id,attempt_id,tool,target,mode,decision,outcome,reason) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string()).bind(&id).bind(tool).bind(target).bind(mode)
+            .bind(decision).bind(outcome).bind(reason).execute(&db).await.unwrap();
+    }
     type Receipt = (String, String, String, String);
     let original: Vec<Receipt> = sqlx::query_as(audit).fetch_all(&db).await.unwrap();
     assert_eq!(
@@ -425,15 +466,21 @@ async fn restore_preserves_admission_and_execution_denials_as_distinct_tool_outc
 }
 
 #[tokio::test]
-async fn unchanged_policy_save_preserves_permissions_after_reconciliation() {
+async fn reconciliation_does_not_copy_a_later_native_approval() {
     let mut c = Company::new().await;
     let tmp = tempfile::tempdir().unwrap();
     let snapshot = tmp.path().join("before");
     let target = tempfile::tempdir().unwrap();
     let report = tmp.path().join("cutover.json");
     let digest = backup(c.service.directory.path(), &snapshot);
-    let saved = c.service.post("/api/tool-policy", json!({"operationId":Uuid::new_v4(),"expectedRevision":0,
-        "instance":true,"files":"read_write","web":"public_web","hosts":[],"shell":"sandboxed","commands":[]})).await;
+    let saved = c
+        .service
+        .post(
+            "/api/tool-policy",
+            json!({"operationId":Uuid::new_v4(),"expectedRevision":0,
+        "instance":true,"nativeAllowed":true}),
+        )
+        .await;
     assert_eq!(saved.status(), 200);
     let state = c
         .service
@@ -467,7 +514,16 @@ async fn unchanged_policy_save_preserves_permissions_after_reconciliation() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(policy, state["instance"]);
+    assert_eq!(state["instance"]["nativeAllowed"], true);
+    assert_eq!(policy["shell"], "off");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT native_allowed FROM tool_policies WHERE id='instance'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -684,7 +740,7 @@ async fn invalid_sources_and_partial_or_tampered_snapshots_leave_the_target_unto
     let id = Uuid::new_v4();
     edit(
         &c,
-        json!({"kind":"connection","id":id,"name":"Price check","baseUrl":"https://example.org/v1","provider":"openai","enabled":true}),
+        json!({"kind":"connection","id":id,"name":"Price check","baseUrl":"https://example.org/v1","provider":"openai","protocol":"responses","enabled":true}),
         200,
     )
     .await;
@@ -996,7 +1052,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     .await;
     let tools = "/api/tool-policy";
     let granted = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Rowan"],
-        "files":"read_write","web":"allowlist","hosts":["example.org"],"shell":"allowlisted","commands":[["echo"]]});
+        "nativeAllowed":true});
     assert_eq!(c.service.post(tools, granted).await.status(), 200);
     let start = state(&c).await;
     let active = Uuid::new_v4();
@@ -1018,6 +1074,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     edit(&c, connection(changed, url), 200).await;
     let mut chat = connection(priced, &format!("{url}/v1"));
     chat["provider"] = json!("openai");
+    chat["protocol"] = json!("responses");
     edit(&c, chat, 200).await;
     let price = |input| json!({"kind":"price","connectionId":priced,"model":"model-a","rates":{"input":input,"output":2}});
     edit(&c, price(1), 200).await;
@@ -1038,7 +1095,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     }
     let authorize = |key, name: &str, grant| json!({"kind":"grant","id":key,"agentId":c.ids[name],"grant":grant});
     let bind = |name: &str, key, dest, model: &str| {
-        json!({"kind":"binding","agentId":c.ids[name],"keyId":key,"connectionId":dest,
+        json!({"kind":"binding","harness":if dest==priced {"codex"}else{"claude"},"agentId":c.ids[name],"keyId":key,"connectionId":dest,
         "enabled":true,"maxTurns":3,"seconds":30,"budget":0.5,"model":model,"levels":["high"],"effort":"high"})
     };
     for (dest, model) in [
@@ -1047,6 +1104,9 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         (changed, "model-a"),
         (priced, "model-a"),
     ] {
+        if dest != priced {
+            edit(&c,json!({"kind":"price","connectionId":dest,"model":model,"rates":{"input":1,"output":2}}),200).await;
+        }
         edit(
             &c,
             json!({"kind":"support","connectionId":dest,"model":model,"levels":["high"]}),
@@ -1109,7 +1169,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     edit(&c, connection(changed, url), 200).await;
     edit(&c, bind("Bea", active, normal, "model-b"), 200).await;
     edit(&c, price(4), 200).await;
-    let off = json!({"files":"off","web":"off","hosts":[],"shell":"off","commands":[]});
+    let off = json!({"nativeAllowed":false,"files":"off","web":"off","hosts":[],"shell":"off","commands":[]});
     for (revision, field, value) in [
         (1, "instance", json!(true)),
         (2, "agentId", json!(c.ids["Rowan"])),
@@ -1244,8 +1304,14 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
 async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery() {
     let mut runner = Runner::start();
     let fixture = runner.read();
-    let env: HashMap<String, String> = serde_json::from_value(fixture["env"].clone()).unwrap();
+    let mut env: HashMap<String, String> = serde_json::from_value(fixture["env"].clone()).unwrap();
     let mut c = Company::new().await;
+    let root = tempfile::tempdir_in(std::fs::canonicalize("target").unwrap()).unwrap();
+    env.insert(
+        "HIVE_WORKER_SOCKET".into(),
+        root.path().join("worker.sock").display().to_string(),
+    );
+    env.insert("HIVE_BUILD_REVISION".into(), "local-test".into());
     let dir = Path::new(&env["HIVE_SOCKET_DIR"]);
     fs::write(dir.join("script.json"), br#"[{"stall":true}]"#).unwrap();
     c.service.restart_with(&env).await;
@@ -1254,7 +1320,7 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
     let connection = Uuid::new_v4();
     let rowan = &c.ids["Rowan"];
     edit(&c, runner.envelope(&initial, key, None, 1), 200).await;
-    edit(&c,json!({"kind":"connection","id":connection,"provider":"claude","baseUrl":fixture["url"],"enabled":true,"name":"Gateway","sharedKeyId":key}),200).await;
+    edit(&c,json!({"kind":"connection","id":connection,"provider":"openai","protocol":"responses","baseUrl":fixture["url"],"enabled":true,"name":"Gateway","sharedKeyId":key}),200).await;
     edit(
         &c,
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
@@ -1267,11 +1333,43 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         200,
     )
     .await;
-    edit(&c,json!({"kind":"support","connectionId":connection,"model":"claude-sonnet-4-6","levels":["high"]}),200).await;
-    edit(&c,json!({"kind":"binding","agentId":rowan,"keyId":key,"connectionId":connection,
-        "enabled":true,"maxTurns":3,"seconds":60,"budget":1,"model":"claude-sonnet-4-6","levels":["high"],"effort":"high"}),200).await;
+    edit(
+        &c,
+        json!({"kind":"support","connectionId":connection,"model":"gpt-5.4","levels":["high"]}),
+        200,
+    )
+    .await;
+    edit(&c,json!({"kind":"price","connectionId":connection,"model":"gpt-5.4","rates":{"input":1,"output":2}}),200).await;
+    edit(&c,json!({"kind":"binding","harness":"codex","agentId":rowan,"keyId":key,"connectionId":connection,
+        "enabled":true,"maxTurns":3,"seconds":60,"budget":1,"model":"gpt-5.4","levels":["high"],"effort":"high"}),200).await;
     let second = Uuid::new_v4();
     edit(&c, runner.envelope(&initial, second, None, 1), 200).await;
+    for (revision, mut scope) in [(0, json!({"instance":true})), (1, json!({"agentId":rowan}))] {
+        scope["expectedRevision"] = json!(revision);
+        scope["nativeAllowed"] = json!(true);
+        scope["operationId"] = json!(Uuid::new_v4());
+        assert_eq!(
+            c.service.post("/api/tool-policy", scope).await.status(),
+            200
+        );
+    }
+    let registration = c
+        .service
+        .post(
+            "/api/runners",
+            json!({"operationId":Uuid::new_v4(),"action":"enroll","name":"Local"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let codex=std::fs::canonicalize("../runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex").unwrap();
+    let worker = native::Worker::start(
+        root.path(),
+        registration["token"].as_str().unwrap(),
+        "codex",
+        &codex,
+    );
     c.create().await;
     let sends = || {
         fs::read_to_string(dir.join("requests.jsonl"))
@@ -1316,6 +1414,7 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    drop(worker);
     c.service.stop();
     let source = std::mem::replace(&mut c.service.directory, target);
     let receipt: Value = serde_json::from_slice(&checked(source_report(

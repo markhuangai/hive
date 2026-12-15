@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 type Step = {
   capabilities?: unknown;
+  page?: unknown;
   delayMs?: number;
   tool?: string;
   input?: unknown;
@@ -56,13 +57,19 @@ execFileSync(
 appendFileSync(requests, '', { mode: 0o600 });
 let script = '',
   next = 0;
-function step(): Step {
+const counts = new Map<string, number>();
+function step(ticket: string): Step {
   const data = existsSync(scriptFile) ? readFileSync(scriptFile, 'utf8') : '[]';
   if (data !== script) {
     script = data;
     next = 0;
+    counts.clear();
   }
-  return JSON.parse(script)[next++] ?? {};
+  const steps = JSON.parse(script);
+  if (Array.isArray(steps)) return steps[next++] ?? {};
+  const index = counts.get(ticket) ?? 0;
+  counts.set(ticket, index + 1);
+  return steps[ticket]?.[index] ?? {};
 }
 function fill(
   input: unknown,
@@ -132,16 +139,19 @@ const server = createServer(
       );
       return;
     }
+    const responses = path.endsWith('/responses');
     const chat = path.endsWith('/chat/completions');
+    const listing = req.method === 'GET' && path.endsWith('/models');
     const lookup = req.method === 'GET' && path.includes('/v1/models/');
     let body = '';
     req.setEncoding('utf8');
     for await (const chunk of req) body += chunk;
     const data = body ? JSON.parse(body) : {};
     const model = lookup ? decodeURIComponent(path.split('/').at(-1)!) : data.model;
-    const provided = chat
-      ? req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
-      : req.headers['x-api-key'];
+    const provided =
+      chat || responses || (listing && Boolean(req.headers.authorization))
+        ? req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
+        : req.headers['x-api-key'];
     const mapped = existsSync(modelKeys)
       ? JSON.parse(readFileSync(modelKeys, 'utf8'))[model]
       : undefined;
@@ -153,19 +163,29 @@ const server = createServer(
     appendFileSync(
       requests,
       JSON.stringify({
-        path,
+        path: listing ? req.url : path,
         model,
-        effort: (chat ? data.reasoning_effort : data.output_config?.effort) ?? null,
-        tools: (data.tools ?? []).map((tool: { name: string; function?: { name: string } }) =>
-          chat ? tool.function?.name : tool.name,
+        effort:
+          (chat
+            ? data.reasoning_effort
+            : responses
+              ? data.reasoning?.effort
+              : data.output_config?.effort) ?? null,
+        tools: (data.tools ?? []).map(
+          (tool: { name?: string; type: string; function?: { name: string } }) =>
+            chat ? tool.function?.name : (tool.name ?? tool.type),
         ),
         keyMatched,
+        freshVerified: body.includes('fresh-session-verified'),
+        sessionVerified: body.includes('session-binding-verified'),
         ...(chat && data.messages?.at(-1)?.content === 'invalid-input'
           ? { rejectedCall: data.messages.at(-1).tool_call_id }
           : {}),
       }) + '\n',
     );
-    const current = step();
+    const current = step(
+      String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
+    );
     if (current.stall) return;
     if (current.hold) {
       while (!res.destroyed && !existsSync(join(dir, 'release'))) await delay(20);
@@ -195,6 +215,10 @@ const server = createServer(
       );
       return;
     }
+    if (listing) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(current.page));
+      return;
+    }
     if (lookup) {
       const effort = Object.fromEntries(
         ['low', 'medium', 'high', 'xhigh', 'max'].map((level) => [level, { supported: true }]),
@@ -214,6 +238,43 @@ const server = createServer(
       return;
     }
     const tool = current.tool;
+    if (responses) {
+      const id = 'resp_' + randomUUID();
+      const messages = data.input.filter((v: { role?: string }) => v.role === 'user');
+      const item = tool
+        ? {
+            id: 'fc_' + id,
+            type: 'function_call',
+            ...(tool === 'exec_command' ? {} : { namespace: 'mcp__hive' }),
+            name: tool,
+            arguments: JSON.stringify(fill(current.input ?? {}, messages)),
+            call_id: 'call_' + randomUUID(),
+          }
+        : {
+            type: 'message',
+            id: 'msg_' + id,
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'OK' }],
+          };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const event = (type: string, extra: object) =>
+        res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
+      event('response.created', { response: { id, status: 'in_progress', output: [] } });
+      event('response.output_item.done', { output_index: 0, item });
+      event('response.completed', {
+        response: {
+          id,
+          status: 'completed',
+          output: [item],
+          usage:
+            'usage' in current
+              ? current.usage
+              : { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
+        },
+      });
+      res.end();
+      return;
+    }
     if (chat) {
       const message = tool
         ? {
@@ -251,7 +312,7 @@ const server = createServer(
       ? {
           type: 'tool_use',
           id: 'toolu_' + randomUUID().replaceAll('-', ''),
-          name: 'mcp__hive__' + tool,
+          name: tool === 'Bash' ? tool : 'mcp__hive__' + tool,
           input: fill(current.input ?? {}, data.messages),
         }
       : { type: 'text', text: current.text ?? 'The request is complete.' };

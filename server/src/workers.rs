@@ -31,6 +31,13 @@ struct Inventory {
     available: bool,
     epoch: i64,
     capacity: i64,
+    occupied: i64,
+    quarantined: i64,
+    compatible: bool,
+    harness: Option<Harness>,
+    cli_version: Option<String>,
+    build_revision: Option<String>,
+    protocol_version: Option<i64>,
     workspace: bool,
     shell: bool,
     claude: bool,
@@ -43,7 +50,7 @@ pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
     let runners = sqlx::query_as::<_, Inventory>(
         "SELECT id,name,token_digest IS NULL revoked,
         token_digest IS NOT NULL AND lease_until>unixepoch() available,
-        epoch,capacity,workspace,shell,claude,openai,
+        epoch,capacity,occupied,quarantined,compatible,harness,cli_version,build_revision,protocol_version,workspace,shell,claude,openai,
         (SELECT json_group_array(r.ticket_key) FROM runtime_attempts r WHERE r.runner_id=w.id
          AND r.status IN ('starting','running','cancelling')) assignments
         FROM remote_runners w ORDER BY w.rowid DESC",
@@ -93,6 +100,7 @@ pub async fn edit(
     }
     let mut response = json!({});
     let mut receipts = vec![];
+    let mut revoked = None;
     let (id, outcome) = match input {
         Edit::Enroll { name, .. } => {
             let name = name.trim();
@@ -115,6 +123,12 @@ pub async fn edit(
         }
         Edit::Revoke { id, .. } => {
             let id = id.to_string();
+            revoked = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT epoch,lease_until FROM remote_runners WHERE id=?",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
             if sqlx::query(
                 "UPDATE remote_runners SET token_digest=NULL,instance=NULL,lease_until=0,
                 epoch=epoch+1 WHERE id=? AND token_digest IS NOT NULL",
@@ -140,7 +154,11 @@ pub async fn edit(
     tx.commit().await?;
     finish_relays(receipts, op);
     response["id"] = json!(id);
-    runtime_event!(op,tracing::Level::INFO,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),outcome,committed=true);
+    if let Some((epoch, lease)) = revoked {
+        runtime_event!(op,tracing::Level::WARN,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),runnerEpoch=epoch,leaseUntil=lease,reason="runner-revoked",outcome,committed=true);
+    } else {
+        runtime_event!(op,tracing::Level::INFO,event="runner.status",runnerId=%id,operationId=%key,ownerId=principal.owner_id(),outcome,committed=true);
+    }
     Ok(response)
 }
 
@@ -295,14 +313,24 @@ struct Exit {
     events: Vec<runtime::RunnerEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+pub enum Harness {
+    Claude,
+    Codex,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Heartbeat {
     capacity: i64,
-    claude: bool,
-    openai: bool,
-    workspace: bool,
-    shell: bool,
+    occupied: i64,
+    quarantined: i64,
+    harness: Harness,
+    cli_version: String,
+    build_revision: String,
+    protocol_version: i64,
     active: Vec<Uuid>,
     reports: Vec<Exit>,
 }
@@ -332,8 +360,17 @@ async fn heartbeat(
     if !(0..=256).contains(&input.capacity)
         || input.active.len() > 256
         || input.reports.len() > 256
-        || input.shell && !input.workspace
-        || !input.claude && !input.openai
+        || !(0..=256).contains(&input.occupied)
+        || !(0..=256).contains(&input.quarantined)
+        || input.occupied + input.quarantined > 256
+        || input.active.len() as i64 > input.occupied
+        || [&input.cli_version, &input.build_revision].iter().any(|v| {
+            v.is_empty()
+                || v.len() > 128
+                || !v
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
+        })
     {
         return Err(Error("invalid-input"));
     }
@@ -356,30 +393,41 @@ async fn heartbeat(
             expectedGeneration=saved.1,observedGeneration=worker.epoch,reason="stale-worker",outcome="denied");
         return Err(Error("stale-worker"));
     }
-    let until = now + LEASE;
+    let configured = std::env::var("HIVE_BUILD_REVISION").ok();
+    let revision = option_env!("HIVE_BUILD_REVISION").or(configured.as_deref());
+    let compatible = input.protocol_version == 1 && revision == Some(input.build_revision.as_str());
+    let until = if compatible { now + LEASE } else { 0 };
+    let capacity = if compatible { input.capacity } else { 0 };
+    let claude = input.harness == Harness::Claude;
     sqlx::query(
         "UPDATE remote_runners SET instance=?,epoch=?,lease_until=?,capacity=?,claude=?,openai=?,
-        workspace=?,shell=? WHERE id=?",
+        workspace=1,shell=1,harness=?,cli_version=?,build_revision=?,protocol_version=?,compatible=?,occupied=?,quarantined=? WHERE id=?",
     )
-    .bind(&worker.instance)
+    .bind(compatible.then_some(&worker.instance))
     .bind(worker.epoch)
     .bind(until)
-    .bind(input.capacity)
-    .bind(input.claude)
-    .bind(input.openai)
-    .bind(input.workspace)
-    .bind(input.shell)
+    .bind(capacity)
+    .bind(claude)
+    .bind(!claude)
+    .bind(input.harness)
+    .bind(&input.cli_version)
+    .bind(&input.build_revision)
+    .bind(input.protocol_version)
+    .bind(compatible)
+    .bind(input.occupied)
+    .bind(input.quarantined)
     .bind(&worker.id)
     .execute(&mut *tx)
     .await?;
-    let changed = (saved.3, saved.4, saved.5, saved.6, saved.7)
-        != (
-            input.capacity,
-            input.claude,
-            input.openai,
-            input.workspace,
-            input.shell,
-        );
+    if !compatible {
+        if !expired {
+            receipts.extend(fence(&mut tx, &worker.id, "incompatible-worker").await?);
+        }
+        tx.commit().await?;
+        finish_relays(receipts, op);
+        return Err(Error("incompatible-worker"));
+    }
+    let changed = saved.3 != capacity || saved.4 != claude;
     for report in input.reports {
         let id = report.attempt_id.to_string();
         let valid=sqlx::query_scalar::<_,bool>(
@@ -433,10 +481,10 @@ async fn heartbeat(
     if expired || changed {
         runtime_event!(op,tracing::Level::INFO,event="runner.status",operationId=%op.id,runnerId=%worker.id,
             runnerInstance=%worker.instance,runnerEpoch=worker.epoch,leaseUntil=until,runnerCapacity=input.capacity,
-            activeCount=input.active.len(),capabilities=%json!({"claude":input.claude,"openai":input.openai,"workspace":input.workspace,"shell":input.shell}),outcome="online");
+            buildRevision=%input.build_revision,cliVersion=%input.cli_version,protocolVersion=input.protocol_version,activeCount=input.active.len(),capabilities=%json!({"harness":input.harness,"occupied":input.occupied,"quarantined":input.quarantined}),outcome="online");
     }
     let mut job = None;
-    if (input.active.len() as i64) < input.capacity
+    if input.occupied + input.quarantined < input.capacity
         && let Some(adapter) = Adapter::configured()
         && adapter.status().await.is_ok()
     {
@@ -461,9 +509,7 @@ async fn assign(
     op: &Operation,
     poll_started_ms: i128,
 ) -> Result<Option<Value>> {
-    let Some(mut assignment) =
-        tickets::scheduler::reserve(&app.pool, &Target::Remote(worker), op).await?
-    else {
+    let Some(mut assignment) = tickets::scheduler::reserve(&app.pool, worker, op).await? else {
         return Ok(None);
     };
     let id = assignment["attemptId"]
@@ -526,75 +572,56 @@ impl Worker {
     }
 }
 
-pub fn local_capacity() -> Result<i64> {
-    match std::env::var("HIVE_LOCAL_CAPACITY") {
-        Ok(raw) => raw
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (0..=4096).contains(n))
-            .ok_or(Error("invalid-runner-configuration")),
-        Err(std::env::VarError::NotPresent) => Ok(4096),
-        Err(_) => Err(Error("invalid-runner-configuration")),
-    }
-}
-
-pub enum Target<'a> {
-    Local(&'a crate::adapter::Status, i64),
-    Remote(&'a Worker),
-}
-
-impl Target<'_> {
-    pub fn worker(&self) -> Option<&Worker> {
-        match self {
-            Self::Remote(w) => Some(w),
-            Self::Local(..) => None,
-        }
-    }
-    pub fn instance(&self) -> &str {
-        match self {
-            Self::Remote(w) => &w.instance,
-            Self::Local(a, _) => &a.instance_id,
-        }
-    }
-
+impl Worker {
     pub async fn available(
         &self,
         db: &mut SqliteConnection,
+        agent_id: &str,
         provider: &Provider,
         workspace: bool,
         shell: bool,
     ) -> Result<bool> {
         let winner = sqlx::query_scalar::<_, String>(
             "WITH workers AS (
-                SELECT id,capacity FROM remote_runners
-                WHERE token_digest IS NOT NULL AND lease_until>unixepoch()
+                SELECT id,capacity-quarantined AS capacity,occupied FROM remote_runners
+                WHERE token_digest IS NOT NULL AND lease_until>unixepoch() AND compatible AND occupied+quarantined<capacity
                 AND (CASE ? WHEN 'claude' THEN claude ELSE openai END)
                 AND (NOT ? OR workspace) AND (NOT ? OR shell)
+                AND NOT EXISTS(SELECT 1 FROM environment_grants g WHERE g.agent_id=? AND g.runner_id<>remote_runners.id)
             ), slots AS (
-                SELECT id,capacity,(SELECT count(*) FROM runtime_attempts r WHERE r.runner_id=w.id
-                    AND r.status IN ('starting','running','cancelling')) used FROM workers w
+                SELECT id,capacity,max(w.occupied,(SELECT count(*) FROM runtime_attempts r WHERE r.runner_id=w.id
+                    AND r.status IN ('starting','running','cancelling'))) used FROM workers w
             )
             SELECT id FROM slots WHERE used<capacity ORDER BY used*1.0/capacity,id LIMIT 1",
         )
         .bind(provider)
         .bind(workspace)
         .bind(shell)
+        .bind(agent_id)
         .fetch_optional(&mut *db)
         .await?;
-        match self {
-            Self::Remote(w) => Ok(winner.as_ref() == Some(&w.id) && w.live(db).await?),
-            Self::Local(status, capacity) => {
-                if winner.is_some() || workspace && !status.workspace || shell && !status.shell {
-                    return Ok(false);
-                }
-                let used = sqlx::query_scalar::<_, i64>(
-                    "SELECT count(*) FROM runtime_attempts WHERE runner_id IS NULL AND
-                    status IN ('starting','running','cancelling')",
-                )
-                .fetch_one(db)
-                .await?;
-                Ok(used < *capacity)
-            }
-        }
+        Ok(winner.as_ref() == Some(&self.id) && self.live(db).await?)
     }
+}
+
+#[tokio::test]
+async fn cleaning_load_and_quarantine_prefer_the_idle_worker() {
+    use sqlx::Connection;
+    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!().run(&mut db).await.unwrap();
+    for (id, occupied, quarantined) in [("a", 1, 2), ("b", 0, 0)] {
+        sqlx::query("INSERT INTO remote_runners(id,name,token_digest,instance,epoch,lease_until,capacity,compatible,openai,occupied,quarantined)
+            VALUES(?1,?1,randomblob(32),?1,1,unixepoch()+60,4,1,1,?2,?3)")
+            .bind(id).bind(occupied).bind(quarantined).execute(&mut db).await.unwrap();
+    }
+    let idle = Worker {
+        id: "b".into(),
+        instance: "b".into(),
+        epoch: 1,
+    };
+    assert!(
+        idle.available(&mut db, "agent", &Provider::Openai, false, false)
+            .await
+            .unwrap()
+    );
 }

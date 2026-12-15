@@ -14,10 +14,13 @@ export const Destination = z
   .refine((value) => !/[?#\s\\]/u.test(value))
   .pipe(z.url({ protocol: /^https$/ }));
 export const Provider = z.enum(['claude', 'openai']);
+export const Protocol = z.enum(['messages', 'responses', 'chat_completions']);
+export const Harness = z.enum(['claude', 'codex']);
 const ConnectionSchema = z.object({
   id: Id,
   name: Name,
   provider: Provider,
+  protocol: Protocol,
   baseUrl: Destination,
   enabled: z.boolean(),
   revision: Revision,
@@ -39,6 +42,7 @@ export const Levels = {
 } as const;
 const Effort = z.enum([...Levels.claude, ...Levels.openai]);
 const BindingSchema = z.object({
+  harness: Harness.nullable(),
   agentId: AgentIdSchema,
   connectionId: Id,
   keyId: Id,
@@ -70,7 +74,23 @@ const Quote = z.object({
 export const Preview = z.object({ quoteId: Id, catalog: Quote });
 export type RateSheet = z.infer<typeof Rates>;
 const Match = z.object({ connectionId: Id, destinationRevision: Revision, model: Name });
+const ModelList = z.object({ models: z.array(Name).max(4096) });
 export const CatalogSchema = z.object({
+  environment: z.array(z.object({ id: Id, name: Name, version: Revision })).optional(),
+  environmentGrants: z
+    .array(z.object({ id: Id, agentId: AgentIdSchema, runnerId: Id, variable: Name }))
+    .optional(),
+  enrolled: z.array(z.object({ id: Id, name: Name })).optional(),
+  catalogs: z
+    .array(
+      ModelList.extend({
+        connectionId: Id,
+        keyId: Id,
+        stale: z.boolean(),
+        staleReason: z.string().nullish(),
+      }),
+    )
+    .optional(),
   capabilities: z.array(Match.extend({ levels: z.array(Effort), verified: z.boolean() })),
   prices: z.array(
     Match.extend({
@@ -106,7 +126,16 @@ type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { 
 export type ProviderChange =
   | ({ kind: 'connection'; key?: NewKey } & Omit<Connection, 'revision' | 'destinationRevision'>)
   | { kind: 'remove' | 'revoke'; id: string }
-  | { kind: 'key'; key: NewKey }
+  | { kind: 'key' | 'environment'; key: NewKey }
+  | { kind: 'environmentRevoke'; id: string }
+  | {
+      kind: 'environmentGrant';
+      id: string;
+      agentId: AgentId;
+      runnerId: string;
+      variable: string;
+      grant: boolean;
+    }
   | { kind: 'grant'; id: string; agentId: AgentId; grant: boolean }
   | { kind: 'approve'; id: string; connectionId: string; destinationRevision: number }
   | ({ kind: 'binding' } & Omit<Binding, 'reason' | 'destinationRevision'>)
@@ -147,6 +176,7 @@ export async function encodeChange(catalog: Catalog, change: ProviderChange, ope
     throw new AccessFailure('runner-offline', false);
   const { value, ...key } = change.key;
   const context = {
+    ...(change.kind === 'environment' ? { purpose: 'session-environment' } : {}),
     vaultId: catalog.vaultId,
     companyId: catalog.companyId,
     secretId: key.id,
@@ -165,7 +195,9 @@ export async function encodeChange(catalog: Catalog, change: ProviderChange, ope
     })
     .encrypt(publicKey);
   const encrypted = { ...key, ciphertext };
-  return change.kind === 'key' ? { kind: 'key', ...encrypted } : { ...change, key: encrypted };
+  return change.kind === 'key' || change.kind === 'environment'
+    ? { kind: change.kind, ...encrypted }
+    : { ...change, key: encrypted };
 }
 
 export async function modelLevels(
@@ -177,4 +209,8 @@ export async function modelLevels(
     input,
   );
   return Levels.claude.filter((level) => metadata.levels.includes(level));
+}
+
+export function refreshModels(input: Pick<Binding, 'agentId' | 'keyId' | 'connectionId'>) {
+  return request('/api/providers/models', ModelList, input);
 }

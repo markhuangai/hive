@@ -130,6 +130,7 @@ export type TicketState = z.infer<typeof TicketStateSchema>;
 export type TicketStatus = TicketState['status'];
 
 export const WorkBriefSchema = z.object({
+  requiredFiles: z.array(z.string().min(1)).max(32).optional(),
   title: z.string().trim().min(1),
   outcome: z.string().trim().min(1),
   criteria: z.string().trim().min(1).optional(),
@@ -388,7 +389,17 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
 
 export type TicketActivity = z.infer<typeof TicketActivitySchema>;
 
+export const WorkProgressSchema = z.object({
+  agentId: AgentIdSchema,
+  operationId: OperationIdSchema,
+  at: z.iso.datetime(),
+  completed: z.string().min(1),
+  next: z.string().min(1),
+  attachmentIds: z.array(z.uuid()).max(32),
+});
+
 export interface TicketDetail {
+  progress?: z.infer<typeof WorkProgressSchema>;
   ticket: Ticket;
   messages: TicketMessage[];
   activities: TicketActivity[];

@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -8,11 +9,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment } from '../src/contract.ts';
-import { createServer } from 'node:http';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { read, json } from '../src/http.ts';
-import { runOpenAI, chatCompletion } from '../src/openai.ts';
+import { nativeStream } from '../src/native-stream.ts';
+import { send } from '../src/provider.ts';
 import { estimate, priceSchema } from '../src/pricing.ts';
 
 const price = priceSchema.parse({
@@ -109,6 +107,7 @@ async function endpoint(t: TestContext) {
 
 const job = assignment.parse({
   provider: 'openai',
+  harness: 'codex',
   price,
   attemptId: randomUUID(),
   operationId: randomUUID(),
@@ -133,136 +132,115 @@ const job = assignment.parse({
   keyId: randomUUID(),
   keyVersion: 1,
 });
-const request = {
-  model: job.model,
-  messages: [{ role: 'user', content: job.prompt }],
-  tools: [{ type: 'function', function: { name: 'ticket_read', parameters: { type: 'object' } } }],
-};
-
-test('empty relay denial preserves previous OpenAI usage', async (t) => {
+test('Responses keeps the HTTPS prefix and records usage only after completion', async (t) => {
   const provider = await endpoint(t);
-  await provider.script([{ tool: 'ticket_read' }]);
-  const mcp = new McpServer({ name: 'tickets', version: '1' });
-  mcp.registerTool('ticket_read', {}, async () => ({
-    content: [{ type: 'text', text: 'ticket' }],
-  }));
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: randomUUID,
-    enableJsonResponse: true,
-  });
-  await mcp.connect(transport);
-  let turns = 0;
-  const signal = AbortSignal.timeout(10000);
-  const server = createServer(async (req, res) => {
-    if (req.url === '/mcp') return transport.handleRequest(req, res);
-    const body = JSON.parse((await read(req)).toString());
-    if (++turns === 2) {
-      res.writeHead(403).end();
-      return;
-    }
-    json(res, 200, await chatCompletion(job, provider.origin, provider.key, body, signal));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(async () => {
-    await mcp.close();
-    server.close();
-    server.closeAllConnections();
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const result = await runOpenAI(
-    job,
-    { url: 'http://127.0.0.1:' + address.port, apiKey: randomUUID(), mcpToken: randomUUID() },
-    signal,
+  const target = {
+    baseUrl: provider.origin + '/prefix',
+    ciphertext: randomUUID(),
+    context: {
+      vaultId: randomUUID(),
+      companyId: randomUUID(),
+      secretId: randomUUID(),
+      privateOwner: null,
+      version: 1,
+      operationId: randomUUID(),
+      recoveryKeyId: 'a'.repeat(64),
+    },
+  };
+  const call = () =>
+    send(
+      target,
+      provider.key,
+      '/responses',
+      AbortSignal.timeout(10000),
+      Buffer.from(JSON.stringify({ model: job.model, input: [], stream: true })),
+    );
+  const recorded: number[] = [];
+  const response = await call();
+  await buffer(
+    nativeStream(response, job, ({ usage }) => {
+      recorded.push(usage.costUsd);
+    }),
   );
-  assert.equal(result.reason, 'authorize-denied');
-  assert.equal(turns, 2);
-  assert.deepEqual(result.usage, { inputTokens: 15, outputTokens: 8, costUsd: 62 / 1e6 });
+  assert.deepEqual(recorded, [62 / 1e6]);
+  const [request] = await provider.calls();
+  assert.equal(request.path, '/prefix/responses');
+  assert.equal(request.keyMatched, true);
+  await provider.script([{ status: 307, location: provider.origin + '/other' }]);
+  await assert.rejects(call(), /provider-redirect/);
+  assert.equal((await provider.calls()).length, 2);
 });
 
-test('a normalized HTTPS destination retains its routing prefix', async (t) => {
-  const provider = await endpoint(t);
-  const base = provider.origin.replace('127.0.0.1', 'LOCALHOST') + '/gateway';
-  await chatCompletion(job, base, provider.key, request, AbortSignal.timeout(10000));
-  assert.equal((await provider.calls())[0].path, '/gateway/chat/completions');
+test('interrupted Responses stream never records successful usage', async () => {
+  async function* incomplete() {
+    yield Buffer.from('data: {"type":"response.created"}\n\n');
+  }
+  await assert.rejects(
+    buffer(nativeStream(incomplete(), job, () => assert.fail('unexpected receipt'))),
+    /missing-usage/,
+  );
 });
 
-test('provider fixture rejects a bare key as Chat Completions authentication', async (t) => {
-  const provider = await endpoint(t);
-  const response = await fetch(provider.origin + '/chat/completions', {
-    method: 'POST',
-    headers: { authorization: provider.key },
-    body: JSON.stringify(request),
-  });
-  await response.text();
-  assert.equal((await provider.calls())[0].keyMatched, false);
-});
-
-test('simultaneous Chat Completions requests isolate HTTPS prefixes, keys, aliases and provider default effort', async (t) => {
-  const a = await endpoint(t);
-  const b = await endpoint(t);
-  const signal = AbortSignal.timeout(10000);
-  const second = { ...job, model: 'wire/model', effort: 'high' as const };
-  const [first, other] = await Promise.all([
-    chatCompletion(job, a.origin + '/prefix/v1/', a.key, request, signal),
-    chatCompletion(
-      second,
-      b.origin + '/gateway',
-      b.key,
-      { ...request, model: second.model, reasoning_effort: second.effort },
-      signal,
-    ),
-  ]);
-  assert.deepEqual(first.usage, { inputTokens: 15, outputTokens: 8, costUsd: 62 / 1e6 });
-  assert.deepEqual(other.usage, first.usage);
-  assert.deepEqual(await a.calls(), [
-    {
-      path: '/prefix/v1/chat/completions',
-      model: 'exact-alias',
-      effort: null,
-      tools: job.tools,
-      keyMatched: true,
-    },
-  ]);
-  assert.deepEqual(await b.calls(), [
-    {
-      path: '/gateway/chat/completions',
-      model: second.model,
-      effort: 'high',
-      tools: job.tools,
-      keyMatched: true,
-    },
-  ]);
-  const send = (overrides: object) =>
-    chatCompletion(job, a.origin, a.key, { ...request, ...overrides }, signal);
-  await assert.rejects(send({ model: 'wrong' }), /unexpected-model/);
-  await assert.rejects(send({ reasoning_effort: 'high' }), /unexpected-effort/);
-  await assert.rejects(send({ tools: [] }), /unexpected-tools/);
-  await assert.rejects(send({ stream: true }), /invalid-request/);
-  assert.equal((await a.calls()).length, 1);
-});
-
-test('one send rejects redirects, unsupported requests and missing usage without provider details or SDK retries', async (t) => {
-  const provider = await endpoint(t);
-  const steps = [
-    [{ status: 307, location: provider.origin + '/leak' }, 'provider-redirect'],
-    [{ status: 401, text: randomUUID() }, 'provider-authentication'],
-    [{ status: 400, param: 'reasoning_effort' }, 'unsupported-effort'],
-    [{ status: 400, param: 'tools' }, 'missing-tool-support'],
-    [{ status: 404, param: 'model' }, 'unsupported-model'],
-    [{ status: 422, param: 'other' }, 'unsupported-parameter'],
-    [{ status: 429 }, 'provider-rate-limit'],
-    [{ status: 503 }, 'provider-unavailable'],
-    [{ usage: null }, 'missing-usage'],
-    [{ usage: { prompt_tokens: 2 } }, 'invalid-usage'],
-  ] as const;
-  await provider.script(steps.map(([step]) => step));
-  for (const [, reason] of steps) {
+test('terminal usage distinguishes absent from invalid counts', async () => {
+  for (const [usage, reason] of [
+    [null, /missing-usage/],
+    [{ input_tokens: -1 }, /invalid-usage/],
+  ] as const) {
+    async function* stream() {
+      yield Buffer.from(
+        'data: ' + JSON.stringify({ type: 'response.completed', response: { usage } }) + '\n\n',
+      );
+    }
     await assert.rejects(
-      chatCompletion(job, provider.origin, provider.key, request, AbortSignal.timeout(10000)),
-      { message: reason },
+      buffer(nativeStream(stream(), job, () => assert.fail('unexpected receipt'))),
+      reason,
     );
   }
-  assert.equal((await provider.calls()).length, steps.length);
+});
+
+test('CLI disconnect after confirmed usage keeps the next turn eligible', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-receipt-'));
+  const socket = join(dir.path, 'relay.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          type: 'response.completed',
+          response: {
+            output: [{ type: 'function_call' }],
+            usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+          },
+        }) +
+        '\n\n',
+    );
+    const timer = setInterval(() => res.write(': keepalive\n\n'), 10);
+    res.on('close', () => clearInterval(timer));
+  });
+  relay.listen(socket);
+  await once(relay, 'listening');
+  const bridge = await gateway(socket, job, new AbortController().signal);
+  try {
+    const closed = once(relay, 'connection').then(([connection]) => once(connection, 'close'));
+    const response = await fetch(bridge.url + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + bridge.apiKey },
+      body: JSON.stringify({ tools: [] }),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await Promise.race([closed, delay(1500)]);
+    assert.equal(bridge.totals.inputTokens, 12);
+    assert.equal(bridge.failure(), undefined);
+  } finally {
+    bridge.close();
+    relay.closeAllConnections();
+    relay.close();
+  }
 });

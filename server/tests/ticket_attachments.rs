@@ -1,3 +1,5 @@
+#[path = "support/native.rs"]
+mod native;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
@@ -103,12 +105,18 @@ fn backup(source: &Path, output: &Path) -> std::process::Output {
 #[tokio::test]
 async fn published_workspace_file_survives_handoff_review_and_verified_backup() {
     let mut c = Company::new().await;
-    let mut runner = Runner::with_args(&["--workspace"]);
+    let mut runner = Runner::start();
     let ready = runner.read();
     let dir = Path::new(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
-    c.service
-        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
-        .await;
+    let root = tempfile::tempdir_in(std::fs::canonicalize("target").unwrap()).unwrap();
+    let mut env: std::collections::HashMap<String, String> =
+        serde_json::from_value(ready["env"].clone()).unwrap();
+    env.insert(
+        "HIVE_WORKER_SOCKET".into(),
+        root.path().join("worker.sock").display().to_string(),
+    );
+    env.insert("HIVE_BUILD_REVISION".into(), "local-test".into());
+    c.service.restart_with(&env).await;
     c.create().await;
     let marker = Uuid::new_v4().to_string();
     let op = Uuid::new_v4();
@@ -116,28 +124,56 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
     let publish =
         json!({"tool":"attachment_publish","input":{"operationId":op,"path":"quote.txt"}});
     let steps = json!([
-        {"tool":"file_write","input":{"path":"quote.txt","content":content}},
+        {"tool":"exec_command","input":{"cmd":format!("printf %s {content} > quote.txt")}},
         publish, publish,
+        {"tool":"ticket_progress","input":{"ticketKey":"$ticketKey","operationId":"$operationId","expectedAttemptId":"$claimId","completed":"Calculated the estimate","next":"Review the quote"}},
         {"tool":"ticket_delegate","input":{"operationId":"$operationId","ticketKey":"$ticketKey",
             "expectedAttemptId":"$claimId","recipientId":c.ids["Maya"],"expectedRevision":"$orgRevision",
             "expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount",
             "title":"Estimate","outcome":"Review the estimate","context":"See attached figures"}}
     ]);
     std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
-    let acl = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Rowan"],
-        "files":"read_write","web":"off","hosts":[],"shell":"off","commands":[]});
-    assert_eq!(c.service.post("/api/tool-policy", acl).await.status(), 200);
+    for (revision, mut change) in [json!({"instance":true}), json!({"agentId":c.ids["Rowan"]})]
+        .into_iter()
+        .enumerate()
+    {
+        change["operationId"] = json!(Uuid::new_v4());
+        change["expectedRevision"] = json!(revision);
+        change["nativeAllowed"] = json!(true);
+        assert_eq!(
+            c.service.post("/api/tool-policy", change).await.status(),
+            200
+        );
+    }
     let key = Uuid::new_v4();
     let conn = Uuid::new_v4();
     for change in [
         runner.envelope(&state(&c).await, key, None, 1),
-        json!({"kind":"connection","id":conn,"provider":"claude","name":"Company","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
+        json!({"kind":"connection","id":conn,"provider":"openai","protocol":"responses","name":"Company","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":conn,"destinationRevision":2}),
         json!({"kind":"grant","id":key,"agentId":c.ids["Rowan"],"grant":true}),
-        json!({"kind":"binding","agentId":c.ids["Rowan"],"connectionId":conn,"keyId":key,"model":"model-a","maxTurns":6,"seconds":45,"budget":1,"enabled":true}),
+        json!({"kind":"price","connectionId":conn,"model":"gpt-5.4","rates":{"input":0,"output":0}}),
+        json!({"kind":"binding","harness":"codex","agentId":c.ids["Rowan"],"connectionId":conn,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":45,"budget":1,"enabled":true}),
     ] {
         edit(&c, change, 200).await;
     }
+    let registration = c
+        .service
+        .post(
+            "/api/runners",
+            json!({"operationId":Uuid::new_v4(),"action":"enroll","name":"Local"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let codex=std::fs::canonicalize("../runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex").unwrap();
+    let worker = native::Worker::start(
+        root.path(),
+        registration["token"].as_str().unwrap(),
+        "codex",
+        &codex,
+    );
     let run = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             let history = c
@@ -163,10 +199,12 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
     .await
     .unwrap();
     assert_eq!(run["tool"], "ticket_delegate", "{:?}", run["reason"]);
+    drop(worker);
     assert!(
-        !dir.join("scratch")
-            .join(run["id"].as_str().unwrap())
-            .exists()
+        std::fs::read_to_string(root.path().join("diagnostics"))
+            .unwrap()
+            .lines()
+            .any(|line| line.contains(r#""outcome":"free""#))
     );
     edit(&c, json!({"kind":"off","agentId":c.ids["Rowan"]}), 200).await;
     c.service.restart().await;
@@ -181,6 +219,7 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
     assert_eq!(c.send("Rowan", &path, Value::Null).await.status(), 403);
     assert_eq!(c.send("Maya", &path, Value::Null).await.status(), 403);
     let claim = c.claim("Maya", "NS-1").await;
+    assert_eq!(claim["progress"]["completed"], "Calculated the estimate");
     for who in ["Maya", "Owner"] {
         let response = c.send(who, &path, Value::Null).await;
         assert_eq!(response.status(), 200);
@@ -278,8 +317,29 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
             .await
             .unwrap();
     assert!(bytes == content.as_bytes());
+    let progress: Value = sqlx::query_scalar("SELECT data FROM work_progress")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(progress["completed"], "Calculated the estimate");
     db.close().await;
     let db = open(source).await.unwrap();
+    sqlx::query("UPDATE work_progress SET data=json_set(data,'$.attachmentIds',json_array(?))")
+        .bind(Uuid::new_v4().to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    let invalid = backup(source, &temp.path().join("missing-receipt"));
+    assert!(
+        !invalid.status.success(),
+        "backup must reject unconfirmed progress files"
+    );
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid-order-or-relationship"));
+    sqlx::query("UPDATE work_progress SET data=?")
+        .bind(progress)
+        .execute(&db)
+        .await
+        .unwrap();
     sqlx::query("UPDATE ticket_attachments SET data=zeroblob(size)")
         .execute(&db)
         .await
@@ -292,4 +352,84 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
             .success(),
         "backup must verify the content digest"
     );
+}
+
+#[tokio::test]
+async fn work_progress_replays_only_for_the_current_claim_and_survives_restart() {
+    let mut c = Company::new().await;
+    let key = c.assign("Ben").await;
+    let claim = c.claim("Ben", &key).await;
+    let path = format!("/{key}/progress");
+    let mut input = json!({"operationId":uuid::Uuid::new_v4(),"expectedAttemptId":claim["executionAttemptId"],"completed":"Checked sources","next":"Calculate quote","attachmentIds":[]});
+    let first = c.act("Ben", &key, "progress", input.clone()).await;
+    assert_eq!(first["ticket"], claim["ticket"]);
+    assert_eq!(first["progress"]["next"], "Calculate quote");
+    let replay = c.act("Ben", &key, "progress", input.clone()).await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(first["progress"], replay["progress"]);
+    input["next"] = json!("Changed");
+    assert_eq!(c.send("Ben", &path, input.clone()).await.status(), 409);
+    input["operationId"] = json!(uuid::Uuid::new_v4());
+    input["attachmentIds"] = json!([uuid::Uuid::new_v4()]);
+    assert_eq!(c.send("Ben", &path, input.clone()).await.status(), 409);
+    assert!(!c.send("Maya", &path, input).await.status().is_success());
+    c.service.restart_with(&Default::default()).await;
+    assert_eq!(c.get("Owner", &key).await["progress"], first["progress"]);
+}
+
+#[tokio::test]
+async fn delegated_output_requires_a_confirmed_file_before_review() {
+    let c = Company::new().await;
+    c.create().await;
+    let claim = c.claim("Rowan", "NS-1").await;
+    let mut brief = c.brief(&claim, "Maya");
+    brief["requiredFiles"] = json!(["quote.txt"]);
+    c.act("Rowan", "NS-1", "delegate", brief).await;
+    let claim = c.claim("Maya", "NS-1").await;
+    assert_eq!(
+        claim["ticket"]["brief"]["requiredFiles"],
+        json!(["quote.txt"])
+    );
+    let brief = c
+        .mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"NS-1","historyPage":0}),
+        )
+        .await;
+    assert_eq!(brief["latestDelegation"]["context"], "Forecast experience");
+    let submission = json!({"expectedAttemptId":claim["executionAttemptId"],"result":"Finished","evidence":[{"kind":"note","body":"Reviewed"}]});
+    let rejected = c.call("Maya", "/NS-1/submit", submission, 409).await;
+    assert_eq!(rejected["code"], "attachment-unconfirmed");
+    assert_eq!(
+        c.get("Owner", "NS-1").await["ticket"]["state"],
+        claim["ticket"]["state"]
+    );
+}
+
+#[tokio::test]
+async fn ticket_history_pages_preserve_opening_and_recheck_access() {
+    let c = Company::new().await;
+    c.create().await;
+    for n in 1..=10 {
+        c.act(
+            "Owner",
+            "NS-1",
+            "messages",
+            json!({"body":format!("Direction {n}")}),
+        )
+        .await;
+    }
+    let read = |page| json!({"ticketKey":"NS-1","historyPage":page});
+    let latest = c.mcp("Rowan", "ticket_read", read(0)).await;
+    assert_eq!(latest["openingRequest"]["body"], "Quote request");
+    assert_eq!(latest["latestOwnerDirection"]["body"], "Direction 10");
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 8);
+    assert_eq!(latest["messages"][7]["body"], "Direction 10");
+    assert_eq!(latest["nextHistoryPage"], 1);
+    let earlier = c.mcp("Rowan", "ticket_read", read(1)).await;
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(earlier["messages"][2]["body"], "Direction 2");
+    assert!(earlier["nextHistoryPage"].is_null());
+    assert!(c.try_mcp("Ben", "ticket_read", read(1)).await.is_err());
 }

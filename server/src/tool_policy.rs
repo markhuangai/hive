@@ -83,23 +83,6 @@ impl Policy {
         self.files_read() || self.shell()
     }
 
-    pub fn tools(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        if self.files_read() {
-            names.push("file_read");
-        }
-        if self.files_write() {
-            names.push("file_write");
-        }
-        if self.web != Web::Off {
-            names.push("web_read");
-        }
-        if self.shell() {
-            names.push("shell_run");
-        }
-        names
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         self.validate_limit(COMMAND_LIMIT)
     }
@@ -190,18 +173,25 @@ pub struct Edit {
     ticket_key: Option<String>,
     #[serde(default)]
     instance: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_allowed: Option<bool>,
+    #[serde(default)]
     files: Files,
+    #[serde(default)]
     web: Web,
+    #[serde(default)]
     hosts: Vec<String>,
+    #[serde(default)]
     shell: Shell,
+    #[serde(default)]
     commands: Vec<Vec<String>>,
 }
 
 pub fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
-        "required":["operationId","expectedRevision","files","web","shell","hosts","commands"],
+        "required":["operationId","expectedRevision","nativeAllowed"],
         "properties":{"operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer","minimum":0},
-        "agentId":{"type":"string"},"ticketKey":{"type":"string"},"instance":{"type":"boolean"},
+        "agentId":{"type":"string"},"ticketKey":{"type":"string"},"instance":{"type":"boolean"},"nativeAllowed":{"type":"boolean"},
         "files":{"enum":["off","read_only","read_write"]},"web":{"enum":["off","allowlist","public_web"]},
         "shell":{"enum":["off","allowlisted","sandboxed"]},"hosts":{"type":"array","items":{"type":"string"}},
         "commands":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}})
@@ -221,15 +211,16 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     let revision = revision(&mut tx).await?;
     let mut policies = Vec::new();
     let mut ceiling = None;
-    for (agent, ticket, policy) in
-        sqlx::query_as::<_, (Option<String>, Option<String>, Stored<Policy>)>(
-            "SELECT agent_id,ticket_key,policy FROM tool_policies ORDER BY id",
+    for (agent, ticket, policy, native_allowed) in
+        sqlx::query_as::<_, (Option<String>, Option<String>, Stored<Policy>, bool)>(
+            "SELECT agent_id,ticket_key,policy,native_allowed FROM tool_policies ORDER BY id",
         )
         .fetch_all(&mut *tx)
         .await?
     {
         policy.validate().map_err(|_| Error("corrupt-settings"))?;
         let mut row = json!(policy.0);
+        row["nativeAllowed"] = json!(native_allowed);
         if let Some(id) = agent {
             row["agentId"] = json!(id);
         } else if let Some(key) = ticket {
@@ -290,6 +281,12 @@ pub async fn write(
         commands: input.commands,
     };
     policy.validate()?;
+    let native_allowed = input
+        .native_allowed
+        .ok_or(Error("native-review-required"))?;
+    if policy.workspace() || policy.web != Web::Off {
+        return Err(Error("native-review-required"));
+    }
     let id = match (&input.agent_id, &input.ticket_key, input.instance) {
         (Some(agent), None, false)
             if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)")
@@ -312,8 +309,13 @@ pub async fn write(
         (None, None, true) => "instance".to_owned(),
         _ => return Err(Error("invalid-input")),
     };
-    sqlx::query("INSERT INTO tool_policies(id,agent_id,ticket_key,policy) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy")
-        .bind(&id).bind(&input.agent_id).bind(&input.ticket_key).bind(sqlx::types::Json(&policy)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO tool_policies(id,agent_id,ticket_key,policy,native_allowed) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy,native_allowed=excluded.native_allowed")
+        .bind(&id).bind(&input.agent_id).bind(&input.ticket_key).bind(sqlx::types::Json(&policy)).bind(native_allowed).execute(&mut *tx).await?;
+    if !native_allowed {
+        sqlx::query("UPDATE runtime_attempts SET status='cancelling', reason='native-revoked', token_digest=NULL, cancel_generation=cancel_generation+1
+          WHERE status IN ('starting','running') AND (? OR agent_id=? OR ticket_key=?)")
+          .bind(input.instance).bind(&input.agent_id).bind(&input.ticket_key).execute(&mut *tx).await?;
+    }
     sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
         .bind(&op)
         .bind(rev + 1)
@@ -322,8 +324,20 @@ pub async fn write(
         .await?;
     tx.commit().await?;
     runtime_event!(operation,tracing::Level::INFO,event="tool.policy",operationId=%op,ownerId=%owner,companyId=%state.company_id,policyId=%id,
-        expectedRevision=rev,resultingRevision=rev+1,policyMode=%format!("{:?}/{:?}/{:?}",policy.files,policy.web,policy.shell),outcome="committed",committed=true);
+        expectedRevision=rev,resultingRevision=rev+1,policyMode="native",grant=native_allowed,outcome="committed",committed=true);
     Ok(json!({"operationId":op,"revision":rev+1}))
+}
+
+pub async fn native_allowed(db: &mut SqliteConnection, agent: &str, ticket: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tool_policies WHERE id='instance' AND native_allowed)
+        AND EXISTS(SELECT 1 FROM tool_policies WHERE agent_id=? AND native_allowed)
+        AND NOT EXISTS(SELECT 1 FROM tool_policies WHERE ticket_key=? AND NOT native_allowed)",
+    )
+    .bind(agent)
+    .bind(ticket)
+    .fetch_one(db)
+    .await?)
 }
 
 pub async fn snapshot(

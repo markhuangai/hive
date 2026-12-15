@@ -13,7 +13,7 @@ services:
       - ./runners/claude/test/provider.ts:/provider.ts:ro
       - ${DRILL_FIXTURE}:/fixture
     networks: [hive]
-  runner:
+  relay:
     environment:
       NODE_EXTRA_CA_CERTS: /run/ca.pem
     volumes:

@@ -9,8 +9,10 @@ import {
   type Result,
   type Start,
 } from './contract.ts';
-import type { Vault } from './vault.ts';
-import { execute } from './sdk.ts';
+import { createSession, runCli, type Session } from './session.ts';
+import { gateway, exactTools } from './gateway.ts';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 type Job = {
   digest: string;
@@ -19,13 +21,54 @@ type Job = {
   abort?: AbortController;
 };
 
-export function attempts(socket: string, vault: Vault | undefined, capacity = 4096) {
+export function attempts(socket: string, capacity: number) {
   const jobs = new Map<string, Job>();
+  const slots = new Map<number, 'running' | 'cleaning' | 'quarantined'>();
+  const pending = new Set<Promise<void>>();
+  function inventory() {
+    const quarantined = [...slots.values()].filter((state) => state === 'quarantined').length;
+    return { occupied: slots.size - quarantined, quarantined };
+  }
+  function transition(
+    input: Start,
+    physicalSlot: number,
+    state: 'running' | 'cleaning' | 'quarantined' | 'free',
+    reason?: string,
+    started = performance.now(),
+    reapedCount = 0,
+  ) {
+    const previous = slots.get(physicalSlot) ?? 'free';
+    if (state === 'free') slots.delete(physicalSlot);
+    else slots.set(physicalSlot, state);
+    log(
+      state === 'quarantined' ? 'error' : 'info',
+      'runner.slot',
+      {
+        physicalSlot,
+        durationMs: Math.round(performance.now() - started),
+        reapedCount,
+        previous,
+        outcome: state,
+        freeCount: capacity - slots.size,
+        ...inventory(),
+        leaseUntil: input.leaseUntil,
+        reason,
+      },
+      input,
+    );
+  }
   function status(attemptId: string, after = 0) {
     const job = jobs.get(attemptId);
     return { status: job?.status ?? 'unknown', events: job?.events.slice(after) ?? [] };
   }
-  async function run(input: Start, job: Job, controller: AbortController, remaining?: number) {
+  async function run(
+    input: Start,
+    job: Job,
+    controller: AbortController,
+    physicalSlot: number,
+    remaining?: number,
+  ) {
+    const started = performance.now();
     const { signal } = controller;
     const deadline =
       remaining ?? (input.leaseUntil ? input.leaseUntil * 1000 - Date.now() : Infinity);
@@ -34,13 +77,75 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       Math.max(1, Math.min(deadline, input.seconds * 1000)),
     );
     let result: Result;
+    let session: Session | undefined;
+    let quarantine: string | undefined;
     try {
+      if (input.harness) {
+        quarantine = 'scratch-unverified';
+        session = await createSession(physicalSlot);
+        quarantine = undefined;
+        signal.throwIfAborted();
+      }
       const response = await decision(socket, input, signal, 'launch');
-      if (!z.object({ ok: z.literal(true) }).safeParse(response).success)
-        throw new RunFailure('launch-unconfirmed');
+      const admission = z
+        .object({
+          ok: z.literal(true),
+          environment: z
+            .record(z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), z.string().min(1).max(8192))
+            .default({}),
+        })
+        .safeParse(response);
+      if (!admission.success) throw new RunFailure('launch-unconfirmed');
       signal.throwIfAborted();
-      result = await execute(socket, input, vault, controller);
+      if (!session) throw new RunFailure('invalid-assignment');
+      const bridge = await gateway(socket, input, signal, session);
+      try {
+        const client = new Client({ name: 'hive', version: '1' });
+        try {
+          const transport = new StreamableHTTPClientTransport(new URL(bridge.url + '/mcp'), {
+            requestInit: {
+              headers: { authorization: 'Bearer ' + bridge.mcpToken },
+              redirect: 'error',
+            },
+          });
+          await client.connect(transport, { signal });
+          const inventory = await client.listTools(undefined, { signal });
+          if (
+            inventory.nextCursor ||
+            !exactTools(
+              inventory.tools.map((t) => t.name),
+              input.tools,
+            )
+          )
+            throw new RunFailure('mcp-unexpected-tools');
+        } finally {
+          await client.close();
+        }
+        log('info', 'runner.mcp', { outcome: 'ready', activeCount: input.tools.length }, input);
+        const outcome = await runCli(session, input, bridge, signal, admission.data.environment);
+        const failure = bridge.failure();
+        result = failure
+          ? { kind: 'failure', reason: failure, usage: bridge.totals }
+          : { ...outcome, usage: bridge.totals };
+      } catch (error) {
+        const failure = bridge.failure();
+        if (
+          signal.aborted ||
+          !failure ||
+          !(error instanceof RunFailure) ||
+          error.message !== 'cli-failed'
+        )
+          throw error;
+        result = { kind: 'failure', reason: failure, usage: bridge.totals };
+      } finally {
+        bridge.close();
+      }
     } catch (error) {
+      if (
+        error instanceof RunFailure &&
+        ['unconfirmed-cleanup', 'isolation-unavailable'].includes(error.message)
+      )
+        quarantine = error.message;
       const reason =
         signal.aborted &&
         typeof signal.reason === 'string' &&
@@ -57,11 +162,9 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       { ...result, sequence: 1, sdkVersion },
       { kind: 'exit', reason: 'exited', sequence: 2, sdkVersion },
     );
+    transition(input, physicalSlot, 'cleaning', result.reason, started, session?.reapedCount);
     job.status = 'exited';
     delete job.abort;
-    // Map order determines eviction, so a long-running attempt gets a fresh place on exit.
-    jobs.delete(input.attemptId);
-    jobs.set(input.attemptId, job);
     const { kind, ...detail } = result;
     log(
       kind === 'result' ? 'info' : result.reason === 'cancelled' ? 'warn' : 'error',
@@ -69,17 +172,18 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       { outcome: kind, ...detail },
       input,
     );
-    // Publish usage before cleanup can outlast the host's exit-report grace period.
-    if (
-      process.env.HIVE_TOOL_SOCKET &&
-      (input.toolPolicy.files !== 'off' || input.toolPolicy.shell !== 'off')
-    ) {
+    if (session && !quarantine) {
       try {
-        await (await import('./tools.ts')).releaseWorkspace(input);
+        await session.cleanup();
       } catch {
-        log('error', 'runner.workspace', { outcome: 'failed', reason: 'cleanup-failed' }, input);
+        quarantine = 'cleanup-failed';
       }
     }
+    if (quarantine) {
+      transition(input, physicalSlot, 'quarantined', quarantine, started, session?.reapedCount);
+      return;
+    }
+    transition(input, physicalSlot, 'free', result.reason, started, session?.reapedCount);
     log('info', 'runner.exit', { outcome: 'exited' }, input);
   }
   function begin(input: Start, remaining?: number) {
@@ -90,14 +194,10 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       log('warn', 'runner.start', { outcome: duplicate ? 'replayed' : 'conflict' }, input);
       return duplicate ? prior.status : null;
     }
-    if (jobs.size >= capacity) {
-      for (const [id, job] of jobs)
-        if (job.status === 'exited') {
-          jobs.delete(id);
-          break;
-        }
-      if (jobs.size >= capacity) return 'full';
-    }
+    if (slots.size >= capacity) return 'full';
+    let physicalSlot = 1;
+    while (slots.has(physicalSlot)) physicalSlot++;
+    if (jobs.size >= capacity) return 'full';
     const abort = new AbortController();
     const job: Job = { digest, status: 'running', events: [], abort };
     jobs.set(input.attemptId, job);
@@ -112,7 +212,10 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
       },
       input,
     );
-    void run(input, job, abort, remaining);
+    transition(input, physicalSlot, 'running');
+    const task = run(input, job, abort, physicalSlot, remaining);
+    pending.add(task);
+    void task.finally(() => pending.delete(task));
     return job.status;
   }
   function stop(attemptId: string) {
@@ -120,8 +223,14 @@ export function attempts(socket: string, vault: Vault | undefined, capacity = 40
     job?.abort?.abort('cancelled');
     return job?.status ?? 'unknown';
   }
-  function close() {
-    for (const current of jobs.values()) current.abort?.abort('runner-stopping');
+  function acknowledge(id: string) {
+    if (jobs.get(id)?.status === 'exited') jobs.delete(id);
   }
-  return { status, begin, stop, close };
+  async function close() {
+    const fenced = [...jobs.keys()];
+    for (const current of jobs.values()) current.abort?.abort('runner-stopping');
+    await Promise.all(pending);
+    for (const id of fenced) acknowledge(id);
+  }
+  return { status, begin, stop, close, inventory, acknowledge };
 }

@@ -27,6 +27,17 @@ impl Runner {
         self.1.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     }
+    pub fn environment(&mut self, state: &Value, id: Uuid, version: i64) -> Value {
+        let op = Uuid::new_v4();
+        let context = json!({"purpose":"session-environment","vaultId":state["vaultId"],"companyId":state["companyId"],"recoveryKeyId":state["recoveryKeyId"],"secretId":id,"operationId":op,"privateOwner":null,"version":version});
+        writeln!(
+            self.0.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"context":context,"publicKey":state["publicKey"]})
+        )
+        .unwrap();
+        json!({"kind":"environment","id":id,"operationId":op,"version":version,"name":"Project","privateOwner":null,"ciphertext":self.read()["ciphertext"]})
+    }
     pub fn envelope(
         &mut self,
         state: &Value,

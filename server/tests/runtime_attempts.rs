@@ -26,43 +26,8 @@ async fn unconfigured_runtime_preserves_manual_claims_across_restart() {
     );
 }
 
-#[test]
-fn native_sdk_uses_the_instrumented_hive_binary() {
-    let output = std::process::Command::new("node")
-        .current_dir("../runners/claude")
-        .env("HIVE_TEST_BINARY", env!("CARGO_BIN_EXE_hive"))
-        .args([
-            "--test",
-            "--test-name-pattern",
-            "(native SDK|OpenAI) assignment",
-            "test/runner.test.ts",
-        ])
-        .output()
-        .unwrap();
-    let report = String::from_utf8_lossy(&output.stdout);
-    for line in report.lines().filter(|l| {
-        l.contains("native SDK assignment")
-            || l.contains("OpenAI assignment")
-            || l.starts_with("  Error:")
-            || l.starts_with("  AssertionError")
-    }) {
-        eprintln!(
-            "{}",
-            line.split(" (")
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(132)
-                .collect::<String>()
-        );
-    }
-    assert!(
-        report.contains("native SDK assignment")
-            && report.contains("OpenAI assignment")
-            && output.status.success(),
-        "Native SDK integration failed. Run the focused runner test with HIVE_TEST_BINARY pointing at the current Hive binary."
-    );
-}
+#[path = "support/native.rs"]
+mod native;
 
 #[tokio::test]
 async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
@@ -70,8 +35,13 @@ async fn schema_five_upgrade_preserves_active_identity_claim_and_receipt() {
 }
 
 #[tokio::test]
-async fn schema_seven_upgrade_preserves_claim_limits_and_common_effort_but_disables_openai() {
+async fn schema_seven_upgrade_preserves_claim_limits_and_common_effort() {
     upgrade_from(7).await;
+}
+
+#[tokio::test]
+async fn schema_eight_upgrade_requires_explicit_native_execution_review() {
+    upgrade_from(8).await;
 }
 
 async fn upgrade_from(version: i64) {
@@ -129,7 +99,7 @@ async fn upgrade_from(version: i64) {
     .execute(&mut *tx)
     .await
     .unwrap();
-    if version == 7 {
+    if version >= 7 {
         let key = Uuid::new_v4().to_string();
         let claude = Uuid::new_v4().to_string();
         let openai = Uuid::new_v4().to_string();
@@ -172,6 +142,25 @@ async fn upgrade_from(version: i64) {
                 .unwrap();
         }
     }
+    if version == 8 {
+        sqlx::raw_sql(r#"
+          INSERT INTO provider_grants SELECT key_id,agent_id FROM agent_bindings;
+          INSERT INTO provider_approvals SELECT shared_key_id,id,1 FROM provider_connections;
+          INSERT INTO model_prices SELECT id,1,'alias',3,NULL,'{"input":1,"output":2}' FROM provider_connections;
+          UPDATE tool_policies SET policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}';
+          INSERT INTO tool_policies(id,agent_id,policy) SELECT 'agent:'||actor,actor,policy FROM ticket_actions,tool_policies WHERE tool_policies.id='instance' LIMIT 1;
+          INSERT INTO tool_policies(id,ticket_key,policy) SELECT 'ticket:NS-1','NS-1',policy FROM tool_policies WHERE id='instance';
+          INSERT INTO remote_runners(id,name,token_digest,instance,epoch,lease_until,capacity,claude)
+            VALUES('old-worker','Legacy',randomblob(32),'session',1,unixepoch()+60,2,1);
+          INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,
+            status,reason,operation_id,started_at,lease_until,config,generation,runner_id,runner_epoch,runner_instance,token_digest)
+            SELECT value,installation_id,actor,'NS-1',a.id,'assignment',value,1,value,'reserved',value,unixepoch(),unixepoch()+60,
+            '{"model":"alias"}',1,'old-worker',1,CASE WHEN value='running' THEN 'session' END,randomblob(32)
+            FROM (SELECT * FROM ticket_actions LIMIT 1) a,hive_runtime,json_each('["starting","running"]');
+          INSERT INTO tool_calls(call_id,attempt_id,tool,target,mode,decision,outcome,reason)
+            VALUES('legacy-call','running','shell','command','sandboxed','deny','denied','policy-denied');
+        "#).execute(&mut *tx).await.unwrap();
+    }
     tx.commit().await.unwrap();
     pool.close().await;
     c.service.directory = destination;
@@ -198,14 +187,75 @@ async fn upgrade_from(version: i64) {
         assert_eq!(catalog["bindings"], json!([]));
         return;
     }
+    if version == 8 {
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(c.service.directory.path().join("hive.sqlite3")),
+        )
+        .await
+        .unwrap();
+        for (query, expected) in [
+            ("SELECT count(*) FROM provider_grants", 7),
+            (
+                "SELECT count(*) FROM provider_approvals WHERE destination_revision=1",
+                2,
+            ),
+            (
+                "SELECT count(*) FROM model_prices WHERE revision=3 AND json_extract(custom,'$.output')=2",
+                2,
+            ),
+            (
+                "SELECT count(*) FROM tool_policies WHERE NOT native_allowed AND json_extract(policy,'$.shell')='off'",
+                3,
+            ),
+            (
+                "SELECT count(*) FROM remote_runners WHERE instance IS NULL AND capacity=0 AND NOT compatible AND epoch>1",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM runtime_attempts WHERE token_digest IS NULL AND ((id='running' AND status='uncertain') OR (id='starting' AND status='failed'))",
+                2,
+            ),
+            (
+                "SELECT count(*) FROM tool_calls WHERE call_id='legacy-call' AND outcome='denied' AND reason='policy-denied'",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(query)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                expected,
+                "{query}"
+            );
+        }
+    }
     let profiles = catalog["bindings"].as_array().unwrap();
     assert_eq!(profiles.len(), 7);
     for profile in profiles {
         let dormant = profile["agentId"] == c.ids["Ben"];
-        assert_eq!(profile["enabled"], !dormant);
+        assert_eq!(profile["enabled"], false);
+        let connection = catalog["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == profile["connectionId"])
+            .unwrap();
+        assert_eq!(
+            connection["protocol"],
+            if dormant {
+                "chat_completions"
+            } else {
+                "messages"
+            }
+        );
         assert_eq!(profile["maxTurns"], 8);
         assert_eq!(profile["seconds"], 75);
         assert_eq!(profile["budget"], 2.5);
+        if version == 8 {
+            continue;
+        }
         let support = catalog["capabilities"]
             .as_array()
             .unwrap()
@@ -235,47 +285,71 @@ async fn upgrade_from(version: i64) {
 }
 
 #[path = "support/provider.rs"]
-mod provider;
+pub mod provider;
 
 use provider::{Runner, edit, state};
 use serde_json::Value;
 use tokio::time::{Duration, sleep, timeout};
 use uuid::Uuid;
 
+struct Automation {
+    _worker: native::Worker,
+    _root: tempfile::TempDir,
+    _relay: Runner,
+}
+
 async fn automation(
     c: &mut Company,
     who: &str,
     steps: Value,
-) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
-    automation_with_runner(c, who, steps, Runner::start()).await
-}
-
-async fn automation_with_runner(
-    c: &mut Company,
-    who: &str,
-    steps: Value,
-    mut runner: Runner,
-) -> (Runner, sqlx::SqlitePool, std::path::PathBuf) {
+) -> (Automation, sqlx::SqlitePool, std::path::PathBuf) {
+    let mut runner = Runner::start();
     let ready = runner.read();
     let dir = std::path::PathBuf::from(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
     std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
-    c.service
-        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
-        .await;
+    let root = tempfile::tempdir_in(std::fs::canonicalize("target").unwrap()).unwrap();
+    let mut env: std::collections::HashMap<String, String> =
+        serde_json::from_value(ready["env"].clone()).unwrap();
+    env.insert(
+        "HIVE_WORKER_SOCKET".into(),
+        root.path().join("worker.sock").display().to_string(),
+    );
+    env.insert("HIVE_BUILD_REVISION".into(), "local-test".into());
+    c.service.restart_with(&env).await;
     let initial = state(c).await;
     assert_eq!(initial["runnerAvailable"], true);
     let key = Uuid::new_v4();
     let connection = Uuid::new_v4();
     let agent = &c.ids[who];
+    tool_policy(c, 0, json!({"instance":true,"nativeAllowed":true})).await;
+    tool_policy(c, 1, json!({"agentId":agent,"nativeAllowed":true})).await;
     for change in [
         runner.envelope(&initial, key, None, 1),
-        json!({"kind":"connection","id":connection,"provider":"claude","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
+        json!({"kind":"connection","id":connection,"provider":"openai","protocol":"responses","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
         json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
-        json!({"kind":"binding","agentId":agent,"connectionId":connection,"keyId":key,"model":"model-a","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
+        json!({"kind":"price","connectionId":connection,"model":"gpt-5.4","rates":{"input":1,"output":2}}),
+        json!({"kind":"binding","harness":"codex","agentId":agent,"connectionId":connection,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
     ] {
         edit(c, change, 200).await;
     }
+    let registration = c
+        .service
+        .post(
+            "/api/runners",
+            json!({"operationId":Uuid::new_v4(),"action":"enroll","name":"Local"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let codex=std::fs::canonicalize("../runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex").unwrap();
+    let worker = native::Worker::start(
+        root.path(),
+        registration["token"].as_str().unwrap(),
+        "codex",
+        &codex,
+    );
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -283,7 +357,15 @@ async fn automation_with_runner(
         )
         .await
         .unwrap();
-    (runner, pool, dir)
+    (
+        Automation {
+            _worker: worker,
+            _root: root,
+            _relay: runner,
+        },
+        pool,
+        dir,
+    )
 }
 
 async fn settled(c: &Company) -> Value {
@@ -496,95 +578,33 @@ async fn tool_policy(c: &Company, revision: i64, mut edit: Value) {
 }
 
 #[tokio::test]
-async fn external_tool_calls_require_live_admission_and_never_submit_work() {
+async fn native_shell_cannot_submit_work_by_exiting_successfully() {
     let mut c = Company::new().await;
-    c.create().await;
-    c.handoff("Rowan", "NS-1", "Avery").await;
-    tool_policy(&c,0,json!({"agentId":c.ids["Avery"],"files":"read_write","web":"public_web","hosts":[],"shell":"sandboxed","commands":[]})).await;
-    tool_policy(&c,1,json!({"instance":true,"files":"read_write","web":"allowlist","hosts":["localhost","example.com"],"shell":"allowlisted","commands":[["echo"]]})).await;
-    tool_policy(&c,2,json!({"ticketKey":"NS-1","files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"allowlisted","commands":[["ls"]]})).await;
-    let sensitive = "tool-private-fixture";
-    let steps = json!([
-        {"tool":"file_write","input":{"path":"draft.txt","content":sensitive}},
-        {"tool":"file_read","input":{"path":"draft.txt"}},
-        {"tool":"file_read","input":{"path":"../outside.txt"}},
-        {"tool":"web_read","input":{"url":"http://localhost:1/private"}},
-        {"tool":"web_read","input":{"url":"https://example.com/private"}},
-        {"text":"No submission"}
-    ]);
-    let (_runner, pool, dir) =
-        automation_with_runner(&mut c, "Avery", steps, Runner::with_args(&["--workspace"])).await;
-    let result = settled(&c).await;
-    let calls: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT tool,outcome,reason,byte_count FROM tool_calls WHERE attempt_id=? ORDER BY rowid",
-    )
-    .bind(result["id"].as_str().unwrap())
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let size = Some(sensitive.len() as i64);
-    assert_eq!(
-        calls,
-        [
-            ("file_write".into(), "completed".into(), "ok".into(), size),
-            ("file_read".into(), "completed".into(), "ok".into(), size),
-            (
-                "file_read".into(),
-                "denied".into(),
-                "path-escape".into(),
-                None
-            ),
-            (
-                "web_read".into(),
-                "denied".into(),
-                "non-public-address".into(),
-                Some(0)
-            ),
-            (
-                "web_read".into(),
-                "denied".into(),
-                "host-not-allowed".into(),
-                None
-            ),
-        ]
-    );
-    assert_ne!(result["status"], "completed");
-    assert!(result["tool"].is_null());
+    let key = c.assign("Ben").await;
+    let (_runner,_,dir)=automation(&mut c,"Ben",json!([{"tool":"exec_command","input":{"cmd":"printf done > draft.txt; echo session-binding-verified"}}])).await;
+    let attempt = settled(&c).await;
+    assert_ne!(attempt["status"], "completed");
+    assert!(attempt["tool"].is_null());
     assert!(
-        std::fs::read_dir(dir.join("scratch"))
+        std::fs::read_to_string(dir.join("requests.jsonl"))
             .unwrap()
-            .next()
-            .is_none()
+            .lines()
+            .count()
+            >= 2
     );
-    let history = c
-        .service
-        .client
-        .get(c.service.url("/api/runtime"))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(history["toolCalls"].as_array().unwrap().len(), 5);
-    for raw in [sensitive, "draft.txt", "outside.txt", "/private"] {
-        assert!(!history.to_string().contains(raw));
-    }
+    assert!(
+        c.get("Owner", &key).await["revisions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
-async fn a_new_grant_cannot_widen_a_running_attempt_and_withdrawal_applies_before_use() {
+async fn withdrawing_native_permission_stops_a_held_request() {
     let mut c = Company::new().await;
-    c.create().await;
-    c.handoff("Rowan", "NS-1", "Avery").await;
-    tool_policy(&c,0,json!({"agentId":c.ids["Avery"],"files":"read_write","web":"allowlist","hosts":["localhost"],"shell":"off","commands":[]})).await;
-    let steps = json!([
-        {"hold":true,"tool":"file_write","input":{"path":"late","content":"denied"}},
-        {"tool":"web_read","input":{"url":"http://127.0.0.1:1"}},
-        {"text":"No submission"}
-    ]);
-    let (_runner, pool, dir) =
-        automation_with_runner(&mut c, "Avery", steps, Runner::with_args(&["--workspace"])).await;
+    let key = c.assign("Ben").await;
+    let (_runner,_,dir)=automation(&mut c,"Ben",json!([{"hold":true,"tool":"ticket_submit","input":{"ticketKey":"$ticketKey","expectedAttemptId":"$claimId","operationId":"$operationId","result":"Late","evidence":[{"kind":"note","body":"Late"}]}}])).await;
     timeout(Duration::from_secs(20), async {
         while std::fs::metadata(dir.join("requests.jsonl")).unwrap().len() == 0 {
             sleep(Duration::from_millis(50)).await;
@@ -592,19 +612,15 @@ async fn a_new_grant_cannot_widen_a_running_attempt_and_withdrawal_applies_befor
     })
     .await
     .unwrap();
-    tool_policy(&c,1,json!({"agentId":c.ids["Avery"],"files":"read_only","web":"public_web","hosts":[],"shell":"off","commands":[]})).await;
+    tool_policy(&c, 2, json!({"agentId":c.ids["Ben"],"nativeAllowed":false})).await;
+    let attempt = settled(&c).await;
     std::fs::write(dir.join("release"), "").unwrap();
-    settled(&c).await;
-    let reasons: Vec<String> = sqlx::query_scalar("SELECT reason FROM tool_calls ORDER BY rowid")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(reasons, ["files-denied", "host-not-allowed"]);
+    assert_eq!(attempt["status"], "cancelled");
     assert!(
-        std::fs::read_dir(dir.join("scratch"))
+        c.get("Owner", &key).await["revisions"]
+            .as_array()
             .unwrap()
-            .next()
-            .is_none()
+            .is_empty()
     );
 }
 
@@ -794,4 +810,69 @@ async fn scoped_history_keeps_order_and_limits_calls_to_matching_attempts() {
                 .any(|e| e["requestId"] == summary["requestId"] && e["outcome"] == outcome)
         );
     }
+}
+
+fn relay_evidence(dir: &std::path::Path, reason: &str) -> Value {
+    let data = std::fs::read_to_string(dir.join("relay.jsonl")).unwrap();
+    let entry = data
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|e| e["event"] == "provider.use" && e["reason"] == reason)
+        .expect("relay decision missing");
+    assert_eq!(entry["routeFamily"], "responses");
+    assert!(entry["priceRevision"].is_number() && entry["rates"]["input"] == 1);
+    assert!(entry["toolCount"].as_u64().is_some_and(|v| v > 0));
+    assert!(
+        entry["confirmedInputTokens"].is_number() && entry["confirmedOutputTokens"].is_number()
+    );
+    entry
+}
+
+#[tokio::test]
+async fn relay_limits_stop_the_cli_and_preserve_confirmed_spend() {
+    let mut c = Company::new().await;
+    c.assign("Ben").await;
+    let (_runner,_,dir)=automation(&mut c,"Ben",json!([{"status":429},{"tool":"exec_command","input":{"cmd":"echo ready"},"usage":{"input_tokens":150000,"output_tokens":8,"total_tokens":150008}}])).await;
+    let attempt = settled(&c).await;
+    assert_eq!(attempt["reason"], "budget-limit");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(attempt["costUsd"], 0.150016);
+    let stopped = relay_evidence(&dir, "budget-limit");
+    assert_eq!(stopped["confirmedCostUsd"], attempt["costUsd"]);
+    assert_eq!(stopped["retryCount"], 1);
+    assert!(
+        std::fs::read_to_string(dir.join("relay.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["providerStatus"] == 429
+                && e["level"] == "WARN"
+                && e["streamStage"] == "send")
+    );
+}
+
+#[tokio::test]
+async fn relay_limits_require_reconciliation_when_usage_is_missing() {
+    let mut c = Company::new().await;
+    c.assign("Ben").await;
+    let (_runner, _, dir) = automation(&mut c, "Ben", json!([{"usage":null}])).await;
+    let attempt = settled(&c).await;
+    assert_eq!(attempt["reason"], "missing-usage");
+    let missed = relay_evidence(&dir, "missing-usage");
+    assert_eq!(missed["streamStage"], "stream");
+    assert_eq!(missed["level"], "ERROR");
+    assert_eq!(attempt["status"], "uncertain");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }

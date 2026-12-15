@@ -6,9 +6,13 @@ import { priceSchema } from './pricing.ts';
 import { off, toolPolicy } from './tool-policy.ts';
 import manifest from '../package.json' with { type: 'json' };
 
-export const sdkVersion = manifest.dependencies['@anthropic-ai/claude-agent-sdk'];
+let installedVersion = manifest.version;
+export function setCliVersion(version: string) {
+  installedVersion = version;
+}
 export const instanceId = randomUUID();
 export const start = z.object({
+  harness: z.enum(['claude', 'codex']).optional(),
   provider: z.enum(['claude', 'openai']).default('claude'),
   price: priceSchema.nullable().default(null),
   toolPolicy: toolPolicy.default(off),
@@ -62,7 +66,7 @@ export const assignment = start.refine(
       : job.price !== null && job.effort !== 'max'),
 );
 export function adapterVersion(job?: Start) {
-  return job?.provider === 'openai' ? manifest.dependencies.openai : sdkVersion;
+  return job?.harness ? installedVersion : manifest.version;
 }
 export const cancel = start.pick({ attemptId: true });
 export type Result = {

@@ -1,7 +1,0 @@
-*
-!Dockerfile
-!package.json
-!package-lock.json
-!CLAUDE-AGENT-SDK-LICENSE.md
-!src/
-!src/*.ts

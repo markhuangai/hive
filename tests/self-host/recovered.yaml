@@ -3,7 +3,7 @@ services:
     volumes:
       - recovered:/data
       - restored_sockets:/run/hive
-  runner:
+  relay:
     volumes:
       - restored_sockets:/run/hive
 volumes:

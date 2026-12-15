@@ -12,7 +12,7 @@ import {
   CatalogSchema,
   Destination,
   encodeChange,
-  Provider,
+  Protocol,
   type Catalog,
   type Connection,
   type ProviderKey,
@@ -21,7 +21,13 @@ import {
 
 type EditorProps = { catalog: Catalog; save: SaveProvider };
 
-function KeyFields({ rotation = false }: { rotation?: boolean }) {
+function KeyFields({
+  rotation = false,
+  environment = false,
+}: {
+  rotation?: boolean;
+  environment?: boolean;
+}) {
   const secret = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const field = secret.current;
@@ -42,12 +48,12 @@ function KeyFields({ rotation = false }: { rotation?: boolean }) {
     <>
       {!rotation && (
         <label className="field">
-          Key name
+          {environment ? 'Session secret name' : 'Key name'}
           <input required name="keyName" autoComplete="off" />
         </label>
       )}
       <label className="field">
-        Provider key value
+        {environment ? 'Session secret value' : 'Provider key value'}
         <input
           ref={secret}
           type="password"
@@ -65,7 +71,11 @@ function KeyFields({ rotation = false }: { rotation?: boolean }) {
   );
 }
 
-function readKey(form: HTMLFormElement, privateOwner: AgentId | null, previous?: ProviderKey) {
+function readKey(
+  form: HTMLFormElement,
+  privateOwner: AgentId | null,
+  previous?: Pick<ProviderKey, 'id' | 'name' | 'version'>,
+) {
   const input = form.querySelector<HTMLInputElement>('input[name="secret"]');
   if (!input) throw new Error('Missing provider key field');
   const value = input.value;
@@ -86,7 +96,15 @@ function ConnectionForm({
   onClose,
 }: EditorProps & { connection: Connection | null; onClose: () => void }) {
   const [shared, setShared] = useState(connection?.sharedKeyId ?? '');
-  const [provider, setProvider] = useState(connection?.provider ?? 'claude');
+  const [protocol, setProtocol] = useState(connection?.protocol ?? 'messages');
+  const [base, setBase] = useState(connection?.baseUrl ?? 'https://api.anthropic.com');
+  const provider = protocol === 'messages' ? 'claude' : 'openai';
+  const suffix =
+    protocol === 'messages'
+      ? '/v1/messages'
+      : protocol === 'responses'
+        ? '/responses'
+        : '/chat/completions';
   const [invalid, setInvalid] = useState(false);
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -101,6 +119,7 @@ function ConnectionForm({
       id: connection?.id ?? crypto.randomUUID(),
       name: z.string().trim().parse(fields.get('name')),
       provider,
+      protocol,
       baseUrl: url.data,
       enabled: fields.has('enabled'),
       sharedKeyId: key?.id ?? (shared || null),
@@ -115,15 +134,26 @@ function ConnectionForm({
           <input required name="name" defaultValue={connection?.name} />
         </label>
         <label className="field">
-          Provider type
+          API protocol
           <select
-            value={provider}
+            value={protocol}
             onChange={(event) => {
-              setProvider(Provider.parse(event.target.value));
+              const next = Protocol.parse(event.target.value);
+              if (
+                !connection &&
+                (base === 'https://api.anthropic.com' || base === 'https://api.openai.com/v1')
+              )
+                setBase(
+                  next === 'messages' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1',
+                );
+              setProtocol(next);
             }}
           >
-            <option value="claude">Claude</option>
-            <option value="openai">OpenAI-compatible</option>
+            <option value="messages">Anthropic Messages · Claude Code</option>
+            <option value="responses">OpenAI Responses · Codex</option>
+            {connection?.protocol === 'chat_completions' && (
+              <option value="chat_completions">Chat Completions · Inactive</option>
+            )}
           </select>
         </label>
       </div>
@@ -133,7 +163,10 @@ function ConnectionForm({
           required
           name="url"
           aria-invalid={invalid}
-          defaultValue={connection?.baseUrl ?? 'https://api.anthropic.com'}
+          value={base}
+          onChange={(event) => {
+            setBase(event.target.value);
+          }}
         />
       </label>
       {invalid && (
@@ -141,8 +174,10 @@ function ConnectionForm({
           {explain('invalid-url')}
         </p>
       )}
-      {provider === 'openai' && (
-        <small>Enter the Chat Completions base URL, including any prefix such as /v1.</small>
+      {Destination.safeParse(base).success && (
+        <small>
+          Requests go to <code>{base.replace(/\/$/u, '') + suffix}</code>
+        </small>
       )}
       {connection && (
         <small>
@@ -227,8 +262,12 @@ function Connections({ catalog, save }: EditorProps) {
               <span>{connection.enabled ? 'Enabled' : 'Disabled'}</span>
             </div>
             <p>
-              {connection.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} ·{' '}
-              <code>{connection.baseUrl}</code>
+              {connection.protocol === 'messages'
+                ? 'Anthropic Messages'
+                : connection.protocol === 'responses'
+                  ? 'OpenAI Responses'
+                  : 'Chat Completions · Inactive, change the protocol to enable automation'}{' '}
+              · <code>{connection.baseUrl}</code>
             </p>
             <p>
               {key
@@ -412,6 +451,156 @@ function KeyInventory({
   );
 }
 
+function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent | undefined }) {
+  const secrets = catalog.environment ?? [];
+  const [rotation, setRotation] = useState<(typeof secrets)[number]>();
+  const runners = catalog.enrolled ?? [];
+  const grants = catalog.environmentGrants?.filter((item) => item.agentId === agent?.id) ?? [];
+  return (
+    <section className="agent-work-panel" aria-label="Session secrets">
+      <h2>Session secrets</h2>
+      <p>
+        Only grant non-provider secrets. The agent, its shell and all child processes can read these
+        values and send them over the network. Revoking access cannot recall a disclosed value.
+      </p>
+      {agent ? (
+        <>
+          {grants.map((item) => (
+            <div className="provider-actions" key={item.variable}>
+              <span>
+                {item.variable} · {secrets.find((s) => s.id === item.id)?.name} ·{' '}
+                {runners.find((r) => r.id === item.runnerId)?.name ?? 'Revoked runner'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void save({ ...item, kind: 'environmentGrant', grant: false })}
+              >
+                Remove {item.variable}
+              </button>
+            </div>
+          ))}
+          {secrets.length && runners.length ? (
+            <form
+              className="agent-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const data = new FormData(event.currentTarget);
+                void save({
+                  kind: 'environmentGrant',
+                  grant: true,
+                  agentId: agent.id,
+                  id: z.string().parse(data.get('secretId')),
+                  runnerId: z.string().parse(data.get('runnerId')),
+                  variable: z.string().parse(data.get('variable')),
+                });
+              }}
+            >
+              <label className="field">
+                Session secret
+                <select required name="secretId" defaultValue="">
+                  <option value="">Select secret</option>
+                  {secrets.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                Authorized runner
+                <select required name="runnerId" defaultValue={grants[0]?.runnerId ?? ''}>
+                  <option value="">Select runner</option>
+                  {runners.map((item) => (
+                    <option
+                      key={item.id}
+                      value={item.id}
+                      disabled={!!grants.length && grants[0]?.runnerId !== item.id}
+                    >
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                Variable name
+                <input
+                  required
+                  name="variable"
+                  maxLength={64}
+                  placeholder="PROJECT_TOKEN"
+                  pattern="[A-Z][A-Z0-9_]*_(TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY)"
+                />
+              </label>
+              <small>
+                All grants for this agent must use one runner. Use an uppercase name such as
+                PROJECT_TOKEN. Runtime and provider variables are reserved.
+              </small>
+              <button className="btn btn-primary">Grant session access</button>
+            </form>
+          ) : (
+            <p>Add a secret and enroll a runner in Settings to grant access.</p>
+          )}
+        </>
+      ) : (
+        <>
+          <form
+            className="agent-form"
+            key={rotation?.id ?? 'new'}
+            autoComplete="off"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save({ kind: 'environment', key: readKey(event.currentTarget, null, rotation) });
+            }}
+          >
+            {rotation && <strong>Rotate {rotation.name}</strong>}
+            <KeyFields environment rotation={!!rotation} />
+            <div className="provider-actions">
+              <button className="btn btn-primary" disabled={!canEncrypt(catalog)}>
+                Save session secret
+              </button>
+              {rotation && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setRotation(undefined);
+                  }}
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </form>
+          {secrets.map((item) => (
+            <div key={item.id} className="provider-actions">
+              <span>
+                {item.name} · Version {item.version}
+              </span>
+              <button
+                className="btn btn-sm"
+                type="button"
+                onClick={() => {
+                  setRotation(item);
+                }}
+              >
+                Rotate {item.name}
+              </button>
+              <button
+                className="btn btn-sm"
+                type="button"
+                onClick={() => void save({ kind: 'environmentRevoke', id: item.id })}
+              >
+                Revoke {item.name}
+              </button>
+            </div>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function ProviderSettings({
   organization,
   agent,
@@ -448,7 +637,7 @@ export function ProviderSettings({
       {catalog && catalog.companyId === organization.companyId && (
         <>
           <div>
-            Claude runner · {catalog.runnerAvailable ? 'Online' : 'Offline'}
+            Host relay · {catalog.runnerAvailable ? 'Online' : 'Offline'}
             {catalog.paused && <p>{explain('paused')}</p>}
             {!canEncrypt(catalog) && (
               <p>
@@ -463,6 +652,7 @@ export function ProviderSettings({
             ) : (
               <Connections catalog={catalog} save={save} />
             )}
+            <SessionSecrets agent={agent} catalog={catalog} save={save} />
             <KeyInventory
               catalog={catalog}
               save={save}

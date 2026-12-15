@@ -4,11 +4,13 @@ Rust serves the React app on the same origin as the API. Run the [packaged servi
 
 ## Check it
 
-Run from this directory with Node 24, npm and Rust 1.100.1. The integration suite uses the local Claude adapter and a controlled HTTPS endpoint with synthetic credentials.
+Run from this directory with Node 24, npm and Rust 1.100.1. The integration suite uses the private host relay and a controlled HTTPS endpoint with synthetic credentials.
 
 ```sh
 npm ci
 npm ci --prefix ../runners/claude
+# Live automation cases need Docker with Landlock and the verified CLI.
+export HIVE_TEST_CLAUDE="$HOME/hive-claude-2.1.347/claude"
 npx playwright install --with-deps chromium
 npm run typecheck
 npm run lint

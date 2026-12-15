@@ -4,10 +4,10 @@ services:
     read_only: false
     secrets: !override
       - source: service
-        uid: "10001"
         gid: "10001"
+        uid: "10001"
         mode: 0400
-  runner:
+  relay:
     read_only: false
     volumes: !override
       - sockets:/run/hive
@@ -16,8 +16,10 @@ services:
         target: /run/ca.pem
     secrets: !override
       - source: service
+        uid: "10001"
         mode: 0400
       - source: recovery
+        uid: "10001"
         mode: 0400
   provider:
     user: "0:0"

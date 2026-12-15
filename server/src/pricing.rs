@@ -3,7 +3,7 @@ use crate::{
     api::Principal,
     db,
     diagnostics::{Operation, runtime_event},
-    providers::{self, Error, Provider},
+    providers::{self, Error, Protocol},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,7 +215,7 @@ pub async fn lookup(
     if s.paused {
         return Err(Error("paused"));
     }
-    if c.provider != Provider::Openai {
+    if c.protocol == Protocol::ChatCompletions {
         return Err(Error("invalid-input"));
     }
     tx.commit().await?;
@@ -294,7 +294,7 @@ impl Saved {
 pub async fn save(db: &mut SqliteConnection, input: Edit, revision: i64) -> Result<Saved, Error> {
     providers::model_id(&input.model)?;
     let c = providers::connection(db, &input.connection_id.to_string()).await?;
-    if c.provider != Provider::Openai
+    if c.protocol == Protocol::ChatCompletions
         || usize::from(input.quote_id.is_some())
             + usize::from(input.rates.is_some())
             + usize::from(input.reset)
@@ -359,7 +359,7 @@ pub(super) async fn validate_snapshot(pool: &SqlitePool) -> Result<(), Error> {
         quote.validate()?;
     }
     for (snapshot,saved) in sqlx::query_as::<_,(Json<Price>,i64)>(
-        "SELECT config->>'$.price',config->>'$.revision' FROM runtime_attempts WHERE config->>'$.provider'='openai'"
+        "SELECT config->>'$.price',config->>'$.revision' FROM runtime_attempts WHERE config->>'$.provider'='openai' OR config->>'$.harness' IS NOT NULL"
     ).fetch_all(pool).await? {
         if snapshot.revision <= 0 || snapshot.revision > saved || saved > revision {
             return Err(Error("invalid-price"));

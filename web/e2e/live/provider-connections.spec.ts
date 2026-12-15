@@ -11,10 +11,10 @@ test('owner saves several named connections per provider and keeps them across r
   const settings = page.getByRole('link', { name: 'Settings' });
   await expect(settings).toBeVisible();
   await settings.click();
-  for (const [i, provider] of ['claude', 'openai', 'claude', 'openai'].entries()) {
+  for (const [i, provider] of ['messages', 'responses', 'messages', 'responses'].entries()) {
     await page.getByRole('button', { name: 'New connection' }).click();
     await page.getByLabel('Connection name').fill('Service ' + String(i));
-    await page.getByLabel('Provider type').selectOption(provider);
+    await page.getByLabel('API protocol').selectOption(provider);
     await page.getByLabel('Base URL').fill('https://example.org/gateway/v1');
     await page.getByRole('button', { name: 'Save connection' }).click();
     await expect(page.getByRole('button', { name: 'Edit Service ' + String(i) })).toBeVisible();
@@ -101,7 +101,7 @@ runtimeTest(
     await grant(page, 'Rowan');
     await button('New connection').click();
     await page.getByLabel('Connection name').fill('Planning');
-    await page.getByLabel('Provider type').selectOption('openai');
+    await page.getByLabel('API protocol').selectOption('responses');
     await page.getByLabel('Base URL').fill(base);
     await page.getByLabel('Shared key').selectOption({ label: 'Company key' });
     await button('Save connection').click();
@@ -110,9 +110,16 @@ runtimeTest(
     await page.getByLabel('none', { exact: true }).check();
     await button('Save model support').click();
     await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
+    await button('Model pricing for Planning').click();
+    await page.getByLabel('Model ID or alias').fill('planning-model');
+    await page.getByLabel('Input price', { exact: true }).fill('1');
+    await page.getByLabel('Output price', { exact: true }).fill('2');
+    await button('Save custom price').click();
+    await expect(page.getByText(/planning-model · manual/)).toBeVisible();
     await button('Approve Planning').click();
     await expect(page.getByText('Approved', { exact: true })).toBeVisible();
     await profile(page, 'Rowan');
+    await page.getByLabel('CLI harness').selectOption('codex');
     await page.getByLabel('Saved connection').selectOption({ label: 'Planning' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('planning-model');
@@ -126,7 +133,7 @@ runtimeTest(
     expect(binding).toMatchObject({
       model: 'planning-model',
       effort: 'none',
-      reason: 'price-required',
+      reason: null,
     });
     await page.getByRole('link', { name: 'Settings' }).click();
     await button('Edit Planning').click();
@@ -169,8 +176,28 @@ runtimeTest(
     await expect(page.getByText(/Confirmed revision/)).toBeVisible();
     expect((await settings(page, live)).bindings[0]).toMatchObject({
       effort: null,
-      reason: 'price-required',
+      reason: 'automation-off',
     });
     expect(await runner.calls()).toHaveLength(0);
   },
 );
+
+test('native API protocol shows the effective destination and filters harnesses', async ({
+  page,
+  live,
+}) => {
+  await company(page, live);
+  await page.goto(live.url + '/owner/settings');
+  await page.getByRole('button', { name: 'New connection' }).click();
+  await page.getByLabel('Connection name').fill('Gateway');
+  await page.getByLabel('API protocol').selectOption('responses');
+  await page.getByLabel('Base URL').fill('https://example.org/custom/v1');
+  await expect(page.getByText('https://example.org/custom/v1/responses')).toBeVisible();
+  await page.getByRole('button', { name: 'Save connection' }).click();
+  await expect(page.getByRole('button', { name: 'Edit Gateway' })).toBeVisible();
+  await profile(page, 'Ben');
+  const options = page.getByLabel('Saved connection').locator('option');
+  await expect(options.filter({ hasText: 'Gateway' })).toHaveCount(0);
+  await page.getByLabel('CLI harness').selectOption('codex');
+  await expect(options.filter({ hasText: 'Gateway' })).toHaveCount(1);
+});

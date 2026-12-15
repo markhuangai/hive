@@ -12,21 +12,28 @@ test('the owner sees handoff files on Work tickets', async ({ page, live }) => {
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { startRunner } from './runner';
-import { createShared, grant, profile } from './providers';
+import {
+  approveNative,
+  enrollNative,
+  priceClaude,
+  createShared,
+  grant,
+  profile,
+} from './providers';
 
 test('the owner downloads only the selected handoff after delegation and restart', async ({
   page,
   live,
 }) => {
   test.setTimeout(60000);
-  const runner = await startRunner(true);
+  const runner = await startRunner();
   try {
     await live.stop();
     await live.start(runner.environment);
     const c = await company(page, live);
     const content = randomUUID();
     await runner.script([
-      { tool: 'file_write', input: { path: 'notes.txt', content } },
+      { tool: 'Bash', input: { command: 'printf %s ' + content + ' > notes.txt' } },
       { tool: 'attachment_publish', input: { operationId: '$operationId', path: 'notes.txt' } },
       {
         tool: 'ticket_delegate',
@@ -49,14 +56,13 @@ test('the owner downloads only the selected handoff after delegation and restart
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
+    await priceClaude(page);
+    await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
-    const policy = page.getByRole('region', { name: 'Tool permissions' });
-    await policy.getByRole('combobox', { name: 'Files', exact: true }).selectOption('read_write');
-    await button('Save tool permissions').click();
-    await expect(policy.getByText(/Confirmed revision/)).toBeVisible();
+    await approveNative(page);
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
-    await page.getByLabel('Model ID').fill('model-a');
+    await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     const history = page.getByRole('region', { name: 'Run history' });
@@ -64,8 +70,6 @@ test('the owner downloads only the selected handoff after delegation and restart
       await button('Refresh runs').click();
       await expect(history).toContainText('ticket_delegate', { timeout: 1000 });
     }).toPass({ timeout: 20000 });
-    await history.getByText(/Tool activity/).click();
-    await expect(history.getByRole('listitem')).toHaveText([/file read/, /file write/]);
     await live.stop();
     await live.start();
     await page.goto(live.url + '/owner/tickets/NS-1');
@@ -85,4 +89,28 @@ test('the owner downloads only the selected handoff after delegation and restart
       await runner.close();
     }
   }
+});
+
+test('owner reads Work progress and can restrict a single ticket', async ({ page, live }) => {
+  const c = await company(page, live);
+  await c.handoff('Rowan', 'Maya');
+  await c.handoff('Maya', 'Ben');
+  const claim = await c.act('Ben', 'claim', 'NS-1');
+  await c.act('Ben', 'progress', 'NS-1', {
+    expectedAttemptId: claim.executionAttemptId,
+    completed: 'Checked sources',
+    next: 'Calculate quote',
+  });
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const progress = page.getByRole('region', { name: 'Work progress' });
+  await expect(progress).toContainText('Checked sources');
+  await expect(progress).toContainText('Calculate quote');
+  await page.getByRole('button', { name: 'Block native execution on this ticket' }).click();
+  const allow = page.getByRole('button', { name: 'Remove ticket restriction' });
+  await expect(allow).toBeVisible();
+  await page.reload();
+  await allow.click();
+  await expect(
+    page.getByRole('button', { name: 'Block native execution on this ticket' }),
+  ).toBeVisible();
 });

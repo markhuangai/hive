@@ -36,6 +36,7 @@ test('peer Work has independent links and brief questions return to the author',
     expectedAttemptId: parent.state.executionAttemptId,
     title: 'Prepare quote',
     outcome: 'Budget by line',
+    context: 'Use the finance team’s estimate to prepare the customer quote.',
   };
   await c.act('Avery', 'child', 'NS-1', { ...brief, recipientId: c.ids.Maya });
   await c.act('Avery', 'delegate', 'NS-1', { ...brief, recipientId: c.ids.Ada });

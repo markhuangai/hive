@@ -86,7 +86,7 @@ export function RunHistory(props: Props) {
       <h2>Run history</h2>
       <ControlFeedback controls={controls} label="runs" />
       {runtime?.paused && <p>{explain('paused')}</p>}
-      {runtime && !runtime.runnerAvailable && <p>Claude runner offline</p>}
+      {runtime && !runtime.runnerAvailable && <p>Host relay offline</p>}
       {attempts?.length === 0 && <p>No automated attempts yet.</p>}
       {attempts?.map((run) => (
         <article className="agent-work-panel" key={run.id}>
@@ -111,9 +111,12 @@ export function RunHistory(props: Props) {
             Connection {run.connectionId} ·{' '}
             {run.runnerId ? 'Runner ' + run.runnerId : 'Local runner'}
           </small>
+          {run.reason === 'missing-usage' && (
+            <p>Total spend unknown. Reconcile provider charges before retrying.</p>
+          )}
           {run.costUsd !== null && (
             <p>
-              Estimated spend ·{' '}
+              {run.reason === 'missing-usage' ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
               {run.costUsd.toLocaleString('en-US', {
                 style: 'currency',
                 currency: 'USD',

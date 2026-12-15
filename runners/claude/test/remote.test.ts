@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtempDisposable, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import {
   createServer as createProxy,
   request,
@@ -16,7 +16,6 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CompactEncrypt, importSPKI } from 'jose';
-import { hive } from '../src/hive.ts';
 import { json, read } from '../src/http.ts';
 import { loadVault } from '../src/vault.ts';
 
@@ -41,12 +40,12 @@ type Attempt = {
   ticketKey: string;
 };
 type Registration = { id: string; token: string };
-const mode = process.env.HIVE_WORKER_TEST_MODE ?? 'local';
+const mode = process.env.HIVE_WORKER_TEST_MODE === 'guest' ? 'guest' : 'compose';
 const binary = process.env.HIVE_TEST_BINARY ?? '../../server/target/release/hive';
 
 test(
   'two remote workers hand off a Work file over verified HTTPS and fence late requests',
-  { timeout: mode === 'local' ? 100_000 : 900_000 },
+  { timeout: 900_000 },
   async (t) => {
     const directory = await mkdtempDisposable('/tmp/hive-remote-');
     const dir = directory.path;
@@ -103,32 +102,18 @@ test(
     const workerHost =
       mode === 'compose' ? 'host.docker.internal' : mode === 'guest' ? 'hive.test' : '127.0.0.1';
     const workers = new Map<string, string>();
-    const sockets = new Map<string, string>();
-    let openStream: IncomingMessage | undefined;
-    let releasePending = false;
-    let reservationStarted = 0;
-    let sampledAt = 0;
-    const delayedCleanup = createProxy((req, res) => {
-      if (req.url !== '/release') return json(res, 200, { files: true, shell: false });
-      releasePending = true;
-      req.resume();
-      setTimeout(() => res.destroy(), 7000).unref();
-    });
-    t.after(() => {
-      delayedCleanup.close();
-      delayedCleanup.closeAllConnections();
-    });
     let offline: string | undefined;
     let draining = true;
-    let incompatible = false;
-    const pending = new Map<string, () => void>();
     let stale = false;
-    let mismatched = false;
+    let mismatched = false,
+      repeatedLaunch = false;
     let staleReport = false;
     let lost = false;
     let revokeNext = false;
     let replayChecked = false;
-    let copyDenied = false;
+    const progressId = randomUUID();
+    let progressLost = false;
+    let progressReplayed = false;
     let readVerified = false;
     let sends = 0;
     let ciphertext = '';
@@ -161,30 +146,25 @@ test(
       );
       return data;
     }
-    async function relayCount() {
-      const status = await hive(
-        join(dir, 'runner.sock'),
-        service,
-        AbortSignal.timeout(2000),
-        'GET',
-        '/v1/status',
-      );
-      return JSON.parse((await read(status)).toString()).relaySessions as number;
-    }
     const inventory = async (): Promise<Runner[]> => (await api('runners')).runners;
     const attempts = async (): Promise<Attempt[]> => (await api('runtime')).attempts;
     async function provider(req: IncomingMessage, res: ServerResponse) {
       if (req.headers.authorization !== 'Bearer ' + providerKey) return json(res, 401);
-      sends++;
+
       const body = JSON.parse((await read(req)).toString());
       assert.equal(body.model, model);
-      const action = JSON.parse(body.messages[0].content);
+      const messages = body.input.filter((item: { role?: string }) => item.role === 'user');
+      const action = JSON.parse(
+        messages
+          .flatMap((item: { content: { text: string }[] }) => item.content)
+          .find((block: { text: string }) => block.text?.includes('"claimId"')).text,
+      );
       const { agentId, ticketKey, claimId, orgRevision } = action;
-      const offered = body.tools.map((tool: { function: { name: string } }) => tool.function.name);
-      const output = body.messages.at(-1).content;
-      const turn = body.messages.filter(
-        (message: { role: string }) => message.role === 'tool',
-      ).length;
+      const results = body.input.filter(
+        (item: { type: string }) => item.type === 'function_call_output',
+      );
+      const turn = results.length;
+      const output = JSON.stringify(results.at(-1)?.output ?? '');
       const write = {
         operationId: randomUUID(),
         ticketKey,
@@ -192,24 +172,15 @@ test(
       };
       const path = publish.path;
       let name: string, input: object;
-      if (ticketKey !== 'NS-1') {
-        assert.equal(agentId, second);
-        assert.ok(!pending.has(ticketKey), 'Duplicate assignment');
-        await new Promise<void>((release) => pending.set(ticketKey, release));
-        name = 'ticket_submit';
-        input = { ...write, result: 'Checked', evidence: [{ kind: 'note', body: 'One turn' }] };
-      } else if (action.actionKind === 'review' && turn === 0) {
+      if (action.actionKind === 'review' && turn === 0) {
         const { attachments } = await api('tickets/NS-1/attachments');
         name = 'attachment_copy';
         input = { attachmentId: attachments[0].id, path };
       } else if (action.actionKind === 'review' && turn === 1) {
-        name = 'file_read';
-        input = { path };
+        name = 'exec_command';
+        input = { cmd: 'cat memo.txt' };
       } else if (action.actionKind === 'review') {
-        assert.ok(
-          JSON.parse(output)[0].text === marker,
-          'Review received a copy in a fresh workspace',
-        );
+        assert.ok(output.includes(marker), 'Review received a copy in a fresh workspace');
         const { revisionId, revisionNumber } = action.ticket.ticket.state;
         name = 'ticket_review_decide';
         input = {
@@ -222,22 +193,45 @@ test(
         };
       } else if (agentId === root) {
         if (turn === 0) {
-          name = 'file_write';
-          input = { path, content: marker };
+          name = 'exec_command';
+          input = { cmd: 'printf %s ' + marker + ' > memo.txt && echo hive-write-ok' };
         } else if (turn === 1 || turn === 2) {
+          if (turn === 1) {
+            const cause = [
+              'No such file',
+              'Permission denied',
+              'not found',
+              'Unknown tool',
+              'Failed to spawn',
+              'failed to start',
+              'not supported',
+              'unrecognized',
+              'Operation not permitted',
+            ].find((reason) => output.includes(reason));
+            assert.ok(
+              output.includes('hive-write-ok'),
+              'Native file creation failed: ' + (cause ?? 'no acknowledgement'),
+            );
+          } else
+            assert.ok(
+              output.includes('digest'),
+              'Missing attachment digest: ' +
+                (['invalid-input', 'tool-unconfirmed', 'attachment-denied'].find((reason) =>
+                  output.includes(reason),
+                ) ?? 'no receipt'),
+            );
           name = 'attachment_publish';
           input = publish;
-        } else if (turn === 3 && mode === 'compose') {
-          assert.equal(JSON.parse(output).replayed, true);
-          name = 'shell_run';
-          input = { command: 'echo', args: [marker] };
+        } else if (turn === 3 || turn === 4) {
+          name = 'ticket_progress';
+          input = {
+            ...write,
+            operationId: progressId,
+            completed: 'Published memo',
+            next: 'Verify contents',
+            attachmentIds: [(await api('tickets/NS-1/attachments')).attachments[0].id],
+          };
         } else {
-          if (mode === 'compose')
-            assert.ok(
-              turn === 4 && JSON.parse(output)[0].text === marker + '\n',
-              'Allowlisted command executed',
-            );
-          else assert.ok(turn === 3 && JSON.parse(output).replayed === true);
           const { activityCount, messageCount } = action.ticket.ticket;
           name = 'ticket_delegate';
           input = {
@@ -248,62 +242,95 @@ test(
             recipientId: second,
             title: 'Read',
             outcome: 'Report',
+            requiredFiles: ['verified.txt'],
+            context: 'Read the published memo and verify its content.',
+            attachmentIds: [(await api('tickets/NS-1/attachments')).attachments[0].id],
           };
         }
       } else {
+        if (turn > 3) {
+          const id = 'resp_' + randomUUID();
+          const item = {
+            id: 'msg_' + randomUUID(),
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Submitted' }],
+          };
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          for (const [type, extra] of [
+            ['response.created', { response: { id, status: 'in_progress', output: [] } }],
+            ['response.output_item.done', { output_index: 0, item }],
+            [
+              'response.completed',
+              {
+                response: {
+                  id,
+                  status: 'completed',
+                  output: [item],
+                  usage: { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
+                },
+              },
+            ],
+          ] as const)
+            res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
+          res.end();
+          return;
+        }
         assert.equal(agentId, second);
-        assert.ok(!offered.includes('file_read') && !offered.includes('attachment_copy'));
+        assert.equal(action.ticket.progress.completed, 'Published memo');
+        assert.equal(action.ticket.attachments.length, 1);
         if (turn === 0) {
-          name = 'attachment_list';
-          input = { ticketKey };
+          name = 'attachment_copy';
+          input = { attachmentId: action.ticket.attachments[0].id, path };
         } else if (turn === 1) {
-          const { attachments } = JSON.parse(output);
-          assert.equal(attachments.length, 1);
-          name = 'attachment_read';
-          input = { ticketKey, attachmentId: attachments[0].id };
-        } else {
-          assert.equal(turn, 2);
-          assert.ok(JSON.parse(output).content === marker, 'The recipient saw the exact file');
+          name = 'exec_command';
+          input = { cmd: 'cat memo.txt && cp memo.txt verified.txt' };
+        } else if (turn === 2) {
+          assert.ok(output.includes(marker), 'Fresh worker received the exact published bytes');
           readVerified = true;
-          revokeNext = true;
+          name = 'attachment_publish';
+          input = { path: 'verified.txt', operationId: randomUUID() };
+        } else {
+          const { attachments } = await api('tickets/NS-1/attachments');
+          const receipt = attachments.find((a: { name: string }) => a.name === 'verified.txt');
+          assert.ok(receipt && output.includes(receipt.id), 'required file receipt');
           name = 'ticket_submit';
           input = {
             ...write,
+            attachmentIds: [receipt.id],
             result: 'Checked',
             evidence: [{ kind: 'note', body: 'Verified' }],
           };
         }
       }
-      assert.ok(offered.includes(name), name + ' missing');
+      sends++;
       sent.push(name);
-      json(res, 200, {
-        id: 'chatcmpl-test',
-        object: 'chat.completion',
-        created: 123,
-        model,
-        usage: { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
-        choices: [
-          {
-            index: 0,
-            finish_reason: 'tool_calls',
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [
-                {
-                  id: 'call_' + randomUUID(),
-                  type: 'function',
-                  function: { name, arguments: JSON.stringify(input) },
-                },
-              ],
-            },
-          },
-        ],
+      const id = 'resp_' + randomUUID();
+      const item = {
+        id: 'fc_' + randomUUID(),
+        type: 'function_call',
+        ...(name === 'exec_command' ? {} : { namespace: 'mcp__hive' }),
+        name,
+        arguments: JSON.stringify(input),
+        call_id: 'call_' + randomUUID(),
+      };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const event = (type: string, extra: object) =>
+        res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
+      event('response.created', { response: { id, status: 'in_progress', output: [] } });
+      event('response.output_item.done', { output_index: 0, item });
+      event('response.completed', {
+        response: {
+          id,
+          status: 'completed',
+          output: [item],
+          usage: { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
+        },
       });
+      res.end();
     }
-    let withdrawalChecked = false;
     async function proxy(req: IncomingMessage, res: ServerResponse) {
-      if (req.url === '/fixture/v1/chat/completions') return provider(req, res);
+      if (req.url === '/fixture/v1/responses') return provider(req, res);
       if (!req.url?.startsWith('/runner/')) return json(res, 404);
       const id = workers.get(String(req.headers['x-hive-runner']));
       if (!id) return json(res, 401);
@@ -328,24 +355,6 @@ test(
           upstream.end(bytes);
         });
       }
-      const withdrawing =
-        req.url === '/runner/v1/tool' && body?.stage === 'result' && !withdrawalChecked;
-      if (withdrawing) {
-        await bind(root, false);
-        const blocked = await forward(
-          req.url,
-          Buffer.from(
-            JSON.stringify({
-              stage: 'start',
-              tool: 'file_read',
-              path: 'draft',
-              callId: randomUUID(),
-            }),
-          ),
-        );
-        blocked.resume();
-        assert.equal(blocked.statusCode, 403);
-      }
       if (req.url === '/runner/v1/launch' && !mismatched) {
         const denied = await forward(req.url, raw, { 'x-hive-instance': randomUUID() });
         denied.resume();
@@ -358,10 +367,12 @@ test(
           Buffer.from(
             JSON.stringify({
               capacity: 1,
-              claude: false,
-              openai: true,
-              workspace: true,
-              shell: false,
+              harness: 'codex',
+              buildRevision: 'guest-test',
+              protocolVersion: 1,
+              cliVersion: '0.177.4',
+              occupied: 0,
+              quarantined: 0,
               active: [],
               reports: [],
             }),
@@ -387,21 +398,6 @@ test(
         assert.equal(denied.statusCode, 409);
         staleReport = true;
       }
-      if (req.url === '/runner/v1/tool' && body?.tool === 'shell_run' && body.stage === 'start') {
-        const refused = await forward(
-          req.url,
-          Buffer.from(
-            JSON.stringify({
-              ...body,
-              callId: randomUUID(),
-              command: 'cat',
-              args: [],
-            }),
-          ),
-        );
-        assert.equal(refused.statusCode, 200);
-        assert.equal(JSON.parse((await read(refused)).toString()).decision, 'deny');
-      }
       const dropped = body?.method === 'tools/call' && body.params?.name === 'ticket_delegate';
       if (dropped) offline = id;
       const revoke = revokeNext && req.url === '/runner/v1/relay';
@@ -413,12 +409,7 @@ test(
           operationId: randomUUID(),
         });
       }
-      if (
-        mode === 'local' &&
-        req.url === '/runner/v1/attachments' &&
-        body?.kind === 'publish' &&
-        !replayChecked
-      ) {
+      if (req.url === '/runner/v1/attachments' && body?.kind === 'publish' && !replayChecked) {
         const rejected = await forward(
           req.url,
           Buffer.from(
@@ -433,7 +424,12 @@ test(
         assert.equal(rejected.statusCode, 413);
         assert.equal((await api('tickets/NS-1/attachments')).attachments.length, 0);
       }
-      if (req.url === '/runner/v1/attachments' && body?.kind === 'publish' && replayChecked) {
+      if (
+        req.url === '/runner/v1/attachments' &&
+        body?.kind === 'publish' &&
+        body.operationId === publish.operationId &&
+        replayChecked
+      ) {
         const rejected = await forward(
           req.url,
           Buffer.from(
@@ -446,47 +442,16 @@ test(
         rejected.resume();
         assert.equal(rejected.statusCode, 409);
       }
-      if (body?.params?.name === 'attachment_read') {
-        const refused = await forward(
-          '/runner/v1/attachments',
-          Buffer.from(
-            JSON.stringify({
-              kind: 'copy',
-              attachmentId: body.params.arguments.attachmentId,
-            }),
-          ),
-        );
-        refused.resume();
-        assert.equal(refused.statusCode, 403);
-        copyDenied = true;
-      }
-      if (mode === 'local' && body?.params?.name === 'ticket_review_decide') {
-        const socket = sockets.get(id)!;
-        await rename(socket, socket + '.offline');
-        delayedCleanup.listen(socket);
-        await once(delayedCleanup, 'listening');
-      }
       const response =
-        (draining || incompatible) && req.url === '/runner/v1/poll'
-          ? await forward(
-              req.url,
-              Buffer.from(
-                JSON.stringify({
-                  ...body,
-                  ...(draining ? { capacity: 0 } : { workspace: false, shell: false }),
-                }),
-              ),
-            )
+        draining && req.url === '/runner/v1/poll'
+          ? await forward(req.url, Buffer.from(JSON.stringify({ ...body, capacity: 0 })))
           : await forward();
       const status = response.statusCode!;
-      if (withdrawing) {
-        await bind(root);
-        assert.equal(
-          status,
-          200,
-          'An admitted call can report its result after automation is disabled',
-        );
-        withdrawalChecked = true;
+      if (req.url === '/runner/v1/launch' && status === 200 && !repeatedLaunch) {
+        const repeated = await forward();
+        repeated.resume();
+        assert.equal(repeated.statusCode, 403);
+        repeatedLaunch = true;
       }
       if (status >= 400) diagnostics.push(req.url + ' ' + status);
       if (revoke) {
@@ -498,9 +463,7 @@ test(
         replayChecked = true;
       }
       if (req.method === 'GET') {
-        if (mode === 'local' && pending.size === 2 && status === 200) {
-          openStream = response;
-        } else res.once('close', () => response.destroy());
+        res.once('close', () => response.destroy());
         response.pipe(res.writeHead(status, response.headers));
         return;
       }
@@ -511,6 +474,23 @@ test(
           (!ciphertext || !wire.includes(ciphertext)),
         'Worker received a host credential',
       );
+      if (
+        req.url === '/runner/v1/poll' &&
+        status === 200 &&
+        JSON.parse(wire.toString()).job?.actionKind === 'review' &&
+        !stale
+      )
+        revokeNext = true;
+      if (body?.method === 'tools/call' && body.params?.name === 'ticket_progress') {
+        assert.equal(status, 200);
+        if (!progressLost) {
+          assert.ok(wire.includes('Published memo'));
+          progressLost = true;
+          res.destroy();
+          return;
+        }
+        progressReplayed = wire.includes('replayed');
+      }
       if (dropped) {
         assert.equal(status, 200);
         assert.ok(
@@ -520,15 +500,6 @@ test(
         lost = true;
         res.destroy();
         return;
-      }
-      if (mode === 'local' && req.url === '/runner/v1/poll' && status === 200) {
-        const reply = JSON.parse(wire.toString());
-        if (reply.job?.ticketKey === 'NS-5') {
-          // Simulate a worker clock ahead of the host by ten minutes.
-          sampledAt = reply.job.leaseUntil * 1000 - reply.job.remainingMs;
-          reply.job.leaseUntil -= 600;
-          return json(res, 200, reply);
-        }
       }
       res.writeHead(status, response.headers).end(wire);
     }
@@ -575,7 +546,7 @@ test(
           }
         }),
       ]);
-      openStream?.destroy();
+
       tls.close();
       tls.closeAllConnections();
       await directory.remove();
@@ -602,7 +573,7 @@ test(
       ...shared,
       LLVM_PROFILE_FILE: process.env.LLVM_PROFILE_FILE,
       HIVE_RECOVERY_KEY_ID: loadVault(recovery).keyId,
-      HIVE_LOCAL_CAPACITY: '0',
+      HIVE_BUILD_REVISION: 'guest-test',
     };
     const serve = () =>
       start(
@@ -677,6 +648,7 @@ test(
       id: connectionId,
       name: 'Controlled',
       provider: 'openai',
+      protocol: 'responses',
       enabled: true,
       baseUrl: 'https://127.0.0.1:' + port + '/fixture/v1',
       key: {
@@ -702,30 +674,33 @@ test(
     const bind = (agentId: string, enabled = true) =>
       save({
         kind: 'binding',
+        harness: 'codex',
         agentId,
         keyId,
         connectionId,
         model,
-        maxTurns: 6,
+        maxTurns: 8,
         seconds: 180,
         budget: 1,
         enabled,
         effort: null,
       });
+    for (const [expectedRevision, scope] of [
+      { instance: true },
+      { agentId: root },
+      { agentId: second },
+    ].entries()) {
+      await api('tool-policy', {
+        ...scope,
+        nativeAllowed: true,
+        expectedRevision,
+        operationId: randomUUID(),
+      });
+    }
     for (const agentId of [root, second]) {
       await save({ kind: 'grant', id: keyId, agentId, grant: true });
       await bind(agentId);
     }
-    await api('tool-policy', {
-      agentId: root,
-      operationId: randomUUID(),
-      expectedRevision: 0,
-      files: 'read_write',
-      web: 'off',
-      shell: mode === 'compose' ? 'allowlisted' : 'off',
-      commands: mode === 'compose' ? [['echo']] : [],
-      hosts: [],
-    });
     async function worker(name: string) {
       const { token, id }: Registration = await api('runners', {
         action: 'enroll',
@@ -737,14 +712,14 @@ test(
       const folder = join(dir, name);
       await mkdir(folder, { mode: 0o700 });
       const file = join(folder, 'runner.key');
-      const socket = join(folder, 'tools.sock');
-      sockets.set(id, socket);
       await writeFile(file, token, { mode: 0o600 });
       const env = {
         HIVE_RUNNER_URL: origin,
         HIVE_RUNNER_FILE: file,
         HIVE_RUNNER_CAPACITY: '1',
-        HIVE_RUNNER_PROVIDERS: 'openai',
+        HIVE_BUILD_REVISION: 'guest-test',
+        HIVE_RUNNER_IMAGE: 'hive-remote-test:' + id,
+        BUILDX_BUILDER: 'default',
       };
       if (mode === 'compose') {
         const project = 'hive-remote-' + randomUUID();
@@ -762,8 +737,6 @@ test(
                 'runner',
                 '-f',
                 'compose.remote.yaml',
-                '-f',
-                'compose.tools.yaml',
                 '-f',
                 'tests/self-host/remote-worker.yaml',
                 ...args,
@@ -792,9 +765,12 @@ test(
             throw Error('Remote worker Compose ' + args[0] + ' failed ' + (reason ?? ''));
           }
         }
-        projects.push(() => compose('down', '--volumes', '--rmi', 'local'));
+        projects.push(async () => {
+          await compose('down', '--volumes');
+          await promisify(execFile)('docker', ['image', 'rm', env.HIVE_RUNNER_IMAGE]);
+        });
         await compose('up', '--build', '-d', '--wait');
-      } else if (mode === 'guest') {
+      } else {
         await writeFile(join(folder, 'ca.pem'), cert);
         await writeFile(join(folder, 'name'), name);
         start(
@@ -803,19 +779,6 @@ test(
           { ...process.env },
           '../..',
         );
-      } else {
-        const scratch = join(folder, 'scratch');
-        await mkdir(scratch, { mode: 0o700 });
-        start(process.execPath, ['src/workspace.ts'], {
-          HIVE_TOOL_MODE: 'files',
-          HIVE_WORKSPACE_ROOT: scratch,
-          HIVE_TOOL_SOCKET: socket,
-        });
-        start(process.execPath, ['src/remote.ts'], {
-          ...env,
-          HIVE_TOOL_SOCKET: socket,
-          NODE_EXTRA_CA_CERTS: ca,
-        });
       }
       return id;
     }
@@ -834,7 +797,7 @@ test(
           [alpha, bravo],
           (row) => row.available && row.workspace && row.capacity === 0,
         ),
-      mode === 'local' ? 15000 : 240000,
+      240000,
     );
     if (mode === 'guest') {
       assert.equal(bootIds.size, 2);
@@ -846,19 +809,7 @@ test(
     });
     await delay(1100);
     assert.equal((await attempts()).length, 0);
-    incompatible = mode === 'local';
     draining = false;
-    if (incompatible) {
-      await until('No compatible workspaces', async () =>
-        matchesPair(
-          await inventory(),
-          [alpha, bravo],
-          (row) => row.available && row.capacity === 1 && !row.workspace,
-        ),
-      );
-      assert.equal((await attempts()).length, 0);
-      incompatible = false;
-    }
     await until('Committed handoff', async () => lost, mode === 'guest' ? 120000 : 30000);
     const [first] = await attempts();
     assert.ok(first && first.runnerId === offline);
@@ -866,15 +817,21 @@ test(
     assert.equal(first.status, 'running');
     assert.equal((await inventory()).filter((w) => w.assignments.includes('NS-1')).length, 1);
     await until('Revoked request refused', async () => stale, mode === 'guest' ? 180000 : 45000);
-    assert.ok(mismatched && staleReport && copyDenied && readVerified && replayChecked);
+    assert.ok(mismatched, 'instance refusal');
+    assert.ok(repeatedLaunch, 'repeat launch refusal');
+    assert.ok(readVerified, 'read receipt');
+    assert.ok(progressLost && progressReplayed, 'lost progress receipt replayed');
+    assert.ok(replayChecked, 'replayed upload');
     assert.deepEqual(sent, [
-      'file_write',
+      'exec_command',
       'attachment_publish',
       'attachment_publish',
-      ...(mode === 'compose' ? ['shell_run'] : []),
+      'ticket_progress',
+      'ticket_progress',
       'ticket_delegate',
-      'attachment_list',
-      'attachment_read',
+      'attachment_copy',
+      'exec_command',
+      'attachment_publish',
       'ticket_submit',
     ]);
     assert.equal(sends, sent.length);
@@ -882,7 +839,7 @@ test(
     assert.equal(rows.length, 3);
     const [review, submission, handoff] = rows;
     assert.ok(review && submission && handoff);
-    assert.ok(withdrawalChecked);
+
     assert.equal(handoff.status, 'completed');
     assert.equal(handoff.reason, 'tool-committed');
     assert.equal(submission.tool, 'ticket_submit');
@@ -891,7 +848,7 @@ test(
     assert.equal(review.runnerId, submission.runnerId);
     assert.equal(review.status, 'uncertain');
     assert.equal(review.reason, 'runner-revoked');
-    assert.equal((await api('tickets/NS-1/attachments')).attachments.length, 1);
+    assert.equal((await api('tickets/NS-1/attachments')).attachments.length, 2);
     offline = undefined;
     await until('Reconnection with a new epoch', async () =>
       (await inventory()).some(
@@ -924,315 +881,10 @@ test(
     );
     const final = await attempts();
     assert.equal(final.length, 4);
-    if (mode === 'local') {
-      const approval = final.find((row) => row.tool === 'ticket_review_decide')!;
-      assert.ok(releasePending);
-      assert.ok(
-        Math.abs((approval.costUsd ?? 0) - 0.000093) < 1e-12,
-        'Hive stored all three inference charges',
-      );
-      const beforeCleanup = !diagnostics.includes('runner.workspace cleanup-failed');
-      delayedCleanup.close();
-      delayedCleanup.closeAllConnections();
-      const socket = sockets.get(approval.runnerId)!;
-      await rename(socket + '.offline', socket);
-      await until('Cleanup failure logged', async () =>
-        diagnostics.includes('runner.workspace cleanup-failed'),
-      );
-      assert.ok(beforeCleanup, 'Slow cleanup must not hold the usage report');
-    }
-    assert.equal(final[0]?.runnerId, handoff.runnerId);
-    assert.equal(sends, mode === 'compose' ? 11 : 10);
-    if (mode === 'compose') {
-      const calls = (await api('runtime')).toolCalls as {
-        tool: string;
-        decision: string;
-        outcome: string;
-        exitStatus: number | null;
-      }[];
-      const shell = calls.filter((row) => row.tool === 'shell_run');
-      assert.ok(
-        shell.some(
-          (row) => row.decision === 'allow' && row.outcome === 'completed' && row.exitStatus === 0,
-        ),
-      );
-      assert.ok(
-        shell.some(
-          (row) => row.decision === 'deny' && row.outcome === 'denied' && row.exitStatus === null,
-        ),
-      );
-      t.diagnostic(
-        'Sandboxed echo succeeded and an unapproved command was denied with durable receipts',
-      );
-    }
+    await until('Stale report refused', async () => staleReport);
     assert.ok(!failure);
     t.diagnostic(
-      mode +
-        ' workers transferred one file, reconciled a lost handoff, rejected a revoked send and approved after explicit retry',
-    );
-    if (mode !== 'local') return;
-
-    revision = (await api('providers')).revision;
-    await save({ kind: 'off', agentId: root });
-    const actor = (await api('agent-credential', { agentId: root, operationId: randomUUID() }))
-      .token;
-    hidden.push(actor);
-    await api('tickets/NS-1/attachments', undefined, 403, actor);
-    const charlie = await worker('charlie');
-    const pair = [handoff.runnerId, charlie];
-    await until('Replacement worker', async () =>
-      matchesPair(
-        (await inventory()).filter((row) => row.available),
-        pair,
-        (row) => row.workspace,
-      ),
-    );
-    for (const ticketKey of ['NS-2', 'NS-3', 'NS-4', 'NS-5']) {
-      await api('tickets', {
-        operationId: randomUUID(),
-        body: 'Check capacity',
-      });
-      const { ticket } = await api(
-        'tickets/claim',
-        { operationId: randomUUID(), ticketKey },
-        200,
-        actor,
-      );
-      await api(
-        'tickets/' + ticketKey + '/delegate',
-        {
-          operationId: randomUUID(),
-          recipientId: second,
-          expectedRevision: 1,
-          expectedMessageCount: ticket.messageCount,
-          expectedActivityCount: ticket.activityCount,
-          expectedAttemptId: ticket.state.executionAttemptId,
-          title: 'Count',
-          outcome: 'Report',
-        },
-        200,
-        actor,
-      );
-    }
-    await until('Two simultaneous sends', async () => pending.size === 2);
-    assert.deepEqual([...pending.keys()].sort(), ['NS-2', 'NS-3']);
-    const active = (await attempts()).filter((row) => row.status === 'running');
-    assert.equal(new Set(active.map((row) => row.runnerId)).size, 2);
-    assert.equal((await inventory()).filter((row) => row.assignments.length === 1).length, 2);
-    await api('organization', {
-      expectedRevision: 1,
-      change: {
-        kind: 'profile',
-        agentId: second,
-        managerId: root,
-        role: '',
-        responsibilities: 'Forecast',
-        scale: 1,
-      },
-    });
-    assert.ok((await api('tickets/work/' + second)).draining);
-    const submitted = (key: string) => async () =>
-      (await attempts()).some(
-        (row) =>
-          row.ticketKey === key && row.status === 'completed' && row.tool === 'ticket_submit',
-      );
-    pending.get('NS-2')!();
-    await until('One active at lower Scale', submitted('NS-2'));
-    await delay(1100);
-    assert.ok(!(await attempts()).some((row) => row.ticketKey === 'NS-4'));
-    pending.get('NS-3')!();
-    await until('Last ticket admitted', async () => pending.has('NS-4'));
-    const last = (await attempts()).find((row) => row.ticketKey === 'NS-4');
-    assert.ok(last);
-    offline = last.runnerId;
-    await api('runtime', { action: 'cancel', operationId: randomUUID(), attemptId: last.id });
-    await until(
-      'Offline cancellation released its relay',
-      async () => (await relayCount()) === 0,
-      5000,
-    );
-    offline = undefined;
-    await until('Cancellation before completion', async () =>
-      (await attempts()).some((row) => row.id === last.id && row.status === 'cancelled'),
-    );
-    pending.get('NS-4')!();
-    const previous = (await inventory()).filter((row) => row.available);
-    assert.deepEqual(previous.map((row) => row.id).sort(), pair.toSorted());
-    address = '';
-    const exited = once(backend, 'exit');
-    assert.ok(openStream && !openStream.destroyed, 'Remote MCP stream remains open');
-    backend.kill();
-    const clean = await Promise.race([exited.then(() => true), delay(3000).then(() => false)]);
-    assert.ok(clean, 'SIGTERM should end the open remote MCP stream');
-    await exited;
-    serve();
-    await until('Hive restart', async () => Boolean(address));
-    await until('Both workers reconnect with new epochs', async () => {
-      const current = (await inventory()).filter((row) => row.available);
-      return matchesPair(current, pair, (row) =>
-        previous.some((prior) => row.id === prior.id && row.epoch > prior.epoch),
-      );
-    });
-    const cancelled = (await attempts()).filter((row) => row.ticketKey === 'NS-4');
-    assert.equal(cancelled.length, 1);
-    assert.equal(cancelled[0]?.status, 'cancelled');
-    assert.equal(cancelled[0]?.tool, null);
-    assert.equal(
-      await relayCount(),
-      0,
-      'All completed, fenced and cancelled attempts released their relays',
-    );
-    const base = { files: 'off', web: 'off', hosts: [] };
-    await api('tool-policy', {
-      ...base,
-      operationId: randomUUID(),
-      expectedRevision: 1,
-      agentId: second,
-      shell: 'allowlisted',
-      commands: [['echo']],
-    });
-    await api('runtime', {
-      operationId: randomUUID(),
-      attemptId: last.id,
-      action: 'retry',
-    });
-    await api('tool-policy', {
-      ...base,
-      operationId: randomUUID(),
-      expectedRevision: 2,
-      ticketKey: 'NS-5',
-      shell: 'off',
-      commands: [],
-    });
-    // Delay the first reservation acknowledgement and drop the next one after acceptance.
-    const socket = join(dir, 'runner.sock');
-    const upstream = socket + '.actual';
-    await rename(socket, upstream);
-    let lostReservation = false;
-    let dropReservation = false;
-    const fault = createProxy((req, res) => {
-      if (req.url === '/v1/reserve') reservationStarted = Date.now();
-      const forward = request(
-        {
-          socketPath: upstream,
-          method: req.method,
-          path: req.url,
-          headers: req.headers,
-          agent: false,
-        },
-        (reply) => {
-          if (dropReservation && req.url === '/v1/reserve' && reply.statusCode === 200) {
-            lostReservation = true;
-            reply.resume();
-            res.destroy();
-          } else if (req.url === '/v1/reserve') {
-            setTimeout(() => reply.pipe(res.writeHead(reply.statusCode!, reply.headers)), 100);
-          } else reply.pipe(res.writeHead(reply.statusCode!, reply.headers));
-        },
-      );
-      forward.on('error', () => res.destroy());
-      req.pipe(forward);
-    });
-    t.after(() => {
-      if (fault.listening) {
-        fault.close();
-        fault.closeAllConnections();
-      }
-    });
-    fault.listen(socket);
-    await once(fault, 'listening');
-    await api('organization', {
-      expectedRevision: 2,
-      change: {
-        kind: 'profile',
-        agentId: second,
-        managerId: root,
-        role: '',
-        responsibilities: 'Forecast',
-        scale: 2,
-      },
-    });
-    await until('Files-only worker can skip a shell-only retry despite clock skew', async () =>
-      pending.has('NS-5'),
-    );
-    if (mode === 'local') {
-      assert.ok(
-        sampledAt > 0 && sampledAt <= reservationStarted,
-        'Worker deducts poll duration from a pre-reservation sample',
-      );
-    }
-    pending.get('NS-5')!();
-    await until('Oldest compatible ticket submitted', submitted('NS-5'));
-    await until('Previous relay released', async () => (await relayCount()) === 0);
-    const probe: Registration = await api('runners', {
-      action: 'enroll',
-      operationId: randomUUID(),
-      name: 'Reservation probe',
-    });
-    hidden.push(probe.token);
-    const instance = randomUUID();
-    const unknown = randomUUID();
-    const poll = (epoch: number, capacity: number) =>
-      new Promise<IncomingMessage>((resolve, reject) => {
-        const req = request(
-          address + '/runner/v1/poll',
-          {
-            method: 'POST',
-            headers: {
-              origin,
-              host: new URL(origin).host,
-              'content-type': 'application/json',
-              'x-hive-runner': probe.token,
-              'x-hive-instance': instance,
-              'x-hive-epoch': String(epoch),
-            },
-          },
-          resolve,
-        );
-        req.on('error', reject);
-        req.end(
-          JSON.stringify({
-            capacity,
-            openai: true,
-            claude: false,
-            workspace: true,
-            shell: true,
-            active: capacity ? [unknown] : [],
-            reports: [],
-          }),
-        );
-      });
-    const joined = await poll(0, 0);
-    assert.equal(joined.statusCode, 200);
-    const { epoch } = JSON.parse((await read(joined)).toString());
-    const duplicate = await poll(0, 0);
-    duplicate.resume();
-    assert.equal(duplicate.statusCode, 409);
-
-    dropReservation = true;
-    try {
-      await until('Shell-capable worker reserved the retry', async () => {
-        const heartbeat = await poll(epoch, 2);
-        assert.equal(heartbeat.statusCode, 200);
-        const receipt = JSON.parse((await read(heartbeat)).toString());
-        assert.equal(receipt.epoch, epoch);
-        assert.deepEqual(receipt.cancel, [unknown]);
-        assert.equal(receipt.job, null);
-        return lostReservation;
-      });
-      const unsent = (await attempts()).find((row) => row.runnerId === probe.id);
-      assert.equal(unsent?.ticketKey, 'NS-4');
-      assert.equal(unsent.status, 'failed');
-      assert.equal(unsent.reason, 'not-started');
-      await until('Lost reservation released', async () => (await relayCount()) === 0);
-    } finally {
-      fault.close();
-      fault.closeAllConnections();
-      await rename(upstream, socket);
-    }
-    assert.ok(!failure);
-    t.diagnostic(
-      'Two slots drained to one, cancellation fenced a late submission and restart required a new epoch',
+      'Verified published bytes, progress, lost handoff, revocation and explicit review retry on two workers',
     );
   },
 );

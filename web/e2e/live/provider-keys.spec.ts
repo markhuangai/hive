@@ -183,16 +183,16 @@ runtimeTest(
     await page.getByLabel('Provider key value').fill(runner.key);
     await runner.pause();
     await button('Save key').click();
-    await expect(panel.getByRole('alert')).toContainText('The Claude runner is offline');
+    await expect(panel.getByRole('alert')).toContainText('The host relay is offline');
     await expect(button('Check operation')).toHaveCount(0);
     await expect(page.getByLabel('Provider key value')).toHaveValue('');
     await button('Reconnect').click();
-    await expect(panel).toContainText('Claude runner · Offline');
-    await expect(runs).toContainText('Claude runner offline');
+    await expect(panel).toContainText('Host relay · Offline');
+    await expect(runs).toContainText('Host relay offline');
     await runner.start();
     await button('Reconnect').click();
-    await expect(panel).toContainText('Claude runner · Online');
-    await expect(runs).not.toContainText('Claude runner offline');
+    await expect(panel).toContainText('Host relay · Online');
+    await expect(runs).not.toContainText('Host relay offline');
     expect((await settings(page, live)).keys).toHaveLength(0);
   },
 );
@@ -287,5 +287,77 @@ runtimeTest(
       effort: null,
     });
     expect(await runner.calls()).toHaveLength(3);
+  },
+);
+
+runtimeTest(
+  'refresh models uses the chosen key and restores the list on reload',
+  async ({ page, live, runner }) => {
+    await company(page, live);
+    await page.goto(live.url);
+    await createShared(page, runner);
+    await page.getByRole('button', { name: 'Approve Company Claude' }).click();
+    await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+    await grant(page, 'Ben');
+    const key = (await settings(page, live)).keys[0];
+    if (!key) throw new Error('Missing shared key');
+    const keyId = key.id;
+    await profile(page, 'Ben');
+    async function choose() {
+      await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+      await page.getByLabel('Agent key').selectOption(keyId);
+    }
+    await choose();
+    await runner.script([{ page: { data: [{ id: 'vendor/agent-model' }], has_more: false } }]);
+    const refresh = page.getByRole('button', { name: 'Refresh models', exact: true });
+    await expect(refresh).toBeEnabled();
+    await refresh.click();
+    const option = page.locator('#known-models option[value="vendor/agent-model"]');
+    await expect(option).toHaveCount(1);
+    await page.reload();
+    await choose();
+    await expect(option).toHaveCount(1);
+    await runner.script([{ status: 503 }]);
+    await refresh.click();
+    await expect(page.getByText(/Model refresh failed/)).toBeVisible();
+    await page.reload();
+    await choose();
+    await expect(page.getByText(/The relay rejected the model request/)).toBeVisible();
+    await expect(option).toHaveCount(1);
+  },
+);
+
+runtimeTest(
+  'session secrets are encrypted before storage and scoped in Agent Detail',
+  async ({ page, live, runner }) => {
+    expect(runner.url).toMatch(/^https:/);
+    await company(page, live);
+    await page.goto(live.url + '/owner/settings');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await page.getByLabel('Runner name').fill('Studio');
+    await button('Add runner').click();
+    await button('Hide credential').click();
+    const value = randomUUID();
+    let exposed = false;
+    page.on('request', (request) => {
+      if (request.postData()?.includes(value)) exposed = true;
+    });
+    await expect(page.getByLabel('Session secret name')).toBeVisible();
+    await page.getByLabel('Session secret name').fill('Reporting');
+    await page.getByLabel('Session secret value').fill(value);
+    await button('Save session secret').click();
+    await expect(button('Rotate Reporting')).toBeVisible();
+    await profile(page, 'Ben');
+    await page
+      .getByRole('combobox', { name: 'Session secret', exact: true })
+      .selectOption({ label: 'Reporting' });
+    await page.getByLabel('Authorized runner').selectOption({ label: 'Studio' });
+    await page.getByLabel('Variable name').fill('REPORTING_TOKEN');
+    await button('Grant session access').click();
+    await expect(button('Remove REPORTING_TOKEN')).toBeVisible();
+    await page.reload();
+    await button('Remove REPORTING_TOKEN').click();
+    await expect(button('Remove REPORTING_TOKEN')).toHaveCount(0);
+    expect(exposed).toBe(false);
   },
 );

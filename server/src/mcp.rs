@@ -104,6 +104,10 @@ impl ServerHandler for Identity {
                 "ticket_review_start",
                 "Claim the next submitted revision",
             ),
+            typed_tool::<crate::tickets::Progress>(
+                "ticket_progress",
+                "Save completed Work, next step or blocker and confirmed attachment IDs without submitting",
+            ),
             typed_tool::<crate::tickets::Submit>(
                 "ticket_submit",
                 "Submit the active result with supporting evidence",
@@ -146,7 +150,7 @@ impl ServerHandler for Identity {
             ),
             ticket_tool(
                 "ticket_read",
-                "Read a ticket and its conversation",
+                "Read a ticket. Use historyPage 0 for latest history and nextHistoryPage for older entries.",
                 &["ticketKey"],
                 false,
             ),
@@ -225,13 +229,6 @@ impl ServerHandler for Identity {
             tools.push(tool("attachment_copy","Save one attached file to a new workspace path",
                 serde_json::json!({"type":"object","properties":{"attachmentId":{"type":"string","format":"uuid"},"path":{"type":"string"}},"required":["attachmentId","path"],"additionalProperties":false})));
             tools.retain(|t| scope.permits(&t.name));
-            for tool in &mut tools {
-                // Without this MCP hint the pinned Claude SDK silently approves some calls.
-                tool.meta = Some(MetaObject(serde_json::Map::from_iter([(
-                    "anthropic/requiresUserInteraction".to_string(),
-                    serde_json::Value::Bool(true),
-                )])));
-            }
         }
         Ok(ListToolsResult {
             tools,
@@ -340,6 +337,7 @@ impl ServerHandler for Identity {
             | "ticket_clarify"
             | "ticket_clarification_claim"
             | "ticket_direction"
+            | "ticket_progress"
             | "ticket_submit"
             | "ticket_review_start"
             | "ticket_review_decide"
@@ -562,6 +560,9 @@ fn ticket_tool(
     if required.contains(&"body") {
         fields["body"] = json!({"type":"string","minLength":1});
     }
+    if name == "ticket_read" {
+        fields["historyPage"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    }
     if optional_key || required.contains(&"ticketKey") {
         fields["ticketKey"] = json!({"type":"string","pattern":"^[A-Z0-9]{1,4}-[1-9][0-9]*$"});
     }
@@ -592,7 +593,7 @@ fn provider_schema() -> serde_json::Value {
     json!({"type":"object","properties":{
         "kind":{"enum":["binding","off","support","price"]},"agentId":{"type":"string"},
         "operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},
-        "connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
+        "harness":{"enum":["claude","codex"]},"connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
         "effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},
         "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
         "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"}

@@ -11,7 +11,7 @@ runtimeTest(
     for (const name of ['East', 'West']) {
       await button('New connection').click();
       await page.getByLabel('Connection name').fill(name);
-      await page.getByLabel('Provider type').selectOption('openai');
+      await page.getByLabel('API protocol').selectOption('responses');
       await page.getByLabel('Base URL').fill(runner.url + '/' + name + '/v1');
       await button('Save connection').click();
       await expect(button('Edit ' + name)).toBeVisible();

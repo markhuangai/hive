@@ -9,10 +9,13 @@ const Runner = z.object({
   revoked: z.boolean(),
   available: z.boolean(),
   capacity: z.int().nonnegative(),
-  workspace: z.boolean(),
-  shell: z.boolean(),
-  claude: z.boolean(),
-  openai: z.boolean(),
+  harness: z.enum(['claude', 'codex']).nullable(),
+  cliVersion: z.string().nullable(),
+  buildRevision: z.string().nullable(),
+  protocolVersion: z.int().nullable(),
+  compatible: z.boolean(),
+  occupied: z.int().nonnegative(),
+  quarantined: z.int().nonnegative(),
   assignments: z.array(z.string()),
 });
 const Inventory = z.object({ runners: z.array(Runner) });
@@ -158,24 +161,26 @@ export function RemoteRunners() {
               ? 'Revoked'
               : offline
                 ? 'Status unknown'
-                : row.available
-                  ? 'Online'
-                  : 'Offline'}
+                : row.buildRevision && !row.compatible
+                  ? 'Incompatible build or protocol'
+                  : row.available
+                    ? 'Online'
+                    : 'Offline'}
           </p>
           {!row.revoked && (
             <>
               <p>
-                {row.assignments.length} active · {row.capacity} slots
+                {row.occupied} occupied · {row.quarantined} quarantined · {row.capacity} slots
               </p>
               <p>
-                {[
-                  row.claude && 'Claude',
-                  row.openai && 'Chat Completions',
-                  row.workspace && 'Files',
-                  row.shell && 'Shell',
-                ]
-                  .filter(Boolean)
-                  .join(' · ') || 'Waiting for capabilities'}
+                {row.harness ? (
+                  <>
+                    {row.harness === 'codex' ? 'Codex' : 'Claude Code'} {row.cliVersion} · Protocol{' '}
+                    {row.protocolVersion} · Build <code>{row.buildRevision}</code>
+                  </>
+                ) : (
+                  'Waiting for capabilities'
+                )}
               </p>
               {row.assignments.length > 0 && <p>Assigned tickets · {row.assignments.join(', ')}</p>}
               <button

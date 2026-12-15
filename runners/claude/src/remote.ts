@@ -1,6 +1,9 @@
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { probe, verifyScratch } from './session.ts';
 import { once } from 'node:events';
 import { mkdtempDisposable, readFile } from 'node:fs/promises';
-import { createServer, type IncomingMessage } from 'node:http';
+import { request as localRequest, createServer, type IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,25 +11,32 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { attempts } from './attempts.ts';
-import { assignment, instanceId, log, type Receipt } from './contract.ts';
+import {
+  assignment,
+  instanceId,
+  log,
+  RunFailure,
+  setCliVersion,
+  type Receipt,
+} from './contract.ts';
 import { json, read } from './http.ts';
-import { workspaceCapabilities } from './tools.ts';
 
-const config = z.object({
-  HIVE_RUNNER_URL: z
-    .url({ protocol: /^https$/ })
-    .transform((raw) => new URL(raw))
-    .refine(
-      (url) => !url.username && !url.password && url.pathname === '/' && !url.hash && !url.search,
-    ),
-  HIVE_RUNNER_FILE: z.string().min(1),
-  HIVE_RUNNER_CAPACITY: z.coerce.number().int().min(0).max(256).default(1),
-  HIVE_RUNNER_PROVIDERS: z
-    .string()
-    .default('claude,openai')
-    .transform((s) => s.split(','))
-    .pipe(z.array(z.enum(['claude', 'openai'])).min(1)),
-});
+const config = z
+  .object({
+    HIVE_RUNNER_URL: z
+      .url({ protocol: /^https$/ })
+      .transform((raw) => new URL(raw))
+      .refine(
+        (url) => !url.username && !url.password && url.pathname === '/' && !url.hash && !url.search,
+      )
+      .optional(),
+    HIVE_WORKER_SOCKET: z.string().startsWith('/').optional(),
+    HIVE_RUNNER_FILE: z.string().min(1),
+    HIVE_RUNNER_CAPACITY: z.coerce.number().int().min(0).max(256).default(1),
+    HIVE_HARNESS: z.enum(['claude', 'codex']),
+    HIVE_BUILD_REVISION: z.string().min(1).max(128),
+  })
+  .refine((c) => Boolean(c.HIVE_RUNNER_URL) !== Boolean(c.HIVE_WORKER_SOCKET));
 const reply = z.object({
   runnerId: z.uuid(),
   epoch: z.int().positive(),
@@ -44,23 +54,57 @@ const headers = (message: IncomingMessage, names: string[]) =>
   );
 
 async function remote() {
-  const settings = config.parse(process.env);
+  const revision = await readFile(new URL('../revision', import.meta.url), 'utf8').catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return process.env.HIVE_BUILD_REVISION;
+      throw error;
+    },
+  );
+  const settings = config.parse({
+    ...process.env,
+    HIVE_BUILD_REVISION: revision,
+  });
   const {
-    HIVE_RUNNER_URL: origin,
     HIVE_RUNNER_CAPACITY: capacity,
-    HIVE_RUNNER_PROVIDERS: providers,
+    HIVE_HARNESS: harness,
+    HIVE_BUILD_REVISION: buildRevision,
+    HIVE_WORKER_SOCKET: workerSocket,
   } = settings;
+  const origin = settings.HIVE_RUNNER_URL ?? new URL('https://localhost');
+  await verifyScratch();
+  if (harness === 'claude') {
+    try {
+      const expected = z.hash('sha256').parse(process.env.HIVE_CLAUDE_SHA256);
+      const hash = createHash('sha256');
+      await pipeline(createReadStream('/usr/local/bin/claude'), hash);
+      if (hash.digest('hex') !== expected) throw new Error('digest mismatch');
+    } catch {
+      throw new RunFailure('claude-integrity-failed');
+    }
+  }
+  const { version, help } = await probe(harness);
+  const cliVersion = (
+    harness === 'codex' ? /^codex-cli (\d+\.\d+\.\d+)$/ : /^(\d+\.\d+\.\d+) \(Claude Code\)$/
+  ).exec(version)?.[1];
+  const required =
+    harness === 'codex'
+      ? ['--ephemeral', '--json', '--dangerously-bypass-approvals-and-sandbox']
+      : ['--strict-mcp-config', '--no-session-persistence', '--dangerously-skip-permissions'];
+  if (!cliVersion || !required.every((flag) => help.includes(flag)))
+    throw new RunFailure('incompatible-cli');
+  setCliVersion(cliVersion);
   const credential = z
     .string()
     .regex(/^[A-Za-z0-9_-]{43}$/)
     .parse((await readFile(settings.HIVE_RUNNER_FILE, 'utf8')).trim());
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-worker-'));
   const socket = join(directory.path, 'link.sock');
-  const jobs = attempts(socket, undefined);
+  const jobs = attempts(socket, capacity);
   const running = new Map<string, number>();
   const lifetime = new AbortController();
   let epoch = 0;
   let lease: NodeJS.Timeout | undefined;
+  let leaseUntil = 0;
   let runnerId: string | undefined;
   function send(
     path: string,
@@ -69,9 +113,11 @@ async function remote() {
     incoming?: IncomingMessage,
   ): Promise<IncomingMessage> {
     return new Promise((resolve, reject) => {
-      const req = request(
-        new URL('/runner' + path, origin),
+      const transport = workerSocket ? localRequest : request;
+      const req = transport(
+        new URL('/runner' + path, workerSocket ? 'http://localhost' : origin),
         {
+          ...(workerSocket ? { socketPath: workerSocket, agent: false } : {}),
           method: incoming?.method ?? 'POST',
           signal: AbortSignal.any([signal, lifetime.signal]),
           rejectUnauthorized: true,
@@ -121,6 +167,7 @@ async function remote() {
           'retry-after',
         ]),
       );
+      if (path === '/v1/relay' && response.statusCode === 200) res.flushHeaders();
       await pipeline(response, res);
     } catch {
       if (!res.headersSent) json(res, 502);
@@ -132,13 +179,14 @@ async function remote() {
     log('warn', 'runner.status', {
       runnerId,
       runnerEpoch: epoch,
+      leaseUntil,
       outcome: 'offline',
       reason,
     });
     clearTimeout(lease);
     epoch = 0;
     running.clear();
-    jobs.close();
+    void jobs.close();
     bridge.closeAllConnections();
   }
   function stop() {
@@ -163,7 +211,6 @@ async function remote() {
         else reports.push({ attemptId: id, generation, events: status.events });
       }
       try {
-        const capabilities = await workspaceCapabilities();
         const started = performance.now();
         const expected = epoch;
         const response = await send(
@@ -172,10 +219,11 @@ async function remote() {
           Buffer.from(
             JSON.stringify({
               capacity,
-              workspace: capabilities.files,
-              shell: capabilities.shell,
-              claude: providers.includes('claude'),
-              openai: providers.includes('openai'),
+              harness,
+              cliVersion,
+              buildRevision,
+              protocolVersion: 1,
+              ...jobs.inventory(),
               active,
               reports,
             }),
@@ -210,10 +258,16 @@ async function remote() {
           continue;
         }
         runnerId = data.runnerId;
+        leaseUntil = Math.floor((Date.now() + remaining) / 1000);
         if (failures || !epoch)
           log('info', 'runner.status', {
             runnerId,
             runnerEpoch: data.epoch,
+            leaseUntil,
+            buildRevision,
+            cliVersion,
+            protocolVersion: 1,
+            ...jobs.inventory(),
             runnerCapacity: capacity,
             activeCount: active.length,
             outcome: 'online',
@@ -222,16 +276,20 @@ async function remote() {
         epoch = data.epoch;
         clearTimeout(lease);
         lease = setTimeout(() => invalidate('heartbeat-lost'), remaining);
-        for (const report of reports) running.delete(report.attemptId);
+        for (const report of reports) {
+          jobs.acknowledge(report.attemptId);
+          running.delete(report.attemptId);
+        }
         for (const id of data.cancel) jobs.stop(id);
         const job = data.job;
         if (job) {
           if (
+            job.harness !== harness ||
             job.instance !== instanceId ||
             job.runnerId !== runnerId ||
             job.runnerEpoch !== epoch ||
             running.size >= capacity ||
-            !providers.includes(job.provider ?? 'claude')
+            (harness === 'claude') !== (job.provider === 'claude')
           ) {
             throw new Error('invalid-assignment');
           }
@@ -256,7 +314,7 @@ async function remote() {
     }
   } finally {
     clearTimeout(lease);
-    jobs.close();
+    await jobs.close();
     bridge.close();
     bridge.closeAllConnections();
     await directory.remove();
@@ -265,9 +323,11 @@ async function remote() {
 
 try {
   await remote();
-} catch {
+} catch (error) {
   log('error', 'runner.status', {
-    reason: 'invalid-worker-configuration',
+    reason: error instanceof RunFailure ? error.message : 'invalid-worker-configuration',
+    runnerCapacity: 0,
+    admitted: false,
     outcome: 'stopped',
   });
   process.exitCode = 1;

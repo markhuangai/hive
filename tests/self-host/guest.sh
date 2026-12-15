@@ -20,16 +20,22 @@ if [[ $1 == prepare ]]; then
     apt-get download "${packages[@]}" "${dependencies[@]}" > "$root/archive.log"
     for package in *.deb; do dpkg-deb -x "$package" "$system"; done
     cd - >/dev/null
-    for option in VIRTIO_PCI VIRTIO_NET VIRTIO_BLK EXT4_FS; do
+    for option in VIRTIO_PCI VIRTIO_NET VIRTIO_BLK EXT4_FS SECURITY_LANDLOCK; do
         grep -qx "CONFIG_$option=y" "$system"/boot/config-*
     done
-    mkdir -p "$guest"/{bin,dev,etc,proc,sys,tmp,scratch,run,app}
+    mkdir -p "$guest"/{bin,dev,etc,proc,sys,tmp,scratch,run,app,usr/bin}
     cp "$system/usr/bin/busybox" "$guest/bin/"
     [[ $(node -p 'process.versions.node.split(".")[0]') == 24 ]]
     cp -L "$(command -v node)" "$guest/bin/node"
-    ldd "$guest/bin/node" | awk '/=> \// {print $3} $1 ~ /^\// {print $1}' |
+    cp -L /usr/bin/{bash,setpriv} "$guest/bin/"
+    cp "${HIVE_SESSION_BINARY:-server/target/release/hive-session}" "$guest/bin/hive-session"
+    cp runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex "$guest/usr/bin/"
+    ldd "$guest/bin/"{node,bash,setpriv,hive-session} | awk '/=> \// {print $3} $1 ~ /^\// && NF > 1 {print $1}' | sort -u |
         while read -r lib; do cp --parents -L "$lib" "$guest"; done
-    tar -C runners/claude --exclude='node_modules/@anthropic-ai/claude-agent-sdk-linux-*' \
+    chmod 755 "$guest"
+    chmod -R a+rX "$guest/bin" "$guest/usr" "$guest/lib" "$guest/lib64" "$guest/etc"
+    tar -C runners/claude --exclude='node_modules/@anthropic-ai' --exclude='node_modules/@openai' \
+        --exclude='node_modules/typescript' --exclude='node_modules/openai' \
         -cf - package.json src node_modules | tar -C "$guest/app" -xf -
     cp tests/self-host/guest-init.sh "$guest/init"
     chmod 755 "$guest/init"
@@ -50,7 +56,7 @@ truncate -s 96M "$dir/work.ext4"
 mkfs.ext4 -q -m 0 "$dir/work.ext4"
 export LD_LIBRARY_PATH="$system/usr/lib/x86_64-linux-gnu:$system/lib/x86_64-linux-gnu"
 export QEMU_MODULE_DIR="$system/usr/lib/x86_64-linux-gnu/qemu"
-exec "$system/usr/bin/qemu-system-x86_64" -machine pc -accel tcg -cpu max -m 1024 -smp 2 \
+exec "$system/usr/bin/qemu-system-x86_64" -machine pc -accel tcg -cpu max -m 2048 -smp 2 \
     -L "$system/usr/share/qemu" -bios "$system/usr/share/seabios/bios-256k.bin" -nodefaults \
     -display none -no-reboot -serial stdio -monitor none \
     -kernel "$system"/boot/vmlinuz-* -initrd "$dir/guest.cpio" \

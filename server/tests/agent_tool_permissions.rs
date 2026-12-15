@@ -25,7 +25,7 @@ async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
     let before = permissions(&c).await;
     assert_eq!(before["revision"], 0);
     assert_eq!(before["policies"], json!([]));
-    let edit = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Ben"],"files":"read_write","shell":"allowlisted","commands":[["echo"],["ls"]],"web":"allowlist","hosts":["example.com"]});
+    let edit = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Ben"],"nativeAllowed":true});
     for agent in ["Rowan", "Ben"] {
         let error = c
             .try_mcp(agent, "tool_policy_write", edit.clone())
@@ -49,7 +49,6 @@ async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
         ("commands", json!([[]])),
         ("hosts", json!(["*"])),
         ("hosts", json!(["https://example.com"])),
-        ("hosts", json!([])),
         ("files", json!("other")),
         ("root", json!("/")),
         ("agentId", json!("absent")),
@@ -70,12 +69,12 @@ async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
     stale["operationId"] = json!(Uuid::new_v4());
     assert_eq!(c.service.post(PATH, stale).await.status(), 409);
     let mut changed = edit.clone();
-    changed["files"] = json!("off");
+    changed["nativeAllowed"] = json!(false);
     assert_eq!(c.service.post(PATH, changed).await.status(), 409);
     c.service.restart().await;
     let saved = permissions(&c).await;
     assert_eq!(saved["revision"], 1);
-    for field in ["agentId", "files", "shell", "commands", "web", "hosts"] {
+    for field in ["agentId", "nativeAllowed"] {
         assert_eq!(saved["policies"][0][field], edit[field], "{field}");
     }
 }
@@ -106,7 +105,7 @@ async fn owner_mcp_and_http_share_one_revision_for_ticket_and_instance_bounds() 
         c.mcp("Owner", "tool_policy_read", json!({})).await,
         permissions(&c).await
     );
-    let mut body = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"instance":true,"files":"read_only","web":"off","hosts":[],"shell":"allowlisted","commands":[["echo","approved"]]});
+    let mut body = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"instance":true,"nativeAllowed":true});
     let saved = c.mcp("Owner", "tool_policy_write", body.clone()).await;
     assert_eq!(saved["revision"], 1);
     assert_eq!(
@@ -132,20 +131,64 @@ async fn owner_mcp_and_http_share_one_revision_for_ticket_and_instance_bounds() 
     assert_eq!(after, permissions(&c).await);
     assert_eq!(after["revision"], 2);
     assert_eq!(after["policies"][0]["ticketKey"], "NS-1");
-    assert_eq!(after["instance"]["commands"], body["commands"]);
+    assert_eq!(after["instance"]["nativeAllowed"], body["nativeAllowed"]);
 }
 
 #[tokio::test]
-async fn owner_can_save_a_large_valid_policy_over_http() {
+async fn owner_cannot_authorize_native_execution_with_a_legacy_policy() {
     let c = Company::new().await;
     let commands: Vec<_> = (0..32)
         .map(|i| json!(["echo", "a".repeat(256), i.to_string()]))
         .collect();
     let body = json!({"agentId":c.ids["Ben"],"expectedRevision":0,"operationId":Uuid::new_v4(),
         "files":"off","web":"off","hosts":[],"shell":"allowlisted","commands":commands});
-    assert_eq!(c.service.post(PATH, body).await.status(), 200);
+    let response = c.service.post(PATH, body).await;
+    assert!(response.status().is_client_error());
     assert_eq!(
-        permissions(&c).await["policies"][0]["commands"],
-        json!(commands)
+        response.json::<Value>().await.unwrap()["code"],
+        "native-review-required"
+    );
+    assert_eq!(permissions(&c).await["revision"], 0);
+}
+
+#[tokio::test]
+async fn native_execution_requires_separate_scope_approvals() {
+    let mut c = Company::new().await;
+    c.create().await;
+    let before = permissions(&c).await;
+    assert_eq!(before["instance"]["nativeAllowed"], false);
+    for (revision, scope) in [
+        (0, json!({"instance":true})),
+        (1, json!({"agentId":c.ids["Ben"]})),
+        (2, json!({"ticketKey":"NS-1"})),
+    ] {
+        let mut edit = scope;
+        edit["operationId"] = json!(Uuid::new_v4());
+        edit["expectedRevision"] = json!(revision);
+        edit["nativeAllowed"] = json!(true);
+        assert_eq!(c.service.post(PATH, edit.clone()).await.status(), 200);
+    }
+    c.service.restart().await;
+    let saved = permissions(&c).await;
+    assert_eq!(saved["instance"]["nativeAllowed"], true);
+    assert_eq!(saved["policies"].as_array().unwrap().len(), 2);
+    assert!(
+        saved["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["nativeAllowed"] == true)
+    );
+    let mut edit = json!({"ticketKey":"NS-1","expectedRevision":3});
+    edit["operationId"] = json!(Uuid::new_v4());
+    edit["nativeAllowed"] = json!(false);
+    assert_eq!(c.service.post(PATH, edit).await.status(), 200);
+    let denied = permissions(&c).await;
+    assert!(
+        denied["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["ticketKey"] == "NS-1" && v["nativeAllowed"] == false)
     );
 }

@@ -263,6 +263,11 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
     sqlx::query("UPDATE provider_writes SET status='cancelled' WHERE status='pending'")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id IN (SELECT agent_id FROM environment_grants)")
+        .execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM environment_grants")
+        .execute(&mut *tx)
+        .await?;
     let mut invalidated = 0;
     for statement in [
         "UPDATE remote_runners SET token_digest=NULL,instance=NULL,epoch=epoch+1,lease_until=0 WHERE token_digest IS NOT NULL",

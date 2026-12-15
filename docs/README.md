@@ -8,4 +8,4 @@ Paperclip’s task assignments and n8n’s agent tools informed the design. [Pap
 
 [Self-hosting and recovery](self-hosting.md) · [Live UI journey map](live-parity.md) · [Runtime and recovery decision](adr/0012-live-runtime.md)
 
-[Provider selection, workers and Work attachments](adr/0013-agent-execution.md)
+[Native workers, release pairs and migration baselines](adr/0014-native-runners.md) · [Previous execution model](adr/0013-agent-execution.md)

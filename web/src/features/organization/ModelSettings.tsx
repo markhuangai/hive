@@ -232,7 +232,7 @@ export function ModelSettings({ connection, catalog, save }: Props) {
         >
           Model support for {connection.name}
         </button>
-        {connection.provider === 'openai' && (
+        {connection.protocol !== 'chat_completions' && (
           <button
             className="btn btn-sm"
             type="button"

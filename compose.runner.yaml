@@ -3,15 +3,22 @@ services:
     environment:
       HIVE_SERVICE_KEY_FILE: /run/secrets/service
       HIVE_SOCKET_DIR: /run/hive
-      HIVE_LOCAL_CAPACITY: ${HIVE_LOCAL_CAPACITY:-4096}
+      HIVE_WORKER_SOCKET: /run/workers/hive.sock
       HIVE_RECOVERY_KEY_ID: ${HIVE_RECOVERY_KEY_ID:?provide the public key fingerprint}
     group_add: ["${HIVE_SERVICE_GID:-10001}"]
     secrets: [service]
     volumes:
       - sockets:/run/hive
-  runner:
-    profiles: [runner]
-    build: runners/claude
+      - workers:/run/workers
+  relay:
+    image: ${HIVE_SERVER_IMAGE:-hive-server:local}
+    build:
+      context: .
+      target: server
+      args:
+        HIVE_BUILD_REVISION: ${HIVE_BUILD_REVISION:-development}
+    entrypoint: ["node", "src/main.ts"]
+    group_add: ["${HIVE_SERVICE_GID:-10001}"]
     environment:
       HIVE_LOG: ${HIVE_LOG:-info}
       HIVE_SOCKET_DIR: /run/hive
@@ -25,8 +32,6 @@ services:
     read_only: true
     init: true
     cap_drop: [ALL]
-    # Change worker identity, manage private temporary files, and stop children across UIDs.
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
     healthcheck:
       test: ["CMD", "node", "src/health.ts"]
       interval: 10s
@@ -43,9 +48,25 @@ services:
       options:
         max-size: 1m
         max-file: "4"
+  runner:
+    extends:
+      file: compose.worker.yaml
+      service: runner
+    environment:
+      HIVE_WORKER_SOCKET: /run/workers/hive.sock
+    depends_on:
+      hive:
+        condition: service_healthy
+      relay:
+        condition: service_healthy
+    volumes:
+      - workers:/run/workers:ro
 volumes:
+  workers:
   sockets:
 secrets:
+  identity:
+    file: ${HIVE_RUNNER_FILE:?provide the runner credential file}
   service:
     file: ${HIVE_SERVICE_FILE:?provide the service credential file}
   recovery:

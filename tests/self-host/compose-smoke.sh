@@ -14,4 +14,5 @@ assert not hive.get("secrets") and "healthcheck" in hive
 '
 node tests/self-host/drill.mjs
 bash tests/self-host/remote-smoke.sh
-bash tests/self-host/tool-smoke.sh
+bash tests/self-host/compose-roles.sh
+bash tests/self-host/session-smoke.sh

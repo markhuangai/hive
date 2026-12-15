@@ -60,9 +60,11 @@ export function send(
   signal: AbortSignal,
   body?: Buffer,
   beta?: string,
+  after?: string,
 ): Promise<IncomingMessage> {
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/$/, '') + path;
+  if (after) url.searchParams.set(path === '/models' ? 'after' : 'after_id', after);
   return new Promise((resolve, reject) => {
     const req = request(
       url,
@@ -71,8 +73,9 @@ export function send(
         signal,
         agent: false,
         headers: {
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
+          ...(path === '/responses' || path === '/models'
+            ? { authorization: 'Bearer ' + key }
+            : { 'x-api-key': key, 'anthropic-version': '2023-06-01' }),
           ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}),
           ...(beta ? { 'anthropic-beta': beta } : {}),
         },
@@ -123,4 +126,43 @@ export async function capabilities(vault: Vault, input: z.infer<typeof lookup>) 
   const levels = data.capabilities?.effort;
   if (!levels || levels.supported === false) return [];
   return effort.options.filter((level) => levels[level]?.supported);
+}
+
+export const catalogRequest = authorization
+  .extend({
+    agentId: id,
+    protocol: z.enum(['messages', 'responses']),
+    cursor: model.nullable(),
+  })
+  .refine((v) => v.context.privateOwner === null || v.context.privateOwner === v.agentId);
+
+const page = z.object({
+  data: z.array(z.object({ id: model })).max(4096),
+  has_more: z.boolean().optional(),
+  last_id: model.nullish(),
+});
+
+export async function listModels(vault: Vault, raw: unknown) {
+  const input = catalogRequest.parse(raw);
+  const key = await vault.open(input);
+  const messages = input.protocol === 'messages';
+  const response = await send(
+    input,
+    key,
+    messages ? '/v1/models' : '/models',
+    AbortSignal.timeout(5000),
+    undefined,
+    undefined,
+    input.cursor ?? undefined,
+  );
+  const data = page.parse(await parse(response));
+  const models = data.data.map((entry) => entry.id);
+  if (
+    (messages && data.has_more === undefined) ||
+    (data.has_more &&
+      (!data.last_id || data.last_id !== models.at(-1) || data.last_id === input.cursor))
+  ) {
+    throw new ProviderFailure('invalid-pagination');
+  }
+  return { models, next: data.has_more ? data.last_id : null };
 }

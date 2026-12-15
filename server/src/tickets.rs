@@ -43,6 +43,8 @@ pub enum Command {
     ReviewDecide(ReviewDecide),
     #[serde(rename = "ticket_review_start")]
     ReviewStart(ReviewStart),
+    #[serde(rename = "ticket_progress")]
+    Progress(Progress),
     #[serde(rename = "ticket_submit")]
     Submit(Submit),
     #[serde(rename = "ticket_direction")]
@@ -62,7 +64,11 @@ pub enum Command {
     #[serde(rename = "ticket_child")]
     Child(Handoff),
     #[serde(rename = "ticket_read")]
-    Read { ticket_key: String },
+    Read {
+        ticket_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        history_page: Option<u32>,
+    },
     #[serde(rename = "ticket_create")]
     Create { operation_id: Uuid, body: String },
     #[serde(rename = "ticket_claim")]
@@ -124,6 +130,7 @@ impl Command {
             Self::Clarify(_) => "ticket.clarify",
             Self::ClarificationClaim(_) => "ticket.clarification_claim",
             Self::Direction(_) => "ticket.direction",
+            Self::Progress(_) => "ticket.progress",
             Self::Submit(_) => "ticket.submit",
             Self::ReviewStart(_) => "ticket.review_start",
             Self::ReviewDecide(_) => "ticket.review_decide",
@@ -141,6 +148,7 @@ impl Command {
             Self::Clarify(i) => Some(i.operation_id),
             Self::ClarificationClaim(i) => Some(i.operation_id),
             Self::Direction(i) => Some(i.operation_id),
+            Self::Progress(i) => Some(i.operation_id),
             Self::Submit(i) => Some(i.operation_id),
             Self::ReviewStart(i) => Some(i.operation_id),
             Self::ReviewDecide(i) => Some(i.operation_id),
@@ -158,13 +166,16 @@ impl Command {
             Self::Clarify(i) => Some(&i.ticket_key),
             Self::ClarificationClaim(i) => Some(&i.ticket_key),
             Self::Direction(i) => Some(&i.ticket_key),
+            Self::Progress(i) => Some(&i.ticket_key),
             Self::Submit(i) => Some(&i.ticket_key),
             Self::ReviewStart(i) => Some(&i.ticket_key),
             Self::ReviewDecide(i) => Some(&i.ticket_key),
             Self::Question(i) => Some(&i.ticket_key),
             Self::Dispatch(i) => Some(&i.ticket_key),
             Self::Delegate(i) | Self::Child(i) => Some(&i.ticket_key),
-            Self::Read { ticket_key } | Self::MessageAppend { ticket_key, .. } => Some(ticket_key),
+            Self::Read { ticket_key, .. } | Self::MessageAppend { ticket_key, .. } => {
+                Some(ticket_key)
+            }
             Self::Claim { ticket_key, .. } => ticket_key.as_deref(),
             _ => None,
         }
@@ -309,6 +320,10 @@ pub async fn execute_scoped(
         if let Some(scope) = scope
             && cmd.operation().is_some()
         {
+            if response.outcome == "replayed" && matches!(cmd, Command::Progress(_)) {
+                response.data["attemptFinished"] = json!(false);
+                return Ok(response);
+            }
             if response.outcome != "committed" {
                 return Err(Error::Conflict("operation-id-conflict"));
             }
@@ -456,15 +471,21 @@ impl Context<'_> {
             Command::List {} => self.list(None).await?,
             Command::Board { board_id } => self.list(Some(board_id)).await?,
             Command::Work { agent_id } => self.work(agent_id).await?,
-            Command::Read { ticket_key } => {
+            Command::Read {
+                ticket_key,
+                history_page,
+            } => {
                 let row = self.find(ticket_key).await?;
-                let detail = self.detail(&row).await?;
+                let mut detail = self.detail(&row).await?;
+                if let Some(page) = history_page.or(self.scope.map(|_| 0)) {
+                    projection::history(&mut detail, page);
+                }
                 let messages = detail["messages"].as_array().ok_or(Error::Corrupt)?;
                 self.f.parts = messages.len();
                 for (i, m) in messages.iter().enumerate() {
                     self.f.part = i + 1;
                     self.f.message = m["id"].as_str().ok_or(Error::Corrupt)?.into();
-                    self.f.position = (i + 1) as i64;
+                    self.f.position = m["sequence"].as_i64().ok_or(Error::Corrupt)?;
                     self.selected("ticket.read", "message-order");
                 }
                 detail
@@ -479,6 +500,16 @@ impl Context<'_> {
 
     async fn write(&mut self, cmd: &Command) -> Result<Response> {
         let principal = organization::fields(self.principal);
+        if let Command::Progress(input) = cmd {
+            let row = self.find(&input.ticket_key).await?;
+            if row.kind != "work"
+                || !row.active()
+                || row.assignee_id != self.actor()
+                || row.attempt_id.as_ref() != Some(&input.expected_attempt_id)
+            {
+                return Err(Error::Conflict("active-assignment-required"));
+            }
+        }
         self.f.stage = "receipt-read";
         let previous = sqlx::query_as::<_, Receipt>(
             "SELECT r.action,r.requested_key,t.ticket_key,r.intent,r.result,m.body FROM
@@ -496,6 +527,9 @@ impl Context<'_> {
             body.into()
         } else {
             let mut value = serde_json::to_value(cmd).map_err(|_| Error::Corrupt)?;
+            if matches!(cmd, Command::Progress(_)) {
+                value["runtimeAttempt"] = json!(self.scope.map(|s| &s.id));
+            }
             normalize_text(&mut value);
             value.to_string()
         };
@@ -634,6 +668,7 @@ impl Context<'_> {
             Command::Clarify(i) => self.clarify(i, ms).await,
             Command::ClarificationClaim(i) => self.clarification_claim(i, ms).await,
             Command::Direction(i) => self.direction(i, ms).await,
+            Command::Progress(i) => self.progress(i, ms).await,
             Command::Submit(i) => self.submit(i, ms).await,
             Command::ReviewStart(i) => self.review_start(i, ms).await,
             Command::ReviewDecide(i) => self.review_decide(i, ms).await,
@@ -777,4 +812,54 @@ pub(crate) async fn reporting_changed(
     ctx.reconcile_escalations(agent, &manager, ms).await?;
     ctx.reconcile_dispatch(ms).await?;
     Ok(())
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Progress {
+    #[schemars(with = "String")]
+    operation_id: Uuid,
+    ticket_key: String,
+    expected_attempt_id: String,
+    completed: String,
+    next: String,
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    attachment_ids: Vec<Uuid>,
+}
+
+impl Context<'_> {
+    async fn confirmed_files(&mut self, key: &str, ids: &[Uuid]) -> Result<()> {
+        if ids.len() > 32 || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+        {
+            return Err(Error::Invalid("invalid-attachments"));
+        }
+        for id in ids {
+            if !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM ticket_attachments WHERE ticket_key=? AND id=?)",
+            )
+            .bind(key)
+            .bind(id.to_string())
+            .fetch_one(&mut *self.db)
+            .await?
+            {
+                return Err(Error::Conflict("attachment-unconfirmed"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn progress(&mut self, i: &Progress, ms: i64) -> Result<(String, Value)> {
+        self.confirmed_files(&i.ticket_key, &i.attachment_ids)
+            .await?;
+        let data = json!({"completed":text(&i.completed,"missing-progress")?,"next":text(&i.next,"missing-next-step")?,
+            "attachmentIds":i.attachment_ids,"agentId":self.actor(),"operationId":i.operation_id,"at":utc(ms)?});
+        sqlx::query("INSERT INTO work_progress(ticket_id,agent_id,operation_id,data)
+            SELECT id,?,?,? FROM tickets WHERE ticket_key=?
+            ON CONFLICT(ticket_id) DO UPDATE SET agent_id=excluded.agent_id,operation_id=excluded.operation_id,data=excluded.data")
+            .bind(self.actor().to_owned()).bind(i.operation_id.to_string()).bind(data.to_string()).bind(&i.ticket_key)
+            .execute(&mut *self.db).await?;
+        Ok((i.ticket_key.clone(), json!({"progress":data})))
+    }
 }

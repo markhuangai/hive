@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
+import type { Session } from './session.ts';
 import { basename } from 'node:path';
 import { z } from 'zod';
 import { RunFailure, type Start } from './contract.ts';
 import { hive } from './hive.ts';
 import { read } from './http.ts';
-import { invalidToolInput, runTool, readWorkspace, copyWorkspace } from './tools.ts';
 
 const publish = z.strictObject({ path: z.string(), operationId: z.uuid() });
 const copy = z.strictObject({ path: z.string(), attachmentId: z.uuid() });
@@ -55,13 +56,15 @@ export async function localTool(
   signal: AbortSignal,
   name: string,
   input: unknown,
+  session?: Session,
 ) {
   try {
+    if (!session) throw new RunFailure('workspace-unavailable');
     if (name === 'attachment_publish') {
       const args = publish.safeParse(input);
-      if (!args.success) return invalidToolInput();
+      if (!args.success) throw new RunFailure('invalid-input');
       const { path, operationId } = args.data;
-      const data = await readWorkspace(socket, job, signal, path);
+      const data = await session.transfer(path, signal);
       const result = receipt.parse(
         await transfer(socket, job, signal, {
           kind: 'publish',
@@ -70,6 +73,11 @@ export async function localTool(
           data: data.toString('base64'),
         }),
       );
+      if (
+        result.size !== data.length ||
+        result.digest !== createHash('sha256').update(data).digest('hex')
+      )
+        throw new RunFailure('tool-unconfirmed');
       return {
         content: [{ type: 'text', text: JSON.stringify(result) }],
         structuredContent: result,
@@ -77,15 +85,16 @@ export async function localTool(
     }
     if (name === 'attachment_copy') {
       const args = copy.safeParse(input);
-      if (!args.success) return invalidToolInput();
+      if (!args.success) throw new RunFailure('invalid-input');
       const { path, attachmentId } = args.data;
       const { data } = z
         .object({ data: z.base64() })
         .parse(await transfer(socket, job, signal, { kind: 'copy', attachmentId }));
-      await copyWorkspace(socket, job, signal, path, Buffer.from(data, 'base64'));
+      const bytes = Buffer.from(data, 'base64');
+      await session.transfer(path, signal, bytes);
       return { content: [{ type: 'text', text: 'File saved.' }] };
     }
-    return await runTool(socket, job, signal, name, input);
+    throw new RunFailure('unexpected-tools');
   } catch (error) {
     const reason = error instanceof RunFailure ? error.message : 'tool-unconfirmed';
     return {

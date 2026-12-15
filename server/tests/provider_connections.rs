@@ -173,7 +173,7 @@ async fn owner_mcp_and_http_share_the_catalog_and_revision() {
 
     let connection = Uuid::new_v4();
     let create = json!({"operationId":Uuid::new_v4(),"expectedRevision":1,"kind":"connection",
-        "id":connection,"name":"Chat","provider":"openai","baseUrl":"https://example.org/v1","enabled":true});
+        "id":connection,"name":"Chat","provider":"openai","protocol":"responses","baseUrl":"https://example.org/v1","enabled":true});
     assert_eq!(c.service.post("/api/providers", create).await.status(), 200);
     let price = json!({"operationId":Uuid::new_v4(),"expectedRevision":2,"kind":"price",
         "connectionId":connection,"model":"exact/alias","rates":{"input":0,"output":2,"cacheRead":0}});
@@ -199,4 +199,35 @@ async fn owner_mcp_and_http_share_the_catalog_and_revision() {
     assert_eq!(catalog["prices"][0]["model"], "exact/alias");
     assert_eq!(catalog["prices"][0]["price"]["rates"]["input"], 0.0);
     assert_eq!(catalog["prices"][0]["price"]["rates"]["output"], 2.0);
+}
+
+#[tokio::test]
+async fn connection_protocol_is_persistent_and_changes_destination() {
+    let mut c = Company::new().await;
+    let id = Uuid::new_v4();
+    for (revision, provider, protocol, expected) in [
+        (0, "claude", None, "messages"),
+        (1, "openai", Some("responses"), "responses"),
+        (2, "openai", Some("chat_completions"), "chat_completions"),
+    ] {
+        let mut change = json!({"operationId":Uuid::new_v4(),"expectedRevision":revision,"kind":"connection","id":id,"name":"Gateway","provider":provider,"baseUrl":"https://example.org/custom","enabled":true});
+        if let Some(p) = protocol {
+            change["protocol"] = json!(p);
+        }
+        assert_eq!(c.service.post("/api/providers", change).await.status(), 200);
+        c.service.restart().await;
+        let state = c
+            .service
+            .client
+            .get(c.service.url("/api/providers"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let saved = &state["connections"][0];
+        assert_eq!(saved["protocol"], expected);
+        assert_eq!(saved["destinationRevision"], revision + 1);
+    }
 }

@@ -3,11 +3,10 @@ import { readFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { attempts } from './attempts.ts';
-import { assignment, cancel, instanceId, log } from './contract.ts';
+import { assignment, instanceId, log } from './contract.ts';
 import { checkSocket, json, matches, parse } from './http.ts';
-import { lookup, capabilities, ProviderFailure } from './provider.ts';
-import { loadVault, validate } from './vault.ts';
+import { catalogRequest, listModels, lookup, capabilities, ProviderFailure } from './provider.ts';
+import { environmentEnvelope, loadVault, validate } from './vault.ts';
 import { pricing } from './pricing.ts';
 import { providerSession } from './gateway.ts';
 
@@ -22,7 +21,6 @@ async function listen() {
   const status = { instanceId, publicKey: vault.publicKey, keyId: vault.keyId };
   await checkSocket(socket);
   const hiveSocket = join(dir, 'hive.sock');
-  const jobs = attempts(hiveSocket, vault);
   const sessions = new Map<
     string,
     {
@@ -46,18 +44,8 @@ async function listen() {
     try {
       if (req.method === 'GET') {
         if (req.url === '/v1/status') {
-          const capabilities = process.env.HIVE_TOOL_SOCKET
-            ? await (await import('./tools.ts')).workspaceCapabilities()
-            : { files: false, shell: false };
-          return json(res, 200, {
-            ...status,
-            relaySessions: sessions.size,
-            workspace: capabilities.files,
-            shell: capabilities.shell,
-          });
+          return json(res, 200, { ...status, relaySessions: sessions.size });
         }
-        const match = /^\/v1\/status\/([A-Za-z0-9_.:-]{1,160})(?:\?after=(\d+))?$/.exec(req.url!);
-        if (match) return json(res, 200, jobs.status(match[1]!, Number(match[2] ?? 0)));
       }
       if (req.method === 'POST') {
         if (req.url === '/v1/relay') {
@@ -66,12 +54,12 @@ async function listen() {
           if (!entry) return json(res, 403, { reason: 'relay-unavailable' });
           return await entry.session.serve(req, res);
         }
-        const assignmentRequest = req.url === '/v1/start' || req.url === '/v1/reserve';
+        const assignmentRequest = req.url === '/v1/reserve';
         const data = await parse(req, assignmentRequest ? 16 * 1024 * 1024 : undefined);
         switch (req.url) {
           case '/v1/reserve': {
             const job = assignment.parse(data);
-            if (!job.runnerId || !job.instance) return json(res, 422);
+            if (!job.harness || !job.runnerId || !job.instance) return json(res, 422);
             const digest = createHash('sha256').update(JSON.stringify(job)).digest('hex');
             const prior = sessions.get(job.attemptId);
             if (prior)
@@ -98,13 +86,23 @@ async function listen() {
             return json(res, 200, { ok: true });
           case '/v1/pricing':
             return json(res, 200, await pricing(data));
-          case '/v1/start': {
-            const state = jobs.begin(assignment.parse(data));
-            if (state === 'full') return json(res, 503);
-            return state ? json(res, 200, { status: state }) : json(res, 409);
+          case '/v1/environment': {
+            const entries = z
+              .array(
+                environmentEnvelope.extend({
+                  variable: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/),
+                }),
+              )
+              .min(1)
+              .max(16)
+              .parse(data);
+            const values = new Map<string, string>();
+            for (const entry of entries) {
+              if (values.has(entry.variable)) return json(res, 422);
+              values.set(entry.variable, await vault.open(entry));
+            }
+            return json(res, 200, Object.fromEntries(values));
           }
-          case '/v1/cancel':
-            return json(res, 200, { status: jobs.stop(cancel.parse(data).attemptId) });
           case '/v1/validate': {
             const body = validate.parse(data);
             await vault.open(body);
@@ -121,6 +119,43 @@ async function listen() {
               operationId: body.context.operationId,
               digest: createHash('sha256').update(body.ciphertext).digest('hex'),
             });
+          }
+          case '/v1/models': {
+            const input = catalogRequest.parse(data);
+            const metadata = z
+              .object({
+                operationId: z.uuid(),
+                connectionId: z.uuid(),
+                page: z.int().positive(),
+                expectedRevision: z.int().nonnegative(),
+              })
+              .parse(data);
+            const fields = {
+              ...metadata,
+              requestId,
+              agentId: input.agentId,
+              protocol: input.protocol,
+              keyId: input.context.secretId,
+              keyVersion: input.context.version,
+            };
+            try {
+              const result = await listModels(vault, input);
+              log('info', 'provider.discovery', {
+                ...fields,
+                modelCount: result.models.length,
+                outcome: 'accepted',
+              });
+              return json(res, 200, result);
+            } catch (error) {
+              log('warn', 'provider.discovery', {
+                ...fields,
+                modelCount: 0,
+                outcome: 'denied',
+                reason: error instanceof ProviderFailure ? error.message : 'invalid-catalog',
+                providerStatus: error instanceof ProviderFailure ? error.status : 0,
+              });
+              return json(res, 502);
+            }
           }
           case '/v1/model': {
             const input = lookup.parse(data);
@@ -172,7 +207,6 @@ async function listen() {
     for (const id of sessions.keys()) release(id);
     server.close();
     server.closeAllConnections();
-    jobs.close();
   };
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);

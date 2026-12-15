@@ -100,7 +100,7 @@ export async function pricing(data: unknown) {
     log('info', 'pricing.lookup', {
       ...ids,
       adapter: 'openai',
-      sdkVersion: manifest.dependencies.openai,
+      sdkVersion: manifest.version,
       providerStatus: status,
       outcome: 'found',
       rates: prices,
@@ -111,7 +111,7 @@ export async function pricing(data: unknown) {
     log('warn', 'pricing.lookup', {
       ...ids,
       adapter: 'openai',
-      sdkVersion: manifest.dependencies.openai,
+      sdkVersion: manifest.version,
       providerStatus: status,
       outcome: 'failed',
       reason,

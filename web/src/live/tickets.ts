@@ -15,6 +15,7 @@ import {
   TicketOriginSchema,
   TicketMessageSchema,
   TicketSchema,
+  WorkProgressSchema,
 } from '../features/tickets/ticket';
 import { request, AccessFailure, unconfirmedWrite } from './api';
 
@@ -22,6 +23,7 @@ const summary = TicketSchema;
 const detail = z
   .object({
     ticket: summary,
+    progress: WorkProgressSchema.exactOptional(),
     assistanceRequests: z.array(AssistanceRequestSchema),
     deliveries: z.array(DeliveredAnswerSchema),
     revisions: z.array(TicketRevisionSchema),

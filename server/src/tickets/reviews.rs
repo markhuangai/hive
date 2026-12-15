@@ -12,6 +12,9 @@ pub struct Submit {
     result: String,
     #[serde(default)]
     evidence: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    attachment_ids: Vec<Uuid>,
 }
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -134,6 +137,23 @@ impl Context<'_> {
             return Err(Error::Conflict("active-assignment-required"));
         }
         let result = text(&i.result, "result-required")?;
+        if row.kind != "work" && !i.attachment_ids.is_empty() {
+            return Err(Error::Forbidden);
+        }
+        self.confirmed_files(&row.ticket_key, &i.attachment_ids)
+            .await?;
+        if let Some(brief) = &row.brief
+            && let Some(files) = parse(brief)?.get("requiredFiles")
+        {
+            let ids = json!(i.attachment_ids).to_string();
+            for file in files.as_array().ok_or(Error::Corrupt)? {
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM ticket_attachments WHERE ticket_key=? AND claim_id=? AND name=? AND id IN (SELECT value FROM json_each(?)))")
+                    .bind(&row.ticket_key).bind(&i.expected_attempt_id).bind(file.as_str().ok_or(Error::Corrupt)?).bind(&ids)
+                    .fetch_one(&mut *self.db).await? {
+                    return Err(Error::Conflict("attachment-unconfirmed"));
+                }
+            }
+        }
         if row.kind == "work" && i.evidence.is_empty() {
             return Err(Error::Invalid("evidence-required"));
         }
@@ -183,6 +203,7 @@ impl Context<'_> {
                 "revisionNumber": n,
                 "reviewer": self.identity(&reviewer)?,
                 "evidenceCount": evidence.len(),
+                "attachmentIds": i.attachment_ids,
                 "fromStatus": "in-progress",
                 "toStatus": "in-review"
             }),

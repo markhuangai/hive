@@ -3,6 +3,7 @@ UNION ALL SELECT 1 FROM ticket_activity GROUP BY ticket_id HAVING max(position) 
 UNION ALL SELECT 1 FROM revisions GROUP BY ticket_id HAVING max(number) <> count(*)
 UNION ALL SELECT 1 FROM revisions r JOIN tickets t ON t.id=r.ticket_id
     WHERE t.kind='work' AND json_array_length(r.evidence)=0
+UNION ALL SELECT 1 FROM environment_secrets WHERE NOT revoked AND recovery_key_id IS NOT (SELECT recovery_key_id FROM hive_runtime)
 UNION ALL SELECT 1 FROM provider_keys k LEFT JOIN provider_versions v ON v.key_id=k.id AND v.version=k.version
     WHERE v.operation_id IS NOT k.operation_id OR v.recovery_key_id IS NOT k.recovery_key_id
        OR v.retired IS NOT k.revoked OR k.version<>(SELECT count(*) FROM provider_versions h WHERE h.key_id=k.id)
@@ -41,6 +42,11 @@ UNION ALL SELECT 1 FROM ticket_attachments f JOIN tickets t ON t.ticket_key=f.ti
        OR a.claim_id<>f.claim_id OR a.ticket_key<>f.ticket_key OR f.rowid<=0
        OR NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.attempt_id=a.id AND e.kind='attachment'
            AND e.detail->>'attachmentId'=f.id AND e.detail->>'operationId'=f.operation_id)
+UNION ALL SELECT 1 FROM work_progress p JOIN tickets t ON t.id=p.ticket_id
+    WHERE t.kind<>'work' OR p.data->>'agentId' IS NOT p.agent_id OR p.data->>'operationId' IS NOT p.operation_id
+       OR json_type(p.data,'$.attachmentIds') IS NOT 'array' OR json_array_length(p.data,'$.attachmentIds')>32
+       OR EXISTS(SELECT 1 FROM json_each(p.data,'$.attachmentIds') a
+                 WHERE NOT EXISTS(SELECT 1 FROM ticket_attachments f WHERE f.id=a.value AND f.ticket_key=t.ticket_key))
 UNION ALL SELECT 1 FROM ticket_attachments GROUP BY ticket_key HAVING count(*)>32 OR sum(size)>33554432
 UNION ALL SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM tool_policies WHERE id='instance')
 UNION ALL SELECT 1 FROM tool_policies WHERE id IS NOT CASE
