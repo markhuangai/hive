@@ -132,6 +132,12 @@ pub(super) async fn report(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let directory = File::open(parent)?;
     let mut tx = pool.begin().await?;
+    require(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM local_publication)")
+            .fetch_one(&mut *tx)
+            .await?,
+        "pending-local-pairing",
+    )?;
     let invalidated = snapshot::pause(&mut tx).await?;
     let last_sequence = sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM change_log")
         .fetch_one(&mut *tx)

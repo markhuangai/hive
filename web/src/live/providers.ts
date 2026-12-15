@@ -135,6 +135,7 @@ export type Binding = z.infer<typeof BindingSchema>;
 export type Effort = z.infer<typeof Effort>;
 type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { value: string };
 export type ProviderChange =
+  | { kind: 'file'; removeId: string }
   | {
       kind: 'file';
       id: string | null;

@@ -81,9 +81,12 @@ impl Upstream {
         })
     }
     fn verifier(&self) -> Vec<u8> {
+        self.verifier_for(&self.name)
+    }
+    fn verifier_for(&self, name: &str) -> Vec<u8> {
         let value = Zeroizing::new(
             serde_json::to_vec(&(
-                &self.name,
+                name,
                 self.protocol,
                 &self.base_url,
                 &self.api_key,
@@ -336,6 +339,7 @@ async fn reconcile(
     .fetch_optional(&mut *db)
     .await?;
     let changed = prev != settings.hash;
+    let portal_edit = pending.is_some();
     if let Some((id, next, staging, inode)) = pending {
         if changed && next != settings.hash {
             return Err(Error("config-write-ambiguous"));
@@ -382,7 +386,18 @@ async fn reconcile(
             .fetch_one(&mut *db)
             .await?;
     let old=sqlx::query_as::<_,(String,String,Vec<u8>,String)>("SELECT c.id,c.name,p.verifier,p.allowed FROM provider_connections c JOIN portable_providers p ON c.id=p.connection_id WHERE c.enabled OR p.review_denied").fetch_all(&mut *db).await?;
+    // A verified portal write edits one entry. Offline YAML edits carry no rename intent.
+    let providers = &settings.document.providers;
+    let rename = if portal_edit && providers.len() == old.len() {
+        old.iter()
+            .find(|v| !providers.iter().any(|p| p.name == v.1))
+    } else {
+        None
+    };
     for (id, name, _, _) in &old {
+        if rename.is_some_and(|v| &v.0 == id) {
+            continue;
+        }
         if !settings.document.providers.iter().any(|p| p.name == *name) {
             sqlx::query("UPDATE portable_providers SET review_denied=0 WHERE connection_id=?")
                 .bind(id)
@@ -396,13 +411,13 @@ async fn reconcile(
         }
     }
     for p in &settings.document.providers {
-        let prev = old.iter().find(|v| v.1 == p.name);
+        let prev = old.iter().find(|v| v.1 == p.name).or(rename);
         let id = prev.map_or_else(|| Uuid::new_v4().to_string(), |v| v.0.clone());
         let proof = p.verifier();
         let allowed =
             serde_json::to_string(&p.allowed_models).map_err(|_| Error("invalid-model-list"))?;
-        let replace = prev.is_none_or(|v| v.2 != proof);
-        if !replace && prev.is_some_and(|v| v.3 == allowed) {
+        let replace = prev.is_none_or(|v| v.2 != p.verifier_for(&v.1));
+        if !replace && prev.is_some_and(|v| v.1 == p.name && v.3 == allowed) {
             continue;
         }
         let provider = if p.protocol == Protocol::Messages {
@@ -416,7 +431,7 @@ async fn reconcile(
             "x-api-key"
         };
         sqlx::query("INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,destination_revision,protocol) VALUES(?,?,?,?,1,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,base_url=excluded.base_url,protocol=excluded.protocol,revision=excluded.revision,
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,base_url=excluded.base_url,protocol=excluded.protocol,revision=excluded.revision,
             destination_revision=CASE WHEN ? THEN excluded.destination_revision ELSE provider_connections.destination_revision END")
             .bind(&id).bind(&p.name).bind(provider).bind(&p.base_url).bind(revision).bind(revision).bind(p.protocol).bind(replace).execute(&mut *db).await?;
         sqlx::query("INSERT INTO portable_providers(connection_id,verifier,auth,allowed) VALUES(?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET
@@ -456,17 +471,28 @@ pub async fn allowed(db: &mut SqliteConnection, id: &str, model: &str) -> sqlx::
 use serde_json::{Value, json};
 use std::time::Duration;
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Edit {
     operation_id: Uuid,
     expected_revision: i64,
-    id: Option<Uuid>,
-    name: String,
-    base_url: String,
-    protocol: Protocol,
-    auth: Option<Auth>,
-    api_key: Option<String>,
-    allowed_models: Vec<String>,
+    #[serde(flatten)]
+    change: FileChange,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+enum FileChange {
+    Remove {
+        remove_id: Uuid,
+    },
+    Save {
+        id: Option<Uuid>,
+        name: String,
+        base_url: String,
+        protocol: Protocol,
+        auth: Option<Auth>,
+        api_key: Option<String>,
+        allowed_models: Vec<String>,
+    },
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -524,34 +550,61 @@ impl Host {
         }
         revision(&mut tx, edit.expected_revision).await?;
         let mut document = live.document.clone();
-        let prior = if let Some(uuid) = edit.id {
-            let c = providers::connection(&mut tx, &uuid.to_string()).await?;
-            let index = document
-                .providers
-                .iter()
-                .position(|v| v.name == c.name && c.enabled)
-                .ok_or(Error("not-found"))?;
-            Some(document.providers.remove(index))
-        } else {
-            None
-        };
-        let api_key = edit
-            .api_key
-            .or_else(|| {
-                prior
-                    .as_ref()
-                    .filter(|p| p.base_url == edit.base_url && p.protocol == edit.protocol)
-                    .map(|p| p.api_key.clone())
-            })
-            .ok_or(Error("replacement-key-required"))?;
-        document.providers.push(Upstream {
-            name: edit.name,
-            base_url: edit.base_url,
-            protocol: edit.protocol,
-            api_key,
-            auth: edit.auth,
-            allowed_models: edit.allowed_models,
-        });
+        match edit.change {
+            FileChange::Remove { remove_id } => {
+                let name = sqlx::query_scalar::<_,String>("SELECT name FROM provider_connections c JOIN portable_providers p ON p.connection_id=c.id WHERE c.id=? AND (c.enabled OR p.review_denied)")
+                    .bind(remove_id.to_string()).fetch_optional(&mut *tx).await?.ok_or(Error("not-found"))?;
+                let index = document
+                    .providers
+                    .iter()
+                    .position(|p| p.name == name)
+                    .ok_or(Error("not-found"))?;
+                document.providers.remove(index);
+            }
+            FileChange::Save {
+                id,
+                name,
+                base_url,
+                protocol,
+                api_key,
+                auth,
+                allowed_models,
+            } => {
+                let prior = if let Some(uuid) = id {
+                    let c = providers::connection(&mut tx, &uuid.to_string()).await?;
+                    Some(
+                        document
+                            .providers
+                            .iter_mut()
+                            .find(|v| v.name == c.name && c.enabled)
+                            .ok_or(Error("not-found"))?,
+                    )
+                } else {
+                    None
+                };
+                let api_key = api_key
+                    .or_else(|| {
+                        prior
+                            .as_ref()
+                            .filter(|p| p.base_url == base_url && p.protocol == protocol)
+                            .map(|p| p.api_key.clone())
+                    })
+                    .ok_or(Error("replacement-key-required"))?;
+                let updated = Upstream {
+                    name,
+                    base_url,
+                    protocol,
+                    api_key,
+                    auth,
+                    allowed_models,
+                };
+                if let Some(entry) = prior {
+                    *entry = updated;
+                } else {
+                    document.providers.push(updated);
+                }
+            }
+        }
         document.validate()?;
         let text = Zeroizing::new(
             serde_saphyr::to_string(&document).map_err(|_| Error("config-serialize"))?,
@@ -613,19 +666,28 @@ impl Host {
                 )
                 .execute(&mut *tx)
                 .await?;
+            live.unchanged()?;
             tx.commit().await?;
             runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,stage="publish",expectedRevision=edit.expected_revision,outcome="pending");
-            live.unchanged()?;
-            stage
-                .persist(&next.path)
-                .map_err(|_| Error("config-publish"))?;
-            File::open(parent)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error("config-directory-sync"))?;
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            next.unchanged()?;
-            reconcile(&mut tx, &next, false, op).await?;
-            tx.commit().await?;
+            let publication: Result<()> = async {
+                live.unchanged()?;
+                stage
+                    .persist(&next.path)
+                    .map_err(|_| Error("config-publish"))?;
+                File::open(parent)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| Error("config-directory-sync"))?;
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                next.unchanged()?;
+                reconcile(&mut tx, &next, false, op).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = publication {
+                runtime_event!(op,tracing::Level::ERROR,event="config.save",operationId=%id,stage="publish",reason=error.0,outcome="pending");
+                return Err(Error("config-publication-unconfirmed"));
+            }
             *live = next;
         }
         runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,resultingRevision=n,outcome="committed",committed=true);

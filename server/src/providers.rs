@@ -22,7 +22,9 @@ impl Error {
             | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            "storage-failed" | "corrupt-settings" => StatusCode::INTERNAL_SERVER_ERROR,
+            "storage-failed" | "corrupt-settings" | "config-publication-unconfirmed" => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             "runner-offline" | "runner-timeout" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
         }
@@ -569,7 +571,7 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     ).collect::<Vec<_>>();
     let prices = pricing::read(&mut tx).await?;
     let portable = crate::portable::active(&mut tx).await?;
-    let configured=sqlx::query_as::<_,(String,String,Json<Vec<String>>,Option<Json<Vec<String>>>)>("SELECT connection_id,auth,allowed,discovered FROM portable_providers JOIN provider_connections ON id=connection_id WHERE enabled")
+    let configured=sqlx::query_as::<_,(String,String,Json<Vec<String>>,Option<Json<Vec<String>>>)>("SELECT connection_id,auth,allowed,discovered FROM portable_providers JOIN provider_connections ON id=connection_id WHERE enabled OR review_denied")
         .fetch_all(&mut *tx).await?.into_iter().map(|(id,auth,allowed,models)|json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models})).collect::<Vec<_>>();
     let available = status.is_some() || (portable && crate::portable::online(&mut tx).await?);
     let mut bindings = vec![];

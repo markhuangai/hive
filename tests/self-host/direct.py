@@ -63,7 +63,7 @@ class Provider(BaseHTTPRequestHandler):
             started.set()
             return
         self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-type", "Text/Event-Stream ; charset=utf-8" if mode == "responses" else "text/event-stream")
         if scenario == "continuous":
             self.end_headers()
             started.set()
@@ -205,6 +205,7 @@ def setup(harness):
     call("/api/providers", dict(binding, effort="high"), 422)
     call("/api/providers", dict(binding, model="exact.B"), 409)
     registration, worker = enroll("One")
+    assert not call("/api/runners")["canReplaceLocal"]
     other, denied = enroll("Two")
     call("/api/runners", {"action":"revoke", "id":other["id"], "operationId":uid()})
     heartbeat = {"name": "One", "capacity": 1, "occupied": 0, "quarantined": 0, "active": [],
@@ -217,6 +218,14 @@ def setup(harness):
     assert poll["job"] is None and all("/models" in path for path,_ in calls)
     worker["X-Hive-Epoch"] = str(poll["epoch"])
     call("/api/providers", binding)
+    if mode == "retry":
+        before = call("/api/providers")
+        call("/api/providers/file", dict(edit, name="Renamed", operationId=uid(),
+             expectedRevision=before["revision"]))
+        after = call("/api/providers")
+        assert after["connections"][0]["name"] == "Renamed"
+        assert after["connections"][0]["destinationRevision"] == before["connections"][0]["destinationRevision"]
+        assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
     assert job["direct"] and job["budget"] is None and job["price"] is None
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
@@ -362,7 +371,16 @@ with tempfile.TemporaryDirectory() as tmp:
         config.write_bytes(old+b"# manual edit\n")
         call("/api/providers/file",edit,409)
         config.write_bytes(old)
-        call("/api/providers/file",edit)
+        root.chmod(0o300)
+        try:
+            denied = not os.access(root, os.R_OK)
+            call("/api/providers/file", edit, 500 if denied else 200)
+        finally:
+            root.chmod(0o700)
+        if denied:
+            op = "/api/providers/operations/" + edit["operationId"]
+            call(op, status=409)
+            assert call(op, {})["revision"] == initial["revision"] + 1
         published=config.read_bytes()
         inode = config.stat().st_ino
         saved = call("/api/providers")
@@ -418,6 +436,10 @@ with tempfile.TemporaryDirectory() as tmp:
         catalog = call("/api/providers")
         call("/api/providers/file", dict(edit, operationId=uid(), name="Other",
              apiKey=secret(), expectedRevision=catalog["revision"]))
+        inode = config.stat().st_ino
+        call("/api/providers/file", dict(same, operationId=uid(), allowedModels=["exact.B"],
+             expectedRevision=call("/api/providers")["revision"]))
+        assert config.stat().st_ino == inode
     backup=root/"backup"
     snapshot=cli("backup","--output",backup)
     backup_yaml = config.read_text()
@@ -428,6 +450,12 @@ with tempfile.TemporaryDirectory() as tmp:
         call("/api/runners",{"operationId":uid(),"action":"revoke","id":r["id"]})
     args=["--input",backup,"--manifest-sha256",snapshot["manifestSha256"]]
     report=root/"report"
+    with sqlite3.connect(data/"hive.sqlite3") as db:
+        db.execute("INSERT INTO local_publication SELECT 1,id,'.tmp-staged' FROM remote_runners LIMIT 1")
+    cli("source-report",*args,"--output",report,fail=True)
+    with sqlite3.connect(data/"hive.sqlite3") as db:
+        assert db.execute("SELECT paused FROM hive_runtime").fetchone() == (0,)
+        db.execute("DELETE FROM local_publication")
     digest=cli("source-report",*args,"--output",report)["reportSha256"]
     data=root/"restored"
     data.mkdir()
@@ -459,12 +487,31 @@ with tempfile.TemporaryDirectory() as tmp:
         assert call("/api/runners")["runners"][0]["revoked"]
         assert [c["name"] for c in call("/api/providers")["connections"] if c["enabled"]] == ["Other"]
         assert not call("/api/providers")["bindings"]
+        catalog = call("/api/providers")
+        denied_id = next(c["id"] for c in catalog["connections"] if c["name"] == "Main")
+        assert any(c["id"] == denied_id for c in catalog["configured"])
+        remove = {"operationId": uid(), "expectedRevision": catalog["revision"], "removeId": denied_id}
+        receipt = call("/api/providers/file", remove)
+        assert call("/api/providers/file", remove) == receipt and key not in config.read_text()
+        call("/api/providers/file", dict(edit, operationId=uid(), apiKey=secret(),
+             expectedRevision=receipt["revision"]))
+        current = call("/api/providers")
+        assert any(c["enabled"] and c["name"] == "Main" and c["id"] != denied_id for c in current["connections"])
+        assert not current["bindings"]
+    config.write_text(good)
     data=root/"reused"
     with serve():
         call("/api/sign-in",{"password":new})
         call("/api/company",{"operationId":uid(),"companyName":"Other","rootManagerName":"Alex"})
         reused=call("/api/providers")
         assert reused["configured"][0]["allowedModels"]==["exact.B"] and not reused["bindings"]
+        old_id = next(c["id"] for c in reused["connections"] if c["name"] == "Main")
+    config.write_text(good.replace("Main", "Offline"))
+    with serve():
+        call("/api/sign-in", {"password": new})
+        renamed = call("/api/providers")
+        assert any(c["name"] == "Offline" and c["enabled"] and c["id"] != old_id for c in renamed["connections"])
+        assert not any(c["enabled"] and c["id"] == old_id for c in renamed["connections"])
     config.write_text(f'portal:\n  secret: "{new}"\nproviders: []\n')
     with serve():
         call("/api/sign-in", {"password": new})

@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { mkdtempDisposable, writeFile, readFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtempDisposable, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LiveService } from './service';
@@ -10,11 +10,13 @@ test('portal writes a portable provider, retains models after failed discovery a
   page,
 }) => {
   const home = await mkdtempDisposable(join(tmpdir(), 'portable-web-'));
-  const config = join(home.path, 'config.yaml');
+  const directory = join(home.path, 'config');
+  const config = join(directory, 'config.yaml');
   const service = new LiveService(home.path, config);
   const runner = await startRunner();
   const password = randomUUID();
   try {
+    await mkdir(directory, { mode: 0o700 });
     await writeFile(config, 'portal:\n  secret: "' + password + '"\n', { mode: 0o600 });
     await service.start({ SSL_CERT_FILE: runner.ca });
     const label = (name: string) => page.getByLabel(name, { exact: true });
@@ -32,7 +34,18 @@ test('portal writes a portable provider, retains models after failed discovery a
     await label('Provider name').fill('Studio');
     await label('Base URL').fill(runner.url + '/prefix');
     await label('API key').fill(runner.key);
-    await button('Save provider').click();
+    if (process.getuid?.() !== 0) {
+      await chmod(directory, 0o300);
+      try {
+        await button('Save provider').click();
+        await expect(button('Cancel if uncommitted')).toBeVisible();
+      } finally {
+        await chmod(directory, 0o700);
+      }
+      await button('Cancel if uncommitted').click();
+    } else {
+      await button('Save provider').click();
+    }
     const select = async () => {
       await page
         .getByRole('combobox', { name: 'Provider', exact: true })
@@ -47,8 +60,27 @@ test('portal writes a portable provider, retains models after failed discovery a
       { status: 503 },
     ]);
     const discovery = page.waitForResponse((r) => r.url().endsWith('/api/providers/discover'));
+    let releaseCatalog!: () => void;
+    const holdCatalog = new Promise<void>((resolve) => {
+      releaseCatalog = resolve;
+    });
+    const loadingCatalog = page.waitForRequest('**/api/providers');
+    await page.route(
+      '**/api/providers',
+      async (route) => {
+        await holdCatalog;
+        await route.continue();
+      },
+      { times: 1 },
+    );
     await button('Load models').click();
     expect((await discovery).status()).toBe(200);
+    await loadingCatalog;
+    try {
+      await expect(button('Save provider')).toBeDisabled();
+    } finally {
+      releaseCatalog();
+    }
     await label('exact-1').check();
     await button('Load models').click();
     await expect(label('exact-2')).toBeVisible();
@@ -59,6 +91,10 @@ test('portal writes a portable provider, retains models after failed discovery a
     await button('Load models').click();
     await expect(page.getByRole('alert')).toContainText('provider rejected');
     await expect(label('exact-1')).toBeChecked();
+    await button('Remove provider').click();
+    await button('Confirm removal').click();
+    await expect(page.getByRole('option', { name: 'Studio' })).toHaveCount(0);
+    expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(false);
     await service.stop();
     await writeFile(config, (await readFile(config, 'utf8')).replace(password, randomUUID()));
     await service.start();

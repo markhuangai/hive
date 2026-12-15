@@ -39,6 +39,7 @@ await new Promise((resolve) => probe.close(resolve));
 const url = 'http://127.0.0.1:' + forward;
 const env = { ...process.env, HIVE_RELEASE: 'fixture' };
 class CacheRefusal extends Error {}
+class DownloadFailure extends Error {}
 function run(program, args, input) {
   try {
     return execFileSync(program, args, {
@@ -55,16 +56,13 @@ function run(program, args, input) {
       args.includes('run') &&
       e.status === 1
     ) {
-      const stopped = (e.stdout + '\n' + e.stderr).split('\n').some((line) => {
-        if (!line.startsWith('{')) return false;
+      for (const line of (e.stdout + '\n' + e.stderr).split('\n')) {
+        if (!line.startsWith('{')) continue;
         const record = JSON.parse(line);
-        return (
-          record.event === 'runner.status' &&
-          record.reason === 'claude-integrity-failed' &&
-          record.runnerCapacity === 0
-        );
-      });
-      if (stopped) throw new CacheRefusal();
+        if (record.event !== 'runner.status' || record.runnerCapacity !== 0) continue;
+        if (record.reason === 'claude-integrity-failed') throw new CacheRefusal();
+        if (record.reason === 'claude-download-failed') throw new DownloadFailure();
+      }
     }
     throw new Error(program + ' ' + args[0] + ' failed with exit ' + String(e.status));
   }
@@ -301,6 +299,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     return runners.length === 1 && runners[0].available;
   };
   await until(ready, 'automatic pairing');
+  assert.equal((await api('runners')).canReplaceLocal, true);
   const local = (await api('runners')).runners[0];
   const company = await api('company', {
     operationId: randomUUID(),
@@ -347,6 +346,11 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     '-ec',
     'test ! -S /run/hive/hive.sock && test ! -S /run/hive/runner.sock && test "$(cat /proc/1/comm)" = hive',
   );
+  overrides.services['hive-runner'].command = ['--claude-version', '0.0.0'];
+  save();
+  assert.throws(() => compose('run', '--rm', '--no-deps', 'hive-runner'), DownloadFailure);
+  delete overrides.services['hive-runner'].command;
+  save();
   compose('stop', 'download');
   compose('restart', 'hive-server');
   compose('up', '-d', '--wait', 'hive-server');
@@ -506,6 +510,17 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   await login(next);
   assert.equal(await identity(), owner);
   assert.equal((await api('runners')).runners[0].id, local.id);
+  overrides.services['hive-server'].command.splice(
+    -2,
+    2,
+    '--public-origin',
+    'https://runners.test',
+  );
+  overrides.services['hive-server'].healthcheck.test = ['CMD', 'hive', 'health'];
+  save();
+  compose('up', '-d', '--wait', 'hive-server');
+  compose('exec', '-T', 'hive-server', 'hive', 'health', '--public-origin', 'https://runners.test');
+  compose('exec', '-T', 'hive-server', 'sh', '-ec', 'test -S /run/workers/hive.sock');
   console.log(
     'Portable Hive, private forwarding, verified installation and both native protocols passed',
   );

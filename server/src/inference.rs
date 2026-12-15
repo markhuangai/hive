@@ -254,7 +254,8 @@ impl Exchange {
                     .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.split(';').next() == Some("text/event-stream"))
+                    .and_then(|v| v.split(';').next())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
             {
                 runtime_event!(self.op,tracing::Level::ERROR,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),outcome="rejected");
                 return Err(Error(match status.as_u16() {

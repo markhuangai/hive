@@ -1,6 +1,24 @@
 use crate::{config, db};
 
 #[test]
+fn container_keeps_the_local_worker_with_an_https_origin() {
+    use clap::Parser;
+    let cli = config::Cli::try_parse_from([
+        "hive",
+        "serve",
+        "--container",
+        "--config",
+        "config.yaml",
+        "--public-origin",
+        "https://runners.test",
+    ])
+    .unwrap();
+    assert!(matches!(cli.command, config::Command::Serve {
+        container: true, public_origin, ..
+    } if public_origin == ["https://runners.test"]));
+}
+
+#[test]
 fn origin_policy_matches_scheme_host_port_and_requires_browser_origin() {
     let allowed = vec![
         "http://127.0.0.1:4183".into(),

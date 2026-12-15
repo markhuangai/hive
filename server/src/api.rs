@@ -1337,8 +1337,16 @@ async fn attempts(
         false,
     )
 }
-async fn runners(c: TicketCaller) -> ApiResult {
-    c.settings(crate::workers::read(&c.pool, &c.principal).await, false)
+async fn runners(State(app): State<AppState>, c: TicketCaller) -> ApiResult {
+    let inventory = crate::workers::read(&c.pool, &c.principal)
+        .await
+        .map(|mut data| {
+            data["canReplaceLocal"] = serde_json::json!(
+                c.browser && app.portable.as_ref().is_some_and(|h| h.link.is_some())
+            );
+            data
+        });
+    c.settings(inventory, false)
 }
 async fn manage_runner(
     State(app): State<AppState>,

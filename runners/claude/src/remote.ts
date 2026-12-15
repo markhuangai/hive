@@ -120,7 +120,9 @@ async function remote() {
         cliVersion: pin,
         outcome: 'verified',
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && 'status' in error && error.status === 69)
+        throw new RunFailure('claude-download-failed');
       throw new RunFailure('claude-integrity-failed');
     }
   } else if (harness === 'claude') {

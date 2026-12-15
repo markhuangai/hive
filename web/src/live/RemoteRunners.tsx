@@ -20,7 +20,10 @@ const Runner = z.object({
   assignedAgents: z.array(z.string()).optional(),
   assignments: z.array(z.string()),
 });
-const Inventory = z.object({ runners: z.array(Runner) });
+const Inventory = z.object({
+  runners: z.array(Runner),
+  canReplaceLocal: z.boolean().default(false),
+});
 const Receipt = z.object({
   id: z.uuid(),
   token: z
@@ -30,7 +33,8 @@ const Receipt = z.object({
 });
 
 export function RemoteRunners() {
-  const [rows, setRows] = useState<z.infer<typeof Runner>[]>();
+  const [inventory, setInventory] = useState<z.infer<typeof Inventory>>();
+  const rows = inventory?.runners;
   const [issued, setIssued] = useState<z.infer<typeof Receipt> | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
@@ -40,11 +44,13 @@ export function RemoteRunners() {
   async function refresh() {
     const revision = ++stamp.current;
     try {
-      const { runners } = await request('/api/runners', Inventory);
+      const result = await request('/api/runners', Inventory);
       if (stamp.current !== revision) return;
       setOffline(false);
-      setRows(runners);
-      setIssued((item) => (runners.some((r) => r.id === item?.id && !r.revoked) ? item : null));
+      setInventory(result);
+      setIssued((item) =>
+        result.runners.some((r) => r.id === item?.id && !r.revoked) ? item : null,
+      );
     } catch {
       if (stamp.current === revision) setOffline(true);
     }
@@ -172,7 +178,7 @@ export function RemoteRunners() {
                     ? 'Online'
                     : 'Offline'}
           </p>
-          {row.revoked && row.localOnly && (
+          {row.revoked && row.localOnly && inventory?.canReplaceLocal && (
             <button
               className="btn"
               disabled={busy}

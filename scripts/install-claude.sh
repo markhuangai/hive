@@ -5,7 +5,7 @@ version=${1:?pass a version or latest}
 target=${2:?pass a new output directory}
 base=https://downloads.claude.ai/claude-code-releases
 fetch() {
-  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 300 "$@"
+  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 300 "$@" || exit 69
 }
 if [[ ${3:-} == --cache ]]; then
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $(uname -m) == x86_64 ]]

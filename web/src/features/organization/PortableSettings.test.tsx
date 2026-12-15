@@ -125,3 +125,33 @@ test('provider edits flag missing IDs and omit an unchanged write-only key', asy
   });
   expect(changes[0]).not.toHaveProperty('apiKey');
 });
+
+test('a denied provider can be removed explicitly without re-enabling it', async () => {
+  const changes: ProviderChange[] = [];
+  await render(
+    <PortableSettings
+      catalog={{
+        ...catalog,
+        connections: catalog.connections.map((c) => ({ ...c, enabled: c.id !== id })),
+      }}
+      agent={undefined}
+      save={(change) => {
+        changes.push(change);
+        return Promise.resolve(true);
+      }}
+      refresh={() => {}}
+    />,
+  );
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await page
+    .getByRole('combobox', { name: 'Provider', exact: true })
+    .selectOptions('Studio (disabled during recovery)');
+  await expect.element(button('Load models')).not.toBeInTheDocument();
+  await expect.element(button('Save provider')).not.toBeInTheDocument();
+  await button('Remove provider').click();
+  await button('Cancel').click();
+  expect(changes).toEqual([]);
+  await button('Remove provider').click();
+  await button('Confirm removal').click();
+  expect(changes).toEqual([{ kind: 'file', removeId: id }]);
+});

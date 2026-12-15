@@ -26,7 +26,7 @@ pub enum Command {
     },
     CheckConfig,
     Serve {
-        #[arg(long, conflicts_with = "public_origin")]
+        #[arg(long)]
         container: bool,
         #[arg(long, default_value = "./hive-data", env = "HIVE_DATA_DIR")]
         data_dir: PathBuf,
