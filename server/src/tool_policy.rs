@@ -659,9 +659,23 @@ async fn record(
     }
 }
 
-pub async fn history(pool: &SqlitePool) -> Result<Vec<Value>> {
-    Ok(sqlx::query_scalar::<_,Value>("SELECT json_object('callId',call_id,'attemptId',attempt_id,'tool',tool,'target',target,'mode',mode,'decision',decision,'outcome',outcome,'reason',reason,'durationMs',duration_ms,'exitStatus',exit_status) FROM tool_calls ORDER BY rowid DESC")
-        .fetch_all(pool).await?)
+pub async fn history(
+    db: &mut SqliteConnection,
+    attempt_ids: Option<&[&str]>,
+) -> Result<Vec<Value>> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT json_object('callId',call_id,'attemptId',attempt_id,'tool',tool,'target',target,
+        'mode',mode,'decision',decision,'outcome',outcome,'reason',reason,'durationMs',duration_ms,
+        'exitStatus',exit_status) FROM tool_calls",
+    );
+    if let Some(ids) = attempt_ids {
+        query
+            .push(" WHERE attempt_id IN (SELECT value FROM json_each(")
+            .push_bind(Stored(ids))
+            .push("))");
+    }
+    query.push(" ORDER BY rowid DESC");
+    Ok(query.build_query_scalar().fetch_all(db).await?)
 }
 
 #[tokio::test]

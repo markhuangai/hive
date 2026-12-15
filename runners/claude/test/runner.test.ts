@@ -1,12 +1,13 @@
 import { attempts } from '../src/attempts.ts';
 import { execute } from '../src/sdk.ts';
-import { gateway } from '../src/gateway.ts';
+import { claudeChunks, gateway } from '../src/gateway.ts';
 import { loadVault } from '../src/vault.ts';
 import type { Start } from '../src/contract.ts';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { buffer } from 'node:stream/consumers';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -1090,7 +1091,7 @@ for (const [reason, step] of [
     'native SDK assignment reports ' + reason + ' without a retry, fallback or committed action',
     { timeout: 35000 },
     async (t) => {
-      const { api, save, binding, script, waitForAttempt, sends, reports } = await company(t, true);
+      const { api, save, binding, script, waitForAttempt, sends, reports, collect } = await company(t, true);
       script([step]);
       await save({ ...binding, effort: 'high', maxTurns: 1 });
       await api('tickets', { operationId: randomUUID(), body: randomUUID() });
@@ -1098,6 +1099,22 @@ for (const [reason, step] of [
       assert.equal(attempt.status, 'failed');
       assert.equal(attempt.reason, reason, reports().join(', '));
       assert.equal(attempt.tool, null);
+      if (reason === 'provider-response-too-large') {
+        const { runner, service } = collect([]);
+        for (const event of [...runner, ...service]) {
+          assert.ok(['INFO', 'WARN', 'ERROR'].includes(String(event.level)));
+        }
+        const events = runner.filter((e) => e.executionAttemptId === attempt.id);
+        const limit = events.find((e) => e.event === 'provider.stream');
+        assert.equal(limit?.level, 'WARN');
+        assert.equal(limit?.stage, 'local');
+        assert.equal(limit?.limitBytes, 16 * 1024 * 1024);
+        assert.ok(Number(limit?.byteCount) > Number(limit?.limitBytes));
+        assert.ok(events.some((e) => e.event === 'provider.use' && e.level === 'INFO' && e.providerStatus === 200));
+        assert.ok(events.some((e) => e.event === 'runner.failure' && e.level === 'ERROR' && e.reason === reason));
+        assert.ok(service.some((e) => e.event === 'runtime.exit' && e.level === 'INFO' && e.executionAttemptId === attempt.id &&
+          e.operationId === limit?.operationId && e.reason === reason && e.outcome === 'failed'));
+      }
       assert.deepEqual(
         sends().map((r) => r.effort),
         ['high'],
@@ -2043,3 +2060,95 @@ test(
     assert.equal(sends().length, profiles.length);
   },
 );
+
+async function* paddedStream(tail: string) {
+  const comment = Buffer.from(':' + 'x'.repeat(65534) + '\n');
+  for (let i = 0; i < 255; i++) yield comment;
+  if (tail) yield Buffer.from(tail);
+  yield comment;
+}
+
+for (const tail of ['data: {\n', 'data: {\r\n', 'data: {"ty', 'da', 'data: {"type":"ping"}\n\n']) {
+  test('Claude stream reports provider-response-too-large after ' + JSON.stringify(tail), async () => {
+    const failures: string[] = [];
+    const host = claudeChunks(paddedStream(tail), 'host', (reason) => failures.push(reason));
+    const worker = claudeChunks(host, 'worker', (reason) => failures.push(reason));
+    await assert.rejects(buffer(worker), { message: 'provider-response-too-large' });
+    assert.deepEqual(failures, ['provider-response-too-large', 'provider-response-too-large']);
+  });
+}
+
+test('Claude stream preserves multiline data, incomplete EOF and both size limits', async () => {
+  const source = async function* () {
+    yield Buffer.from('data: {\r');
+    yield Buffer.from('\ndata: "type":"ping"}\r\n\r\n: tail');
+  };
+  const output = await buffer(claudeChunks(source(), 'host', assert.fail));
+  assert.deepEqual(output, await buffer(source()));
+  const exact = await buffer(claudeChunks(paddedStream(''), 'host', assert.fail));
+  assert.equal(exact.length, 16 * 1024 * 1024);
+  const tooLong = async function* () {
+    yield Buffer.alloc(1024 * 1024 + 1, 'x');
+  };
+  await assert.rejects(buffer(claudeChunks(tooLong(), 'host', assert.fail)), {
+    message: 'invalid-event-stream',
+  });
+});
+
+for (const coalesced of ['', '\n', '\r', '\r\n']) {
+  test(`Claude stream recognizes a split marker at the parser limit (coalesced: ${JSON.stringify(coalesced)})`, async () => {
+    const data = 'data: {' + ' '.repeat(1024 * 1024 - 1) + (coalesced || '\n');
+    const source = async function* () {
+      if (!coalesced) yield Buffer.from(data);
+      yield Buffer.from((coalesced ? data : '') + ': hive:prov');
+      yield Buffer.from('ider-response-too-');
+      yield Buffer.from('large\n');
+    };
+    const failures: string[] = [];
+    const worker = claudeChunks(source(), 'worker', (reason) => failures.push(reason));
+    await assert.rejects(buffer(worker), { message: 'provider-response-too-large' });
+    assert.deepEqual(failures, ['provider-response-too-large']);
+  });
+}
+
+test('Claude stream preserves ordinary split comments and enforces the limit on mismatches', async () => {
+  const source = async function* (padding: number) {
+    yield Buffer.from('data: {' + ' '.repeat(padding) + '\n: hive:prov');
+    yield Buffer.from('ider-other');
+    yield Buffer.from('\ndata: "type":"ping"}\n\n');
+  };
+  assert.deepEqual(await buffer(claudeChunks(source(0), 'worker', assert.fail)), await buffer(source(0)));
+  await assert.rejects(buffer(claudeChunks(source(1024 * 1024 - 1), 'worker', assert.fail)), {
+    message: 'invalid-event-stream',
+  });
+});
+
+async function* streamChunks(...chunks: Buffer[]) {
+  yield* chunks;
+}
+
+for (const [event, reason] of [
+  [{ type: 'error' }, 'provider-stream-error'],
+  [{ type: 'message_delta', delta: { stop_reason: 'refusal' } }, 'refusal'],
+] as const) {
+  test(`Claude stream dispatches ${reason} before a partial comment after a bare CR`, async () => {
+    const input = Buffer.from('data: ' + JSON.stringify(event) + '\n\r:');
+    const hostFailures: string[] = [];
+    const workerFailures: string[] = [];
+    const host = claudeChunks(streamChunks(input), 'host', (value) => hostFailures.push(value));
+    const worker = claudeChunks(host, 'worker', (value) => workerFailures.push(value));
+    assert.deepEqual(await buffer(worker), input);
+    assert.deepEqual(hostFailures, [reason]);
+    assert.deepEqual(workerFailures, [reason]);
+  });
+}
+
+test('Claude stream keeps a split CRLF inside a multiline event', async () => {
+  const chunks = [
+    Buffer.from('data: {\r'),
+    Buffer.from('\n: hive:prov'),
+    Buffer.from('ider-other\ndata: "type":"ping"}\n\n'),
+  ];
+  const worker = claudeChunks(streamChunks(...chunks), 'worker', assert.fail);
+  assert.deepEqual(await buffer(worker), Buffer.concat(chunks));
+});

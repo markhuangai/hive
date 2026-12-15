@@ -38,8 +38,13 @@ export function ProviderForm({
   const prices = catalog.prices.filter((item) => item.connectionId === connectionId);
   const price = prices.find((item) => item.model === model.trim())?.price;
   const ids = new Set([...matches, ...prices].map((item) => item.model));
-  const [discovered, setDiscovered] = useState<Effort[]>();
-  const levels = discovered ?? matches.find((item) => item.model === model.trim())?.levels ?? [];
+  const [discovery, setDiscovery] = useState<{ catalog: Catalog; levels: Map<string, Effort[]> }>();
+  const lookups = discovery?.catalog === catalog ? discovery.levels : undefined;
+  const lookupKey = JSON.stringify([connectionId, connection?.destinationRevision, model.trim()]);
+  const discovered = lookups?.get(lookupKey);
+  const support = matches.find((item) => item.model === model.trim());
+  const levels = discovered ?? support?.levels ?? [];
+  const verified = discovered !== undefined || support?.verified;
   const [effort, setEffort] = useState<Effort | null>(current ? (binding?.effort ?? null) : null);
   const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
@@ -47,9 +52,8 @@ export function ProviderForm({
   const authorized = !!connection?.enabled && !!chosen && approved(chosen, connection);
   const original = catalog.keys.find((key) => key.id === binding?.keyId);
 
-  function clearSupport() {
+  function resetSelection() {
     setEffort(null);
-    setDiscovered(undefined);
     setMessage('');
   }
   async function discover() {
@@ -62,7 +66,7 @@ export function ProviderForm({
         connectionId,
         model: model.trim(),
       });
-      setDiscovered(found);
+      setDiscovery({ catalog, levels: new Map(lookups).set(lookupKey, found) });
       setMessage(
         found.length ? 'Model metadata received.' : 'The provider reported no supported levels.',
       );
@@ -135,7 +139,7 @@ export function ProviderForm({
               setConnection(event.target.value);
               setModel('');
               setKey('');
-              clearSupport();
+              resetSelection();
             }}
           >
             <option value="">Choose a connection</option>
@@ -163,7 +167,7 @@ export function ProviderForm({
                 value={keyId}
                 onChange={(event) => {
                   setKey(event.target.value);
-                  clearSupport();
+                  resetSelection();
                 }}
               >
                 <option value="">Choose an authorized key</option>
@@ -188,7 +192,7 @@ export function ProviderForm({
                 list="known-models"
                 value={model}
                 onChange={(event) => {
-                  if (event.target.value.trim() !== model.trim()) clearSupport();
+                  if (event.target.value.trim() !== model.trim()) resetSelection();
                   setModel(event.target.value);
                 }}
               />
@@ -253,8 +257,10 @@ export function ProviderForm({
             )}
             {!levels.length && (
               <small>
-                Only Provider default is available. Set model support for this connection in
-                Settings.
+                Only Provider default is available.{' '}
+                {connection.provider === 'claude' && verified
+                  ? 'Use Look up model support to refresh the available levels.'
+                  : 'Set model support for this connection in Settings.'}
               </small>
             )}
             <div className="provider-row">

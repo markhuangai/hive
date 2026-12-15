@@ -1304,8 +1304,16 @@ async fn save_permissions(
         true,
     )
 }
-async fn attempts(c: TicketCaller) -> ApiResult {
-    c.settings(runtime::read(&c.pool, &c.principal).await, false)
+async fn attempts(
+    c: TicketCaller,
+    filter: Result<Query<runtime::HistoryFilter>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult {
+    let Query(filter) =
+        filter.map_err(|_| Failure::new(StatusCode::BAD_REQUEST, "invalid-input"))?;
+    c.settings(
+        runtime::read(&c.pool, &c.principal, filter, &c.operation).await,
+        false,
+    )
 }
 async fn runners(c: TicketCaller) -> ApiResult {
     c.settings(crate::workers::read(&c.pool, &c.principal).await, false)

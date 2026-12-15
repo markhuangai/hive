@@ -607,3 +607,191 @@ async fn a_new_grant_cannot_widen_a_running_attempt_and_withdrawal_applies_befor
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn scoped_history_keeps_order_and_limits_calls_to_matching_attempts() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.create().await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(c.service.directory.path().join("hive.sqlite3")),
+        )
+        .await
+        .unwrap();
+    let mut attempts = vec![];
+    let mut calls = vec![];
+    for (agent, ticket, started, count) in [
+        ("Rowan", "NS-1", 1, 18),
+        ("Rowan", "NS-2", 3, 1),
+        ("Maya", "NS-1", 2, 1),
+        ("Rowan", "NS-1", 2, 0),
+    ] {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO runtime_attempts
+            (id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,status,
+             reason,operation_id,started_at,lease_until,config,generation)
+            SELECT ?,installation_id,?, ?,?,'work',?,1,'failed','no-submission',?,?,?,
+             json_object('model','model-a','connectionId',?),1 FROM hive_runtime",
+        )
+        .bind(&id)
+        .bind(&c.ids[agent])
+        .bind(ticket)
+        .bind(&id)
+        .bind(&id)
+        .bind(&id)
+        .bind(started)
+        .bind(started)
+        .bind(Uuid::new_v4().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..count {
+            let call = Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO tool_calls(call_id,attempt_id,tool,target,mode,decision,outcome,reason)
+                VALUES(?,?,'file_read','workspace-file','read_only','allow','uncertain','authorized')")
+                .bind(&call).bind(&id).execute(&pool).await.unwrap();
+            calls.push((call, id.clone()));
+        }
+        attempts.push(id);
+    }
+    let agent = format!("?agentId={}", c.ids["Rowan"]);
+    let read = |query: &str| {
+        c.service
+            .client
+            .get(c.service.url(&format!("/api/runtime{query}")))
+    };
+    let operation = Uuid::new_v4().to_string();
+    for (query, order) in [
+        ("?ticketKey=NS-1", vec![3, 2, 0]),
+        (&agent, vec![1, 3, 0]),
+        ("?ticketKey=NS-3", vec![]),
+        ("", vec![1, 3, 2, 0]),
+    ] {
+        let response = read(query)
+            .header(
+                "x-operation-id",
+                if query == "?ticketKey=NS-1" {
+                    operation.clone()
+                } else {
+                    Uuid::new_v4().to_string()
+                },
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let history = response.json::<Value>().await.unwrap();
+        let expected: Vec<_> = order.iter().map(|&i| attempts[i].as_str()).collect();
+        let ids: Vec<_> = history["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        let rows: Vec<_> = history["toolCalls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["callId"].as_str().unwrap(),
+                    v["attemptId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let matching: Vec<_> = calls
+            .iter()
+            .rev()
+            .filter(|(_, id)| expected.contains(&id.as_str()))
+            .map(|(call, id)| (call.as_str(), id.as_str()))
+            .collect();
+        assert_eq!(rows, matching);
+    }
+    let mut rejected = Vec::new();
+    for query in [
+        "?agentId=",
+        "?ticketKey=NS-01",
+        "?ticketKey=NS-1&ticketKey=NS-2",
+        "?unknown=private-filter-value",
+        &format!("{agent}&ticketKey=NS-1"),
+    ] {
+        let response = read(query).send().await.unwrap();
+        assert!(response.status().is_client_error());
+        rejected.push(
+            response.headers()["x-operation-id"]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "invalid-input"
+        );
+    }
+    assert_eq!(
+        reqwest::Client::new()
+            .get(c.service.url("/api/runtime?ticketKey=NS-1"))
+            .bearer_auth(&c.tokens["Rowan"])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    c.service.stop();
+    let capture = std::process::Command::new("python3")
+        .args(["../scripts/collect-logs.py", "--read"])
+        .arg(c.service.log_dir())
+        .output()
+        .unwrap();
+    assert!(capture.status.success());
+    let report: Value = serde_json::from_slice(&capture.stderr).unwrap();
+    let instances = report["instances"].as_object().unwrap();
+    assert_eq!(instances.len(), 1);
+    let instance = instances.values().next().unwrap();
+    assert_eq!(instance["firstSequence"], 1);
+    assert_eq!(instance["truncated"], false);
+    assert_eq!(instance["gaps"], json!([]));
+    let log = String::from_utf8(capture.stdout).unwrap();
+    assert!(!log.contains("private-filter-value"));
+    let events: Vec<Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e["level"].as_str(), Some("INFO" | "WARN" | "ERROR")))
+    );
+    for id in rejected {
+        assert!(events.iter().any(|e| e["operationId"] == id
+            && e["level"] == "WARN"
+            && e["event"] == "invalid-input"
+            && e["routeFamily"] == "/api/runtime"));
+    }
+    let correlated: Vec<_> = events
+        .iter()
+        .filter(|e| e["operationId"] == operation)
+        .collect();
+    let summary = correlated
+        .iter()
+        .find(|e| e["event"] == "runtime.history")
+        .unwrap();
+    assert_eq!(summary["level"], "INFO");
+    assert_eq!(summary["ticketKey"], "NS-1");
+    assert_eq!(summary["attemptCount"], 3);
+    assert_eq!(summary["callCount"], 19);
+    assert_eq!(summary["omittedCalls"], 3);
+    assert!(summary.to_string().len() < 8192);
+    for outcome in ["started", "completed"] {
+        assert!(
+            correlated
+                .iter()
+                .any(|e| e["requestId"] == summary["requestId"] && e["outcome"] == outcome)
+        );
+    }
+}

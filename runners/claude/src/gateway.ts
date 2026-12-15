@@ -146,18 +146,45 @@ const relayError = z.object({
   }),
 });
 
-// Observe stop reasons before the SDK can initiate an implicit refusal fallback.
+const responseLimit = 16 * 1024 * 1024;
+const limitComment = 'hive:provider-response-too-large';
+const limitMarker = ': ' + limitComment + '\n';
+
 async function claudeStream(
+  job: Start,
   upstream: IncomingMessage,
   res: ServerResponse,
   side: 'host' | 'local' | 'worker',
   fail: (reason: string) => void,
   stop?: (reason: string) => void,
 ) {
+  res.writeHead(upstream.statusCode!, headers(upstream, ['content-type']));
+  res.once('close', () => upstream.destroy());
+  // Closing an oversized provider response must not abort the downstream failure notification.
+  await pipeline(
+    claudeChunks(upstream, side, (reason, byteCount) => {
+      if (byteCount !== undefined) {
+        log('warn', 'provider.stream', {
+          stage: side, byteCount, limitBytes: responseLimit, reason, outcome: 'stopped',
+        }, job);
+      }
+      fail(reason);
+    }, stop),
+    res,
+  );
+}
+
+export async function* claudeChunks(
+  upstream: AsyncIterable<Buffer>,
+  side: 'host' | 'local' | 'worker',
+  fail: (reason: string, byteCount?: number) => void,
+  stop?: (reason: string) => void,
+) {
+  // Observe stop reasons before the SDK can initiate an implicit refusal fallback.
   const parser = createParser({
     maxBufferSize: 1024 * 1024,
     onComment(comment) {
-      if (side === 'worker' && comment === 'hive:provider-response-too-large') {
+      if (side === 'worker' && comment === limitComment) {
         fail('provider-response-too-large');
         throw new RunFailure('provider-response-too-large');
       }
@@ -174,29 +201,59 @@ async function claudeStream(
       throw new RunFailure('invalid-event-stream');
     },
   });
-  res.writeHead(upstream.statusCode!, headers(upstream, ['content-type']));
-  res.once('close', () => upstream.destroy());
   let received = 0;
+  let fragment = '';
+  // A partial relay comment would count against the worker's buffered event until its LF arrives.
+  let markerPrefix: string | null = '';
+  let pendingCR = false;
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  await pipeline(
-    // Closing an oversized provider response must not abort the downstream failure notification.
-    async function* () {
-      for await (const chunk of upstream) {
-        received += chunk.length;
-        if (received > 16 * 1024 * 1024) {
-          fail('provider-response-too-large');
-          if (side !== 'host') throw new RunFailure('provider-response-too-large');
-          // A comment can signal the limit without dispatching a partially received event.
-          yield Buffer.from('\n: hive:provider-response-too-large\n');
-          return;
-        }
-        const text = decoder.decode(chunk, { stream: true });
-        parser.feed(text);
-        yield side === 'host' ? Buffer.from(text) : chunk;
+  for await (const chunk of upstream) {
+    received += chunk.length;
+    if (received > responseLimit) {
+      fail('provider-response-too-large', received);
+      if (side !== 'host') throw new RunFailure('provider-response-too-large');
+      // An extra blank line would dispatch any incomplete multiline event before the marker.
+      yield Buffer.from(limitMarker);
+      return;
+    }
+    const text = decoder.decode(chunk, { stream: true });
+    if (side === 'worker') {
+      let input: string = (markerPrefix ?? '') + text;
+      if (markerPrefix && !limitMarker.startsWith(input) && !input.startsWith(limitMarker)) {
+        parser.feed(markerPrefix);
+        markerPrefix = null;
+        input = text;
       }
-    },
-    res,
-  );
+      const start = Math.max(input.lastIndexOf('\n'), input.lastIndexOf('\r')) + 1;
+      const tail = input.slice(start);
+      const atLineStart: boolean = start > 0 || markerPrefix !== null;
+      markerPrefix = atLineStart && limitMarker.startsWith(tail) ? tail : null;
+      const complete = markerPrefix ? input.slice(0, start) : input;
+      if (complete) pendingCR = complete.endsWith('\r');
+      // A withheld colon confirms a bare CR, including one buffered in the previous chunk.
+      if (markerPrefix && pendingCR) {
+        parser.feed(complete + '\n');
+        pendingCR = false;
+      } else if (complete) {
+        parser.feed(complete);
+      }
+    } else {
+      parser.feed(text);
+    }
+    if (side !== 'host') {
+      yield chunk;
+      continue;
+    }
+    const end = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1;
+    if (end) {
+      yield Buffer.from(fragment + text.slice(0, end));
+      fragment = text.slice(end);
+    } else {
+      fragment += text;
+    }
+  }
+  if (markerPrefix) parser.feed(markerPrefix);
+  if (fragment) yield Buffer.from(fragment);
 }
 
 export function providerSession(socket: string, job: Start, vault: Vault, parent: AbortSignal) {
@@ -322,6 +379,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
           throw new RunFailure('unexpected-provider-response');
         }
         await claudeStream(
+          job,
           upstream,
           res,
           job.runnerId ? 'host' : 'local',
@@ -449,7 +507,7 @@ export async function gateway(
       );
       if (job.provider === 'claude') {
         if (response.headers['content-type']?.startsWith('text/event-stream')) {
-          return await claudeStream(response, res, 'worker', (reason) => {
+          return await claudeStream(job, response, res, 'worker', (reason) => {
             failure ??= reason;
           });
         }

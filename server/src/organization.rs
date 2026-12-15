@@ -290,7 +290,7 @@ fn invalid_name(value: &str) -> bool {
     value.trim().is_empty() || value.contains('\0')
 }
 
-fn valid_prefix(value: &str) -> bool {
+pub(crate) fn valid_prefix(value: &str) -> bool {
     (1..=4).contains(&value.len())
         && value
             .bytes()

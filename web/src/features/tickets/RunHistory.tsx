@@ -23,7 +23,15 @@ export type ToolCall = z.infer<typeof ToolCall>;
 const Runtime = z.object({
   paused: z.boolean(),
   runnerAvailable: z.boolean(),
-  toolCalls: z.array(ToolCall),
+  toolCalls: z.array(ToolCall).transform((toolCalls) => {
+    const callsByAttempt = new Map<string, ToolCall[]>();
+    for (const call of toolCalls) {
+      const calls = callsByAttempt.get(call.attemptId);
+      if (calls) calls.push(call);
+      else callsByAttempt.set(call.attemptId, [call]);
+    }
+    return callsByAttempt;
+  }),
   attempts: z.array(
     z.object({
       id: z.uuid(),
@@ -64,11 +72,12 @@ type Props = { organization: Organization } & ({ agentId: AgentId } | { ticketKe
 
 export function RunHistory(props: Props) {
   const { organization } = props;
-  const controls = useControls(organization.companyId, '/api/runtime', Runtime);
-  const runtime = controls.data;
-  const attempts = runtime?.attempts.filter((attempt) =>
-    'agentId' in props ? attempt.agentId === props.agentId : attempt.ticketKey === props.ticketKey,
+  const query = new URLSearchParams(
+    'agentId' in props ? { agentId: props.agentId } : { ticketKey: props.ticketKey },
   );
+  const controls = useControls(organization.companyId, '/api/runtime', Runtime, query.toString());
+  const runtime = controls.data;
+  const attempts = runtime?.attempts;
   function act(attemptId: string, action: 'cancel' | 'resolve' | 'retry', note = '') {
     void controls.save(() => ({ attemptId, action, note }));
   }
@@ -115,7 +124,7 @@ export function RunHistory(props: Props) {
                 : ' · Claude SDK'}
             </p>
           )}
-          <ToolHistory calls={runtime?.toolCalls ?? []} attemptId={run.id} />
+          <ToolHistory calls={runtime?.toolCalls.get(run.id) ?? []} />
           {(run.status === 'running' || run.status === 'starting') && (
             <button
               className="btn"

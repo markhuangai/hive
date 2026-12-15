@@ -72,7 +72,7 @@ Follow the [operator guide](../docs/self-hosting.md#enable-automation) to instal
 
 Read or write owner policy at `/api/tool-policy` with GET or POST, or call `tool_policy_read` and `tool_policy_write`. Pass the returned policy revision, a fresh operation ID and exactly one scope of `agentId`, `ticketKey` or `instance: true`. Use `/api/runners` for the owner inventory and enrollment or revocation. The worker endpoints under `/runner` use separate credentials. [ADR 0013](../docs/adr/0013-agent-execution.md) describes the access checks.
 
-Read `GET /api/runtime` for the attempt ID, claim outcome and tool. The owner can post cancel, resolve or retry to the same path. For an unconfirmed write read `GET /api/providers/operations/{id}`. An explicit POST to that path returns an existing receipt or cancels any uncommitted write. Never retry an uncertain attempt before comparing Hive history, runner events and provider admissions. [Execution and recovery decision](../docs/adr/0012-live-runtime.md)
+Owners can read all attempts and tool calls with `GET /api/runtime`. Add either `?agentId=<agent-id>` or `?ticketKey=NS-1` to read the full history for one agent or ticket, newest first. Post cancel, resolve or retry to `/api/runtime` without a query. For an unconfirmed write read `GET /api/providers/operations/{id}`. An explicit POST to that path returns an existing receipt or cancels any uncommitted write. Never retry an uncertain attempt before comparing Hive history, runner events and provider admissions. [Execution and recovery decision](../docs/adr/0012-live-runtime.md)
 
 ## Remote access and recovery
 

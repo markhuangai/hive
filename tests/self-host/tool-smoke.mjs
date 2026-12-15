@@ -82,7 +82,7 @@ try {
   assert.equal((await run(script('(sleep 1; echo late > stale-exit) & exit 0'))).reason, 'ok');
   const controller = new AbortController();
   const cancelled = run(
-    script('sleep 1; echo started > started; (sleep 1; echo late > stale-cancel) & wait'),
+    script('(echo started > started; while [ ! -f release ]; do sleep 0.1; done; echo late > stale-cancel) & wait'),
     {},
     controller.signal,
   );
@@ -90,6 +90,7 @@ try {
   const deadline = AbortSignal.timeout(5000);
   try {
     while (!existsSync('/run/hive-tools/started')) await delay(25, undefined, { signal: deadline });
+    await delay(1250, undefined, { signal: deadline });
   } finally {
     controller.abort();
     await aborted;
@@ -98,6 +99,8 @@ try {
   assert.equal((await run(file)).text, 'proof\n');
   assert.ok(Date.now() - resumed < 4000);
   assert.equal((await run({ ...file, path: 'started' })).text, 'started\n');
+  const release = await run({ tool: 'file_write', path: 'release', data: '', fresh: true });
+  assert.equal(release.reason, 'ok');
   await delay(1100);
   for (const path of ['stale-timeout', 'stale-exit', 'stale-cancel'])
     assert.equal((await run({ ...file, path })).reason, 'not-found');

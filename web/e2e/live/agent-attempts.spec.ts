@@ -8,12 +8,29 @@ test('an unconfigured runtime leaves ready work visible and manual pickup availa
   live,
 }) => {
   const c = await company(page, live);
-  await page.goto(live.url + '/owner/agents/' + c.ids.Rowan);
+  const history = async (navigate: () => Promise<unknown>, selector: string) => {
+    const response = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/runtime' && r.request().method() === 'GET',
+    );
+    await navigate();
+    expect((await response).url()).toBe(live.url + '/api/runtime?' + selector);
+    await expect(page.getByText('No automated attempts yet.')).toBeVisible();
+  };
+  await history(
+    () => page.goto(live.url + '/owner/agents/' + c.ids.Rowan),
+    'agentId=' + c.ids.Rowan,
+  );
+  await history(
+    () => page.getByRole('button', { name: 'Refresh runs' }).click(),
+    'agentId=' + c.ids.Rowan,
+  );
   await expect(page.getByRole('heading', { name: 'Run history' })).toBeVisible();
   await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
   await c.act('Rowan', 'claim', 'NS-1');
   await page.getByRole('button', { name: 'Refresh work' }).click();
   await expect(page.getByRole('region', { name: 'Now' })).toContainText('NS-1');
+  await history(() => page.goto(live.url + '/owner/tickets/NS-1'), 'ticketKey=NS-1');
+  await history(() => page.reload(), 'ticketKey=NS-1');
 });
 
 runtimeTest(
@@ -85,6 +102,10 @@ runtimeTest(
       .toMatchObject([{ status: 'completed', tool: 'ticket_message_append' }, { status: 'retry' }]);
     await page.goto(live.url + '/owner/tickets/NS-1');
     await expect(history).toContainText('ticket_message_append');
+    await expect(history.getByRole('article')).toHaveCount(2);
+    await expect(history.getByRole('article').first()).toContainText('ticket_message_append');
+    await expect(history.getByRole('article').last()).toContainText('retry');
+    await expect(history.getByText(/Tool activity/)).toHaveCount(0);
     await page.getByRole('tab', { name: 'Conversation' }).click();
     await expect(page.getByText('Which currency?', { exact: true })).toHaveCount(1);
     await page.getByLabel('Reply as Owner').fill('US dollars.');
