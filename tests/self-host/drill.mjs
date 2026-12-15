@@ -85,7 +85,7 @@ const env = {
   ...operator,
   HIVE_PORT: String(port),
   HIVE_LOG: 'info',
-  BUILDX_BUILDER: 'default',
+  BUILDX_BUILDER: operator.BUILDX_BUILDER || 'default',
   HIVE_SERVER_IMAGE: candidate ? 'hive-check-' + revision + ':server' : name + '-hive',
   HIVE_RUNNER_IMAGE: candidate ? 'hive-check-' + revision + ':' + harness : name + '-runner',
   HIVE_RUNNER_FILE: join(scratch, 'identity'),

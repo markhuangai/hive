@@ -80,7 +80,7 @@ export function images(prefix, record, action, dir) {
           [
             'buildx',
             '--builder',
-            'default',
+            execFileSync('docker', ['context', 'show'], { encoding: 'utf8' }).trim(),
             'imagetools',
             'create',
             '--prefer-index=false',

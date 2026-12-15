@@ -85,9 +85,8 @@ pub async fn edit(c: &Company, mut edit: Value, expected: u16) {
         edit["operationId"] = json!(Uuid::new_v4());
     }
     let response = c.service.post("/api/providers", edit.clone()).await;
-    let status = response.status();
+    assert_eq!(response.status(), expected);
     let body = response.json::<Value>().await.unwrap();
-    assert_eq!(status, expected, "{} {:?}", edit["kind"], body["code"]);
     if expected == 200 {
         assert_eq!(body["revision"], revision + 1);
         let path = format!(

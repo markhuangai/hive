@@ -2,11 +2,13 @@
 set -euo pipefail
 dest=${1:?new artifact directory}
 revision=${2:?source revision}
+BUILDX_BUILDER=$(docker context show)
+export BUILDX_BUILDER
 mkdir "$dest"
 for variant in server codex claude; do
   image="hive-check-$revision:$variant"
   archive="$dest/$variant.tar"
-  docker buildx --builder default build --platform linux/amd64 --provenance=false \
+  docker buildx build --platform linux/amd64 --provenance=false \
     --target "$variant" --build-arg "HIVE_BUILD_REVISION=$revision" \
     --output "type=oci,dest=$archive" -t "$image" .
   docker load -i "$archive"
