@@ -46,8 +46,6 @@ const reply = z.object({
   cancel: z.array(z.uuid()).max(256),
   job: assignment.safeExtend({ remainingMs: z.int().nonnegative() }).nullable(),
 });
-const inference = new Set(['/v1/messages', '/v1/responses']);
-const callbacks = new Set(['/mcp', '/v1/launch', '/v1/relay', '/v1/tool', '/v1/attachments']);
 const headers = (message: IncomingMessage, names: string[]) =>
   Object.fromEntries(
     names.flatMap((name) => {
@@ -91,6 +89,19 @@ async function remote() {
   const origin = settings.HIVE_RUNNER_URL ?? new URL('https://localhost');
   await verifyScratch();
   const direct = settings.HIVE_RUNNER_NAME !== undefined;
+  const base = workerSocket ? 'http://localhost' : origin;
+  const poll = new URL('/runner/v1/poll', base);
+  const callbacks = new Map<string, { url: URL; stream: boolean }>();
+  for (const path of ['/mcp', '/v1/launch', '/v1/tool', '/v1/attachments']) {
+    callbacks.set(path, { url: new URL('/runner' + path, base), stream: false });
+  }
+  if (direct) {
+    for (const path of ['/v1/messages', '/v1/responses']) {
+      callbacks.set(path, { url: new URL(path, base), stream: true });
+    }
+  } else {
+    callbacks.set('/v1/relay', { url: new URL('/runner/v1/relay', base), stream: true });
+  }
   if (pin) {
     if (harness !== 'claude' || !direct) throw new RunFailure('invalid-worker-configuration');
     try {
@@ -147,7 +158,7 @@ async function remote() {
   let leaseUntil = 0;
   let runnerId: string | undefined;
   function send(
-    path: string,
+    url: URL,
     signal: AbortSignal,
     body?: Buffer,
     incoming?: IncomingMessage,
@@ -155,10 +166,7 @@ async function remote() {
     return new Promise((resolve, reject) => {
       const transport = workerSocket ? localRequest : request;
       const req = transport(
-        new URL(
-          direct && inference.has(path) ? path : '/runner' + path,
-          workerSocket ? 'http://localhost' : origin,
-        ),
+        url,
         {
           ...(workerSocket ? { socketPath: workerSocket, agent: false } : {}),
           method: incoming?.method ?? 'POST',
@@ -194,18 +202,13 @@ async function remote() {
     });
   }
   const bridge = createServer({ requestTimeout: 15000 }, async (req, res) => {
-    const path = req.url ?? '';
-    if (
-      !epoch ||
-      !(callbacks.has(path) || (direct && inference.has(path))) ||
-      (direct && path === '/v1/relay')
-    )
-      return json(res, 403);
+    const callback = callbacks.get(req.url ?? '');
+    if (!epoch || !callback) return json(res, 403);
     const abort = new AbortController();
     res.on('close', () => abort.abort());
     try {
       const body = req.method === 'POST' ? await read(req, 16 * 1024 * 1024) : undefined;
-      const response = await send(path, abort.signal, body, req);
+      const response = await send(callback.url, abort.signal, body, req);
       res.writeHead(
         response.statusCode!,
         headers(response, [
@@ -215,8 +218,7 @@ async function remote() {
           'retry-after',
         ]),
       );
-      if ((path === '/v1/relay' || inference.has(path)) && response.statusCode === 200)
-        res.flushHeaders();
+      if (callback.stream && response.statusCode === 200) res.flushHeaders();
       await pipeline(response, res);
     } catch {
       if (!res.headersSent) json(res, 502);
@@ -263,7 +265,7 @@ async function remote() {
         const started = performance.now();
         const expected = epoch;
         const response = await send(
-          '/v1/poll',
+          poll,
           AbortSignal.timeout(7000),
           Buffer.from(
             JSON.stringify({
