@@ -517,4 +517,58 @@ async fn local_pairing_recovers_an_interrupted_publication_and_respects_revocati
             .unwrap(),
         1
     );
+    use crate::{api::Principal, organization, workers};
+    use uuid::Uuid;
+    let owner = Principal::Owner {
+        owner_id: sqlx::query_scalar("SELECT owner_id FROM owners")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    };
+    organization::setup(
+        &pool,
+        &owner,
+        organization::SetupInput {
+            operation_id: Uuid::new_v4(),
+            company_name: "Studio".into(),
+            root_manager_name: "Rowan".into(),
+        },
+        &op,
+    )
+    .await
+    .unwrap();
+    let replace = |operation_id| {
+        workers::edit(
+            Some(link.path()),
+            &pool,
+            &owner,
+            workers::Edit::Replace { operation_id },
+            &op,
+        )
+    };
+    let operation = Uuid::new_v4();
+    fs::create_dir(&identity).unwrap();
+    assert!(replace(operation).await.is_err());
+    fs::remove_dir(&identity).unwrap();
+    let receipt = replace(operation).await.unwrap();
+    assert!(identity.is_file());
+    let id = Uuid::parse_str(receipt["id"].as_str().unwrap()).unwrap();
+    let revoke = || {
+        workers::edit(
+            None,
+            &pool,
+            &owner,
+            workers::Edit::Revoke {
+                operation_id: Uuid::new_v4(),
+                id,
+            },
+            &op,
+        )
+    };
+    revoke().await.unwrap();
+    fs::remove_file(&identity).unwrap();
+    fs::create_dir(&identity).unwrap();
+    assert!(replace(Uuid::new_v4()).await.is_err());
+    revoke().await.unwrap();
+    assert!(workers::read(&pool, &owner).await.unwrap()["runners"][0]["revoked"] == true);
 }

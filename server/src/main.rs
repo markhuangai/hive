@@ -94,7 +94,7 @@ async fn main() {
                     listen
                 },
                 public_origin,
-                if container { Some(4183) } else { compose_port },
+                compose_port.or(container.then_some(4183)),
                 (settings, container),
                 instance,
                 &operation,

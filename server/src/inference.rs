@@ -31,35 +31,72 @@ pub fn routes(app: &AppState) -> Router<AppState> {
             runtime::authenticate,
         ))
 }
+#[derive(serde::Deserialize)]
+struct InferenceRequest {
+    model: String,
+    stream: bool,
+    output_config: Option<Thinking>,
+    reasoning: Option<Thinking>,
+    tools: Vec<Tool>,
+    #[serde(default, deserialize_with = "present")]
+    mcp_servers: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Thinking {
+    effort: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Tool {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    tools: Option<Vec<Function>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Function {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default, deserialize_with = "present")]
+    tools: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d)?;
+    Ok(true)
+}
+
 fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
     let (b, tools) = scope.request_config();
-    let data: Value = serde_json::from_slice(body).map_err(|_| Error("invalid-input"))?;
-    let (protocol, effort) = match (path, b.harness) {
-        ("/v1/messages", Some(Harness::Claude)) => {
-            (Protocol::Messages, &data["output_config"]["effort"])
-        }
-        ("/v1/responses", Some(Harness::Codex)) => {
-            (Protocol::Responses, &data["reasoning"]["effort"])
-        }
+    let axum::Json(data) =
+        axum::Json::<InferenceRequest>::from_bytes(body).map_err(|_| Error("invalid-input"))?;
+    let (protocol, thinking) = match (path, b.harness) {
+        ("/v1/messages", Some(Harness::Claude)) => (Protocol::Messages, data.output_config),
+        ("/v1/responses", Some(Harness::Codex)) => (Protocol::Responses, data.reasoning),
         _ => return Err(Error("incompatible-protocol")),
     };
-    if data["stream"] != true || data["model"] != b.model {
+    if !data.stream || data.model != b.model {
         return Err(Error("unexpected-model"));
     }
-    if b.effort.as_ref().is_some_and(|level| effort != level) {
+    if b.effort.is_some() && thinking.and_then(|v| v.effort) != b.effort {
         return Err(Error("unexpected-effort"));
     }
     let bad = Error("unexpected-tools");
-    if data.get("mcp_servers").is_some() {
+    if data.mcp_servers {
         return Err(bad);
     }
     let mut names = vec![];
-    for tool in data["tools"].as_array().ok_or(Error("unexpected-tools"))? {
-        if !tool.is_object() || tool["type"] == "mcp" {
+    for tool in &data.tools {
+        let name = tool.name.as_str();
+        if tool.kind == "mcp" {
             return Err(bad);
         }
-        let name = tool["name"].as_str().unwrap_or_default();
-        if tool["type"] == "namespace" {
+        if tool.kind == "namespace" {
             let hive = name == "mcp__hive";
             if protocol != Protocol::Responses
                 || name.is_empty()
@@ -67,22 +104,23 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
             {
                 return Err(bad);
             }
-            for child in tool["tools"].as_array().ok_or(Error("unexpected-tools"))? {
-                let function = child["name"].as_str().ok_or(Error("unexpected-tools"))?;
-                if child["type"] != "function"
-                    || child.get("tools").is_some()
-                    || function.is_empty()
-                    || function.starts_with("mcp__")
+            for child in tool.tools.as_ref().ok_or(Error("unexpected-tools"))? {
+                if child.kind != "function"
+                    || child.tools
+                    || child.name.is_empty()
+                    || child.name.starts_with("mcp__")
                 {
                     return Err(bad);
                 }
                 if hive {
-                    names.push(function);
+                    names.push(child.name.as_str());
                 }
             }
+        } else if tool.tools.is_some() {
+            return Err(bad);
         } else if let Some(n) = name.strip_prefix("mcp__hive__") {
-            names.push(n)
-        } else if name.starts_with("mcp__") || tool.get("tools").is_some() {
+            names.push(n);
+        } else if name.starts_with("mcp__") {
             return Err(bad);
         }
     }
@@ -165,6 +203,18 @@ impl Exchange {
             .portable
             .as_ref()
             .ok_or(Error("configuration-mode-mismatch"))?;
+        let beta = headers
+            .get("anthropic-beta")
+            .filter(|_| protocol == Protocol::Messages);
+        if let Some(beta) = beta
+            && (beta.len() > 2048
+                || !beta
+                    .as_bytes()
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || b" ,-_".contains(c)))
+        {
+            return Err(Error("invalid-input"));
+        }
         for retry in [false, true] {
             let upstream = self.authorize(retry).await?;
             if upstream.protocol != protocol {
@@ -174,17 +224,7 @@ impl Exchange {
                 .request(&host.client, false)
                 .header("content-type", "application/json")
                 .body(body.clone());
-            if protocol == Protocol::Messages
-                && let Some(beta) = headers.get("anthropic-beta")
-            {
-                if beta.len() > 2048
-                    || !beta
-                        .as_bytes()
-                        .iter()
-                        .all(|c| c.is_ascii_alphanumeric() || b" ,-_".contains(c))
-                {
-                    return Err(Error("invalid-input"));
-                }
+            if let Some(beta) = beta {
                 request = request.header("anthropic-beta", beta);
             }
             let response = tokio::select! {
@@ -284,6 +324,7 @@ impl Drop for Exchange {
 struct Stream {
     request: Exchange,
     response: reqwest::Response,
+    next_check: tokio::time::Instant,
     protocol: Protocol,
     decoder: SseDecoder,
     tail: Vec<u8>,
@@ -386,9 +427,15 @@ impl Stream {
         if self.done {
             return Ok(None);
         }
-        let bytes = tokio::select! {
-            v=self.response.chunk()=>v.map_err(|_|Error("provider-transport"))?.ok_or(Error("missing-usage"))?,
-            e=self.request.cancelled()=>return Err(e),
+        let bytes = loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(self.next_check) => {
+                    self.request.live().await?;
+                    self.next_check = tokio::time::Instant::now() + Duration::from_millis(350);
+                }
+                v = self.response.chunk() => break v.map_err(|_|Error("provider-transport"))?.ok_or(Error("missing-usage"))?,
+            }
         };
         self.total += bytes.len();
         runtime_event!(self.request.op,tracing::Level::TRACE,event="provider.use",operationId=%self.request.id,executionAttemptId=%self.request.scope.id,byteCount=self.total,stage="stream",outcome="received");
@@ -444,6 +491,7 @@ async fn handle(
         request,
         response,
         protocol,
+        next_check: tokio::time::Instant::now() + Duration::from_millis(350),
         decoder: SseDecoder::with_limit(NonZeroUsize::new(1024 * 1024).unwrap()),
         tail: vec![],
         total: 0,

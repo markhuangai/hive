@@ -639,7 +639,11 @@ export function ProviderSettings({
       {catalog?.portable && catalog.companyId === organization.companyId && (
         <fieldset
           className="provider-area"
-          key={catalog.revision}
+          key={
+            agent
+              ? catalog.revision
+              : JSON.stringify(catalog.connections.map((c) => [c.id, c.revision]))
+          }
           disabled={controls.locked || catalog.paused}
         >
           {catalog.paused && <p>{explain('paused')}</p>}

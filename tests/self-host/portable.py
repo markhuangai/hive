@@ -2,6 +2,7 @@
 from http.cookiejar import CookieJar
 from pathlib import Path
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -36,6 +37,10 @@ with tempfile.TemporaryDirectory() as root:
     result = subprocess.run(check, capture_output=True)
     assert result.returncode == 0, "check-config must accept a minimal portable installation"
     assert not data.exists()
+    fifo = path / "pipe"
+    os.mkfifo(fifo)
+    invalid = subprocess.run([binary, "check-config", "--config", fifo], capture_output=True, timeout=3)
+    assert invalid.returncode and b"config-not-file" in invalid.stderr
     original = config.read_text()
     for invalid in ["unknown: true", "providers: []", "---\nfoo: bar", "broken: ["]:
         config.write_text(original + invalid)

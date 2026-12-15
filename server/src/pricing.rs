@@ -358,13 +358,24 @@ pub(super) async fn validate_snapshot(pool: &SqlitePool) -> Result<(), Error> {
         providers::model_id(&model)?;
         quote.validate()?;
     }
-    for (snapshot,saved) in sqlx::query_as::<_,(Json<Price>,i64)>(
-        "SELECT config->>'$.price',config->>'$.revision' FROM runtime_attempts WHERE (config->>'$.provider'='openai' OR config->>'$.harness' IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM portable_store)"
-    ).fetch_all(pool).await? {
-        if snapshot.revision <= 0 || snapshot.revision > saved || saved > revision {
+    let portable = crate::portable::active(&mut *pool.acquire().await?).await?;
+    for (snapshot, saved) in sqlx::query_as::<_, (Option<Json<Price>>, i64)>(
+        "SELECT config->>'$.price',config->>'$.revision' FROM runtime_attempts
+         WHERE config->>'$.provider'='openai' OR config->>'$.harness' IS NOT NULL OR ?",
+    )
+    .bind(portable)
+    .fetch_all(pool)
+    .await?
+    {
+        if saved < 0 || saved > revision || (!portable && snapshot.is_none()) {
             return Err(Error("invalid-price"));
         }
-        snapshot.rates.validate()?;
+        if let Some(snapshot) = snapshot {
+            if snapshot.revision <= 0 || snapshot.revision > saved {
+                return Err(Error("invalid-price"));
+            }
+            snapshot.rates.validate()?;
+        }
     }
     Ok(())
 }

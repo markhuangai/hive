@@ -14,6 +14,7 @@ CREATE TABLE portable_pending (
 CREATE TABLE portable_providers (
     connection_id TEXT PRIMARY KEY REFERENCES provider_connections(id),
     verifier BLOB NOT NULL,
+    review_denied INTEGER NOT NULL DEFAULT 0 CHECK(review_denied IN (0,1)),
     auth TEXT NOT NULL CHECK(auth IN ('bearer','x-api-key')),
     allowed TEXT NOT NULL CHECK(json_type(allowed)='array'),
     discovered TEXT CHECK(discovered IS NULL OR json_type(discovered)='array')

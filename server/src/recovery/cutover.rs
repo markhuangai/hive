@@ -230,6 +230,10 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         if !report.destinations.iter().any(|d| {
             d.id == dest.id && d.destination_revision == dest.destination_revision && d.enabled
         }) {
+            sqlx::query("UPDATE portable_providers SET review_denied=1 WHERE connection_id=?")
+                .bind(&dest.id)
+                .execute(&mut *tx)
+                .await?;
             count += sqlx::query(
                 "UPDATE provider_connections SET enabled=0,revision=revision+1 WHERE id=?",
             )

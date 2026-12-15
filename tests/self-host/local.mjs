@@ -9,7 +9,9 @@ import {
   mkdirSync,
   rmSync,
   chmodSync,
+  statSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -18,15 +20,25 @@ import assert from 'node:assert/strict';
 const { chromium } = createRequire(resolve('web/package.json'))('@playwright/test');
 const revision = process.argv[2];
 const name = 'portable-' + randomUUID();
+
+const files = dirname(resolve(process.env.HIVE_TEST_CLAUDE));
+for (const file of ['claude', 'signer.asc', 'manifest.json', 'manifest.json.sig']) {
+  if (!statSync(join(files, file), { throwIfNoEntry: false })?.isFile())
+    throw new Error('Run the signed Claude installer first. Missing fixture ' + file);
+}
 const dir = mkdtempSync(join(tmpdir(), name));
 const fixture = join(dir, 'fixture');
-const files = dirname(resolve(process.env.HIVE_TEST_CLAUDE));
 const secret = () => randomBytes(24).toString('hex');
 const password = secret(),
   key = secret(),
   next = secret();
-const url = 'http://127.0.0.1:4183';
+const probe = createServer();
+await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve));
+const forward = probe.address().port;
+await new Promise((resolve) => probe.close(resolve));
+const url = 'http://127.0.0.1:' + forward;
 const env = { ...process.env, HIVE_RELEASE: 'fixture' };
+class CacheRefusal extends Error {}
 function run(program, args, input) {
   try {
     return execFileSync(program, args, {
@@ -37,6 +49,23 @@ function run(program, args, input) {
       maxBuffer: 16 * 1024 * 1024,
     }).trim();
   } catch (e) {
+    if (
+      program === 'docker' &&
+      args.at(-1) === 'hive-runner' &&
+      args.includes('run') &&
+      e.status === 1
+    ) {
+      const stopped = (e.stdout + '\n' + e.stderr).split('\n').some((line) => {
+        if (!line.startsWith('{')) return false;
+        const record = JSON.parse(line);
+        return (
+          record.event === 'runner.status' &&
+          record.reason === 'claude-integrity-failed' &&
+          record.runnerCapacity === 0
+        );
+      });
+      if (stopped) throw new CacheRefusal();
+    }
     throw new Error(program + ' ' + args[0] + ' failed with exit ' + String(e.status));
   }
 }
@@ -52,6 +81,8 @@ const compose = (...args) =>
     join(dir, 'compose.yaml'),
     '-f',
     join(dir, 'test.json'),
+    '-f',
+    join(dir, 'tunnel.yaml'),
     ...args,
   );
 async function until(fn, reason) {
@@ -75,6 +106,7 @@ const requests = () =>
     .filter(Boolean)
     .map((v) => JSON.parse(v));
 const script = (steps) => writeFileSync(join(fixture, 'script.json'), JSON.stringify(steps));
+let failure;
 try {
   for (const variant of ['server', 'claude', 'codex']) {
     if (revision) continue;
@@ -85,6 +117,7 @@ try {
   mkdirSync(join(dir, 'data'), { mode: 0o700 });
   mkdirSync(join(dir, 'config'), { mode: 0o700 });
   copyFileSync('compose.local.yaml', join(dir, 'compose.yaml'));
+  writeFileSync(join(dir, 'tunnel.yaml'), 'services:\n  hive-server:\n    ports: !reset []\n');
   copyFileSync('runners/claude/test/provider.ts', join(dir, 'provider.ts'));
   writeFileSync(
     config,
@@ -130,6 +163,15 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     services: {
       'hive-server': {
         image: image('server'),
+        command: [
+          'serve',
+          '--container',
+          '--config',
+          '/etc/hive/config.yaml',
+          '--compose-port',
+          String(forward),
+        ],
+        healthcheck: { test: ['CMD', 'hive', 'health', '--compose-port', String(forward)] },
         environment: { SSL_CERT_FILE: '/test-ca.pem' },
         volumes: ['./fixture/ca.pem:/test-ca.pem:ro'],
       },
@@ -212,7 +254,9 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
       '-o',
       'UserKnownHostsFile=' + join(dir, 'known'),
       '-L',
-      '127.0.0.1:14183:hive-server:4183',
+      '127.0.0.1:' + forward + ':hive-server:4183',
+      '-o',
+      'ExitOnForwardFailure=yes',
       '-p',
       port,
       'root@127.0.0.1',
@@ -220,13 +264,11 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     { stdio: 'ignore' },
   );
   await until(async () => {
+    assert.equal(tunnel.exitCode, null, 'SSH terminated');
     try {
-      return run('curl', [
-        '-fsS',
-        '-H',
-        'Host: 127.0.0.1:4183',
-        'http://127.0.0.1:14183/api/session',
-      ]).includes('sign-in-required');
+      return run('curl', ['-fsS', '--max-time', '2', url + '/api/session']).includes(
+        'sign-in-required',
+      );
     } catch {
       return false;
     }
@@ -244,7 +286,10 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   async function api(path, data) {
     const r = await page.request.fetch(url + '/api/' + path, {
       method: data ? 'POST' : 'GET',
-      headers: { Origin: url, ...(data?.operationId ? { 'x-operation-id': data.operationId } : {}) },
+      headers: {
+        Origin: url,
+        ...(data?.operationId ? { 'x-operation-id': data.operationId } : {}),
+      },
       ...(data ? { data } : {}),
     });
     assert.equal(r.status(), 200, path);
@@ -383,7 +428,6 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     const id = (await api('providers')).connections.find((c) => c.name === harness).id;
     await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption(id);
     await update('Load models', 'providers/discover');
-    await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption(id);
     await label(model).check();
     await update('Save provider', 'providers/file');
     assert.ok(
@@ -438,18 +482,21 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   );
   overrides.services['hive-runner'] = { image: image('claude') };
   save();
-  let refused = false;
-  try {
-    compose('run', '--rm', '--no-deps', 'hive-runner');
-  } catch {
-    refused = true;
-  }
-  assert.ok(refused);
+  assert.throws(() => compose('run', '--rm', '--no-deps', 'hive-runner'), CacheRefusal);
   const logs = compose('logs', '--no-log-prefix', '--no-color', 'hive-server', 'hive-runner');
   assert.ok(![password, key, next].some((v) => logs.includes(v)));
   run('python3', ['scripts/collect-logs.py', join(dir, 'capture')], logs + '\n');
   const events = run('python3', ['scripts/collect-logs.py', '--read', join(dir, 'capture')]);
-  assert.ok(events.includes('provider.use') && events.includes('confirmed'));
+  const records = events.split('\n').map((line) => JSON.parse(line));
+  assert.equal(
+    records.filter(
+      (record) =>
+        record.event === 'provider.use' &&
+        record.outcome === 'confirmed' &&
+        record.committed === true,
+    ).length,
+    2,
+  );
   compose('stop', 'hive-server');
   own(process.getuid(), process.getgid());
   writeFileSync(config, readFileSync(config, 'utf8').replace(password, next));
@@ -462,29 +509,46 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   console.log(
     'Portable Hive, private forwarding, verified installation and both native protocols passed',
   );
+} catch (error) {
+  failure = error;
+  throw error;
 } finally {
-  await browser?.close();
-  tunnel?.kill();
+  const errors = [];
+  async function cleanup(action) {
+    try {
+      await action();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  await cleanup(() => browser?.close());
+  await cleanup(() => tunnel?.kill());
   if (created) {
-    compose('down', '-v', '--remove-orphans');
-    docker(
-      'run',
-      '--rm',
-      '--network',
-      'none',
-      '-v',
-      dir + ':/test',
-      '--user',
-      '0',
-      '--entrypoint',
-      'chown',
-      image('server'),
-      '-R',
-      process.getuid() + ':' + process.getgid(),
-      '/test/data',
-      '/test/config',
+    await cleanup(() => compose('down', '-v', '--remove-orphans'));
+    await cleanup(() =>
+      docker(
+        'run',
+        '--rm',
+        '--network',
+        'none',
+        '-v',
+        dir + ':/test',
+        '--user',
+        '0',
+        '--entrypoint',
+        'chown',
+        image('server'),
+        '-R',
+        process.getuid() + ':' + process.getgid(),
+        '/test/data',
+        '/test/config',
+      ),
     );
   }
-  for (const tag of images) docker('image', 'rm', tag);
-  rmSync(dir, { recursive: true });
+  for (const tag of images) await cleanup(() => docker('image', 'rm', tag));
+  await cleanup(() => rmSync(dir, { recursive: true }));
+  if (errors.length) {
+    if (!failure) throw new AggregateError(errors, 'Portable drill cleanup failed');
+    console.error('Portable drill cleanup failures:', errors.length);
+  }
 }

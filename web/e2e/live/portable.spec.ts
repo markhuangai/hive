@@ -43,14 +43,16 @@ test('portal writes a portable provider, retains models after failed discovery a
     expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(true);
     await runner.script([
       { page: { data: [{ id: 'exact-1' }], has_more: false } },
+      { page: { data: [{ id: 'exact-1' }, { id: 'exact-2' }], has_more: false } },
       { status: 503 },
     ]);
     const discovery = page.waitForResponse((r) => r.url().endsWith('/api/providers/discover'));
     await button('Load models').click();
     expect((await discovery).status()).toBe(200);
-    await expect(button('Load models')).toHaveCount(0);
-    await select();
     await label('exact-1').check();
+    await button('Load models').click();
+    await expect(label('exact-2')).toBeVisible();
+    await expect(label('exact-1')).toBeChecked();
     await button('Save provider').click();
     await expect(button('Load models')).toHaveCount(0);
     await select();
@@ -63,8 +65,14 @@ test('portal writes a portable provider, retains models after failed discovery a
     await page.reload();
     await expect(button('Sign in')).toBeVisible();
   } finally {
-    await service.stop();
-    await runner.close();
-    await home.remove();
+    try {
+      await service.stop();
+    } finally {
+      try {
+        await runner.close();
+      } finally {
+        await home.remove();
+      }
+    }
   }
 });

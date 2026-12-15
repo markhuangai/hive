@@ -14,11 +14,13 @@ if [[ ${3:-} == --cache ]]; then
   cached="$target/$version"
   if [[ ! -e $cached && ! -L $cached ]]; then
     stage=$(mktemp -d "$target/.install.XXXXXXXX")
+    trap 'find "$stage" -depth -delete' EXIT
     bash "$0" "$version" "$stage/release"
     chmod 0711 "$stage/release"
     sync -f "$stage/release"
     mv -T "$stage/release" "$cached"
     rmdir "$stage"
+    trap - EXIT
     sync -f "$target"
   fi
   [[ ! -L $cached && $(stat -c '%u:%a' "$cached") == 0:711 ]]

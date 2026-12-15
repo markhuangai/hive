@@ -64,6 +64,15 @@ class Provider(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
+        if scenario == "continuous":
+            self.end_headers()
+            started.set()
+            try:
+                while not release.wait(.05):
+                    self.wfile.write(b": keep-alive\n\n")
+            except OSError:
+                pass
+            return
         if scenario == "stall":
             self.end_headers()
             started.set()
@@ -232,6 +241,9 @@ def setup(harness):
             extra = {"type": "namespace", "name": "other", "tools": [child]}
             assert call(route, dict(body, tools=tools + [extra]), 400, worker)["error"]["message"] == "unexpected-tools"
     call(route, dict(body, stream=False), 400, worker)
+    if harness == "claude":
+        call(route, body, 400, dict(worker, **{"anthropic-beta": "invalid!"}))
+    call(route, dict(body, reasoning={"effort": 1}), 400, worker)
     assert not calls
     return worker, registration, body, route
 
@@ -259,7 +271,7 @@ with tempfile.TemporaryDirectory() as tmp:
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     endpoint = f"https://127.0.0.1:{server.server_port}/prefix"
-    for mode in ["retry","responses","redirect","revoke","stall","bad","gateway","gateway-responses","remove"]:
+    for mode in ["continuous","pending","retry","responses","redirect","revoke","stall","bad","gateway","gateway-responses","remove"]:
         data = root / mode
         config = root / (mode + ".yaml")
         config.write_text(f'portal:\n  secret: "{password}"\n')
@@ -268,18 +280,37 @@ with tempfile.TemporaryDirectory() as tmp:
         with serve():
             runner, registration, body, route = setup("codex" if mode.endswith("responses") else "claude")
             scenario = mode
-            if mode in ("revoke","stall"):
+            if mode == "pending":
+                op = uid()
+                with sqlite3.connect(data/"hive.sqlite3") as db:
+                    attempt = db.execute("SELECT id FROM runtime_attempts").fetchone()[0]
+                    db.execute("INSERT INTO provider_writes SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (op,))
+                    db.execute("INSERT INTO portable_pending VALUES(1,?,randomblob(32),'.tmp-test',1)", (op,))
+                cancel = {"operationId":uid(),"action":"cancel","attemptId":attempt}
+                before = call("/api/providers")["revision"]
+                assert call("/api/runtime", cancel)["revision"] == before
+                call("/api/runtime", dict(cancel, action="retry", operationId=uid()), 409)
+                assert not calls
+            elif mode in ("revoke","stall","continuous"):
+                release.clear()
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor() as executor:
                     pending = executor.submit(call,route,body,400 if mode=="revoke" else 200,runner)
                     assert started.wait(4)
                     assert call(route,body,400,runner)["error"]["message"]=="unexpected-retry"
-                    call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"]})
+                    if mode == "continuous":
+                        c = call("/api/providers")
+                        call("/api/providers", {"kind": "off", "agentId": c["bindings"][0]["agentId"],
+                             "operationId": uid(), "expectedRevision": c["revision"]})
+                    else:
+                        call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"]})
                     try:
                         pending.result(timeout=5)
                         assert mode=="revoke"
+                    except TimeoutError:
+                        raise
                     except (OSError, http.client.HTTPException):
-                        assert mode=="stall"
+                        assert mode in ("stall","continuous")
                     finally:
                         release.set()
                 assert len(calls)==1
@@ -306,6 +337,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert all(valid and path==("/prefix/responses" if mode.endswith("responses") else "/prefix/v1/messages") for path,valid in calls)
                 with sqlite3.connect(data/"hive.sqlite3") as db:
                     assert db.execute("SELECT json_extract(detail,'$.usage.inputTokens'),json_extract(detail,'$.usage.costUsd') FROM runtime_events WHERE kind='provider.usage'").fetchall()==[(4,None)]
+        if mode == "retry":
+            cli("backup", "--output", root/"unpriced-valid")
+            with sqlite3.connect(data/"hive.sqlite3") as db:
+                assert db.execute("UPDATE runtime_attempts SET config=json_set(config,'$.revision',(SELECT revision+1 FROM hive_runtime))").rowcount
+            failed = subprocess.run([binary, "backup", "--config", config, "--data-dir", data,
+                                     "--output", root/"unpriced-invalid"], capture_output=True, timeout=20)
+            assert failed.returncode and b"invalid-model-pricing" in failed.stderr
         for file in data.glob("*.sqlite3*"):
             assert key.encode() not in file.read_bytes()
     server.shutdown()
@@ -352,6 +390,18 @@ with tempfile.TemporaryDirectory() as tmp:
         cli("backup","--output",root/"pending",fail=True)
         if replace:
             staging.replace(config)
+            # Keep file lookup working but prevent opening the directory for fsync.
+            root.chmod(0o300)
+            try:
+                if not os.access(root, os.R_OK):
+                    failure = subprocess.run([binary, "serve", "--config", config, "--data-dir", data,
+                                              "--listen", "127.0.0.1:0"], capture_output=True, timeout=10)
+                    assert failure.returncode and b"config-directory-sync" in failure.stderr
+                    with sqlite3.connect(data/"hive.sqlite3") as db:
+                        assert db.execute("SELECT status FROM provider_writes WHERE operation_id=?",
+                                          (operation,)).fetchone() == ("pending",)
+            finally:
+                root.chmod(0o700)
         else:
             config.write_bytes(published.replace(b"exact.A",b"unknown"))
             failure=subprocess.run([binary,"serve","--config",config,"--data-dir",data],capture_output=True,timeout=10)
@@ -363,8 +413,15 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not staging.exists() and other.read_bytes()==changed
             call("/api/providers/operations/"+operation,status=200 if replace else 409)
             assert call("/api/providers")["configured"][0]["allowedModels"]==["exact.B" if replace else "exact.A"]
+    with serve():
+        call("/api/sign-in", {"password": password})
+        catalog = call("/api/providers")
+        call("/api/providers/file", dict(edit, operationId=uid(), name="Other",
+             apiKey=secret(), expectedRevision=catalog["revision"]))
     backup=root/"backup"
     snapshot=cli("backup","--output",backup)
+    backup_yaml = config.read_text()
+    config.write_text(backup_yaml.replace(key, secret()))
     assert len(list(backup.iterdir()))==2 and all(key.encode() not in f.read_bytes() for f in backup.iterdir())
     with serve():
         call("/api/sign-in",{"password":password})
@@ -375,7 +432,7 @@ with tempfile.TemporaryDirectory() as tmp:
     data=root/"restored"
     data.mkdir()
     cli("restore",*args)
-    previous=config.read_text()
+    previous=backup_yaml
     cli("recover-owner",stdin=password,fail=True)
     new=secret()
     config.write_text(previous.replace(password,new))
@@ -400,6 +457,7 @@ with tempfile.TemporaryDirectory() as tmp:
         call("/api/sign-in",{"password":password},401)
         call("/api/sign-in",{"password":new})
         assert call("/api/runners")["runners"][0]["revoked"]
+        assert [c["name"] for c in call("/api/providers")["connections"] if c["enabled"]] == ["Other"]
         assert not call("/api/providers")["bindings"]
     data=root/"reused"
     with serve():

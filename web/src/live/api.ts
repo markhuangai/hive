@@ -131,7 +131,7 @@ export async function request<T>(
       credentials: 'same-origin',
       cache: 'no-store',
       signal: AbortSignal.timeout(
-        path === '/api/providers/models'
+        path === '/api/providers/models' || path === '/api/providers/discover'
           ? 25_000
           : path === '/api/providers/pricing'
             ? 20_000

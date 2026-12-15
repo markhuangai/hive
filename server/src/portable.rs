@@ -153,7 +153,7 @@ pub struct Settings {
 fn read(path: &Path) -> Result<Zeroizing<String>> {
     let file = File::options()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
         .map_err(|_| Error("config-unreadable"))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -195,7 +195,7 @@ impl Settings {
         self.document.portal.secret == value
     }
     pub async fn verify(&self, pool: &SqlitePool) -> Result<()> {
-        let rows=sqlx::query_as::<_,(String,Vec<u8>,String)>("SELECT c.name,p.verifier,p.allowed FROM portable_providers p JOIN provider_connections c ON c.id=p.connection_id WHERE c.enabled").fetch_all(pool).await?;
+        let rows=sqlx::query_as::<_,(String,Vec<u8>,String)>("SELECT c.name,p.verifier,p.allowed FROM portable_providers p JOIN provider_connections c ON c.id=p.connection_id WHERE c.enabled OR p.review_denied").fetch_all(pool).await?;
         if rows.len() != self.document.providers.len()
             || rows.iter().any(|(name, verifier, allowed)| {
                 !self.document.providers.iter().any(|p| {
@@ -356,10 +356,10 @@ async fn reconcile(
             && staged.portal == settings.document.portal
         {
             std::fs::remove_file(candidate).map_err(|_| Error("config-cleanup"))?;
-            File::open(parent)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error("config-directory-sync"))?;
         }
+        File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error("config-directory-sync"))?;
         let status = if changed { "committed" } else { "cancelled" };
         sqlx::query("UPDATE provider_writes SET status=? WHERE operation_id=?")
             .bind(status)
@@ -381,9 +381,13 @@ async fn reconcile(
         sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
             .fetch_one(&mut *db)
             .await?;
-    let old=sqlx::query_as::<_,(String,String,Vec<u8>,String)>("SELECT c.id,c.name,p.verifier,p.allowed FROM provider_connections c JOIN portable_providers p ON c.id=p.connection_id WHERE c.enabled").fetch_all(&mut *db).await?;
+    let old=sqlx::query_as::<_,(String,String,Vec<u8>,String)>("SELECT c.id,c.name,p.verifier,p.allowed FROM provider_connections c JOIN portable_providers p ON c.id=p.connection_id WHERE c.enabled OR p.review_denied").fetch_all(&mut *db).await?;
     for (id, name, _, _) in &old {
         if !settings.document.providers.iter().any(|p| p.name == *name) {
+            sqlx::query("UPDATE portable_providers SET review_denied=0 WHERE connection_id=?")
+                .bind(id)
+                .execute(&mut *db)
+                .await?;
             sqlx::query("UPDATE provider_connections SET enabled=0,revision=?,destination_revision=? WHERE id=?").bind(revision).bind(revision).bind(id).execute(&mut *db).await?;
             sqlx::query("UPDATE portable_bindings SET enabled=0 WHERE connection_id=? AND enabled")
                 .bind(id)

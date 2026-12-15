@@ -160,7 +160,12 @@ pub async fn control(
         }
         return Ok(json!({"operationId":op,"revision":revision}));
     }
-    crate::portable::settled(&mut tx).await?;
+    let pending = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM portable_pending)")
+        .fetch_one(&mut *tx)
+        .await?;
+    if pending && input.action != "cancel" {
+        return Err(Error("pending-write"));
+    }
     let s = providers::state(&mut tx).await?;
     let (status, remote): (String, bool) =
         sqlx::query_as("SELECT status,runner_id IS NOT NULL FROM runtime_attempts WHERE id=?")
@@ -208,7 +213,8 @@ pub async fn control(
         .bind(Json(json!({"operationId":op,"note":input.note})))
         .execute(&mut *tx)
         .await?;
-    let revision = s.revision + 1;
+    // The pending YAML publication already reserved the next revision.
+    let revision = s.revision + i64::from(!pending);
     sqlx::query("UPDATE hive_runtime SET revision=?")
         .bind(revision)
         .execute(&mut *tx)

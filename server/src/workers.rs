@@ -101,11 +101,16 @@ pub async fn edit(
         if prior != intent {
             return Err(Error("operation-id-conflict"));
         }
+        if matches!(input, Edit::Replace { .. }) {
+            tx.commit().await?;
+            publish_local(pool, link.ok_or(Error("owner-required"))?, op).await?;
+        }
         return Ok(json!({"id":id}));
     }
     let mut response = json!({});
     let mut receipts = vec![];
     let mut revoked = None;
+    let mut cleanup = None;
     let (id, outcome) = match input {
         Edit::Replace { .. } => {
             if providers::state(&mut tx).await?.paused {
@@ -144,15 +149,9 @@ pub async fn edit(
         }
         Edit::Revoke { id, .. } => {
             let id = id.to_string();
-            if let Some((staging,digest))=sqlx::query_as::<_,(String,Vec<u8>)>("SELECT p.staging,w.token_digest FROM local_publication p JOIN remote_runners w ON w.id=p.runner_id WHERE w.id=? AND w.local_only")
-                .bind(&id).fetch_optional(&mut *tx).await?{
-                let dir=link.ok_or(Error("owner-required"))?;
-                let path=dir.join(&staging);
-                if staging.starts_with(".tmp") && !staging.contains('/') && valid_link(&path,&digest) {
-                    std::fs::remove_file(path).map_err(|_|Error("link-cleanup"))?;
-                    std::fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|_|Error("link-sync"))?;
-                }
-            }
+            cleanup = sqlx::query_as::<_, (String, Vec<u8>)>(
+                "SELECT p.staging,w.token_digest FROM local_publication p JOIN remote_runners w ON w.id=p.runner_id WHERE w.id=? AND w.local_only AND w.token_digest IS NOT NULL",
+            ).bind(&id).fetch_optional(&mut *tx).await?;
             revoked = sqlx::query_as::<_, (i64, i64)>(
                 "SELECT epoch,lease_until FROM remote_runners WHERE id=?",
             )
@@ -187,6 +186,20 @@ pub async fn edit(
         .await?;
     tx.commit().await?;
     finish_relays(receipts, op);
+    if let Some((staging, digest)) = cleanup {
+        let cleaned = link.is_some_and(|dir| {
+            let path = dir.join(&staging);
+            staging.starts_with(".tmp")
+                && !staging.contains('/')
+                && valid_link(&path, &digest)
+                && std::fs::remove_file(path)
+                    .and_then(|_| std::fs::File::open(dir)?.sync_all())
+                    .is_ok()
+        });
+        if !cleaned {
+            runtime_event!(op,tracing::Level::WARN,event="runner.pair",runnerId=%id,operationId=%key,reason="link-cleanup",outcome="revoked",committed=true);
+        }
+    }
     if outcome == "paired" {
         publish_local(pool, link.ok_or(Error("owner-required"))?, op).await?;
     }
@@ -734,7 +747,7 @@ pub async fn pair_local(
                 .await?;
             id
         }
-        None => return Err(Error("missing-local-registration")),
+        None => return Err(Error("standalone-store-requires-standalone-server")),
     };
     if !fresh && !replace {
         return Ok(id);

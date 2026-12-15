@@ -598,7 +598,7 @@ fn provider_schema() -> serde_json::Value {
         "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
         "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"}
         },"required":["kind","operationId","expectedRevision"],"oneOf":[
-            {"required":["agentId","model","connectionId","maxTurns","seconds","enabled"],"properties":{"kind":{"const":"direct"}}},
+            {"required":["agentId","model","connectionId","maxTurns","seconds","enabled"],"properties":{"kind":{"const":"direct"},"agentId":{},"model":{},"connectionId":{},"maxTurns":{},"seconds":{},"enabled":{},"effort":{},"operationId":{},"expectedRevision":{}},"additionalProperties":false},
             {"required":["agentId"],"properties":{"kind":{"enum":["binding","off"]}}},
             {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}},
             {"required":["connectionId","model"],"properties":{"kind":{"const":"price"}},

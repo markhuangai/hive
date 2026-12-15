@@ -33,7 +33,66 @@ For another machine issue its own runner key in the portal, save it once in a pr
 
 ### Move a portable company
 
-Copying the YAML alone creates a new company with the same settings. For an existing company follow the [recovery procedure below](#recover-to-an-empty-volume) using the same schema and build. Run the CLI against the actual data and snapshot directories. The two-file SQLite backup excludes YAML. Keep a matching private copy, isolate the source, and pass `--config /etc/hive/config.yaml` to source-report, recover-owner, reconcile and resume. Set a fresh target portal secret before recover-owner and supply that value on stdin. An unmatched provider configuration requires correcting the file or explicitly choosing `--disable-providers` during reconciliation. Check pending effects before resume. Replace revoked runner pairings, reissue client credentials and explicitly enable the desired agents.
+Copying only `config.yaml` starts a new company. To keep an existing company, use the same matched release on both hosts. Use the original Compose project on the source and a fresh project, empty data directory and new worker volumes on the target. Keep the source stopped once you take its final report. Never run both companies at once.
+
+These steps apply to an installation created with the two-service Compose file. A standalone portable database has no local runner registration. Keep running it with standalone `hive serve --config` and separately enrolled runners. If startup reports `standalone-store-requires-standalone-server`, return to that setup.
+
+1. On the source, finish active work and stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash and the default container UID.
+
+   ```bash
+   set -eo pipefail
+   umask 077
+   docker compose -f docker-compose.yml stop hive-runner hive-server
+   mkdir -m 700 archive
+   sudo cp -p config/config.yaml archive/config.yaml
+   sudo chown 10001:10001 archive
+   source_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+     -v "$PWD/archive:/snapshots" hive-server --config /etc/hive/config.yaml)
+   "${source_hive[@]}" backup --output /snapshots/company
+   ```
+
+2. Record the printed `manifestSha256` separately. With the source still isolated, export the report and retain its `reportSha256` separately too. The report pauses the source and invalidates access. For a previous snapshot use its original YAML for the target and the current YAML for the source.
+
+   ```bash
+   read -r -p 'Manifest SHA-256 ' manifest
+   "${source_hive[@]}" source-report --input /snapshots/company \
+     --manifest-sha256 "$manifest" --output /snapshots/source.json
+   ```
+
+   Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the trusted digests independently.
+
+3. In a new target directory place `docker-compose.yml` and the transferred `archive/`. Set `HIVE_RELEASE` to the source tag. Give the target a unique project name. Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+
+   ```bash
+   set -eo pipefail
+   umask 077
+   export COMPOSE_PROJECT_NAME=hive-recovered
+   mkdir -m 700 config data
+   sudo cp -p archive/config.yaml config/config.yaml
+   sudoedit config/config.yaml
+   sudo chown 10001:10001 config config/config.yaml data
+   sudo chmod 600 config/config.yaml
+   target_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+     -v "$PWD/archive:/snapshots:ro" hive-server --config /etc/hive/config.yaml)
+   read -r -p 'Trusted manifest SHA-256 ' manifest
+   read -r -p 'Trusted report SHA-256 ' report
+   "${target_hive[@]}" restore --input /snapshots/company --manifest-sha256 "$manifest"
+   read -rs -p 'New target portal secret ' portal_secret
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" recover-owner
+   ```
+
+4. Confirm that the source is isolated and all outstanding effects have been reviewed before running these commands. Leave the target paused if either condition is uncertain. A changed or removed source destination stays disabled. For a configuration mismatch, restore the matching provider settings or explicitly replace `--confirm-access` with `--disable-providers` to continue with provider access disabled.
+
+   ```bash
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" reconcile \
+     --report /snapshots/source.json --report-sha256 "$report" \
+     --source-isolated --effects-settled --confirm-access
+   printf '%s\n' "$portal_secret" | "${target_hive[@]}" resume --report-sha256 "$report"
+   unset portal_secret
+   docker compose -f docker-compose.yml up -d --wait hive-server
+   ```
+
+5. Sign in through the target SSH tunnel. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `docker compose -f docker-compose.yml up -d hive-runner` in the same target project. Reissue any needed agent, MCP and additional runner credentials. Review provider access and enable automation explicitly. Keep the source offline.
 
 If a provider save is interrupted, restart with the original directory. Hive cancels an unpublished edit or completes a published edit once. A third version blocks settlement. Restore the matching old or new file before restarting. Collect each service's JSON logs separately with [the collector](../scripts/collect-logs.py). Share only sanitized diagnostics. See [the design decision](adr/0015-portable-host.md).
 
@@ -279,7 +338,7 @@ Mint fresh MCP credentials for the owner and agents that still need them. Confir
 
 ## Verify the installation
 
-Use Node 24.5 or newer and OpenSSL. Install the web and runner dependencies, install Chromium for Playwright and build the host release binary at `server/target/release/hive`. From the repository root, export `HIVE_TEST_CLAUDE` as the absolute path to the verified executable and `HIVE_SESSION_BINARY="$PWD/server/target/release/hive-session"`. Run `bash tests/self-host/compose-smoke.sh`. This creates a unique local project with synthetic secrets, an HTTPS fixture and no paid provider requests. It checks the browser, API, independent MCP client, container isolation, key reuse, recovery and reverse cutover. When Docker Desktop cannot bind the checkout, the drill alone uses Compose configs and environment-backed synthetic secrets in writable test containers. Keep the production services on a local Linux engine with file mounts.
+Use Node 24.5 or newer and OpenSSL. Install the web and runner dependencies, install Chromium for Playwright and build the host release binary at `server/target/release/hive`. From the repository root run `bash scripts/install-claude.sh 2.1.347 "$HOME/hive-test-cli"` with a new private output directory. Keep the complete signed installer output together, including `signer.asc`, `manifest.json`, `manifest.json.sig` and `claude`. Export `HIVE_TEST_CLAUDE="$HOME/hive-test-cli/claude"` and `HIVE_SESSION_BINARY="$PWD/server/target/release/hive-session"`. Run `bash tests/self-host/compose-smoke.sh`. This creates a unique local project with synthetic secrets, an HTTPS fixture and no paid provider requests. It checks the browser, API, independent MCP client, container isolation, key reuse, recovery and reverse cutover. When Docker Desktop cannot bind the checkout, the drill alone uses Compose configs and environment-backed synthetic secrets in writable test containers. Keep the production services on a local Linux engine with file mounts.
 
 For independent host proof on Ubuntu 24.04 x86-64, use Node 24.5 or newer, current signed Ubuntu package indexes, `mkfs.ext4`, a built release and installed runner dependencies. Run `bash tests/self-host/two-host-smoke.sh` from the repository root. It extracts distribution QEMU and kernel packages under a private temporary directory without installing system packages. Software emulation boots two guests with distinct disks and boot IDs. They reach a controlled HTTPS service and transfer a Work attachment through Hive. The drill exercises lost contact, revocation and recovery before removing its guest files. No KVM or external provider account is needed.
 
