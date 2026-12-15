@@ -1,9 +1,16 @@
 import { expect } from './service';
 import { company } from './workflow';
-import { createShared, grant, profile, runtimeTest } from './providers';
+import {
+  approveNative,
+  enrollNative,
+  createShared,
+  grant,
+  profile,
+  runtimeTest,
+} from './providers';
 
 runtimeTest(
-  'Chat Completions uses the selected destination, commits once through scoped MCP and survives restart',
+  'Responses uses the selected destination, commits once through scoped MCP and survives restart',
   async ({ page, live, runner }) => {
     await company(page, live);
     await page.goto(live.url);
@@ -12,7 +19,7 @@ runtimeTest(
     await grant(page, 'Rowan');
     await button('New connection').click();
     await page.getByLabel('Connection name').fill('Gateway');
-    await page.getByLabel('Provider type').selectOption('openai');
+    await page.getByLabel('API protocol').selectOption('responses');
     await page.getByLabel('Base URL').fill(runner.url + '/routing/v1');
     await button('Save connection').click();
     await button('Approve Gateway').click();
@@ -36,7 +43,10 @@ runtimeTest(
         },
       },
     ]);
+    await enrollNative(page, live, runner, 'codex');
     await profile(page, 'Rowan');
+    await page.getByLabel('CLI harness').selectOption('codex');
+    await approveNative(page);
     await page.getByLabel('Saved connection').selectOption({ label: 'Gateway' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('custom-model');
@@ -48,10 +58,10 @@ runtimeTest(
     expect(
       requests.every(
         (call) =>
-          call.path === '/routing/v1/chat/completions' &&
+          call.path === '/routing/v1/responses' &&
           call.model === 'custom-model' &&
           call.effort === null &&
-          call.tools.includes('ticket_submit') &&
+          call.tools.includes('mcp__hive') &&
           call.keyMatched,
       ),
     ).toBe(true);

@@ -9,6 +9,11 @@ from pathlib import Path
 import sys
 
 FIELDS = {
+    "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
+    "compatible", "toolCount", "hiveToolCount", "streamStage", "reapedCount",
+    "bindingId", "bindingVersion", "grantRevision", "modelCount", "page", "protocol",
+    "cliVersion", "buildRevision", "protocolVersion", "occupied", "quarantined",
+    "physicalSlot", "previous", "freeCount",
     "limitBytes", "attemptCount", "callCount", "attemptIds", "callPairs", "omittedAttempts",
     "omittedCalls", "runnerAvailable",
     "provider", "connectionRevision", "priceSource", "priceRevision", "rates", "source",

@@ -149,6 +149,7 @@ pub fn routes() -> Router<AppState> {
             get(catalog).merge(post(configure).layer(DefaultBodyLimit::max(48 * 1024))),
         )
         .route("/api/providers/model", post(model))
+        .route("/api/providers/models", post(models))
         .route("/api/providers/pricing", post(pricing))
         .route(
             "/api/providers/operations/{id}",
@@ -1174,7 +1175,12 @@ async fn attachment_download(c: TicketCaller, Path((key, id)): Path<(String, Uui
     Ok(response)
 }
 async fn ticket_read(caller: TicketCaller, Path(ticket_key): Path<String>) -> ApiResult {
-    caller.run(Command::Read { ticket_key }).await
+    caller
+        .run(Command::Read {
+            ticket_key,
+            history_page: None,
+        })
+        .await
 }
 async fn ticket_create(caller: TicketCaller, Json(input): Json<MessageInput>) -> ApiResult {
     caller
@@ -1229,6 +1235,7 @@ async fn ticket_action(
         "clarify" => "ticket_clarify",
         "clarification_claim" => "ticket_clarification_claim",
         "direction" => "ticket_direction",
+        "progress" => "ticket_progress",
         "submit" => "ticket_submit",
         "review_start" => "ticket_review_start",
         "review_decide" => "ticket_review_decide",
@@ -1278,6 +1285,12 @@ async fn configure(
 }
 async fn provider_receipt(c: TicketCaller, Path(id): Path<String>) -> ApiResult {
     c.settings(providers::receipt(&c.pool, &c.principal, &id).await, false)
+}
+async fn models(c: TicketCaller, Json(input): Json<providers::CatalogRequest>) -> ApiResult {
+    c.settings(
+        providers::catalog(&c.pool, &c.principal, input, &c.operation).await,
+        false,
+    )
 }
 async fn model(c: TicketCaller, Json(input): Json<providers::Lookup>) -> ApiResult {
     c.settings(

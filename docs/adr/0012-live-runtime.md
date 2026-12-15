@@ -4,6 +4,8 @@ status: accepted
 
 # Run claimed actions and restore provider access
 
+[ADR 0014](0014-native-runners.md) supersedes the execution path described here.
+
 [ADR 0013](0013-agent-execution.md) extends this decision to Chat Completions, remote workers and governed tools.
 
 The [live journeys](../live-parity.md) replace the prototype and dual-build checks in [ADR 0004](0004-test-driven-development-and-ci.md) and [ADR 0008](0008-owner-access-and-release-checks.md). One Vite entry ships inside Hive. Browser integration exercises React against the HTTP service. Both web and Rust must independently cover at least 90% of production lines. Keep the packaging checks and verify the emitted module inventory.

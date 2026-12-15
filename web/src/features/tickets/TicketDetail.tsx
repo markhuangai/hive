@@ -20,6 +20,7 @@ import {
   type TicketDetail as TicketDetailRecord,
   type TicketKey,
 } from './ticket';
+import { TicketPermission } from '../agents/ToolPermissions';
 import { RunHistory } from './RunHistory';
 import { HandoffFiles } from './HandoffFiles';
 import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
@@ -258,6 +259,23 @@ export function TicketDetail(props: TicketDetailProps) {
                 </div>
               )}
             </dl>
+            {ticket.kind === 'work' && detail.progress && (
+              <section aria-label="Work progress">
+                <h3>Work progress</h3>
+                <small>
+                  {organization.agents.find((a) => a.id === detail.progress?.agentId)?.name} ·{' '}
+                  {formatDateTime(detail.progress.at)}
+                </small>
+                <p>{detail.progress.completed}</p>
+                <h4>Next step or blocker</h4>
+                <p>{detail.progress.next}</p>
+              </section>
+            )}
+            <TicketPermission
+              key={ticket.key}
+              companyId={organization.companyId}
+              ticketKey={ticket.key}
+            />
             {ticket.kind === 'work' && <HandoffFiles key={ticket.key} ticketKey={ticket.key} />}
             <RunHistory ticketKey={ticket.key} organization={organization} />
             {ticket.brief && (
@@ -270,6 +288,12 @@ export function TicketDetail(props: TicketDetailProps) {
                   <dt>Desired outcome</dt>
                   <dd>{ticket.brief.outcome}</dd>
                 </div>
+                {ticket.brief.requiredFiles?.length ? (
+                  <div>
+                    <dt>Required files</dt>
+                    <dd>{ticket.brief.requiredFiles.join(', ')}</dd>
+                  </div>
+                ) : null}
                 {ticket.brief.criteria && (
                   <div>
                     <dt>Acceptance criteria</dt>

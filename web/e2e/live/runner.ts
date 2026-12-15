@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { spawn, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,6 +18,7 @@ const providerCall = z.object({
 });
 
 type Step =
+  | { page: { data: { id: string }[]; has_more: boolean } }
   | { capabilities: null }
   | { tool: string; input: Record<string, unknown> }
   | { text: string }
@@ -56,9 +58,12 @@ async function stop(child: MonitoredProcess | null) {
   }
 }
 
-export async function startRunner(withWorkspace = false) {
+export async function startRunner() {
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-sdk-'));
   const path = directory.path;
+  const worker = await mkdtempDisposable(resolve(root, '../../server/target/hive-worker-'));
+  const workerName = 'hive-browser-' + randomUUID();
+  let running = false;
   const service = join(path, 'service');
   const recovery = join(path, 'recovery.pem');
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -67,6 +72,8 @@ export async function startRunner(withWorkspace = false) {
     .digest('hex');
   const environment = {
     HIVE_SOCKET_DIR: path,
+    HIVE_WORKER_SOCKET: join(worker.path, 'worker.sock'),
+    HIVE_BUILD_REVISION: 'web-test',
     HIVE_SERVICE_KEY_FILE: service,
     HIVE_RECOVERY_KEY_ID: fingerprint,
   };
@@ -74,8 +81,7 @@ export async function startRunner(withWorkspace = false) {
   let catalogPort = '';
   let runner: MonitoredProcess | null = null;
   let provider: MonitoredProcess | null = null;
-  let workspace: MonitoredProcess | null = null;
-  const toolSocket = join(path, 'tools.sock');
+
   const env = { PATH: process.env.PATH, HOME: path };
   async function start() {
     const child = spawn(
@@ -86,13 +92,18 @@ export async function startRunner(withWorkspace = false) {
         env: {
           ...env,
           ...environment,
-          ...(withWorkspace ? { HIVE_TOOL_SOCKET: toolSocket } : {}),
+
           CATALOG_FIXTURE_PORT: catalogPort,
           HIVE_RECOVERY_KEY_FILE: recovery,
           NODE_EXTRA_CA_CERTS: join(path, 'ca.pem'),
         },
       },
     );
+    const events = createInterface({ input: child.stderr });
+    events.on('line', (line) => {
+      if (line.startsWith('{'))
+        appendFileSync(join(path, 'relay.jsonl'), line + '\n', { mode: 0o600 });
+    });
     runner = monitorProcess(child, 'Claude runner');
     const first = await ready(runner, 'stderr');
     if (!first.includes('"runner.listening"')) throw new Error('Runner did not announce readiness');
@@ -101,8 +112,84 @@ export async function startRunner(withWorkspace = false) {
     await stop(runner);
     runner = null;
   }
+  function stopWorker() {
+    if (running) {
+      execFileSync('docker', ['stop', '-t', '10', workerName], { stdio: 'pipe' });
+      running = false;
+    }
+  }
+  async function launch(token: string, harness: 'claude' | 'codex') {
+    const binary =
+      harness === 'claude'
+        ? process.env.HIVE_TEST_CLAUDE
+        : join(
+            root,
+            'node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex',
+          );
+    if (!binary) throw new Error('Set HIVE_TEST_CLAUDE to the verified deployment binary');
+    await writeFile(join(worker.path, 'identity'), token, { mode: 0o600 });
+    execFileSync(
+      'docker',
+      [
+        'run',
+        '--rm',
+        '-d',
+        '--init',
+        '--name',
+        workerName,
+        '--network',
+        'none',
+        '--ipc=none',
+        '--read-only',
+        '--security-opt=no-new-privileges',
+        '--cap-drop=ALL',
+        '--cap-add=CHOWN',
+        '--cap-add=DAC_OVERRIDE',
+        '--cap-add=SETUID',
+        '--cap-add=SETGID',
+        '--cap-add=KILL',
+        '--pids-limit=2048',
+        '--tmpfs',
+        '/tmp:mode=0700',
+        '--tmpfs',
+        '/scratch:mode=0711',
+        '-v',
+        root + ':/app:ro',
+        '-v',
+        worker.path + ':/worker:ro',
+        '-v',
+        resolve(root, '../../server/target/release/hive-session') + ':/bin/hive-session:ro',
+        '-v',
+        binary + ':/usr/local/bin/' + harness + ':ro',
+        '-e',
+        'HIVE_HARNESS=' + harness,
+        ...(harness === 'claude'
+          ? [
+              '-e',
+              'HIVE_CLAUDE_SHA256=' +
+                createHash('sha256')
+                  .update(await readFile(binary))
+                  .digest('hex'),
+            ]
+          : []),
+        '-e',
+        'HIVE_BUILD_REVISION=web-test',
+        '-e',
+        'HIVE_RUNNER_FILE=/worker/identity',
+        '-e',
+        'HIVE_WORKER_SOCKET=/worker/worker.sock',
+        'node:24-bookworm-slim',
+        'node',
+        '/app/src/remote.ts',
+      ],
+      { stdio: 'pipe' },
+    );
+    running = true;
+  }
   async function close() {
-    const closed = await Promise.allSettled([pause(), stop(provider), stop(workspace)]);
+    stopWorker();
+    await worker.remove();
+    const closed = await Promise.allSettled([pause(), stop(provider)]);
     await directory.remove();
     const failures = closed.filter((result) => result.status === 'rejected');
     if (failures.length)
@@ -118,24 +205,6 @@ export async function startRunner(withWorkspace = false) {
     await writeFile(service, randomBytes(32).toString('base64url'), { mode: 0o600 });
     await writeFile(recovery, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     await expectKey(key);
-    if (withWorkspace) {
-      const scratch = join(path, 'scratch');
-      await mkdir(scratch, { mode: 0o700 });
-      workspace = monitorProcess(
-        spawn(process.execPath, [join(root, 'src/workspace.ts')], {
-          env: {
-            PATH: process.env.PATH,
-            HIVE_TOOL_MODE: 'files',
-            HIVE_WORKSPACE_ROOT: scratch,
-            HIVE_TOOL_SOCKET: toolSocket,
-          },
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-        'File workspace',
-      );
-      if (!(await ready(workspace, 'stdout')).includes('"workspace.ready"'))
-        throw new Error('Workspace did not announce readiness');
-    }
     const child = spawn(process.execPath, [join(root, 'test/provider.ts'), path], {
       env,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -151,6 +220,8 @@ export async function startRunner(withWorkspace = false) {
       key,
       environment,
       expectKey,
+      launch,
+      stopWorker,
       start,
       pause,
       close,

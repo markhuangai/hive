@@ -3,8 +3,10 @@ import { AccessFailure } from '../../live/api';
 import { explain } from '../../live/controls';
 import {
   approved,
+  Harness,
   eligible,
   modelLevels,
+  refreshModels,
   type Catalog,
   type Effort,
   type ProviderKey,
@@ -27,11 +29,16 @@ export function ProviderForm({
   save: SaveProvider;
 }) {
   const binding = catalog.bindings.find((item) => item.agentId === agent.id);
+  const [automate, setAutomate] = useState(binding?.enabled ?? false);
+  const [harness, setHarness] = useState(binding?.harness ?? 'claude');
+  const compatible = catalog.connections.filter(
+    (item) => item.protocol === (harness === 'claude' ? 'messages' : 'responses'),
+  );
   const [connectionId, setConnection] = useState(binding?.connectionId ?? '');
   const [model, setModel] = useState(binding?.model ?? '');
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState('');
-  const connection = catalog.connections.find((item) => item.id === connectionId);
+  const connection = compatible.find((item) => item.id === connectionId);
   const current = connection?.destinationRevision === binding?.destinationRevision;
   const [keyId, setKey] = useState(current && binding ? binding.keyId : '');
   const matches = catalog.capabilities.filter((item) => item.connectionId === connectionId);
@@ -39,7 +46,7 @@ export function ProviderForm({
   const price = prices.find((item) => item.model === model.trim())?.price;
   const ids = new Set([...matches, ...prices].map((item) => item.model));
   const [discovery, setDiscovery] = useState<{ catalog: Catalog; levels: Map<string, Effort[]> }>();
-  const lookups = discovery?.catalog === catalog ? discovery.levels : undefined;
+  const lookups = discovery?.catalog.revision === catalog.revision ? discovery.levels : undefined;
   const lookupKey = JSON.stringify([connectionId, connection?.destinationRevision, model.trim()]);
   const discovered = lookups?.get(lookupKey);
   const support = matches.find((item) => item.model === model.trim());
@@ -50,9 +57,45 @@ export function ProviderForm({
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
   const chosen = keys.find((item) => item.id === keyId);
   const authorized = !!connection?.enabled && !!chosen && approved(chosen, connection);
+  const [updates, setUpdates] = useState<{
+    catalog: Catalog;
+    lists: Map<
+      string,
+      { models: string[]; stale: boolean; staleReason?: string | null | undefined }
+    >;
+  }>();
+  const lists = updates?.catalog.revision === catalog.revision ? updates.lists : undefined;
+  const listKey = JSON.stringify([connectionId, keyId]);
+  const saved = catalog.catalogs?.find(
+    (item) => item.connectionId === connectionId && item.keyId === keyId,
+  );
+  const list = lists?.get(listKey) ?? saved;
+  if (authorized) for (const id of list?.models ?? []) ids.add(id);
+
+  async function refresh() {
+    setChecking(true);
+    setMessage('');
+    try {
+      const { models } = await refreshModels({ agentId: agent.id, keyId, connectionId });
+      setUpdates({ catalog, lists: new Map(lists).set(listKey, { models, stale: false }) });
+      setMessage(models.length ? 'Model list updated.' : 'The endpoint returned no models.');
+    } catch (error) {
+      setUpdates({
+        catalog,
+        lists: new Map(lists).set(listKey, {
+          models: list?.models ?? [],
+          stale: true,
+          staleReason: error instanceof AccessFailure ? error.code : undefined,
+        }),
+      });
+    } finally {
+      setChecking(false);
+    }
+  }
   const original = catalog.keys.find((key) => key.id === binding?.keyId);
 
   function resetSelection() {
+    setAutomate(false);
     setEffort(null);
     setMessage('');
   }
@@ -88,6 +131,7 @@ export function ProviderForm({
     }
     void save({
       kind: 'binding',
+      harness,
       agentId: agent.id,
       keyId,
       connectionId,
@@ -131,6 +175,25 @@ export function ProviderForm({
       </div>
       <fieldset disabled={checking}>
         <label className="field">
+          CLI harness
+          <select
+            value={harness}
+            onChange={(event) => {
+              setHarness(Harness.parse(event.target.value));
+              setConnection('');
+              setKey('');
+              setModel('');
+              resetSelection();
+            }}
+          >
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+          </select>
+        </label>
+        {binding && !binding.harness && (
+          <p>Legacy profile inactive. Select a compatible connection and review native access.</p>
+        )}
+        <label className="field">
           Saved connection
           <select
             required
@@ -143,7 +206,7 @@ export function ProviderForm({
             }}
           >
             <option value="">Choose a connection</option>
-            {catalog.connections.map((item) => (
+            {compatible.map((item) => (
               <option key={item.id} value={item.id} disabled={!item.enabled}>
                 {item.name}
                 {item.enabled ? '' : ' · Disabled'}
@@ -151,7 +214,7 @@ export function ProviderForm({
             ))}
           </select>
         </label>
-        {!catalog.connections.length && (
+        {!compatible.length && (
           <small>Save a connection in Settings to configure this agent.</small>
         )}
         {connection && (
@@ -185,6 +248,21 @@ export function ProviderForm({
             </label>
             {!chosen && <small>{explain('key-access-denied')}</small>}
             {chosen && !authorized && <small>{explain('destination-unapproved')}</small>}
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!authorized || catalog.paused || !catalog.runnerAvailable}
+              onClick={() => void refresh()}
+            >
+              Refresh models
+            </button>
+            {authorized && list?.stale && (
+              <small role="status">
+                Model refresh failed or was interrupted.{' '}
+                {list.staleReason && explain(list.staleReason)}{' '}
+                {list.models.length ? 'Showing the last saved list.' : 'Enter an alias or retry.'}
+              </small>
+            )}
             <label className="field">
               Model ID
               <input
@@ -202,15 +280,14 @@ export function ProviderForm({
                 <option value={id} key={id} />
               ))}
             </datalist>
-            {connection.provider === 'openai' &&
-              (price ? (
-                <small>
-                  USD per million tokens · Input {price.rates.input} · Output {price.rates.output} ·{' '}
-                  {price.source}
-                </small>
-              ) : (
-                <small>{explain('price-required')}</small>
-              ))}
+            {price ? (
+              <small>
+                USD per million tokens · Input {price.rates.input} · Output {price.rates.output} ·{' '}
+                {price.source}
+              </small>
+            ) : (
+              <small>{explain('price-required')}</small>
+            )}
             {connection.provider === 'claude' && (
               <>
                 <small>
@@ -302,7 +379,15 @@ export function ProviderForm({
             </div>
             <small>Spend is estimated. The final request may exceed the limit.</small>
             <label>
-              <input type="checkbox" name="automate" defaultChecked={binding?.enabled ?? false} />{' '}
+              <input
+                type="checkbox"
+                name="automate"
+                disabled={!price || !authorized}
+                checked={automate && !!price && authorized}
+                onChange={(event) => {
+                  setAutomate(event.target.checked);
+                }}
+              />{' '}
               Enable automation
             </label>
             <button

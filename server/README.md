@@ -30,7 +30,8 @@ Use the owner session or one bearer credential on the ticket API. Every HTTP wri
 | HTTP | MCP | Caller and input |
 | --- | --- | --- |
 | GET /api/tickets | `ticket_list` | Owner or root, in issue order |
-| GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity |
+| GET /api/tickets/{key} | `ticket_read` | Authorized participant, with messages, links and activity. Use MCP `ticket_read` with `historyPage` for older history. |
+| POST /api/tickets/{key}/progress | `ticket_progress` | Current Work handler records progress and next steps for the active claim |
 | GET /api/tickets/{key}/attachments | `attachment_list` | Owner or current claimed Work assignee or reviewer |
 | GET /api/tickets/{key}/attachments/{id} | `attachment_read` | Download bytes or read a bounded range with MCP on the same Work ticket |
 | POST /api/tickets | `ticket_create` | Owner sends `body` to open a thread |
@@ -64,13 +65,13 @@ Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GE
 
 Follow [the live workflow](../docs/adr/0011-ticket-workflow.md) for dispatch and visibility. For delayed decisions, compare `respondentId` or `reviewerId` with the caller, then check `activeCount` against `targetCapacity`. Follow `originTicketId`, `blockerId`, `beforeCount`, `afterCount` and `deliveryId` to verify which wait cleared.
 
-Back up the stopped data directory before upgrading. Schema 8 preserves existing claims, threads and receipts. Previously inactive OpenAI-compatible profiles need explicit activation. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
+Back up the stopped data directory before upgrading. Schema 9 disables existing automation for owner review. Inspect historical receipts and review all scopes before enabling native execution. Preserve the database for forward repair or restore the entire backup with its matching binary, losing later writes. Never downgrade an active database. See [the storage decision](../docs/adr/0010-root-conversations.md).
 
 ## Optional automation
 
-Follow the [operator guide](../docs/self-hosting.md#enable-automation) to install the runner. The owner reads `GET /api/providers` or MCP `provider_settings`. Use `POST /api/providers` with a new operation UUID, the expected catalog revision and a typed change. MCP `provider_configure` accepts `binding`, `off`, `support` and `price`. Agent identities cannot change settings. Model metadata and price previews require an explicit `POST /api/providers/model` or `POST /api/providers/pricing`. Reading the saved catalog makes no provider call.
+Follow the [operator guide](../docs/self-hosting.md#enable-automation) to install the runner. The owner reads `GET /api/providers` or MCP `provider_settings`. Use `POST /api/providers` with a new operation UUID, the expected catalog revision and a typed change. MCP `provider_configure` accepts `binding`, `off`, `support` and `price`. Agent identities cannot change settings. Model discovery uses `POST /api/providers/models`. Model metadata and price previews require an explicit `POST /api/providers/model` or `POST /api/providers/pricing`. Reading the saved catalog makes no provider call.
 
-Read or write owner policy at `/api/tool-policy` with GET or POST, or call `tool_policy_read` and `tool_policy_write`. Pass the returned policy revision, a fresh operation ID and exactly one scope of `agentId`, `ticketKey` or `instance: true`. Use `/api/runners` for the owner inventory and enrollment or revocation. The worker endpoints under `/runner` use separate credentials. [ADR 0013](../docs/adr/0013-agent-execution.md) describes the access checks.
+Read or write owner policy at `/api/tool-policy` with GET or POST, or call `tool_policy_read` and `tool_policy_write`. Pass `nativeAllowed`, the returned policy revision, a fresh operation ID and exactly one scope of `agentId`, `ticketKey` or `instance: true`. Use `/api/runners` for the owner inventory and enrollment or revocation. The worker endpoints under `/runner` use separate credentials. [ADR 0014](../docs/adr/0014-native-runners.md) describes the access checks.
 
 Owners can read all attempts and tool calls with `GET /api/runtime`. Add either `?agentId=<agent-id>` or `?ticketKey=NS-1` to read the full history for one agent or ticket, newest first. Post cancel, resolve or retry to `/api/runtime` without a query. For an unconfirmed write read `GET /api/providers/operations/{id}`. An explicit POST to that path returns an existing receipt or cancels any uncommitted write. Never retry an uncertain attempt before comparing Hive history, runner events and provider admissions. [Execution and recovery decision](../docs/adr/0012-live-runtime.md)
 

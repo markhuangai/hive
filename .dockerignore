@@ -23,3 +23,12 @@ server/**
 **/*.pem
 **/*.key
 **/*.sqlite*
+!runners/
+runners/**
+!runners/claude/
+!runners/claude/package.json
+!runners/claude/package-lock.json
+!runners/claude/src/
+!runners/claude/src/*.ts
+!runners/claude/CODEX-LICENSE
+!runners/claude/CODEX-NOTICE

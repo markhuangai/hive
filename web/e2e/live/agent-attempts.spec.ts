@@ -1,7 +1,17 @@
 import { test, expect } from './service';
 import { company } from './workflow';
 import { z } from 'zod';
-import { createShared, dropResponse, grant, profile, runtimeTest, settings } from './providers';
+import {
+  approveNative,
+  enrollNative,
+  priceClaude,
+  createShared,
+  dropResponse,
+  grant,
+  profile,
+  runtimeTest,
+  settings,
+} from './providers';
 
 test('an unconfigured runtime leaves ready work visible and manual pickup available', async ({
   page,
@@ -76,18 +86,21 @@ runtimeTest(
     await createShared(page, runner);
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
+    await priceClaude(page);
+    await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
+    await approveNative(page);
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
-    await page.getByLabel('Model ID').fill('model-a');
+    await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     await expect(page.getByText('Automation enabled', { exact: true })).toBeVisible();
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
     await button('Refresh runs').click();
     await expect(history).toContainText('running');
-    await expect(history).toContainText('Claude · model-a');
-    await expect(history).toContainText('Local runner');
+    await expect(history).toContainText('Claude · claude-sonnet-4-6');
+    await expect(history).toContainText(/Runner [a-f0-9-]{36}/);
     await dropResponse(page, 'runtime');
     await button('Cancel attempt').click();
     await expect(button('Check operation')).toBeVisible();
@@ -123,7 +136,9 @@ runtimeTest(
     const calls = await runner.calls();
     expect(calls).toHaveLength(3);
     expect(
-      calls.every((call) => call.keyMatched && call.model === 'model-a' && call.effort === null),
+      calls.every(
+        (call) => call.keyMatched && call.model === 'claude-sonnet-4-6' && call.effort === null,
+      ),
     ).toBe(true);
   },
 );
@@ -140,15 +155,18 @@ runtimeTest(
     await createShared(page, runner);
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
+    await priceClaude(page);
+    await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
+    await approveNative(page);
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
-    await page.getByLabel('Model ID').fill('model-a');
+    await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
-    await runner.pause();
-    await runner.start();
+    runner.stopWorker();
+    await enrollNative(page, live, runner, 'claude', 'Replacement');
     const latest = async () => {
       const response = await page.request.get(live.url + '/api/runtime');
       const data = z
@@ -156,7 +174,7 @@ runtimeTest(
         .parse(await response.json());
       return data.attempts[0]?.status;
     };
-    await expect.poll(latest, { timeout: 10_000 }).toBe('uncertain');
+    await expect.poll(latest, { timeout: 25_000 }).toBe('uncertain');
     await button('Refresh runs').click();
     await expect(history).toContainText('uncertain');
     await expect(button('Retry work')).toHaveCount(0);
@@ -176,7 +194,11 @@ runtimeTest(
     expect(await runner.calls()).toHaveLength(2);
     await button('Turn automation off').click();
     await expect(page.getByRole('alert')).toContainText('Settings changed elsewhere');
+    const refreshed = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/providers' && r.request().method() === 'GET',
+    );
     await button('Refresh settings').click();
+    expect(await (await refreshed).finished()).toBeNull();
     await button('Turn automation off').click();
     await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
   },

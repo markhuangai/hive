@@ -97,3 +97,35 @@ export async function dropResponse(page: Page, path: string) {
     { times: 1 },
   );
 }
+
+export async function enrollNative(
+  page: Page,
+  live: LiveService,
+  runner: Runner,
+  harness: 'claude' | 'codex',
+  name = 'Browser',
+) {
+  const response = await page.request.post(live.url + '/api/runners', {
+    headers: { Origin: live.url },
+    data: { operationId: crypto.randomUUID(), action: 'enroll', name },
+  });
+  expect(response.status()).toBe(200);
+  const { token } = z.object({ token: z.string() }).parse(await response.json());
+  await runner.launch(token, harness);
+}
+export async function approveNative(page: Page) {
+  const policy = page.getByRole('region', { name: 'Tool permissions' });
+  await policy
+    .getByRole('button', { name: 'Allow native execution for this installation' })
+    .click();
+  await policy.getByRole('button', { name: 'Allow native execution for this agent' }).click();
+  await expect(policy.getByText('Confirmed revision 2.')).toBeVisible();
+}
+export async function priceClaude(page: Page) {
+  await page.getByRole('button', { name: 'Model pricing for Company Claude' }).click();
+  await page.getByLabel('Model ID or alias').fill('claude-sonnet-4-6');
+  await page.getByLabel('Input price', { exact: true }).fill('1');
+  await page.getByLabel('Output price', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Save custom price' }).click();
+  await expect(page.getByText(/claude-sonnet-4-6 · manual/)).toBeVisible();
+}

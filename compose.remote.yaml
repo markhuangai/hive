@@ -1,28 +1,10 @@
 services:
   runner:
-    profiles: [runner]
-    build: runners/claude
-    command: ["node", "src/remote.ts"]
+    extends:
+      file: compose.worker.yaml
+      service: runner
     environment:
-      HIVE_LOG: ${HIVE_LOG:-info}
       HIVE_RUNNER_URL: ${HIVE_RUNNER_URL:?provide the Hive HTTPS origin}
-      HIVE_RUNNER_FILE: /run/secrets/identity
-      HIVE_RUNNER_CAPACITY: ${HIVE_RUNNER_CAPACITY:-1}
-      HIVE_RUNNER_PROVIDERS: ${HIVE_RUNNER_PROVIDERS:-claude,openai}
-    secrets: [identity]
-    read_only: true
-    init: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
-    tmpfs:
-      - /tmp:mode=1777
-    security_opt: [no-new-privileges:true]
-    stop_grace_period: 30s
-    logging:
-      driver: json-file
-      options:
-        max-size: 1m
-        max-file: "4"
 secrets:
   identity:
     file: ${HIVE_RUNNER_FILE:?provide the runner credential file}

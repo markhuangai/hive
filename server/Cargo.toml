@@ -1,5 +1,6 @@
 [package]
 name = "hive"
+default-run = "hive"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -31,6 +32,8 @@ getrandom = "=0.4.4"
 base64 = "=0.23.1"
 sha2 = "=0.11.3"
 zeroize = { version = "1.9.2", features = ["derive"] }
+rustix = { version = "=1.1.6", features = ["process", "thread", "fs"] }
+landlock = "=0.4.8"
 
 [build-dependencies]
 scraper = "=0.29.0"

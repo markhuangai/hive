@@ -1,3 +1,4 @@
+use crate::workers::Harness;
 use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation, pricing};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -12,9 +13,10 @@ type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn status(&self) -> StatusCode {
         match self.0 {
-            "owner-required" | "key-access-denied" | "destination-unapproved" => {
-                StatusCode::FORBIDDEN
-            }
+            "owner-required"
+            | "session-access-denied"
+            | "key-access-denied"
+            | "destination-unapproved" => StatusCode::FORBIDDEN,
             "not-found" => StatusCode::NOT_FOUND,
             "invalid-input" | "invalid-url" | "unsupported-effort" | "invalid-envelope"
             | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
@@ -44,9 +46,19 @@ pub enum Provider {
     Openai,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
+pub enum Protocol {
+    Messages,
+    Responses,
+    ChatCompletions,
+}
+
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
+    pub protocol: Protocol,
     pub id: String,
     pub name: String,
     pub provider: Provider,
@@ -59,6 +71,7 @@ pub struct Connection {
 #[derive(Serialize, Deserialize, sqlx::FromRow, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
+    pub harness: Option<Harness>,
     pub agent_id: String,
     pub connection_id: String,
     pub key_id: String,
@@ -108,6 +121,8 @@ enum Change {
         id: Uuid,
         name: String,
         provider: Provider,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<Protocol>,
         base_url: String,
         enabled: bool,
         shared_key_id: Option<Uuid>,
@@ -117,6 +132,17 @@ enum Change {
         id: Uuid,
     },
     Key(NewKey),
+    Environment(NewKey),
+    EnvironmentRevoke {
+        id: Uuid,
+    },
+    EnvironmentGrant {
+        id: Uuid,
+        agent_id: String,
+        runner_id: Uuid,
+        variable: String,
+        grant: bool,
+    },
     Grant {
         id: Uuid,
         agent_id: String,
@@ -137,6 +163,8 @@ enum Change {
         levels: Vec<String>,
     },
     Binding {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        harness: Option<Harness>,
         agent_id: String,
         connection_id: Uuid,
         key_id: Uuid,
@@ -250,9 +278,14 @@ pub(crate) async fn retire_key(
     .bind(id)
     .execute(&mut *db)
     .await?;
+    release_unused_key(db).await
+}
+
+pub(super) async fn release_unused_key(db: &mut SqliteConnection) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE hive_runtime SET recovery_key_id=NULL
-        WHERE NOT EXISTS (SELECT 1 FROM provider_keys WHERE NOT revoked)",
+        WHERE NOT EXISTS (SELECT 1 FROM provider_keys WHERE NOT revoked)
+        AND NOT EXISTS (SELECT 1 FROM environment_secrets WHERE NOT revoked)",
     )
     .execute(db)
     .await?;
@@ -335,7 +368,8 @@ async fn permission(
 
 pub(crate) fn model_id(model: &str) -> Result<()> {
     label(model)?;
-    if matches!(model, "." | "..")
+    if model.starts_with('-')
+        || matches!(model, "." | "..")
         || !model
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/@".contains(&c))
@@ -383,6 +417,12 @@ async fn validate(
     c: &Connection,
     writing: bool,
 ) -> Result<()> {
+    match (b.harness, c.protocol) {
+        (Some(Harness::Claude), Protocol::Messages)
+        | (Some(Harness::Codex), Protocol::Responses) => {}
+        (None, _) => return Err(Error("native-review-required")),
+        _ => return Err(Error("incompatible-protocol")),
+    }
     model_id(&b.model)?;
     if !(1..=10000).contains(&b.max_turns)
         || !(1..=86400).contains(&b.seconds)
@@ -405,6 +445,7 @@ async fn validate(
 }
 
 pub struct Access {
+    pub destination_revision: i64,
     pub provider: Provider,
     pub price: Option<pricing::Price>,
     pub version: i64,
@@ -428,12 +469,10 @@ pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access>
         return Err(Error("recovery-key-mismatch"));
     }
     validate(db, b, &c, false).await?;
-    let price = match c.provider {
-        Provider::Openai => Some(pricing::for_binding(db, b).await?),
-        Provider::Claude => None,
-    };
+    let price = Some(pricing::for_binding(db, b).await?);
     url(&c.base_url)?;
     Ok(Access {
+        destination_revision: c.destination_revision,
         provider: c.provider,
         price,
         version: k.version,
@@ -479,6 +518,31 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     }
     let capabilities = sqlx::query_as::<_,Capability>("SELECT m.* FROM model_capabilities m JOIN provider_connections c ON m.connection_id=c.id AND m.destination_revision=c.destination_revision ORDER BY m.model")
         .fetch_all(&mut *tx).await?;
+    let environment = sqlx::query_as::<_, Key>(
+        "SELECT * FROM environment_secrets WHERE NOT revoked ORDER BY name,id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let environment_grants=sqlx::query_as::<_,(String,String,String,String)>("SELECT secret_id,agent_id,runner_id,variable FROM environment_grants ORDER BY agent_id,variable")
+        .fetch_all(&mut *tx).await?.into_iter().map(|(id,agent_id,runner_id,variable)|json!({"id":id,"agentId":agent_id,"runnerId":runner_id,"variable":variable})).collect::<Vec<_>>();
+    let runners = sqlx::query_as::<_, (String, String)>(
+        "SELECT id,name FROM remote_runners WHERE token_digest IS NOT NULL ORDER BY name,id",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(id, name)| json!({"id":id,"name":name}))
+    .collect::<Vec<_>>();
+    let catalogs = sqlx::query_as::<_,(String,String,Json<Vec<String>>,bool,Option<String>)>(
+        "SELECT m.connection_id,m.key_id,m.models,m.stale,m.stale_reason FROM model_catalogs m
+         JOIN provider_keys k ON k.id=m.key_id AND k.version=m.key_version AND NOT k.revoked
+         JOIN provider_connections c ON c.id=m.connection_id AND c.protocol=m.protocol
+            AND c.destination_revision=m.destination_revision
+         JOIN provider_approvals a ON a.key_id=k.id AND a.connection_id=c.id
+            AND a.destination_revision=c.destination_revision ORDER BY c.id,k.id"
+    ).fetch_all(&mut *tx).await?.into_iter().map(|(connection,key,models,stale,reason)|
+        json!({"connectionId":connection,"keyId":key,"models":models.0,"stale":stale,"staleReason":reason})
+    ).collect::<Vec<_>>();
     let prices = pricing::read(&mut tx).await?;
     let mut bindings = vec![];
     for b in sqlx::query_as::<_, Binding>("SELECT * FROM agent_bindings ORDER BY agent_id")
@@ -507,14 +571,26 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         "connections":connections,
         "keys":keys,
         "bindings":bindings,
+        "environment":environment,
+        "environmentGrants":environment_grants,
+        "enrolled":runners,
+        "catalogs":catalogs,
         "capabilities":capabilities,
         "prices":prices,
     }))
 }
 
-async fn validate_envelope(adapter: &Adapter, s: &State, k: &Key) -> Result<()> {
+fn secret_context(s: &State, k: &Key, environment: bool) -> Value {
+    let mut ctx = context(s, k);
+    if environment {
+        ctx["purpose"] = json!("session-environment");
+    }
+    ctx
+}
+
+async fn validate_envelope(adapter: &Adapter, s: &State, k: &Key, environment: bool) -> Result<()> {
     let ciphertext = k.ciphertext.as_ref().ok_or(Error("invalid-envelope"))?;
-    let proof:Value=adapter.call("validate",Some(&json!({"context":context(s,k),"ciphertext":ciphertext,"installationId":s.installation_id}))).await?;
+    let proof:Value=adapter.call("validate",Some(&json!({"context":secret_context(s,k,environment),"ciphertext":ciphertext,"installationId":s.installation_id}))).await?;
     if proof["digest"] != db::sha256_hex(ciphertext.as_bytes())
         || proof["operationId"] != k.operation_id
         || proof["installationId"] != s.installation_id
@@ -528,18 +604,28 @@ pub async fn verify_keys(pool: &SqlitePool) -> std::result::Result<(), &'static 
         .fetch_all(pool)
         .await
         .map_err(|_| "storage-failed")?;
-    if keys.is_empty() {
+    let secrets = sqlx::query_as::<_, Key>("SELECT * FROM environment_secrets WHERE NOT revoked")
+        .fetch_all(pool)
+        .await
+        .map_err(|_| "storage-failed")?;
+    if keys.is_empty() && secrets.is_empty() {
         return Ok(());
     }
     let adapter = Adapter::configured().ok_or("runner-offline")?;
     let status = adapter.status().await?;
     let mut db = pool.acquire().await.map_err(|_| "storage-failed")?;
     let s = state(&mut db).await.map_err(|e| e.0)?;
-    for k in keys {
+    for (k, environment) in keys
+        .into_iter()
+        .map(|k| (k, false))
+        .chain(secrets.into_iter().map(|k| (k, true)))
+    {
         if k.recovery_key_id != status.key_id {
             return Err("recovery-key-mismatch");
         }
-        validate_envelope(&adapter, &s, &k).await.map_err(|e| e.0)?;
+        validate_envelope(&adapter, &s, &k, environment)
+            .await
+            .map_err(|e| e.0)?;
     }
     Ok(())
 }
@@ -658,12 +744,20 @@ async fn save(
             id,
             name,
             provider,
+            protocol,
             base_url,
             enabled,
             shared_key_id,
             key: inline,
         } => {
             let id = id.to_string();
+            let protocol = protocol.unwrap_or(match provider {
+                Provider::Claude => Protocol::Messages,
+                Provider::Openai => Protocol::ChatCompletions,
+            });
+            if (provider == Provider::Claude) != (protocol == Protocol::Messages) {
+                return Err(Error("invalid-input"));
+            }
             let shared = shared_key_id
                 .or_else(|| inline.as_ref().map(|key| key.id))
                 .map(|id| id.to_string());
@@ -680,6 +774,7 @@ async fn save(
             let destination = if let Some(c) = old
                 && c.base_url == base_url
                 && c.provider == provider
+                && c.protocol == protocol
             {
                 c.destination_revision
             } else {
@@ -690,12 +785,12 @@ async fn save(
                 revision
             };
             sqlx::query("INSERT INTO provider_connections(id, name, provider, base_url, enabled, revision,
-                 destination_revision, shared_key_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO
+                 destination_revision, shared_key_id, protocol) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO
                  UPDATE SET name=excluded.name, provider=excluded.provider, base_url=excluded.base_url,
                  enabled=excluded.enabled, revision=excluded.revision,
                  destination_revision=excluded.destination_revision,
-                 shared_key_id=excluded.shared_key_id")
-    .bind(id).bind(label(&name)?).bind(provider).bind(url(&base_url)?).bind(enabled).bind(revision).bind(destination).bind(shared).execute(db).await?;
+                 shared_key_id=excluded.shared_key_id, protocol=excluded.protocol")
+    .bind(id).bind(label(&name)?).bind(provider).bind(url(&base_url)?).bind(enabled).bind(revision).bind(destination).bind(shared).bind(protocol).execute(db).await?;
         }
         Change::Remove { id } => {
             let id = id.to_string();
@@ -778,12 +873,42 @@ async fn save(
             .execute(db)
             .await?;
         }
+        Change::Environment(_) => {}
+        Change::EnvironmentRevoke { id } => {
+            if sqlx::query("UPDATE environment_secrets SET revoked=1,ciphertext=NULL WHERE id=? AND NOT revoked")
+                .bind(id.to_string()).execute(&mut *db).await?.rows_affected()!=1 {return Err(Error("not-found"));}
+            release_unused_key(db).await?;
+        }
+        Change::EnvironmentGrant {
+            id,
+            agent_id,
+            runner_id,
+            variable,
+            grant,
+        } => {
+            agent(db, &agent_id).await?;
+            if !safe_variable(&variable) {
+                return Err(Error("invalid-input"));
+            }
+            let runner = runner_id.to_string();
+            let secret = id.to_string();
+            if grant {
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM environment_secrets s,remote_runners r WHERE s.id=? AND NOT s.revoked AND r.id=? AND r.token_digest IS NOT NULL)")
+                    .bind(&secret).bind(&runner).fetch_one(&mut *db).await? {return Err(Error("session-access-denied"));}
+                if sqlx::query("INSERT OR IGNORE INTO environment_grants(agent_id,runner_id,secret_id,variable,revision)
+                    SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM environment_grants WHERE agent_id=?1 AND runner_id<>?2)
+                    AND (SELECT count(*) FROM environment_grants WHERE agent_id=?1)<16")
+                    .bind(agent_id).bind(runner).bind(secret).bind(variable).bind(revision).execute(db).await?.rows_affected()!=1 {return Err(Error("binding-conflict"));}
+            } else if sqlx::query("DELETE FROM environment_grants WHERE agent_id=? AND runner_id=? AND secret_id=? AND variable=?")
+                .bind(agent_id).bind(runner).bind(secret).bind(variable).execute(db).await?.rows_affected()!=1 {return Err(Error("not-found"));}
+        }
         Change::Revoke { id } => {
             let id = id.to_string();
             key(db, &id).await?;
             retire_key(db, &id).await?;
         }
         Change::Binding {
+            harness,
             agent_id,
             connection_id,
             key_id,
@@ -799,6 +924,7 @@ async fn save(
             let c = connection(db, &connection_id.to_string()).await?;
             permission(db, &agent_id, &key_id.to_string(), &c).await?;
             let b = Binding {
+                harness,
                 agent_id,
                 connection_id: c.id.clone(),
                 key_id: key_id.to_string(),
@@ -812,12 +938,15 @@ async fn save(
                 levels: Json(levels),
             };
             validate(db, &b, &c, true).await?;
+            if b.enabled {
+                pricing::for_binding(db, &b).await?;
+            }
             sqlx::query(
-                "INSERT INTO agent_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
+                "INSERT INTO agent_bindings(agent_id,connection_id,key_id,destination_revision,model,effort,max_turns,seconds,budget,enabled,levels,harness) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
                  UPDATE SET connection_id=excluded.connection_id, key_id=excluded.key_id,
                  destination_revision=excluded.destination_revision, model=excluded.model,
                  effort=excluded.effort, max_turns=excluded.max_turns, seconds=excluded.seconds,
-                 budget=excluded.budget, enabled=excluded.enabled, levels=excluded.levels",
+                 budget=excluded.budget, enabled=excluded.enabled, levels=excluded.levels,harness=excluded.harness",
             )
             .bind(b.agent_id)
             .bind(b.connection_id)
@@ -830,6 +959,7 @@ async fn save(
             .bind(budget)
             .bind(enabled)
             .bind(b.levels)
+            .bind(b.harness)
             .execute(db)
             .await?;
         }
@@ -904,7 +1034,10 @@ pub async fn write(
         label(name)?;
         url(base_url)?;
     }
+    let environment = matches!(&change, Change::Environment(_));
     let candidate = match &change {
+        Change::Environment(key) if key.private_owner.is_none() => Some(key),
+        Change::Environment(_) => return Err(Error("invalid-input")),
         Change::Key(key) => Some(key),
         Change::Connection {
             key: Some(k),
@@ -927,6 +1060,7 @@ pub async fn write(
         .bind(intent)
         .execute(&mut *tx)
         .await?;
+    let mut affected = Vec::new();
     if let Some(k) = candidate {
         if k.ciphertext.split('.').count() != 5 || k.ciphertext.len() > 32768 {
             return Err(Error("invalid-envelope"));
@@ -935,10 +1069,14 @@ pub async fn write(
         if let Some(agent_id) = &k.private_owner {
             agent(&mut tx, agent_id).await?
         }
-        let existing = sqlx::query_as::<_, Key>("SELECT * FROM provider_keys WHERE id=?")
-            .bind(k.id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?;
+        let existing = sqlx::query_as::<_, Key>(if environment {
+            "SELECT * FROM environment_secrets WHERE id=?"
+        } else {
+            "SELECT * FROM provider_keys WHERE id=?"
+        })
+        .bind(k.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
         if existing.as_ref().map_or(1, |v| v.version + 1) != k.version
             || existing.is_some_and(|v| v.revoked || v.private_owner != k.private_owner)
         {
@@ -964,7 +1102,7 @@ pub async fn write(
                 operation_id: op.clone(),
                 recovery_key_id: status.key_id,
             };
-            validate_envelope(&adapter, &s, &candidate).await?;
+            validate_envelope(&adapter, &s, &candidate, environment).await?;
             Ok(candidate)
         }
         .await;
@@ -982,15 +1120,21 @@ pub async fn write(
             return Err(verified.err().unwrap_or(Error("stale-revision")));
         }
         let k = verified?;
+        if environment {
+            affected = affected_attempts(&mut tx, &k.id, None).await?;
+        }
         sqlx::query("UPDATE hive_runtime SET recovery_key_id=?")
             .bind(&k.recovery_key_id)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO provider_keys(id, name, private_owner, version, ciphertext, operation_id,
+            if environment {"INSERT INTO environment_secrets(id,name,private_owner,version,ciphertext,operation_id,recovery_key_id)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,name=excluded.name,
+                ciphertext=excluded.ciphertext,operation_id=excluded.operation_id"}
+            else {"INSERT INTO provider_keys(id, name, private_owner, version, ciphertext, operation_id,
              recovery_key_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
              version=excluded.version, name=excluded.name, ciphertext=excluded.ciphertext,
-             operation_id=excluded.operation_id",
+             operation_id=excluded.operation_id"},
         )
         .bind(k.id)
         .bind(k.name)
@@ -1002,6 +1146,18 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     }
+    match &change {
+        Change::EnvironmentRevoke { id } => {
+            affected = affected_attempts(&mut tx, &id.to_string(), None).await?
+        }
+        Change::EnvironmentGrant {
+            id,
+            agent_id,
+            grant: false,
+            ..
+        } => affected = affected_attempts(&mut tx, &id.to_string(), Some(agent_id)).await?,
+        _ => {}
+    }
     let price = save(&mut tx, change, revision).await?;
     sqlx::query("UPDATE hive_runtime SET revision=?")
         .bind(revision)
@@ -1012,11 +1168,36 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if !affected.is_empty() {
+        crate::workers::release_relays(
+            affected.iter().map(|(scope, _)| scope.id.clone()).collect(),
+        );
+    }
+    for (attempt, id) in affected {
+        crate::runtime::log_withdrawal(operation, &attempt, &id);
+    }
     if let Some(saved) = price {
         saved.record(operation, &op, owner_id, &s.company_id);
     }
     crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",operationId=%op,ownerId=owner_id,companyId=%s.company_id,resultingRevision=revision,outcome="committed",committed=true);
     Ok(json!({"operationId":op,"revision":revision}))
+}
+
+async fn affected_attempts(
+    db: &mut SqliteConnection,
+    id: &str,
+    agent: Option<&str>,
+) -> Result<Vec<(crate::runtime::Scope, String)>> {
+    let rows = sqlx::query_as(
+        "SELECT r.* FROM runtime_attempts r WHERE status IN ('starting','running')
+        AND (?1 IS NULL OR r.agent_id=?1) AND EXISTS(SELECT 1 FROM environment_grants g
+        WHERE g.agent_id=r.agent_id AND g.runner_id=r.runner_id AND g.secret_id=?2)",
+    )
+    .bind(agent)
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r, id.to_owned())).collect())
 }
 
 pub async fn settle(pool: &SqlitePool, p: &Principal, id: Uuid) -> Result<Value> {
@@ -1030,4 +1211,225 @@ pub async fn settle(pool: &SqlitePool, p: &Principal, id: Uuid) -> Result<Value>
     .execute(pool)
     .await?;
     receipt(pool, p, &id).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogRequest {
+    connection_id: Uuid,
+    key_id: Uuid,
+    agent_id: String,
+}
+
+#[derive(Deserialize)]
+struct CatalogPage {
+    models: Vec<String>,
+    next: Option<String>,
+}
+
+pub async fn catalog(
+    pool: &SqlitePool,
+    p: &Principal,
+    input: CatalogRequest,
+    op: &Operation,
+) -> Result<Value> {
+    owner(p)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let s = state(&mut tx).await?;
+    let c = connection(&mut tx, &input.connection_id.to_string()).await?;
+    let k = permission(&mut tx, &input.agent_id, &input.key_id.to_string(), &c).await?;
+    if s.paused {
+        return Err(Error("paused"));
+    }
+    if c.protocol == Protocol::ChatCompletions {
+        return Err(Error("lookup-unsupported"));
+    }
+    sqlx::query("INSERT INTO model_catalogs(connection_id,key_id,destination_revision,protocol,key_version,operation_id)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(connection_id,key_id) DO UPDATE SET operation_id=excluded.operation_id,stale=1,stale_reason='refresh-interrupted'")
+        .bind(&c.id).bind(&k.id).bind(c.destination_revision).bind(c.protocol).bind(k.version).bind(&op.id)
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO change_log(kind,subject) VALUES('provider.discovery',?)")
+        .bind(
+            json!([
+                op.id,
+                input.agent_id,
+                c.id,
+                c.destination_revision,
+                k.id,
+                k.version,
+                null
+            ])
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut models = Vec::new();
+    let mut page = 0;
+    let result: Result<Value> = async {
+    let adapter = Adapter::configured().ok_or(Error("runner-offline"))?;
+    let status = adapter.status().await?;
+    if s.recovery_key_id.as_ref() != Some(&status.key_id) || k.recovery_key_id != status.key_id {
+        return Err(Error("recovery-key-mismatch"));
+    }
+    let mut seen = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    for index in 1..=16 {
+        page=index;
+        let request = json!({"context":context(&s,&k),"ciphertext":k.ciphertext,"baseUrl":url(&c.base_url)?,
+            "operationId":op.id,"connectionId":c.id,"page":page,"expectedRevision":s.revision,"protocol":c.protocol,"cursor":cursor,"agentId":input.agent_id});
+        let result: CatalogPage =
+            tokio::time::timeout_at(deadline, adapter.call("models", Some(&request)))
+                .await
+                .map_err(|_| Error("runner-timeout"))??;
+        for id in result.models {
+            model_id(&id)?;
+            if models.len() >= 4096 || !seen.insert(id.clone()) {
+                return Err(Error("invalid-catalog"));
+            }
+            models.push(id);
+        }
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = state(&mut tx).await?;
+        let destination = connection(&mut tx, &c.id).await?;
+        let active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM model_catalogs
+            WHERE connection_id=? AND key_id=? AND operation_id=?)",
+        )
+        .bind(&c.id)
+        .bind(&k.id)
+        .bind(&op.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !active
+            || current.paused
+            || current.installation_id != s.installation_id
+            || current.revision != s.revision
+            || destination.destination_revision != c.destination_revision
+            || destination.protocol != c.protocol
+            || permission(&mut tx, &input.agent_id, &k.id, &destination)
+                .await?
+                .version
+                != k.version
+        {
+            return Err(Error("stale-revision"));
+        }
+        if result.next.is_none() {
+            sqlx::query("UPDATE model_catalogs SET models=?,stale=0,stale_reason=NULL WHERE connection_id=? AND key_id=? AND operation_id=?")
+                .bind(Json(&models)).bind(&c.id).bind(&k.id).bind(&op.id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="provider.discovery",operationId=%op.id,
+                connectionId=%c.id,agentId=%input.agent_id,keyId=%k.id,keyVersion=k.version,destinationRevision=c.destination_revision,
+                page,modelCount=models.len(),protocol=?c.protocol,expectedRevision=s.revision,observedRevision=current.revision,outcome="accepted",committed=true);
+            return Ok(json!({"models":models}));
+        }
+        cursor = result.next;
+        tx.commit().await?;
+    }
+    Err(Error("catalog-limit"))
+    }.await;
+    if let Err(error) = &result {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let observed = state(&mut tx).await?.revision;
+        let saved=sqlx::query("UPDATE model_catalogs SET stale_reason=? WHERE connection_id=? AND key_id=? AND operation_id=? AND stale")
+            .bind(error.0).bind(&c.id).bind(&k.id).bind(&op.id).execute(&mut *tx).await?.rows_affected()==1;
+        tx.commit().await?;
+        crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="provider.discovery",operationId=%op.id,
+            connectionId=%c.id,agentId=%input.agent_id,keyId=%k.id,keyVersion=k.version,protocol=?c.protocol,
+            expectedRevision=s.revision,observedRevision=observed,page,modelCount=models.len(),
+            reason=error.0,outcome="discarded",committed=saved);
+    }
+    result
+}
+
+fn safe_variable(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && [
+            "_TOKEN",
+            "_SECRET",
+            "_PASSWORD",
+            "_API_KEY",
+            "_ACCESS_KEY_ID",
+            "_SECRET_ACCESS_KEY",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
+        && ![
+            "HIVE",
+            "OPENAI",
+            "ANTHROPIC",
+            "CLAUDE",
+            "CODEX",
+            "BASH",
+            "SHELL",
+            "LD",
+            "DYLD",
+            "NODE",
+            "HTTP",
+            "HTTPS",
+            "ALL",
+            "MCP",
+            "AZURE_OPENAI",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+pub struct EnvironmentRef {
+    pub id: String,
+    pub version: i64,
+    pub revision: i64,
+    pub variable: String,
+}
+
+pub async fn environment_refs(
+    db: &mut SqliteConnection,
+    agent: &str,
+    runner: &str,
+) -> Result<Vec<EnvironmentRef>> {
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM environment_grants WHERE agent_id=? AND runner_id<>?)",
+    )
+    .bind(agent)
+    .bind(runner)
+    .fetch_one(&mut *db)
+    .await?
+    {
+        return Err(Error("runner-mismatch"));
+    }
+    let refs=sqlx::query_as::<_,EnvironmentRef>("SELECT s.id,s.version,g.revision,g.variable FROM environment_grants g
+        JOIN environment_secrets s ON s.id=g.secret_id WHERE g.agent_id=? AND g.runner_id=? ORDER BY g.variable")
+        .bind(agent).bind(runner).fetch_all(db).await?;
+    if refs.len() > 16 || refs.iter().any(|g| !safe_variable(&g.variable)) {
+        return Err(Error("invalid-environment"));
+    }
+    Ok(refs)
+}
+
+pub async fn environment_payload(
+    db: &mut SqliteConnection,
+    refs: &[EnvironmentRef],
+) -> Result<Value> {
+    let s = state(db).await?;
+    let mut items = Vec::new();
+    for grant in refs {
+        let key = sqlx::query_as::<_, Key>(
+            "SELECT * FROM environment_secrets WHERE id=? AND version=? AND NOT revoked",
+        )
+        .bind(&grant.id)
+        .bind(grant.version)
+        .fetch_one(&mut *db)
+        .await?;
+        if s.recovery_key_id.as_ref() != Some(&key.recovery_key_id) {
+            return Err(Error("recovery-key-mismatch"));
+        }
+        items.push(json!({"variable":grant.variable,"context":secret_context(&s,&key,true),"ciphertext":key.ciphertext}));
+    }
+    Ok(json!(items))
 }

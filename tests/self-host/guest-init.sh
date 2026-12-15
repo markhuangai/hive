@@ -7,8 +7,11 @@ exec </dev/console >/dev/console 2>&1
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t ext4 /dev/vda /scratch
-chmod 700 /scratch
-mkdir -m 700 /scratch/workspaces
+mkdir -m 711 /scratch/sessions
+mount --bind /scratch/sessions /scratch
+chmod 711 /scratch
+touch /etc/resolv.conf /etc/passwd /etc/group
+chmod 644 /etc/resolv.conf /etc/passwd /etc/group
 chmod 1777 /tmp
 ip link set lo up
 ip link set eth0 up
@@ -19,9 +22,8 @@ printf 'hosts: files\n' >/etc/nsswitch.conf
 hostname "$(cat /name)"
 echo "HIVE_BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
 cd /app
-export HIVE_TOOL_SOCKET=/run/tools.sock
-HIVE_TOOL_MODE=files HIVE_WORKSPACE_ROOT=/scratch/workspaces node src/workspace.ts &
 export HIVE_RUNNER_FILE=/runner.key NODE_EXTRA_CA_CERTS=/ca.pem
-export HIVE_RUNNER_URL="https://hive.test:$(cat /port)" HIVE_RUNNER_CAPACITY=1 HIVE_RUNNER_PROVIDERS=openai
-node src/remote.ts
+export HIVE_RUNNER_URL="https://hive.test:$(cat /port)" HIVE_RUNNER_CAPACITY=1
+export HIVE_HARNESS=codex HIVE_BUILD_REVISION=guest-test
+setpriv --no-new-privs node src/remote.ts
 poweroff -f

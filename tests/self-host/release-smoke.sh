@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [[ $# == 0 ]]; then
+  source=$(git rev-parse HEAD)
+  dir=${HIVE_TEST_IMAGES:-"$PWD/server/target/oci-$source"}
+  if [[ ! -d $dir ]]; then
+    bash .github/scripts/images.sh "$dir" "$source"
+  fi
+else
+  dir=${1:?tested OCI archives}
+  source=${2:?expected source}
+fi
+tmp=$(mktemp -d)
+export REGCTL_CONFIG=$tmp/regctl.json
+registry=$(docker run -d --rm -p 127.0.0.1::5000 registry@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2)
+cleanup() {
+  docker stop "$registry" >/dev/null
+  if [[ -f $REGCTL_CONFIG ]]; then unlink "$REGCTL_CONFIG"; fi
+  rmdir "$tmp"
+}
+trap cleanup EXIT
+host=$(docker port "$registry" 5000/tcp)
+[[ "$host" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+curl -fsS --retry 5 --retry-all-errors --retry-max-time 20 --max-time 3 "http://$host/v2/" >/dev/null
+regctl registry set "$host" --tls disabled
+node --input-type=module - "$host" "$dir" "$source" <<'JS'
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { digests, images } from './.github/scripts/registry.mjs';
+const [host,dir,source]=process.argv.slice(2);
+const prefix=host+'/hive';
+const record={tag:'v0.1.0-rc.0',source,images:digests(dir)};
+const server=prefix+'-server:'+record.tag;
+images(prefix,record,'preflight');
+execFileSync('regctl',['image','import',server,dir+'/server.tar']);
+assert.throws(()=>images(prefix,record,'verify'),/missing image/);
+images(prefix,record,'import',dir);
+images(prefix,record,'verify');
+assert.throws(()=>images(prefix,{...record,images:{...record.images,codex:record.images.server}},'preflight'),/Conflicting/);
+assert.throws(()=>images(prefix,{...record,images:{...record.images,codex:record.images.server}},'import',dir),/Conflicting/);
+assert.throws(()=>images(prefix,{...record,source:'different'},'verify'),assert.AssertionError);
+const stable={...record,tag:'v0.1.0'};
+images(prefix,stable,'promote');
+images(prefix,stable,'verify');
+images(prefix,stable,'stable');
+images(prefix,record,'verify');
+JS

@@ -1,11 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { isDeepStrictEqual } from 'node:util';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
-import { createParser } from 'eventsource-parser';
+import type { Session } from './session.ts';
+import { nativeStream } from './native-stream.ts';
 import { log, RunFailure, type Start } from './contract.ts';
 import { decision, hive } from './hive.ts';
 import { json, matches, read } from './http.ts';
@@ -20,32 +20,9 @@ const toolCall = z.object({
     arguments: z.record(z.string(), z.unknown()).optional(),
   }),
 });
-const message = z.object({
-  model: z.string(),
-  output_config: z.object({ effort: z.unknown().optional() }).optional(),
-  tools: z.array(z.object({ name: z.string(), type: z.string().optional() })),
-  mcp_servers: z.unknown().optional(),
-});
-
 export function exactTools(actual: string[], expected: string[]) {
   return actual.length === expected.length && expected.every((name) => actual.includes(name));
 }
-function verify(job: Start, body: Buffer) {
-  const data = message.parse(JSON.parse(body.toString('utf8')));
-  if (data.model !== job.model) throw new RunFailure('unexpected-model');
-  if (data.output_config?.effort !== (job.effort ?? undefined))
-    throw new RunFailure('unexpected-effort');
-  if (
-    data.mcp_servers !== undefined ||
-    data.tools.some((tool) => tool.type !== undefined && tool.type !== 'custom') ||
-    !exactTools(
-      data.tools.map((t) => t.name),
-      job.tools.map((t) => 'mcp__hive__' + t),
-    )
-  )
-    throw new RunFailure('unexpected-tools');
-}
-
 function headers(message: IncomingMessage, names: string[]) {
   const result: Record<string, string> = {};
   for (const name of names) {
@@ -62,6 +39,7 @@ async function mcp(
   req: IncomingMessage,
   res: ServerResponse,
   approved: (name: string, input: unknown) => boolean,
+  session?: Session,
 ) {
   const method = req.method!;
   if (!['POST', 'GET', 'DELETE'].includes(method)) return json(res, 405);
@@ -78,7 +56,7 @@ async function mcp(
       !['attachment_list', 'attachment_read'].includes(call.name)
     ) {
       const { localTool } = await import('./local-tool.ts');
-      const result = await localTool(socket, job, signal, call.name, args);
+      const result = await localTool(socket, job, signal, call.name, args, session);
       json(res, 200, { jsonrpc: '2.0', id: invocation.id, result });
       if (
         'isError' in result &&
@@ -127,6 +105,9 @@ const relayError = z.object({
     message: z.enum([
       'authorize-denied',
       'authorize-unconfirmed',
+      'missing-usage',
+      'invalid-usage',
+      'usage-unconfirmed',
       'envelope-mismatch',
       'budget-limit',
       'unexpected-retry',
@@ -146,118 +127,11 @@ const relayError = z.object({
   }),
 });
 
-const responseLimit = 16 * 1024 * 1024;
-const limitComment = 'hive:provider-response-too-large';
-const limitMarker = ': ' + limitComment + '\n';
-
-async function claudeStream(
-  job: Start,
-  upstream: IncomingMessage,
-  res: ServerResponse,
-  side: 'host' | 'local' | 'worker',
-  fail: (reason: string) => void,
-  stop?: (reason: string) => void,
-) {
-  res.writeHead(upstream.statusCode!, headers(upstream, ['content-type']));
-  res.once('close', () => upstream.destroy());
-  // Closing an oversized provider response must not abort the downstream failure notification.
-  await pipeline(
-    claudeChunks(upstream, side, (reason, byteCount) => {
-      if (byteCount !== undefined) {
-        log('warn', 'provider.stream', {
-          stage: side, byteCount, limitBytes: responseLimit, reason, outcome: 'stopped',
-        }, job);
-      }
-      fail(reason);
-    }, stop),
-    res,
-  );
-}
-
-export async function* claudeChunks(
-  upstream: AsyncIterable<Buffer>,
-  side: 'host' | 'local' | 'worker',
-  fail: (reason: string, byteCount?: number) => void,
-  stop?: (reason: string) => void,
-) {
-  // Observe stop reasons before the SDK can initiate an implicit refusal fallback.
-  const parser = createParser({
-    maxBufferSize: 1024 * 1024,
-    onComment(comment) {
-      if (side === 'worker' && comment === limitComment) {
-        fail('provider-response-too-large');
-        throw new RunFailure('provider-response-too-large');
-      }
-    },
-    onEvent(event) {
-      const data = JSON.parse(event.data);
-      if (data.type === 'error') fail('provider-stream-error');
-      if (data.type === 'message_delta' && data.delta?.stop_reason) {
-        stop?.(data.delta.stop_reason);
-        if (data.delta.stop_reason === 'refusal') fail('refusal');
-      }
-    },
-    onError() {
-      throw new RunFailure('invalid-event-stream');
-    },
-  });
-  let received = 0;
-  let fragment = '';
-  // A partial relay comment would count against the worker's buffered event until its LF arrives.
-  let markerPrefix: string | null = '';
-  let pendingCR = false;
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  for await (const chunk of upstream) {
-    received += chunk.length;
-    if (received > responseLimit) {
-      fail('provider-response-too-large', received);
-      if (side !== 'host') throw new RunFailure('provider-response-too-large');
-      // An extra blank line would dispatch any incomplete multiline event before the marker.
-      yield Buffer.from(limitMarker);
-      return;
-    }
-    const text = decoder.decode(chunk, { stream: true });
-    if (side === 'worker') {
-      let input: string = (markerPrefix ?? '') + text;
-      if (markerPrefix && !limitMarker.startsWith(input) && !input.startsWith(limitMarker)) {
-        parser.feed(markerPrefix);
-        markerPrefix = null;
-        input = text;
-      }
-      const start = Math.max(input.lastIndexOf('\n'), input.lastIndexOf('\r')) + 1;
-      const tail = input.slice(start);
-      const atLineStart: boolean = start > 0 || markerPrefix !== null;
-      markerPrefix = atLineStart && limitMarker.startsWith(tail) ? tail : null;
-      const complete = markerPrefix ? input.slice(0, start) : input;
-      if (complete) pendingCR = complete.endsWith('\r');
-      // A withheld colon confirms a bare CR, including one buffered in the previous chunk.
-      if (markerPrefix && pendingCR) {
-        parser.feed(complete + '\n');
-        pendingCR = false;
-      } else if (complete) {
-        parser.feed(complete);
-      }
-    } else {
-      parser.feed(text);
-    }
-    if (side !== 'host') {
-      yield chunk;
-      continue;
-    }
-    const end = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1;
-    if (end) {
-      yield Buffer.from(fragment + text.slice(0, end));
-      fragment = text.slice(end);
-    } else {
-      fragment += text;
-    }
-  }
-  if (markerPrefix) parser.feed(markerPrefix);
-  if (fragment) yield Buffer.from(fragment);
-}
-
 export function providerSession(socket: string, job: Start, vault: Vault, parent: AbortSignal) {
   let spent = 0;
+  let confirmedInputTokens = 0,
+    confirmedOutputTokens = 0,
+    retryCount = 0;
   let failure: string | undefined;
   let calls = 0;
   let turns = 0;
@@ -267,18 +141,61 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
   async function serve(req: IncomingMessage, res: ServerResponse) {
     const closed = new AbortController();
     const signal = AbortSignal.any([parent, closed.signal]);
-    res.once('close', () => closed.abort());
+    res.once('close', () => {
+      if (!res.writableFinished) closed.abort();
+    });
     const requestId = randomUUID();
     let submitting = false;
+    let toolCount = 0,
+      hiveToolCount = 0,
+      streamStage = 'validation',
+      providerStatus = 0;
+    const evidence = () => ({
+      routeFamily: job.harness === 'codex' ? 'responses' : 'messages',
+      toolCount,
+      hiveToolCount,
+      streamStage,
+      retryCount,
+      providerStatus,
+      priceSource: job.price?.source,
+      priceRevision: job.price?.revision,
+      rates: job.price?.rates,
+      confirmedInputTokens,
+      confirmedOutputTokens,
+      confirmedCostUsd: spent,
+    });
     try {
       const body = await read(req, 16 * 1024 * 1024);
       if (failure || signal.aborted) throw new RunFailure(failure ?? 'cancelled');
-      if (job.provider === 'claude') verify(job, body);
+      if (job.harness) {
+        const data = JSON.parse(body.toString('utf8'));
+        if (data.model !== job.model || data.stream !== true)
+          throw new RunFailure('unexpected-model');
+        const effort =
+          job.harness === 'claude' ? data.output_config?.effort : data.reasoning?.effort;
+        if (job.effort !== null && effort !== job.effort) throw new RunFailure('unexpected-effort');
+        if (data.mcp_servers || !Array.isArray(data.tools))
+          throw new RunFailure('unexpected-tools');
+        const hiveTools: string[] = [];
+        for (const tool of data.tools) {
+          if (tool.type === 'mcp') throw new RunFailure('unexpected-tools');
+          if (tool.name === 'mcp__hive' && tool.type === 'namespace' && Array.isArray(tool.tools)) {
+            for (const entry of tool.tools) hiveTools.push(entry.name);
+          } else if (tool.name?.startsWith('mcp__')) {
+            if (!tool.name.startsWith('mcp__hive__')) throw new RunFailure('unexpected-tools');
+            hiveTools.push(tool.name.slice('mcp__hive__'.length));
+          }
+        }
+        toolCount = data.tools.length;
+        hiveToolCount = hiveTools.length;
+        if (!exactTools(hiveTools, job.tools)) throw new RunFailure('unexpected-tools');
+      } else throw new RunFailure('invalid-assignment');
       if (spent >= job.budget) throw new RunFailure('budget-limit');
       if (inFlight || terminal || turns >= job.maxTurns) throw new RunFailure('unexpected-retry');
       inFlight = true;
       submitting = true;
       for (;;) {
+        streamStage = 'authorization';
         const access = authorization.parse(await decision(socket, job, signal, 'authorize'));
         if (
           access.context.secretId !== job.keyId ||
@@ -289,116 +206,104 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         const key = await vault.open(access);
         signal.throwIfAborted();
         calls++;
-        if (job.provider === 'openai') {
-          const { chatCompletion } = await import('./openai.ts');
-          const started = performance.now();
-          try {
-            const { completion, usage, details } = await chatCompletion(
-              job,
-              access.baseUrl,
-              key,
-              JSON.parse(body.toString('utf8')),
-              signal,
-            );
-            turns++;
-            spent += usage.costUsd;
-            terminal = completion.choices[0]!.finish_reason !== 'tool_calls';
-            log(
-              'info',
-              'provider.use',
-              {
-                requestId,
-                attempt: calls,
-                providerStatus: 200,
-                durationMs: Math.round(performance.now() - started),
-                effectiveEffort: job.effort ?? 'default',
-                companyId: access.context.companyId,
-                scope: access.context.privateOwner === null ? 'organization' : 'private',
-                admitted: true,
-                outcome: 'accepted',
-                ...usage,
-                ...details,
-                budget: job.budget,
-                maxTurns: job.maxTurns,
-              },
-              job,
-            );
-            return json(res, 200, { completion, usage });
-          } catch (error) {
-            if (
-              !(error instanceof ProviderFailure) ||
-              retries === 0 ||
-              (error.status !== 429 && error.status < 500)
-            )
-              throw error;
-            retries--;
-            log(
-              'warn',
-              'provider.use',
-              {
-                requestId,
-                attempt: calls,
-                providerStatus: error.status,
-                effectiveEffort: job.effort ?? 'default',
-                durationMs: Math.round(performance.now() - started),
-                outcome: 'retryable',
-                reason: error.message,
-              },
-              job,
-            );
-            await delay(1000, undefined, { signal });
-            continue;
-          }
+        streamStage = 'send';
+        let upstream;
+        try {
+          upstream = await send(
+            access,
+            key,
+            job.harness === 'codex' ? '/responses' : '/v1/messages',
+            signal,
+            body,
+            req.headers['anthropic-beta']?.toString(),
+          );
+        } catch (error) {
+          if (
+            !(error instanceof ProviderFailure) ||
+            retries === 0 ||
+            (error.status !== 429 && error.status < 500)
+          )
+            throw error;
+          retries--;
+          retryCount++;
+          log(
+            'warn',
+            'provider.use',
+            {
+              ...evidence(),
+              requestId,
+              attempt: calls,
+              providerStatus: error.status,
+              outcome: 'retryable',
+              reason: error.message,
+            },
+            job,
+          );
+          await delay(1000, undefined, { signal });
+          continue;
         }
-        const upstream = await send(
-          access,
-          key,
-          '/v1/messages',
-          signal,
-          body,
-          req.headers['anthropic-beta']?.toString(),
-        );
-        log(
-          'info',
-          'provider.use',
-          {
-            requestId,
-            attempt: calls,
-            providerStatus: upstream.statusCode,
-            effectiveEffort: job.effort ?? 'default',
-            companyId: access.context.companyId,
-            scope: access.context.privateOwner === null ? 'organization' : 'private',
-            admitted: true,
-            outcome: 'accepted',
-          },
-          job,
-        );
         turns++;
+        providerStatus = upstream.statusCode ?? 0;
+        streamStage = 'stream';
         if (!upstream.headers['content-type']?.startsWith('text/event-stream')) {
           upstream.destroy();
           throw new RunFailure('unexpected-provider-response');
         }
-        await claudeStream(
-          job,
-          upstream,
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        await pipeline(
+          nativeStream(upstream, job, async ({ usage, details }, done) => {
+            streamStage = 'usage';
+            const receipt = await hive(
+              socket,
+              job.token,
+              AbortSignal.timeout(4000),
+              'POST',
+              '/v1/usage',
+              Buffer.from(JSON.stringify({ requestId, usage })),
+            );
+            receipt.resume();
+            if (receipt.statusCode !== 204) throw new RunFailure('usage-unconfirmed');
+            spent += usage.costUsd;
+            confirmedInputTokens += usage.inputTokens;
+            confirmedOutputTokens += usage.outputTokens;
+            streamStage = 'confirmed';
+            terminal = done;
+            log(
+              'info',
+              'provider.use',
+              {
+                ...evidence(),
+                requestId,
+                attempt: calls,
+                ...usage,
+                ...details,
+                providerStatus: 200,
+                budget: job.budget,
+                admitted: true,
+                outcome: 'accepted',
+              },
+              job,
+            );
+          }),
           res,
-          job.runnerId ? 'host' : 'local',
-          (reason) => {
-            failure ??= reason;
-          },
-          (stop) => {
-            terminal = stop !== 'tool_use';
-          },
+          { signal },
         );
         break;
       }
     } catch (error) {
       if (closed.signal.aborted && !parent.aborted && !(error instanceof RunFailure)) {
-        terminal = true;
+        if (streamStage !== 'confirmed') terminal = true;
         log(
           'warn',
           'provider.use',
-          { requestId, attempt: calls, outcome: 'interrupted', reason: 'client-disconnected' },
+          {
+            ...evidence(),
+            requestId,
+            attempt: calls,
+            outcome: 'interrupted',
+            reason: 'client-disconnected',
+          },
           job,
         );
         return;
@@ -407,26 +312,13 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         error instanceof RunFailure || error instanceof ProviderFailure
           ? error.message
           : 'gateway-failed';
-      const status = error instanceof ProviderFailure ? error.status : 0;
-      if (job.provider === 'claude' && retries > 0 && (status === 429 || status >= 500)) {
-        retries--;
-        log(
-          'warn',
-          'provider.use',
-          { requestId, attempt: calls, providerStatus: status, outcome: 'retryable', reason },
-          job,
-        );
-        res.setHeader('retry-after', '1');
-        return json(res, status, {
-          type: 'error',
-          error: { type: status === 429 ? 'rate_limit_error' : 'api_error', message: reason },
-        });
-      }
+      const status = error instanceof ProviderFailure ? error.status : providerStatus;
       failure ??= reason;
       log(
         reason === 'authorize-denied' ? 'warn' : 'error',
         'provider.use',
         {
+          ...evidence(),
           requestId,
           attempt: calls,
           providerStatus: status,
@@ -440,7 +332,6 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         },
         job,
       );
-      if (job.provider === 'openai' && !res.headersSent) return json(res, 400, { reason });
       if (!res.headersSent)
         json(res, status === 401 ? 401 : 400, {
           type: 'error',
@@ -454,39 +345,37 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
   return { serve, failure: () => failure };
 }
 
-export async function gateway(
-  socket: string,
-  job: Start,
-  vault: Vault | undefined,
-  parent: AbortSignal,
-) {
+export async function gateway(socket: string, job: Start, parent: AbortSignal, session?: Session) {
   const lifetime = new AbortController();
   const signal = AbortSignal.any([parent, lifetime.signal]);
   const apiKey = randomBytes(32).toString('base64url');
   const mcpToken = randomBytes(32).toString('base64url');
-  const local = vault ? providerSession(socket, job, vault, signal) : undefined;
   let failure: string | undefined;
-  const pending: { name: string; input: unknown }[] = [];
-  function approved(name: string, input: unknown) {
-    if (failure) return false;
-    if (job.provider === 'openai') return true;
-    const index = pending.findIndex(
-      (item) => item.name === name && isDeepStrictEqual(input, item.input),
-    );
-    if (index < 0) return false;
-    pending.splice(index, 1);
-    return true;
-  }
+  const totals = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  const approved = () => !failure;
   const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
     try {
+      if (job.harness)
+        log(
+          'info',
+          'runner.bridge',
+          { stage: req.url === '/mcp' ? 'mcp' : 'inference', outcome: 'received' },
+          job,
+        );
       if (req.url === '/mcp') {
         if (!matches(req.headers.authorization, 'Bearer ' + mcpToken)) return json(res, 401);
-        const reason = await mcp(socket, job, signal, req, res, approved);
-        if (reason) failure ??= reason;
+        const reason = await mcp(socket, job, signal, req, res, approved, session);
+        if (reason === 'tool-unconfirmed') failure = reason;
         return;
       }
-      if (!matches(req.headers['x-api-key']?.toString(), apiKey)) return json(res, 401);
-      const path = job.provider === 'openai' ? '/chat/completions' : '/v1/messages';
+      const codex = job.harness === 'codex';
+      if (
+        !(codex
+          ? matches(req.headers.authorization, 'Bearer ' + apiKey)
+          : matches(req.headers['x-api-key']?.toString(), apiKey))
+      )
+        return json(res, 401);
+      const path = codex ? '/responses' : '/v1/messages';
       if (req.method !== 'POST' || req.url?.replace(/\?beta=true$/, '') !== path)
         return json(res, 404);
       if (failure)
@@ -494,8 +383,23 @@ export async function gateway(
           type: 'error',
           error: { type: 'invalid_request_error', message: failure },
         });
-      if (local) return await local.serve(req, res);
       const body = await read(req, 16 * 1024 * 1024);
+      if (job.harness) {
+        const wire = JSON.parse(body.toString('utf8'));
+        const names = (wire.tools ?? []).map((v: { name?: string }) => v.name);
+        log(
+          'info',
+          'runner.bridge',
+          {
+            stage: 'inventory',
+            outcome: 'checked',
+            activeCount: names.length,
+            capabilities: job.tools.map((t) => [t, names.includes('mcp__hive__' + t)]),
+            callCount: names.filter((n?: string) => n === 'mcp__hive').length,
+          },
+          job,
+        );
+      }
       const response = await hive(
         socket,
         job.token,
@@ -505,23 +409,97 @@ export async function gateway(
         body,
         headers(req, ['anthropic-beta']),
       );
-      if (job.provider === 'claude') {
-        if (response.headers['content-type']?.startsWith('text/event-stream')) {
-          return await claudeStream(job, response, res, 'worker', (reason) => {
-            failure ??= reason;
-          });
+      if (job.harness)
+        log(
+          response.statusCode === 200 ? 'info' : 'warn',
+          'provider.use',
+          { stage: 'worker', status: response.statusCode, outcome: 'response' },
+          job,
+        );
+      if (job.harness && response.statusCode === 200) {
+        let confirmed = false;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        try {
+          await pipeline(
+            nativeStream(response, job, ({ usage }) => {
+              confirmed = true;
+              totals.costUsd += usage.costUsd;
+              totals.inputTokens += usage.inputTokens;
+              totals.outputTokens += usage.outputTokens;
+            }),
+            res,
+            { signal },
+          );
+        } catch (error) {
+          const disconnected =
+            error instanceof Error &&
+            'code' in error &&
+            (error.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+              error.code === 'ECONNRESET' ||
+              error.code === 'EPIPE');
+          if (confirmed && disconnected) {
+            log(
+              'warn',
+              'provider.use',
+              {
+                stage: 'worker',
+                streamStage: 'confirmed',
+                outcome: 'interrupted',
+                reason: 'client-disconnected',
+              },
+              job,
+            );
+          } else {
+            failure ??= 'missing-usage';
+            log(
+              'error',
+              'provider.use',
+              {
+                stage: 'worker',
+                streamStage: confirmed ? 'confirmed' : 'stream',
+                outcome: 'interrupted',
+                reason: failure,
+              },
+              job,
+            );
+          }
+          res.destroy();
         }
+        return;
+      }
+      if (response.statusCode === 502 || response.statusCode === 504) {
+        response.resume();
+        failure ??= 'missing-usage';
+        log(
+          'error',
+          'provider.use',
+          { stage: 'worker', status: response.statusCode, outcome: 'interrupted', reason: failure },
+          job,
+        );
+        return json(res, 400, { error: { type: 'invalid_request_error', message: failure } });
+      }
+      {
         if (!response.headers['retry-after']) {
           const body = await read(response);
           const status = response.statusCode!;
-          const error = relayError.safeParse(
-            body.length ? JSON.parse(body.toString('utf8')) : null,
-          );
-          failure = error.success
+          let payload: unknown;
+          try {
+            if (body.length) payload = JSON.parse(body.toString('utf8'));
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+          }
+          const error = relayError.safeParse(payload);
+          failure ??= error.success
             ? error.data.error.message
             : !body.length && (status === 401 || status === 403)
               ? 'authorize-denied'
               : 'relay-unavailable';
+          log(
+            'warn',
+            'provider.use',
+            { stage: 'worker', status, outcome: 'denied', reason: failure },
+            job,
+          );
           res.writeHead(status, headers(response, ['content-type'])).end(body);
           return;
         }
@@ -539,14 +517,10 @@ export async function gateway(
   if (!address || typeof address === 'string') throw new RunFailure('gateway-unavailable');
   return {
     apiKey,
+    totals,
     mcpToken,
     url: 'http://127.0.0.1:' + address.port,
-    authorize(name: string, input: unknown) {
-      if (!job.tools.includes(name) || pending.length >= 128) return false;
-      pending.push({ name, input: structuredClone(input) });
-      return true;
-    },
-    failure: () => failure ?? local?.failure(),
+    failure: () => failure,
     close: () => {
       lifetime.abort();
       server.close();

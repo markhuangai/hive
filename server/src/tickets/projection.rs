@@ -419,6 +419,12 @@ impl Context<'_> {
             activities.push(detail);
         }
         let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        if row.kind=="work" && let Some(progress)=sqlx::query_scalar::<_,String>(
+            "SELECT data FROM work_progress p WHERE ticket_id=? AND (? OR EXISTS(
+              SELECT 1 FROM ticket_actions a WHERE a.ticket_id=p.ticket_id AND a.actor=? AND a.attempt_id IS NOT NULL))")
+            .bind(&row.id).bind(self.owner()).bind(self.actor().to_owned()).fetch_optional(&mut *self.db).await? {
+            data["progress"]=parse(&progress)?;
+        }
         let relations = sqlx::query_as::<_, Row>(
             "SELECT * FROM ticket_rows WHERE company_id=? AND (id=? OR parent_id=?) ORDER
              BY ready_ms,number,ticket_key",
@@ -451,5 +457,68 @@ impl Context<'_> {
         self.assistance(row, &mut data).await?;
         data["children"] = json!(children);
         Ok(data)
+    }
+}
+
+// Apply pagination only after the principal-specific projection has removed private material.
+pub(super) fn history(detail: &mut Value, page: u32) {
+    const LIMIT: usize = 8;
+    if let Some(opening) = detail["messages"].get(0).cloned() {
+        detail["openingRequest"] = opening;
+    }
+    if let Some(direction) = detail["messages"].as_array().and_then(|items| {
+        items
+            .iter()
+            .rev()
+            .find(|item| item["actor"]["kind"] == "owner")
+    }) {
+        detail["latestOwnerDirection"] = direction.clone();
+    }
+    if let Some(handoff) = detail["activities"].as_array().and_then(|items| {
+        items
+            .iter()
+            .rev()
+            .find(|item| item["kind"] == "ticket-delegated")
+    }) {
+        detail["latestDelegation"] = handoff.clone();
+    }
+    if let Some(feedback) = detail["revisions"].as_array().and_then(|items| {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| item["decision"].get("feedback"))
+    }) {
+        detail["latestReviewFeedback"] = feedback.clone();
+    }
+    if let Some(clarifications) = detail["clarifications"].as_array() {
+        detail["latestResolution"] = clarifications
+            .iter()
+            .rev()
+            .find_map(|item| item.get("resolution"))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    let mut more = false;
+    for field in [
+        "messages",
+        "activities",
+        "revisions",
+        "clarifications",
+        "children",
+        "assistanceRequests",
+        "deliveries",
+    ] {
+        if let Some(items) = detail.get_mut(field).and_then(Value::as_array_mut) {
+            let end = items
+                .len()
+                .saturating_sub((page as usize).saturating_mul(LIMIT));
+            let start = end.saturating_sub(LIMIT);
+            more |= start > 0;
+            items.truncate(end);
+            items.drain(..start);
+        }
+    }
+    if more {
+        detail["nextHistoryPage"] = json!(page.saturating_add(1));
     }
 }

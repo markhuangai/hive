@@ -4,6 +4,8 @@ status: accepted
 
 # Keep provider access on the Hive host and hand off files on Work tickets
 
+[ADR 0014](0014-native-runners.md) supersedes the execution path described here.
+
 [ADR 0012](0012-live-runtime.md) introduced an optional Claude runner. A larger company may need more execution capacity or use the same model identifier with different providers. Workers can join over HTTPS without accepting inbound connections. The owner chooses where a key may be used independently of which machine runs an assignment.
 
 ## Authorization and cost

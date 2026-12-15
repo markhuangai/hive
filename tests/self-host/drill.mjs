@@ -26,6 +26,15 @@ const { CompactEncrypt, importSPKI } = web('jose');
 const mcpVersion =
   web('./package-lock.json').packages['node_modules/@modelcontextprotocol/client'].version;
 const paid = process.argv[2] === '--trusted';
+const candidate = process.argv[2] === '--candidate';
+const revision = process.argv[3];
+const harness = candidate ? process.argv[4] : 'claude';
+if (candidate) {
+  assert.match(revision, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+  assert.ok(['codex', 'claude'].includes(harness));
+}
+const codex = harness === 'codex';
+const buildFlag = candidate ? '--no-build' : '--build';
 const operator = process.env;
 const limits = paid
   ? {
@@ -34,7 +43,7 @@ const limits = paid
       maxTurns: Number(operator.HIVE_MAX_TURNS),
       budget: Number(operator.HIVE_BUDGET_USD),
     }
-  : { model: 'claude-sonnet-4-6', seconds: 30, maxTurns: 3, budget: 1 };
+  : { model: codex ? 'gpt-5.4' : 'claude-sonnet-4-6', seconds: 30, maxTurns: 3, budget: 1 };
 if (paid) {
   assert.ok(operator.HIVE_TRUSTED_SHA && operator.HIVE_TRUSTED_SHA === process.argv[3]);
   assert.equal(operator.HIVE_PROVIDER_RETRIES, '0');
@@ -76,12 +85,29 @@ const env = {
   ...operator,
   HIVE_PORT: String(port),
   HIVE_LOG: 'info',
+  BUILDX_BUILDER: operator.BUILDX_BUILDER || 'default',
+  HIVE_SERVER_IMAGE: candidate ? 'hive-check-' + revision + ':server' : name + '-hive',
+  HIVE_RUNNER_IMAGE: candidate ? 'hive-check-' + revision + ':' + harness : name + '-runner',
+  HIVE_RUNNER_FILE: join(scratch, 'identity'),
+  HIVE_CLAUDE_SHA256:
+    codex || paid
+      ? operator.HIVE_CLAUDE_SHA256
+      : createHash('sha256').update(readFileSync(operator.HIVE_TEST_CLAUDE)).digest('hex'),
+  HIVE_CLAUDE_BINARY: operator.HIVE_TEST_CLAUDE ?? operator.HIVE_CLAUDE_BINARY,
+
   HIVE_SERVICE_GID: String(process.getgid()),
   DRILL_UID: String(process.getuid()),
   DRILL_FIXTURE: fixture,
 };
 const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compose.yaml'];
-const adapters = [...base, '-f', 'compose.runner.yaml', '--profile', 'runner'];
+const adapters = [
+  ...base,
+  '-f',
+  'compose.runner.yaml',
+  ...(codex ? [] : ['-f', 'compose.claude.yaml']),
+  '--profile',
+  'runner',
+];
 const source = paid ? adapters : [...adapters, '-f', 'tests/self-host/controlled.yaml'];
 const engine = run('docker', ['info', '--format', '{{.OperatingSystem}}']);
 assert.equal(engine.status, 0, 'Docker engine unavailable');
@@ -101,7 +127,7 @@ const remote =
     '/provider.ts',
   ]).status !== 0;
 if (remote) source.push('-f', 'tests/self-host/remote-engine.yaml');
-if (!paid) source.push('-f', 'compose.tools.yaml');
+
 const restored = [...source, '-f', 'tests/self-host/recovered.yaml'];
 const proof = [];
 
@@ -147,7 +173,7 @@ function invoke(stack, args, input, expectedFailure) {
       .map((line) => line.slice(0, 150))
       .join(' ');
     const category = result.stderr.match(
-      /(permission denied|no such file|unhealthy|cannot connect|cannot start|address already in use|failed to build|failed to solve|exit code: \d+)/i,
+      /(read-only file system|permission denied|no such file|unhealthy|cannot connect|cannot start|address already in use|failed to build|failed to solve|exit code: \d+)/i,
     )?.[0];
     throw new Error(
       'Docker ' +
@@ -176,6 +202,7 @@ function recoveryKey(filename) {
     flag: 'wx',
     mode: 0o400,
   });
+  chmodSync(path, 0o440);
   const id = createHash('sha256')
     .update(publicKey.export({ format: 'der', type: 'spki' }))
     .digest('hex');
@@ -306,7 +333,8 @@ async function configure(call, agentId, destination) {
     kind: 'connection',
     id: connectionId,
     name: 'Claude',
-    provider: 'claude',
+    provider: codex ? 'openai' : 'claude',
+    protocol: codex ? 'responses' : 'messages',
     baseUrl: destination,
     enabled: true,
     ...shared,
@@ -316,6 +344,7 @@ async function configure(call, agentId, destination) {
   await save({ kind: 'grant', id: keyId, agentId, grant: true });
   const profile = {
     kind: 'binding',
+    harness,
     agentId,
     keyId,
     connectionId,
@@ -325,6 +354,15 @@ async function configure(call, agentId, destination) {
     effort: paid ? null : 'high',
   };
   if (!paid) await save({ kind: 'support', connectionId, model: limits.model, levels: ['high'] });
+  if (!paid)
+    await save({
+      kind: 'price',
+      connectionId,
+      model: limits.model,
+      rates: { input: 1, output: 2 },
+    });
+  await setNative(call, null, true);
+  await setNative(call, agentId, true);
   await save(profile);
   if (paid) return;
   const ben = 'agent-' + randomUUID(),
@@ -347,10 +385,12 @@ async function configure(call, agentId, destination) {
     });
   }
   await save({ kind: 'grant', id: keyId, agentId: ben, grant: true });
+  await setNative(call, ben, true);
+  await setNative(call, ada, true);
   await save({
     ...profile,
     agentId: ben,
-    model: 'claude-haiku-4-5',
+    model: limits.model,
     levels: [],
     effort: null,
     maxTurns: 2,
@@ -374,7 +414,11 @@ function script(body, delayMs, handoff) {
   const steps = [];
   if (handoff) {
     steps.push(
-      { tool: 'file_write', delayMs, input: { path: handoff.name, content: handoff.text } },
+      {
+        tool: codex ? 'exec_command' : 'Bash',
+        delayMs,
+        input: { [codex ? 'cmd' : 'command']: 'printf %s ' + handoff.text + ' > ' + handoff.name },
+      },
       { tool: 'attachment_publish', input: { path: handoff.name, operationId: '$operationId' } },
     );
   }
@@ -420,37 +464,54 @@ async function verifyEffect(call, token, answer, index) {
           send.keyMatched &&
           send.model === limits.model &&
           send.effort === 'high' &&
-          send.path === '/prefix/v1/messages' &&
+          send.path === (codex ? '/prefix/responses' : '/prefix/v1/messages') &&
           send.tools.length &&
-          send.tools.includes('mcp__hive__attachment_list') &&
-          send.tools.includes('mcp__hive__attachment_read') &&
-          send.tools.includes('mcp__hive__attachment_publish') === i < 3 &&
-          send.tools.every(
-            (name) =>
-              name.startsWith('mcp__hive__ticket_') ||
-              ['mcp__hive__attachment_list', 'mcp__hive__attachment_read'].includes(name) ||
-              (i < 3 &&
-                ['file_read', 'file_write', 'attachment_publish', 'attachment_copy'].some(
-                  (tool) => name === 'mcp__hive__' + tool,
-                )),
-          ),
+          (codex
+            ? send.tools.includes('mcp__hive')
+            : send.tools.includes('mcp__hive__attachment_list') &&
+              send.tools.includes('mcp__hive__attachment_read') &&
+              send.tools.includes('mcp__hive__attachment_publish') &&
+              send.tools.includes('Bash')),
       ),
     );
   }
 }
 
-async function setFiles(call, agentId, files) {
+async function setNative(call, agentId, nativeAllowed) {
   const { revision } = await call('tool-policy');
   await call('tool-policy', {
     operationId: randomUUID(),
     expectedRevision: revision,
-    agentId,
-    files,
-    web: 'off',
-    hosts: [],
-    shell: 'off',
-    commands: [],
+    ...(agentId ? { agentId } : { instance: true }),
+    nativeAllowed,
   });
+}
+async function enrollWorker(call, stack) {
+  const registration = await call('runners', {
+    action: 'enroll',
+    name: randomUUID(),
+    operationId: randomUUID(),
+  });
+  hidden.push(registration.token);
+  if (remote) {
+    env.DRILL_IDENTITY = registration.token;
+    if (!candidate) service(stack, 'build', 'runner');
+    invoke(
+      stack,
+      ['run', '--rm', '--no-deps', '-T', '--pull', 'never', 'bootstrap'],
+      codex ? undefined : readFileSync(env.HIVE_CLAUDE_BINARY),
+    );
+  }
+  writeFileSync(env.HIVE_RUNNER_FILE, registration.token, { mode: 0o400, flag: 'wx' });
+  service(
+    stack,
+    'up',
+    '-d',
+    '--no-deps',
+    '--force-recreate',
+    remote ? '--no-build' : buildFlag,
+    'runner',
+  );
 }
 
 async function verifyHandoff(call, page, handoff) {
@@ -463,15 +524,12 @@ async function verifyHandoff(call, page, handoff) {
   const response = await page.request.get(url + '/api/' + path + '/' + file.id);
   assert.equal(response.status(), 200);
   assert.ok((await response.body()).equals(Buffer.from(handoff.text)));
-  const { toolCalls } = await call('runtime');
-  assert.ok(toolCalls.some((row) => row.tool === 'file_write' && row.outcome === 'completed'));
-  assert.ok(toolCalls.some((row) => row.tool === 'file_read' && row.outcome === 'completed'));
   return file.id;
 }
 
 async function install(browser) {
   console.log('Building isolated Compose project ' + name);
-  service(base, 'up', '-d', '--build', '--wait', 'hive');
+  service(base, 'up', '-d', buildFlag, '--wait', 'hive');
   assert.equal(service(base, 'port', 'hive', '4183'), '127.0.0.1:' + port);
   assert.equal(await hostCheck({ Host: 'invalid.example' }), 403);
   assert.equal(await hostCheck({ Origin: 'https://invalid.example' }), 403);
@@ -483,7 +541,7 @@ async function install(browser) {
     'hive',
     'sh',
     '-ec',
-    'test "$(id -u)" = 10001 && test ! -e /web && test ! -e /server && ! command -v node && ! command -v npm',
+    'test "$(id -u)" = 10001 && test ! -e /web && test ! -e /server && command -v node && ! command -v codex && ! command -v claude && test ! -e src/remote.ts',
   );
   const page = await browser.newPage();
   const code = service(base, 'exec', '-T', 'hive', 'hive', 'enroll-code');
@@ -535,15 +593,21 @@ async function runSource(browser) {
       env.DRILL_CA = service(source, 'exec', '-T', 'provider', 'cat', '/fixture/ca.pem') + '\n';
     else assert.ok(existsSync(join(fixture, 'ca.pem')));
   }
-  service(source, 'up', '-d', '--build', '--wait', 'hive', 'runner');
-  for (const svc of ['hive', 'runner']) {
+  service(source, 'up', '-d', '--wait', 'hive', 'relay');
+  await enrollWorker(call, source);
+  for (const svc of ['hive', 'relay', 'runner']) {
     const id = service(source, 'ps', '-q', svc);
     const info = JSON.parse(invoke([], ['inspect', id]))[0];
     assert.ok(info.Image.startsWith('sha256:'));
+    if (candidate) {
+      const image = svc === 'runner' ? env.HIVE_RUNNER_IMAGE : env.HIVE_SERVER_IMAGE;
+      assert.equal(info.Image, invoke([], ['image', 'inspect', '--format', '{{.Id}}', image]));
+    }
     if (svc === 'runner') {
       assert.equal(Object.keys(info.NetworkSettings.Ports).length, 0);
       assert.ok(!info.Mounts.some((m) => m.Destination === '/data'));
-    } else assert.ok(!info.Mounts.some((m) => m.Destination === '/run/secrets/recovery'));
+    } else if (svc === 'hive')
+      assert.ok(!info.Mounts.some((m) => m.Destination === '/run/secrets/recovery'));
     console.log(svc + ' image ' + info.Image);
   }
   service(
@@ -551,16 +615,15 @@ async function runSource(browser) {
     'exec',
     '-T',
     '--user',
-    '10002:10002',
+    '20000:20000',
     'runner',
     'sh',
     '-ec',
-    'test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
+    'test ! -r /run/secrets/identity && test ! -x /run/workers && test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
   );
   const config = await configure(call, agentId, destination);
   const answer = 'Confirmed ' + randomUUID();
   if (!paid) {
-    await setFiles(call, agentId, 'read_write');
     config.handoff = { name: randomUUID() + '.txt', text: randomUUID() };
     hidden.push(config.handoff.name, config.handoff.text);
     script(answer, 2500, config.handoff);
@@ -587,7 +650,7 @@ async function runSource(browser) {
         const path='/proc/'+pid+'/status';
         if(!fs.existsSync(path))return false;
         const status=fs.readFileSync(path,'utf8');
-        return /^Uid:\\s+10002\\s+10002\\s/m.test(status)&&/^Gid:\\s+10002\\s+10002\\s/m.test(status);
+        return /^Uid:\\s+20000\\s+20000\\s/m.test(status)&&/^Gid:\\s+20000\\s+20000\\s/m.test(status);
       });
       process.exit(found?0:1);
     `,
@@ -601,17 +664,18 @@ async function runSource(browser) {
     console.log('Trusted SHA ' + operator.HIVE_TRUSTED_SHA + ' limits ' + JSON.stringify(limits));
     checkLogs(source, 'hive', 'trusted');
     checkLogs(source, 'runner', 'trusted');
+    checkLogs(source, 'relay', 'trusted');
     return;
   }
   const before = await call('providers');
   config.fileId = await verifyHandoff(call, page, config.handoff);
   const snapshot = JSON.parse(cli(source, ['backup', '--output', '/snapshots/company']));
-  await setFiles(call, agentId, 'off');
+  await setNative(call, agentId, false);
   await config.save({ kind: 'grant', id: config.keyId, agentId: config.ben, grant: false });
-  service(source, 'stop', 'hive', 'runner');
+  service(source, 'stop', 'hive', 'runner', 'relay');
   checkLogs(source, 'hive', 'before');
   checkLogs(source, 'runner', 'before');
-  checkLogs(source, 'tools', 'before');
+  checkLogs(source, 'relay', 'before');
   const input = ['--input', '/snapshots/company', '--manifest-sha256', snapshot.manifestSha256];
   const report = JSON.parse(
     cli(source, ['source-report', ...input, '--output', '/snapshots/source.json']),
@@ -660,19 +724,20 @@ async function recover(browser, config, input, report, before, oldToken) {
   assert.deepEqual(after.keys, before.keys);
   assert.deepEqual(after.connections, before.connections);
   const files = async () =>
-    (await call('tool-policy')).policies.find((policy) => policy.agentId === config.agentId).files;
-  assert.equal(await files(), 'read_write');
+    (await call('tool-policy')).policies.find((policy) => policy.agentId === config.agentId)
+      .nativeAllowed;
+  assert.equal(await files(), true);
   assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
   await call('tickets', { operationId: randomUUID(), body: 'paused' }, 409);
   service(restored, 'stop', 'hive');
   cli(restored, review, recoveredPassword, 'runner-offline');
   const current = env.HIVE_RECOVERY_FILE;
   env.HIVE_RECOVERY_FILE = recoveryKey('other.pem').path;
-  service(restored, 'up', '-d', '--force-recreate', 'runner');
+  service(restored, 'up', '-d', '--force-recreate', 'relay');
   await runnerReady(restored);
   cli(restored, review, recoveredPassword, 'recovery-key-mismatch');
   env.HIVE_RECOVERY_FILE = current;
-  service(restored, 'up', '-d', '--force-recreate', 'runner');
+  service(restored, 'up', '-d', '--force-recreate', 'relay');
   await runnerReady(restored);
   cli(restored, review, recoveredPassword);
   assert.equal(requests().length, 3);
@@ -680,9 +745,9 @@ async function recover(browser, config, input, report, before, oldToken) {
   service(restored, 'up', '-d', '--wait', 'hive');
   const ready = await call('providers');
   assert.equal(ready.paused, false);
-  assert.equal(await files(), 'off');
+  assert.equal(await files(), false);
   assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
-  console.log('Work attachment bytes, digest, tool receipts and later Files withdrawal verified');
+  console.log('Work attachment bytes, digest and later native execution denial verified');
   assert.equal(ready.keys.find((k) => k.id === config.keyId).grants.includes(config.ben), false);
   assert.equal(ready.bindings.find((b) => b.agentId === config.ben).enabled, false);
   assert.equal(ready.bindings.find((b) => b.agentId === config.ada).keyId, config.personal);
@@ -690,6 +755,9 @@ async function recover(browser, config, input, report, before, oldToken) {
   const fresh = (await call('credential', { operationId: randomUUID() })).token;
   hidden.push(fresh);
   assert.ok(fresh !== oldToken);
+  env.HIVE_RUNNER_FILE = join(scratch, 'new-identity');
+  await setNative(call, config.agentId, true);
+  await enrollWorker(call, restored);
   const answer = 'Recovered ' + randomUUID();
   script(answer, 0);
   await call('tickets/NS-1/messages', {
@@ -697,15 +765,16 @@ async function recover(browser, config, input, report, before, oldToken) {
     body: 'Confirm the restored assignment',
   });
   await verifyEffect(call, fresh, answer, 1);
-  service(restored, 'stop', 'hive', 'runner');
+  service(restored, 'stop', 'hive', 'runner', 'relay');
   checkLogs(restored, 'hive', 'restored');
   checkLogs(restored, 'runner', 'restored');
+  checkLogs(restored, 'relay', 'restored');
   const reverse = JSON.parse(
     cli(restored, ['source-report', ...input, '--output', '/snapshots/reverse.json']),
   );
   assert.ok(reverse.lastSequence > reverse.cutoff);
   env.HIVE_SERVICE_FILE = previous;
-  service(source, 'up', '-d', '--force-recreate', 'runner');
+  service(source, 'up', '-d', '--force-recreate', 'relay');
   await runnerReady(source);
   cli(
     source,
@@ -745,9 +814,7 @@ async function recover(browser, config, input, report, before, oldToken) {
 async function runnerReady(stack) {
   await until(
     () =>
-      service(stack, 'logs', '--no-color', '--no-log-prefix', 'runner').includes(
-        'runner.listening',
-      ),
+      service(stack, 'logs', '--no-color', '--no-log-prefix', 'relay').includes('runner.listening'),
     20,
     'Runner did not become ready',
   );
@@ -762,6 +829,7 @@ try {
     console.log(
       'Remote Docker engine, supplying synthetic fixtures through Compose secrets and configs',
     );
+    env.DRILL_IDENTITY = 'pending-enrollment';
     env.DRILL_CA = 'waiting-for-controlled-provider';
     env.DRILL_PROVIDER = readFileSync('runners/claude/test/provider.ts', 'utf8');
     env.DRILL_EXPECTED = value;
@@ -793,7 +861,7 @@ try {
     try {
       service(cleanup, 'down', '--volumes', '--remove-orphans');
       if (cleanup === restored) service(source, 'down', '--volumes', '--remove-orphans');
-      for (const suffix of ['hive', 'runner', 'tools']) {
+      for (const suffix of ['hive', 'runner']) {
         const image = name + '-' + suffix;
         if (run('docker', ['image', 'inspect', image]).status === 0)
           invoke([], ['image', 'rm', image]);

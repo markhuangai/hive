@@ -22,6 +22,7 @@ test('owner enrolls independent workers and can revoke only one after restart', 
   });
   await runners.getByRole('button', { name: 'Revoke Studio' }).click();
   await expect(runners.getByRole('alert')).toContainText('could not confirm revocation');
+  await expect(runners.getByRole('button', { name: 'Revoke Office' })).toBeEnabled();
   await page.unroute('**/api/runners');
   const cookies = await page.context().cookies();
   await page.context().clearCookies();

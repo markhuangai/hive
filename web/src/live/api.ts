@@ -130,7 +130,13 @@ export async function request<T>(
       method: body ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
-      signal: AbortSignal.timeout(path === '/api/providers/pricing' ? 20_000 : 10_000),
+      signal: AbortSignal.timeout(
+        path === '/api/providers/models'
+          ? 25_000
+          : path === '/api/providers/pricing'
+            ? 20_000
+            : 10_000,
+      ),
       headers: {
         'content-type': 'application/json',
         'x-operation-id': operationId,

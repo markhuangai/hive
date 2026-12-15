@@ -4,7 +4,6 @@ use crate::{
     diagnostics::{Operation, runtime_event},
     providers::Error,
     runtime::Scope,
-    tool_policy::{self, Policy},
 };
 use axum::{
     Extension, Json, Router,
@@ -21,12 +20,7 @@ use uuid::Uuid;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Error>;
 
-pub async fn tools(
-    db: &mut SqliteConnection,
-    key: &str,
-    kind: &str,
-    policy: &Policy,
-) -> Result<Vec<&'static str>> {
+pub async fn tools(db: &mut SqliteConnection, key: &str, kind: &str) -> Result<Vec<&'static str>> {
     let mut tools = vec![];
     if matches!(kind, "assignment" | "review")
         && sqlx::query_scalar::<_, bool>("SELECT kind='work' FROM tickets WHERE ticket_key=?")
@@ -35,12 +29,10 @@ pub async fn tools(
             .await?
     {
         tools.extend(["attachment_list", "attachment_read"]);
-        if policy.files_read() && kind == "assignment" {
+        if kind == "assignment" {
             tools.push("attachment_publish");
         }
-        if policy.files_write() {
-            tools.push("attachment_copy");
-        }
+        tools.push("attachment_copy");
     }
     Ok(tools)
 }
@@ -120,9 +112,19 @@ pub async fn list(
     op: &Operation,
 ) -> Result<Value> {
     let mut tx = pool.begin().await?;
-    access(&mut tx, key, p, scope, op).await?;
+    metadata(&mut tx, key, p, scope, op).await
+}
+
+pub async fn metadata(
+    tx: &mut SqliteConnection,
+    key: &str,
+    p: &Principal,
+    scope: Option<&Scope>,
+    op: &Operation,
+) -> Result<Value> {
+    access(tx, key, p, scope, op).await?;
     let files=sqlx::query_as::<_,File>("SELECT id,name,size,digest,uploader,claim_id FROM ticket_attachments WHERE ticket_key=? ORDER BY rowid")
-        .bind(key).fetch_all(&mut *tx).await?;
+        .bind(key).fetch_all(tx).await?;
     runtime_event!(op,tracing::Level::INFO,event="ticket.attachment",operationId=%op.id,ticketKey=key,executionAttemptId=scope.map(|s|s.id.as_str()),outcome="listed",activeCount=files.len());
     Ok(json!({"attachments":files}))
 }
@@ -221,7 +223,11 @@ async fn transfer(
     request: Request,
 ) -> Result<Value> {
     scope.check(db).await?;
-    let policy = tool_policy::current(db, scope).await?;
+    if scope.runner_id.is_none()
+        || !crate::tool_policy::native_allowed(db, &scope.agent_id, &scope.ticket_key).await?
+    {
+        return Err(Error("attachment-denied"));
+    }
     let key = &scope.ticket_key;
     let Request::Publish {
         operation_id,
@@ -232,7 +238,7 @@ async fn transfer(
         let Request::Copy { attachment_id } = request else {
             unreachable!()
         };
-        if !scope.permits("attachment_copy") || !policy.files_write() {
+        if !scope.permits("attachment_copy") {
             return Err(Error("attachment-denied"));
         }
         let file = contents(db, key, attachment_id).await?;
@@ -240,7 +246,7 @@ async fn transfer(
             executionAttemptId=%scope.id,attachmentId=%attachment_id,byteCount=file.bytes.len(),outcome="copy-authorized");
         return Ok(json!({"data":STANDARD.encode(file.bytes)}));
     };
-    if !scope.permits("attachment_publish") || !policy.files_read() ||
+    if !scope.permits("attachment_publish") ||
         !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM tickets t JOIN ticket_actions a ON a.ticket_id=t.id WHERE t.kind='work' AND t.ticket_key=? AND t.assignee_id=? AND a.kind='assignment' AND a.attempt_id=?)")
             .bind(key).bind(&scope.agent_id).bind(&scope.claim_id).fetch_one(&mut *db).await? {
         return Err(Error("attachment-denied"));

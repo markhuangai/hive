@@ -4,10 +4,10 @@ services:
     read_only: false
     secrets: !override
       - source: service
-        uid: "10001"
         gid: "10001"
+        uid: "10001"
         mode: 0400
-  runner:
+  relay:
     read_only: false
     volumes: !override
       - sockets:/run/hive
@@ -16,9 +16,36 @@ services:
         target: /run/ca.pem
     secrets: !override
       - source: service
+        uid: "10001"
         mode: 0400
       - source: recovery
+        uid: "10001"
         mode: 0400
+  bootstrap:
+    image: ${HIVE_RUNNER_IMAGE:?provide the test worker image}
+    network_mode: none
+    cap_drop: [ALL]
+    secrets: [identity]
+    volumes:
+      - private:/private
+      - binaries:/usr/local/bin
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cp /run/secrets/identity /private/identity.new
+        mv /private/identity.new /private/identity
+        if [ "$$HIVE_HARNESS" = claude ]; then
+          cat > /usr/local/bin/claude.new
+          chmod 0555 /usr/local/bin/claude.new
+          mv /usr/local/bin/claude.new /usr/local/bin/claude
+        fi
+  runner:
+    secrets: !override []
+    volumes: !override
+      - workers:/run/workers:ro
+      - private:/run/secrets:ro
+      - binaries:/usr/local/bin:ro
   provider:
     user: "0:0"
     volumes: !override []
@@ -37,5 +64,10 @@ secrets:
     environment: DRILL_SERVICE
   recovery: !override
     environment: DRILL_RECOVERY
+  identity: !override
+    environment: DRILL_IDENTITY
   expected:
     environment: DRILL_EXPECTED
+volumes:
+  private:
+  binaries:

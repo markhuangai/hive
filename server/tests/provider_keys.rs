@@ -20,7 +20,7 @@ async fn forged_references_and_private_grants_fail_without_a_runner() {
         c.service.post("/api/providers", input)
     };
     assert_eq!(write(0,"connection",json!({"id":endpoint,"name":"Team","provider":"claude","baseUrl":"https://example.org","enabled":true})).await.status(),200);
-    assert_eq!(write(1,"binding",json!({"agentId":c.ids["Ben"],"connectionId":endpoint,"keyId":secret,"model":"example","maxTurns":4,"seconds":10,"budget":1.0,"enabled":true})).await.status(),403);
+    assert_eq!(write(1,"binding",json!({"harness":"claude","agentId":c.ids["Ben"],"connectionId":endpoint,"keyId":secret,"model":"example","maxTurns":4,"seconds":10,"budget":1.0,"enabled":true})).await.status(),403);
     assert_eq!(
         write(
             1,
@@ -58,7 +58,7 @@ async fn grants_are_per_identity_and_destination_even_after_rotation() {
     edit(&c, connection(url), 200).await;
     let grant =
         |id, agent: &str, grant| json!({"kind":"grant","id":id,"agentId":agent,"grant":grant});
-    let profile = |agent: &str, key| json!({"kind":"binding","agentId":agent,"connectionId":endpoint,"keyId":key,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
+    let profile = |agent: &str, key| json!({"kind":"binding","harness":"claude","agentId":agent,"connectionId":endpoint,"keyId":key,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
     edit(&c, profile(ben, shared), 403).await;
     edit(&c, grant(private, rowan, true), 403).await;
     for key in [shared, private] {
@@ -77,6 +77,7 @@ async fn grants_are_per_identity_and_destination_even_after_rotation() {
         200,
     )
     .await;
+    edit(&c,json!({"kind":"price","connectionId":endpoint,"model":"model-a","rates":{"input":1,"output":2}}),200).await;
     for who in [ben, rowan] {
         edit(&c, grant(shared, who, true), 200).await;
         edit(&c, profile(who, shared), 200).await;
@@ -205,7 +206,8 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
     assert!(found["levels"].as_array().unwrap().contains(&json!("high")));
     assert_eq!(sends(), 2);
     assert_eq!(c.work("Ben").await["now"], json!([]));
-    let mut profile = json!({"kind":"binding","agentId":ben,"connectionId":connection,"keyId":shared,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
+    edit(&c,json!({"kind":"price","connectionId":connection,"model":"model-a","rates":{"input":1,"output":2}}),200).await;
+    let mut profile = json!({"kind":"binding","harness":"claude","agentId":ben,"connectionId":connection,"keyId":shared,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
     edit(&c, profile.clone(), 200).await;
     for (field, value) in [
         ("maxTurns", json!(0)),
@@ -231,6 +233,8 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
     assert_eq!(c.service.post(model, lookup.clone()).await.status(), 409);
     create["enabled"] = json!(true);
     create["provider"] = json!("openai");
+    create["protocol"] = json!("responses");
+    profile["harness"] = json!("codex");
     edit(&c, create, 200).await;
     let revision = state(&c).await["connections"][0]["destinationRevision"].clone();
     edit(&c,json!({"kind":"approve","id":shared,"connectionId":connection,"destinationRevision":revision}),200).await;
@@ -243,8 +247,7 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
         200,
     )
     .await;
-    edit(&c, profile, 200).await;
-    assert_eq!(state(&c).await["bindings"][0]["reason"], "price-required");
+    edit(&c, profile.clone(), 409).await;
     for rates in [
         json!({"input":-1,"output":5}),
         json!({"input":1,"output":2,"tiers":[{"size":10,"input":3,"output":3},{"size":5,"input":4,"output":6}]}),
@@ -257,6 +260,7 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
         .await;
     }
     edit(&c,json!({"kind":"price","connectionId":connection,"model":"model-a","rates":{"input":0,"output":0}}),200).await;
+    edit(&c, profile, 200).await;
     assert!(state(&c).await["bindings"][0]["reason"].is_null());
     assert_eq!(c.service.post(model, lookup).await.status(), 409);
     assert_eq!(sends(), 2);
@@ -391,7 +395,7 @@ async fn prices_follow_the_accepted_alias_and_destination_without_removing_overr
         .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
         .await;
     let id = Uuid::new_v4();
-    let connection = |base: &str| json!({"kind":"connection","id":id,"name":"Gateway","baseUrl":base,"provider":"openai","enabled":true});
+    let connection = |base: &str| json!({"kind":"connection","id":id,"name":"Gateway","baseUrl":base,"provider":"openai","protocol":"responses","enabled":true});
     let base = ready["url"].as_str().unwrap();
     edit(&c, connection(base), 200).await;
     let lookup = "/api/providers/pricing";
@@ -464,4 +468,202 @@ async fn prices_follow_the_accepted_alias_and_destination_without_removing_overr
     edit(&c, connection(&format!("{base}/replacement")), 200).await;
     assert_eq!(state(&c).await["prices"], json!([]));
     edit(&c, price(&refreshed, "wire/alias"), 409).await;
+}
+
+#[tokio::test]
+async fn native_binding_pins_the_protocol_and_requires_a_price() {
+    let mut r = Runner::start();
+    let ready = r.read();
+    let mut c = Company::new().await;
+    let env = serde_json::from_value(ready["env"].clone()).unwrap();
+    c.service.restart_with(&env).await;
+    let key = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let agent = &c.ids["Ben"];
+    edit(&c, r.envelope(&state(&c).await, key, Some(agent), 1), 200).await;
+    edit(&c,json!({"kind":"connection","id":id,"name":"Gateway","provider":"claude","protocol":"messages","baseUrl":ready["url"],"enabled":true}),200).await;
+    edit(
+        &c,
+        json!({"kind":"approve","id":key,"connectionId":id,"destinationRevision":2}),
+        200,
+    )
+    .await;
+    let binding = |harness: &str| json!({"kind":"binding","agentId":agent,"connectionId":id,"keyId":key,"harness":harness,"model":"alias","enabled":true,"maxTurns":3,"seconds":60,"budget":1});
+    edit(&c, binding("codex"), 409).await;
+    edit(&c, binding("claude"), 409).await;
+    edit(
+        &c,
+        json!({"kind":"price","connectionId":id,"model":"alias","rates":{"input":0,"output":0}}),
+        200,
+    )
+    .await;
+    edit(&c, binding("claude"), 200).await;
+    assert_eq!(state(&c).await["bindings"][0]["harness"], "claude");
+}
+
+#[tokio::test]
+async fn model_catalog_replaces_complete_pages_only_for_the_approved_destination() {
+    let mut r = Runner::start();
+    let ready = r.read();
+    let mut c = Company::new().await;
+    let env = serde_json::from_value(ready["env"].clone()).unwrap();
+    c.service.restart_with(&env).await;
+    let key = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let agent = c.ids["Ben"].clone();
+    edit(&c, r.envelope(&state(&c).await, key, Some(&agent), 1), 200).await;
+    let mut destination = json!({"kind":"connection","id":id,"name":"Gateway","provider":"claude","protocol":"messages","baseUrl":format!("{}/prefix",ready["url"].as_str().unwrap()),"enabled":true});
+    edit(&c, destination.clone(), 200).await;
+    let request = json!({"agentId":agent,"connectionId":id,"keyId":key});
+    let route = "/api/providers/models";
+    assert_eq!(c.service.post(route, request.clone()).await.status(), 403);
+    edit(
+        &c,
+        json!({"kind":"approve","id":key,"connectionId":id,"destinationRevision":2}),
+        200,
+    )
+    .await;
+    let dir = std::path::Path::new(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
+    std::fs::write(dir.join("script.json"),r#"[{"page":{"data":[{"id":"a"}],"has_more":true,"last_id":"a"}},{"page":{"data":[{"id":"vendor/b"}],"has_more":false}},{"page":{"data":[{"id":"c"}],"has_more":true,"last_id":"c"}},{"status":503}]"#).unwrap();
+    let response = c.service.post(route, request.clone()).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["models"],
+        json!(["a", "vendor/b"])
+    );
+    let requests = std::fs::read_to_string(dir.join("requests.jsonl")).unwrap();
+    assert!(requests.contains("/prefix/v1/models?after_id=a"));
+    assert!(
+        requests
+            .lines()
+            .all(|line| serde_json::from_str::<Value>(line).unwrap()["keyMatched"] == true)
+    );
+    assert_eq!(c.service.post(route, request).await.status(), 409);
+    c.service.restart_with(&env).await;
+    let saved = state(&c).await;
+    assert_eq!(saved["catalogs"][0]["models"], json!(["a", "vendor/b"]));
+    assert_eq!(saved["catalogs"][0]["stale"], true);
+    assert_eq!(saved["catalogs"][0]["staleReason"], "runner-rejected");
+    destination["baseUrl"] = ready["url"].clone();
+    edit(&c, destination, 200).await;
+    assert_eq!(state(&c).await["catalogs"], json!([]));
+}
+
+#[tokio::test]
+async fn model_catalog_rotation_fences_an_in_flight_responses_page() {
+    let mut r = Runner::start();
+    let ready = r.read();
+    let mut c = Company::new().await;
+    let env = serde_json::from_value(ready["env"].clone()).unwrap();
+    c.service.restart_with(&env).await;
+    let key = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let agent = &c.ids["Ben"];
+    edit(&c, r.envelope(&state(&c).await, key, Some(agent), 1), 200).await;
+    edit(&c,json!({"kind":"connection","id":id,"name":"Responses","provider":"openai","protocol":"responses","baseUrl":ready["url"],"enabled":true}),200).await;
+    edit(
+        &c,
+        json!({"kind":"approve","id":key,"connectionId":id,"destinationRevision":2}),
+        200,
+    )
+    .await;
+    let dir = std::path::Path::new(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
+    std::fs::write(
+        dir.join("script.json"),
+        r#"[{"hold":true,"page":{"data":[{"id":"old"}],"has_more":true,"last_id":"old"}}]"#,
+    )
+    .unwrap();
+    let log = dir.join("requests.jsonl");
+    let request = json!({"agentId":agent,"connectionId":id,"keyId":key});
+    let (response, ()) = tokio::join!(c.service.post("/api/providers/models", request), async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while std::fs::read_to_string(&log).unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        edit(&c, r.envelope(&state(&c).await, key, Some(agent), 2), 200).await;
+        std::fs::write(dir.join("release"), "").unwrap();
+    });
+    assert_eq!(response.status(), 409);
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(log).unwrap()).unwrap();
+    assert_eq!(sent["path"], "/models");
+    assert_eq!(sent["keyMatched"], true);
+    assert_eq!(state(&c).await["catalogs"], json!([]));
+}
+
+#[tokio::test]
+async fn session_secrets_are_write_only_and_bound_to_a_runner_and_agent() {
+    let mut r = Runner::start();
+    let ready = r.read();
+    let mut c = Company::new().await;
+    c.service
+        .restart_with(&serde_json::from_value(ready["env"].clone()).unwrap())
+        .await;
+    let agent = &c.ids["Ben"];
+    let key = Uuid::new_v4();
+    let mut wrong = r.envelope(&state(&c).await, key, None, 1);
+    wrong["kind"] = json!("environment");
+    edit(&c, wrong, 409).await;
+    let secret = r.environment(&state(&c).await, key, 1);
+    edit(&c, secret.clone(), 200).await;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(c.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let pinned = async || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT recovery_key_id FROM hive_runtime")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let expected = pinned().await;
+    assert!(expected.is_some());
+    let other = Uuid::new_v4();
+    edit(&c, r.envelope(&state(&c).await, other, None, 1), 200).await;
+    edit(&c, json!({"kind":"revoke","id":other}), 200).await;
+    assert_eq!(pinned().await, expected);
+    let runner = c
+        .service
+        .post(
+            "/api/runners",
+            json!({"action":"enroll","operationId":Uuid::new_v4(),"name":"Local"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let grant = |name: &str| json!({"kind":"environmentGrant","agentId":agent,"runnerId":runner["id"],"id":key,"variable":name,"grant":true});
+    for name in [
+        "PATH",
+        "BASH_ENV",
+        "LD_PRELOAD",
+        "OPENAI_API_KEY",
+        "HIVE_SERVICE_KEY",
+        "ANTHROPIC_API_KEY",
+        "HTTPS_PROXY",
+        "NODE_OPTIONS",
+        "GIT_SSH_COMMAND",
+    ] {
+        edit(&c, grant(name), 422).await;
+    }
+    edit(&c, grant("PROJECT_TOKEN"), 200).await;
+    edit(&c, grant("PROJECT_TOKEN"), 409).await;
+    let saved = state(&c).await;
+    assert_eq!(saved["environment"][0]["version"], 1);
+    assert_eq!(saved["environmentGrants"][0]["variable"], "PROJECT_TOKEN");
+    assert!(
+        !saved
+            .to_string()
+            .contains(secret["ciphertext"].as_str().unwrap())
+    );
+    edit(&c, r.environment(&saved, key, 2), 200).await;
+    assert_eq!(state(&c).await["environment"][0]["version"], 2);
+    edit(&c, json!({"kind":"environmentRevoke","id":key}), 200).await;
+    assert!(pinned().await.is_none());
+    assert_eq!(state(&c).await["environmentGrants"], json!([]));
+    edit(&c, grant("PROJECT_TOKEN"), 403).await;
 }

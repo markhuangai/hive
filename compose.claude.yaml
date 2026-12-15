@@ -1,0 +1,14 @@
+services:
+  runner:
+    image: ${HIVE_RUNNER_IMAGE:-hive-runner:local-claude}
+    build:
+      target: claude
+    environment:
+      HIVE_CLAUDE_SHA256: ${HIVE_CLAUDE_SHA256:?provide the verified Claude checksum}
+    volumes:
+      - type: bind
+        source: ${HIVE_CLAUDE_BINARY:?provide the verified Claude executable}
+        target: /usr/local/bin/claude
+        read_only: true
+        bind:
+          create_host_path: false

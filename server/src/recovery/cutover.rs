@@ -58,6 +58,7 @@ struct Report {
     receipts: Vec<(String, String, String)>,
     events: Vec<(String, String, i64)>,
     keys: Vec<Key>,
+    environment: Vec<Key>,
     grants: Vec<(String, String)>,
     destinations: Vec<Destination>,
     approvals: Vec<(String, String, i64)>,
@@ -147,6 +148,7 @@ pub(super) async fn report(
         events:sqlx::query_as("SELECT attempt_id,kind,at FROM runtime_events WHERE attempt_id IN
             (SELECT subject FROM change_log WHERE kind='runtime_events.insert' AND seq>?) ORDER BY id")
             .bind(m.cutoff).fetch_all(&mut *tx).await?,
+        environment:sqlx::query_as("SELECT id,version,revoked,private_owner,operation_id,recovery_key_id FROM environment_secrets ORDER BY id").fetch_all(&mut *tx).await?,
         keys:sqlx::query_as("SELECT id,version,revoked,private_owner,operation_id,recovery_key_id FROM provider_keys ORDER BY id").fetch_all(&mut *tx).await?,
         grants:sqlx::query_as("SELECT key_id,agent_id FROM provider_grants ORDER BY key_id,agent_id").fetch_all(&mut *tx).await?,
         destinations:sqlx::query_as("SELECT id,destination_revision,enabled FROM provider_connections ORDER BY id").fetch_all(&mut *tx).await?,
@@ -198,6 +200,28 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
             count += 1;
         }
     }
+    for key in sqlx::query_as::<_, Key>("SELECT * FROM environment_secrets WHERE NOT revoked")
+        .fetch_all(&mut *tx)
+        .await?
+    {
+        if disable
+            || !report.environment.iter().any(|k| {
+                k.id == key.id
+                    && !k.revoked
+                    && k.version == key.version
+                    && k.operation_id == key.operation_id
+                    && k.recovery_key_id == key.recovery_key_id
+            })
+        {
+            count +=
+                sqlx::query("UPDATE environment_secrets SET revoked=1,ciphertext=NULL WHERE id=?")
+                    .bind(&key.id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+        }
+    }
+    providers::release_unused_key(&mut tx).await?;
     let destinations: Vec<Destination> =
         sqlx::query_as("SELECT * FROM provider_connections WHERE enabled")
             .fetch_all(&mut *tx)
@@ -260,15 +284,15 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
     for change in &report.changes {
         if matches!(
             change.kind.as_str(),
-            "tool_policy.insert" | "tool_policy.update"
+            "tool_policy.insert" | "tool_policy.update" | "tool_policy.saved"
         ) {
             if let Some(key) = change.subject.strip_prefix("ticket:") {
                 count+=sqlx::query(r#"INSERT OR IGNORE INTO tool_policies(id,ticket_key,policy)
                     SELECT ?,ticket_key,'{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
                     FROM tickets WHERE ticket_key=?"#).bind(&change.subject).bind(key).execute(&mut *tx).await?.rows_affected();
             }
-            count += sqlx::query(r#"UPDATE tool_policies SET policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
-              WHERE id=? AND (policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
+            count += sqlx::query(r#"UPDATE tool_policies SET native_allowed=0,policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
+              WHERE id=? AND (native_allowed OR policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
                 .bind(&change.subject).execute(&mut *tx).await?.rows_affected();
         }
         if change.kind.starts_with("model_prices.") || change.kind.starts_with("capabilities.") {
@@ -367,7 +391,7 @@ pub(super) async fn resume(pool: &SqlitePool, digest: &str, op: &Operation) -> R
             && outstanding(pool).await?.is_empty(),
         "reconcile-before-resume",
     )?;
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM provider_approvals)")
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM provider_approvals) OR EXISTS(SELECT 1 FROM environment_secrets WHERE NOT revoked)")
         .fetch_one(pool)
         .await?
     {

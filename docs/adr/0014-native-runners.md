@@ -1,0 +1,40 @@
+---
+status: accepted
+---
+
+# Run fresh CLI sessions on enrolled workers
+
+This decision supersedes the execution paths in [0012](0012-live-runtime.md) and [0013](0013-agent-execution.md). It preserves [ticket scheduling](0011-ticket-workflow.md), [Question privacy](0002-conversation-tickets.md) and [direct-manager approval](0003-direct-manager-approval.md).
+
+## Execution and authority
+
+A worker stays online between attempts. Each attempt gets a new process, identity, home and workspace. Run one CLI variant per worker and configure concurrency separately from agent Scale. The server matches the build revision and worker protocol before assigning work. Use a dedicated worker socket locally and verified HTTPS remotely.
+
+```mermaid
+flowchart LR
+  W[Worker] -->|Poll and report| H[Hive]
+  H -->|Authorized ticket brief| W
+  W -->|Start fresh process| C[Claude Code or Codex]
+  C -->|Scoped requests| W
+  W -->|Progress and selected files| H
+  H -->|Authorize each inference| R[Host relay]
+  R -->|Provider key| P[Approved endpoint]
+```
+
+Distinct Linux user IDs leave other processes’ command lines visible through procfs. Require Landlock filesystem enforcement for each unprivileged CLI and its descendants, including a real enforcement check before advertising capacity. Keep the reaper outside those restrictions. Refuse startup if existing scratch data cannot be attributed to a stopped session. Manual operation and the host relay have no Landlock dependency.
+
+Claude Code uses Messages and Codex uses Responses. Keep Chat Completions settings visible for migration. Pause migrated profiles until the owner reviews the endpoint, key, price, model and native tool permissions. Earlier sandbox permissions cannot authorize unrestricted Bash. The host alone holds provider credentials. Deliver only explicitly granted environment values to a session at launch. Native commands and outbound requests can disclose those values. Isolate mutually untrusted workloads on separate hosts.
+
+A fresh session reads its instructions, decisions, approved feedback and deliverables from Hive. Save progress and confirm required uploads before handoff. Only a committed ticket operation establishes the outcome. Reconcile ambiguous effects before retrying. Release a slot after descendants exit and scratch removal succeeds. Quarantine it if either check fails.
+
+Publish the server and both runner variants together after eligible main builds. Promote tested digests manually. Install an official verified Claude binary at deployment and record the resolved version even when requesting latest.
+
+## Major-version baselines
+
+Keep published migration checksums immutable throughout a major version. A new major gets a fresh-install baseline and a separate upgrade path for every released schema of its immediate predecessor. This bounds the active chain while retaining the data transformations that an early installation needs.
+
+For v2, verify the v1 schema and migration history before writing. Apply the remaining v1 transformations for that source, migrate the data to v2 and record the v2 baseline. Require fixture tests for every released v1 schema, including data preservation and parity with a fresh v2 database, before retiring scripts from the active chain. Keep historical sources in their release tags.
+
+Refuse a v1 database on v3 before any write. Tell the operator to upgrade through v2 first. Keep the current SQLx chain intact until the first major transition.
+
+Take a stopped backup before upgrading. Restore snapshots with the matching application, schema and migration history. For rollback, restore the pre-upgrade backup with its original images in an isolated target. Keep automation paused during recovery, reconcile uncertain work and later denials, and require fresh enrollment and grants.

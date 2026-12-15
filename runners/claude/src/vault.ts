@@ -21,7 +21,15 @@ export const envelope = z.object({
   }),
   ciphertext: z.string().min(1).max(32768),
 });
-export const validate = envelope.extend({ installationId: id });
+export const environmentEnvelope = envelope.extend({
+  context: envelope.shape.context.extend({
+    privateOwner: z.null(),
+    purpose: z.literal('session-environment'),
+  }),
+});
+export const validate = z
+  .union([envelope, environmentEnvelope])
+  .and(z.object({ installationId: id }));
 
 export function loadVault(path: string) {
   const privateKey = createPrivateKey(readFileSync(path));
@@ -37,7 +45,10 @@ export function loadVault(path: string) {
   return {
     keyId,
     publicKey: spki.export({ type: 'spki', format: 'pem' }).toString(),
-    async open({ ciphertext, context }: z.infer<typeof envelope>) {
+    async open({
+      ciphertext,
+      context,
+    }: z.infer<typeof envelope> | z.infer<typeof environmentEnvelope>) {
       const { plaintext, protectedHeader } = await compactDecrypt(ciphertext, privateKey, {
         keyManagementAlgorithms: ['RSA-OAEP-256'],
         contentEncryptionAlgorithms: ['A256GCM'],

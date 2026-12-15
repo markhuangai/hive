@@ -19,6 +19,11 @@ pub struct Handoff {
     criteria: String,
     #[serde(default)]
     context: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>")]
+    attachment_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_files: Vec<String>,
 }
 
 pub(super) struct NewTicket<'a> {
@@ -291,6 +296,22 @@ impl Context<'_> {
         {
             return Err(Error::Conflict("stale-assignment"));
         }
+        if (child || row.kind != "work") && !i.attachment_ids.is_empty()
+            || row.kind != "work" && !i.required_files.is_empty()
+            || i.required_files.len() > 32
+            || i.required_files
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != i.required_files.len()
+            || i.required_files
+                .iter()
+                .any(|name| !crate::attachments::safe_name(name))
+        {
+            return Err(Error::Invalid("invalid-attachments"));
+        }
+        self.confirmed_files(&row.ticket_key, &i.attachment_ids)
+            .await?;
         let sender = self.agent(self.actor())?;
         let recipient = self.agent(&i.recipient_id.0)?;
         let direct = recipient.manager_id.as_ref() == Some(&sender.id);
@@ -313,6 +334,9 @@ impl Context<'_> {
         if !message_text(&i.criteria).is_empty() {
             brief["criteria"] = json!(text(&i.criteria, "missing-criteria")?);
         }
+        if !i.required_files.is_empty() {
+            brief["requiredFiles"] = json!(i.required_files);
+        }
         if child {
             let actor = self.actor().to_owned();
             let body = brief["outcome"].as_str().ok_or(Error::Corrupt)?.to_owned();
@@ -334,11 +358,24 @@ impl Context<'_> {
         if let Some(saved) = &row.brief {
             brief = parse(saved)?;
         }
-        let context = if message_text(&i.context).is_empty() {
-            format!("Assigned to {}", i.recipient_id.0)
-        } else {
-            text(&i.context, "invalid-context")?
-        };
+        if !i.required_files.is_empty() {
+            let mut required: Vec<String> = brief
+                .get("requiredFiles")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|_| Error::Corrupt)?
+                .unwrap_or_default();
+            for file in &i.required_files {
+                if !required.contains(file) {
+                    required.push(file.clone());
+                }
+            }
+            if required.len() > 32 {
+                return Err(Error::Invalid("invalid-attachments"));
+            }
+            brief["requiredFiles"] = json!(required);
+        }
+        let context = text(&i.context, "invalid-context")?;
         sqlx::query("UPDATE tickets SET board_id=?,assignee_id=?,status='todo',brief=? WHERE id=?")
             .bind(&board.0)
             .bind(&i.recipient_id.0)
@@ -366,6 +403,7 @@ impl Context<'_> {
                 "toBoardId": board,
                 "fromStatus": "in-progress",
                 "toStatus": "todo",
+                "attachmentIds":i.attachment_ids,
                 "context": context
             }),
         )

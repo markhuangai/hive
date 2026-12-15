@@ -1,0 +1,30 @@
+services:
+  runner:
+    profiles: [runner]
+    image: ${HIVE_RUNNER_IMAGE:-hive-runner:local-codex}
+    build:
+      context: .
+      target: codex
+      args:
+        HIVE_BUILD_REVISION: ${HIVE_BUILD_REVISION:-development}
+    environment:
+      HIVE_LOG: ${HIVE_LOG:-info}
+      HIVE_RUNNER_FILE: /run/secrets/identity
+      HIVE_RUNNER_CAPACITY: ${HIVE_RUNNER_CAPACITY:-1}
+    secrets: [identity]
+    read_only: true
+    init: true
+    ipc: none
+    pids_limit: 2048
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, KILL, SETGID, SETUID]
+    tmpfs:
+      - /tmp:mode=0700,size=${HIVE_RUNNER_TMP_SIZE:-64m}
+      - /scratch:rw,exec,nodev,nosuid,mode=0711,size=${HIVE_RUNNER_SCRATCH_SIZE:-1g}
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "4"

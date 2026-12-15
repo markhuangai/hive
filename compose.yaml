@@ -1,6 +1,11 @@
 services:
   hive:
-    build: .
+    image: ${HIVE_SERVER_IMAGE:-hive-server:local}
+    build:
+      context: .
+      target: server
+      args:
+        HIVE_BUILD_REVISION: ${HIVE_BUILD_REVISION:-development}
     environment:
       HIVE_LISTEN: 0.0.0.0:4183
       HIVE_COMPOSE_PORT: ${HIVE_PORT:-4183}

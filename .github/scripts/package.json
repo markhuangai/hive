@@ -1,0 +1,8 @@
+{
+  "name": "hive-release",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "semver": "7.8.6"
+  }
+}

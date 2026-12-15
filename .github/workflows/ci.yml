@@ -97,7 +97,17 @@ jobs:
         working-directory: server
         run: cargo build --release --locked
 
-      - name: Exercise the Claude adapter with controlled HTTPS
+      - name: Verify Landlock and concurrent native CLI sessions
+        env:
+          HIVE_SESSION_BINARY: ${{ github.workspace }}/server/target/release/hive-session
+          HIVE_TEST_CLAUDE: ${{ runner.temp }}/claude-code/claude
+        run: |
+          bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude-code"
+          bash scripts/install-claude.sh latest "$RUNNER_TEMP/claude-latest"
+          (cd "$RUNNER_TEMP/claude-latest" && sha256sum --check sha256)
+          bash tests/self-host/session-smoke.sh
+
+      - name: Exercise the host relay with controlled HTTPS
         working-directory: runners/claude
         run: npm test
 
@@ -120,6 +130,7 @@ jobs:
         run: |
           cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
           cargo test --locked --test agent_tool_permissions --test ticket_attachments --test remote_runners
+          HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" cargo test --locked --test remote_runners -- concurrent_slots enrolled_native
           cargo test --locked --test owner_access
           cargo test --locked
 
@@ -136,13 +147,19 @@ jobs:
 
       - name: Run Playwright against the production build
         working-directory: web
-        run: npm run test:e2e
+        run: HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" npm run test:e2e
 
       - name: Exercise the executable-only package and UI-only rebuild
         run: python3 scripts/check-release.py
 
       - name: Exercise a fresh Compose install and recovery
+        env:
+          HIVE_TEST_CLAUDE: ${{ runner.temp }}/claude-code/claude
+          HIVE_SESSION_BINARY: ${{ github.workspace }}/server/target/release/hive-session
         run: bash tests/self-host/compose-smoke.sh
+
+      - name: Exercise handoff between independent Linux guests
+        run: bash tests/self-host/two-host-smoke.sh
 
       - name: Retain coverage summaries
         if: always()
@@ -163,3 +180,29 @@ jobs:
           path: |
             web/test-results/**/attachments/service-log-*
             web/test-results/integration-service/**/service.jsonl*
+
+  images:
+    name: Matched images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - run: |
+          npm ci --prefix .github/scripts --ignore-scripts
+          node --test .github/scripts/*.test.mjs
+          bash .github/scripts/install-regctl.sh
+          bash tests/self-host/compose-roles.sh
+          npm ci --prefix web
+          (cd web && npx playwright install --with-deps chromium)
+          bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude"
+      - run: |
+          export HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude/claude"
+          bash .github/scripts/images.sh "$RUNNER_TEMP/images" "$GITHUB_SHA"
+          bash tests/self-host/release-smoke.sh "$RUNNER_TEMP/images" "$GITHUB_SHA"

@@ -1,0 +1,94 @@
+import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import semver from 'semver';
+
+export function history(tags) {
+  if (
+    tags.some((tag) => !/^v\d+\.\d+\.\d+(-rc\.\d+)?$/.test(tag) || !semver.valid(tag)) ||
+    new Set(tags).size !== tags.length
+  )
+    throw Error('Ambiguous release history');
+  return [...tags].sort(semver.rcompare);
+}
+
+export function candidate(tags, base) {
+  if (!semver.valid(base) || semver.prerelease(base) || semver.valid(base) !== base)
+    throw Error('Invalid release base');
+  const latest = history(tags)[0];
+  if (!latest || semver.gt(base, latest)) {
+    if (!latest || !latest.startsWith('v' + base + '-rc.')) return 'v' + base + '-rc.0';
+  }
+  const next = semver.inc(latest, semver.prerelease(latest) ? 'prerelease' : 'prepatch', 'rc');
+  if (!next || !semver.gt(next, latest)) throw Error('Release version exhausted');
+  return 'v' + next;
+}
+
+export function promotion(tags, source) {
+  if (history(tags)[0] !== source || !semver.prerelease(source))
+    throw Error('Only the latest advancing candidate can be promoted');
+  return source.split('-')[0];
+}
+
+export function changed(cwd, baseline, source) {
+  const git = (...args) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16777216 });
+  if (baseline) git('merge-base', '--is-ancestor', baseline, source);
+  const files = baseline
+    ? git('diff', '--no-renames', '--name-only', '-z', baseline, source)
+    : git('ls-tree', '-r', '--name-only', '-z', source);
+  return files
+    .split('\0')
+    .some((name) =>
+      /^(Dockerfile$|\.dockerignore$|compose[^/]*\.yaml$|server\/(src\/|migrations\/|build\.rs$|Cargo\.(toml|lock)$)|web\/(src\/|e2e\/|[^/]+\.config\.ts$|tsconfig.*\.json$|index\.html$|package(-lock)?\.json$)|runners\/claude\/(src\/|CODEX-(LICENSE|NOTICE)$|package(-lock)?\.json$)|scripts\/install-claude\.sh$)/.test(
+        name,
+      ),
+    );
+}
+
+export function verified(run, jobs, repo, sha, workflow) {
+  const names =
+    workflow === 'ci'
+      ? ['Hive CI', 'Matched images']
+      : [
+          'CodeQL analysis',
+          'Analyze (actions)',
+          'Analyze (javascript-typescript)',
+          'Analyze (rust)',
+        ];
+  return (
+    run.event === 'push' &&
+    run.head_branch === 'main' &&
+    run.head_sha === sha &&
+    run.path === '.github/workflows/' + workflow + '.yml' &&
+    run.conclusion === 'success' &&
+    run.head_repository?.full_name === repo &&
+    run.repository?.full_name === repo &&
+    names.every((name) => {
+      const named = jobs.filter((job) => job.name === name);
+      const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
+      const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
+      return (
+        matches.length === 1 && matches[0].head_sha === sha && matches[0].conclusion === 'success'
+      );
+    })
+  );
+}
+
+export function currentCandidate(main, source, reserved) {
+  return main === source || reserved?.source === source;
+}
+
+export function verifyReservation(record, target, runs, reserved) {
+  assert.equal(target, record.source, 'Release tag moved');
+  assert.deepEqual(runs, record.runs, 'Stale validation receipts');
+  if (reserved) assert.deepEqual(reserved, record, 'Conflicting reservation');
+}
+
+export function verifyPromotionRuns(recorded, validated) {
+  for (const workflow of ['ci', 'codeql']) {
+    const [id, attempt] = recorded[workflow];
+    const [current, latest] = validated[workflow];
+    assert.equal(current, id, 'Validation run changed');
+    assert.ok(latest >= attempt, 'Validation attempt regressed');
+  }
+}

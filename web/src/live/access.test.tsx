@@ -265,25 +265,11 @@ async function exerciseRunnerSettings() {
 
 async function exerciseToolSettings() {
   const area = page.getByRole('region', { name: 'Tool permissions' });
-  const modeFor = (name: string) => area.getByRole('combobox', { name, exact: true });
-  const modes = [modeFor('Files'), modeFor('Web'), modeFor('Shell')] as const;
-  const save = area.getByRole('button', { name: 'Save tool permissions' });
-  for (const mode of modes) await expect.element(mode).toHaveValue('off');
-  await modes[0].selectOptions('Read only');
-  await modes[1].selectOptions('Only listed hosts');
-  const hosts = area.getByRole('textbox', { name: /Allowed hosts/ });
-  const commands = area.getByRole('textbox', { name: /Allowed commands/ });
-  await hosts.fill('EXAMPLE.org');
-  await modes[2].selectOptions('Only listed commands');
-  await commands.fill('echo    report\nls');
-  await save.click();
-  await expect.element(area.getByText('Confirmed revision 1.')).toBeVisible();
-  await expect.element(hosts).toHaveValue('example.org');
-  await expect.element(commands).toHaveValue('echo report\nls');
-  for (const mode of modes) await mode.selectOptions('Off');
-  await save.click();
-  await expect.element(area.getByText('Confirmed revision 2.')).toBeVisible();
-  for (const mode of modes) await expect.element(mode).toHaveValue('off');
+  const button = (name: string) => area.getByRole('button', { name, exact: true });
+  await expect.element(button('Allow native execution for this agent')).toBeDisabled();
+  await button('Allow native execution for this installation').click();
+  await button('Allow native execution for this agent').click();
+  await expect.element(button('Disable native execution for this agent')).toBeEnabled();
 }
 
 async function exerciseModelSettings() {
@@ -294,9 +280,15 @@ async function exerciseModelSettings() {
   await page.getByLabelText('high', { exact: true }).click();
   await button('Save model support').click();
   await expect.element(id).not.toBeInTheDocument();
+  await button('Model pricing for Internal gateway').click();
+  await id.fill('model-b');
+  await page.getByLabelText('Input price', { exact: true }).fill('1');
+  await page.getByLabelText('Output price', { exact: true }).fill('2');
+  await button('Save custom price').click();
+  await expect.element(page.getByText(/model-b · manual/)).toBeVisible();
   await button('New connection').click();
   await page.getByLabelText('Connection name').fill('Pricing');
-  await page.getByRole('combobox', { name: 'Provider type' }).selectOptions('OpenAI-compatible');
+  await page.getByRole('combobox', { name: 'API protocol' }).selectOptions('responses');
   await page.getByLabelText('Base URL').fill(inject('providerUrl') + '/v1');
   await button('Save connection').click();
   const open = async () => {
@@ -371,20 +363,10 @@ async function exerciseRuntime(root: Agent) {
   await page.getByLabelText('Enable automation').click();
   await button('Save provider settings').click();
   await expect.element(page.getByText('Automation enabled')).toBeVisible();
-  const status = async () => {
-    const runtime = await api(
-      '/api/runtime',
-      z.object({ attempts: z.array(z.object({ status: z.string() })) }),
-    );
-    return runtime.attempts[0]?.status;
-  };
-  await expect.poll(status, { timeout: 15000 }).toBe('running');
-  await button('Refresh runs').click();
   await page.getByLabelText('Model ID').fill('draft-model');
-  await button('Cancel attempt').click();
-  await expect.poll(status, { timeout: 15000 }).toBe('cancelled');
   await button('Refresh runs').click();
-  await expect.element(button('Retry work')).toBeVisible();
+  const runtime = await api('/api/runtime', z.object({ attempts: z.array(z.unknown()) }));
+  expect(runtime.attempts).toHaveLength(0);
   await expect.element(page.getByLabelText('Model ID')).toHaveValue('draft-model');
   await button('Turn automation off').click();
   await expect.element(page.getByText('Automation off', { exact: true })).toBeVisible();

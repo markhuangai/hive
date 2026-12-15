@@ -8,10 +8,6 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    #[serde(default)]
-    pub workspace: bool,
-    #[serde(default)]
-    pub shell: bool,
     pub instance_id: String,
     pub key_id: String,
     pub public_key: String,

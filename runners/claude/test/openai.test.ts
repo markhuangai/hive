@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -8,11 +9,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment } from '../src/contract.ts';
-import { createServer } from 'node:http';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { read, json } from '../src/http.ts';
-import { runOpenAI, chatCompletion } from '../src/openai.ts';
+import { nativeStream } from '../src/native-stream.ts';
+import { send } from '../src/provider.ts';
 import { estimate, priceSchema } from '../src/pricing.ts';
 
 const price = priceSchema.parse({
@@ -109,6 +107,7 @@ async function endpoint(t: TestContext) {
 
 const job = assignment.parse({
   provider: 'openai',
+  harness: 'codex',
   price,
   attemptId: randomUUID(),
   operationId: randomUUID(),
@@ -133,136 +132,284 @@ const job = assignment.parse({
   keyId: randomUUID(),
   keyVersion: 1,
 });
-const request = {
-  model: job.model,
-  messages: [{ role: 'user', content: job.prompt }],
-  tools: [{ type: 'function', function: { name: 'ticket_read', parameters: { type: 'object' } } }],
-};
-
-test('empty relay denial preserves previous OpenAI usage', async (t) => {
+test('Responses keeps the HTTPS prefix and records usage only after completion', async (t) => {
   const provider = await endpoint(t);
-  await provider.script([{ tool: 'ticket_read' }]);
-  const mcp = new McpServer({ name: 'tickets', version: '1' });
-  mcp.registerTool('ticket_read', {}, async () => ({
-    content: [{ type: 'text', text: 'ticket' }],
-  }));
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: randomUUID,
-    enableJsonResponse: true,
-  });
-  await mcp.connect(transport);
-  let turns = 0;
-  const signal = AbortSignal.timeout(10000);
-  const server = createServer(async (req, res) => {
-    if (req.url === '/mcp') return transport.handleRequest(req, res);
-    const body = JSON.parse((await read(req)).toString());
-    if (++turns === 2) {
-      res.writeHead(403).end();
-      return;
-    }
-    json(res, 200, await chatCompletion(job, provider.origin, provider.key, body, signal));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(async () => {
-    await mcp.close();
-    server.close();
-    server.closeAllConnections();
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const result = await runOpenAI(
-    job,
-    { url: 'http://127.0.0.1:' + address.port, apiKey: randomUUID(), mcpToken: randomUUID() },
-    signal,
+  const target = {
+    baseUrl: provider.origin + '/prefix',
+    ciphertext: randomUUID(),
+    context: {
+      vaultId: randomUUID(),
+      companyId: randomUUID(),
+      secretId: randomUUID(),
+      privateOwner: null,
+      version: 1,
+      operationId: randomUUID(),
+      recoveryKeyId: 'a'.repeat(64),
+    },
+  };
+  const call = () =>
+    send(
+      target,
+      provider.key,
+      '/responses',
+      AbortSignal.timeout(10000),
+      Buffer.from(JSON.stringify({ model: job.model, input: [], stream: true })),
+    );
+  const recorded: number[] = [];
+  const response = await call();
+  await buffer(
+    nativeStream(response, job, ({ usage }) => {
+      recorded.push(usage.costUsd);
+    }),
   );
-  assert.equal(result.reason, 'authorize-denied');
-  assert.equal(turns, 2);
-  assert.deepEqual(result.usage, { inputTokens: 15, outputTokens: 8, costUsd: 62 / 1e6 });
+  assert.deepEqual(recorded, [62 / 1e6]);
+  const [request] = await provider.calls();
+  assert.equal(request.path, '/prefix/responses');
+  assert.equal(request.keyMatched, true);
+  await provider.script([{ status: 307, location: provider.origin + '/other' }]);
+  await assert.rejects(call(), /provider-redirect/);
+  assert.equal((await provider.calls()).length, 2);
 });
 
-test('a normalized HTTPS destination retains its routing prefix', async (t) => {
-  const provider = await endpoint(t);
-  const base = provider.origin.replace('127.0.0.1', 'LOCALHOST') + '/gateway';
-  await chatCompletion(job, base, provider.key, request, AbortSignal.timeout(10000));
-  assert.equal((await provider.calls())[0].path, '/gateway/chat/completions');
+test('interrupted Responses stream never records successful usage', async () => {
+  async function* incomplete() {
+    yield Buffer.from('data: {"type":"response.created"}\n\n');
+  }
+  await assert.rejects(
+    buffer(nativeStream(incomplete(), job, () => assert.fail('unexpected receipt'))),
+    /missing-usage/,
+  );
 });
 
-test('provider fixture rejects a bare key as Chat Completions authentication', async (t) => {
-  const provider = await endpoint(t);
-  const response = await fetch(provider.origin + '/chat/completions', {
-    method: 'POST',
-    headers: { authorization: provider.key },
-    body: JSON.stringify(request),
-  });
-  await response.text();
-  assert.equal((await provider.calls())[0].keyMatched, false);
-});
-
-test('simultaneous Chat Completions requests isolate HTTPS prefixes, keys, aliases and provider default effort', async (t) => {
-  const a = await endpoint(t);
-  const b = await endpoint(t);
-  const signal = AbortSignal.timeout(10000);
-  const second = { ...job, model: 'wire/model', effort: 'high' as const };
-  const [first, other] = await Promise.all([
-    chatCompletion(job, a.origin + '/prefix/v1/', a.key, request, signal),
-    chatCompletion(
-      second,
-      b.origin + '/gateway',
-      b.key,
-      { ...request, model: second.model, reasoning_effort: second.effort },
-      signal,
-    ),
-  ]);
-  assert.deepEqual(first.usage, { inputTokens: 15, outputTokens: 8, costUsd: 62 / 1e6 });
-  assert.deepEqual(other.usage, first.usage);
-  assert.deepEqual(await a.calls(), [
-    {
-      path: '/prefix/v1/chat/completions',
-      model: 'exact-alias',
-      effort: null,
-      tools: job.tools,
-      keyMatched: true,
-    },
-  ]);
-  assert.deepEqual(await b.calls(), [
-    {
-      path: '/gateway/chat/completions',
-      model: second.model,
-      effort: 'high',
-      tools: job.tools,
-      keyMatched: true,
-    },
-  ]);
-  const send = (overrides: object) =>
-    chatCompletion(job, a.origin, a.key, { ...request, ...overrides }, signal);
-  await assert.rejects(send({ model: 'wrong' }), /unexpected-model/);
-  await assert.rejects(send({ reasoning_effort: 'high' }), /unexpected-effort/);
-  await assert.rejects(send({ tools: [] }), /unexpected-tools/);
-  await assert.rejects(send({ stream: true }), /invalid-request/);
-  assert.equal((await a.calls()).length, 1);
-});
-
-test('one send rejects redirects, unsupported requests and missing usage without provider details or SDK retries', async (t) => {
-  const provider = await endpoint(t);
-  const steps = [
-    [{ status: 307, location: provider.origin + '/leak' }, 'provider-redirect'],
-    [{ status: 401, text: randomUUID() }, 'provider-authentication'],
-    [{ status: 400, param: 'reasoning_effort' }, 'unsupported-effort'],
-    [{ status: 400, param: 'tools' }, 'missing-tool-support'],
-    [{ status: 404, param: 'model' }, 'unsupported-model'],
-    [{ status: 422, param: 'other' }, 'unsupported-parameter'],
-    [{ status: 429 }, 'provider-rate-limit'],
-    [{ status: 503 }, 'provider-unavailable'],
-    [{ usage: null }, 'missing-usage'],
-    [{ usage: { prompt_tokens: 2 } }, 'invalid-usage'],
-  ] as const;
-  await provider.script(steps.map(([step]) => step));
-  for (const [, reason] of steps) {
+test('terminal usage distinguishes absent from invalid counts', async () => {
+  for (const [usage, reason] of [
+    [null, /missing-usage/],
+    [{ input_tokens: -1 }, /invalid-usage/],
+  ] as const) {
+    async function* stream() {
+      yield Buffer.from(
+        'data: ' + JSON.stringify({ type: 'response.completed', response: { usage } }) + '\n\n',
+      );
+    }
     await assert.rejects(
-      chatCompletion(job, provider.origin, provider.key, request, AbortSignal.timeout(10000)),
-      { message: reason },
+      buffer(nativeStream(stream(), job, () => assert.fail('unexpected receipt'))),
+      reason,
     );
   }
-  assert.equal((await provider.calls()).length, steps.length);
+});
+
+test('CLI disconnect after confirmed usage keeps the next turn eligible', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-receipt-'));
+  const socket = join(dir.path, 'relay.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: ' +
+        JSON.stringify({
+          type: 'response.completed',
+          response: {
+            output: [{ type: 'function_call' }],
+            usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+          },
+        }) +
+        '\n\n',
+    );
+    const timer = setInterval(() => res.write(': keepalive\n\n'), 10);
+    res.on('close', () => clearInterval(timer));
+  });
+  relay.listen(socket);
+  await once(relay, 'listening');
+  const bridge = await gateway(socket, job, new AbortController().signal);
+  try {
+    const closed = once(relay, 'connection').then(([connection]) => once(connection, 'close'));
+    const response = await fetch(bridge.url + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + bridge.apiKey },
+      body: JSON.stringify({ tools: [] }),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await Promise.race([closed, delay(1500)]);
+    assert.equal(bridge.totals.inputTokens, 12);
+    assert.equal(bridge.failure(), undefined);
+  } finally {
+    bridge.close();
+    relay.closeAllConnections();
+    relay.close();
+  }
+});
+
+test('nullable delta preserves initial Anthropic usage and confirms a tool turn', async () => {
+  async function* events() {
+    for (const event of [
+      {
+        type: 'message_start',
+        message: {
+          usage: { input_tokens: 9, cache_read_input_tokens: 4, cache_creation_input_tokens: null },
+        },
+      },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { input_tokens: null, cache_read_input_tokens: null, output_tokens: 2 },
+      },
+      { type: 'message_stop' },
+    ])
+      yield Buffer.from('data: ' + JSON.stringify(event) + '\n\n');
+  }
+  const recorded: number[] = [];
+  await buffer(
+    nativeStream(events(), { ...job, harness: 'claude', provider: 'claude' }, ({ usage }, done) => {
+      assert.equal(done, false);
+      recorded.push(usage.inputTokens);
+    }),
+  );
+  assert.deepEqual(recorded, [13]);
+});
+
+test('incomplete Responses still records billed usage once', async () => {
+  async function* events() {
+    yield Buffer.from(
+      'data: ' +
+        JSON.stringify({
+          type: 'response.incomplete',
+          response: {
+            usage: {
+              input_tokens: 8,
+              output_tokens: 4,
+              total_tokens: 12,
+              input_tokens_details: { cached_tokens: null },
+              output_tokens_details: { reasoning_tokens: null },
+            },
+          },
+        }) +
+        '\n\n',
+    );
+  }
+  const recorded: number[] = [];
+  await buffer(
+    nativeStream(events(), job, ({ usage }, done) => {
+      assert.equal(done, true);
+      recorded.push(usage.outputTokens);
+    }),
+  );
+  assert.deepEqual(recorded, [4]);
+});
+
+test('host relay accepts the next turn after a confirmed tool stream is closed', async (t) => {
+  const { createServer } = await import('node:http');
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { CompactEncrypt } = await import('jose');
+  const { providerSession } = await import('../src/gateway.ts');
+  const { loadVault } = await import('../src/vault.ts');
+  const provider = await endpoint(t);
+  await provider.script([{ tool: 'ticket_read', keepOpen: true }, {}]);
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-host-turn-'));
+  const file = join(dir.path, 'recovery');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  await writeFile(file, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  const vault = loadVault(file);
+  const context = {
+    vaultId: randomUUID(),
+    companyId: randomUUID(),
+    secretId: job.keyId,
+    privateOwner: null,
+    version: job.keyVersion,
+    operationId: randomUUID(),
+    recoveryKeyId: vault.keyId,
+  };
+  const ciphertext = await new CompactEncrypt(Buffer.from(provider.key))
+    .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', kid: vault.keyId, hive: context })
+    .encrypt(publicKey);
+  const socket = join(dir.path, 'host.sock');
+  let receipts = 0;
+  const host = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/authorize')
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ context, ciphertext, baseUrl: provider.origin }));
+    else if (req.url === '/v1/usage') {
+      receipts++;
+      res.writeHead(204).end();
+    } else res.writeHead(404).end();
+  });
+  host.listen(socket);
+  await once(host, 'listening');
+  const session = providerSession(socket, job, vault, AbortSignal.timeout(10000));
+  const finished = Promise.withResolvers<void>();
+  const relay = createServer(async (req, res) => {
+    await session.serve(req, res);
+    finished.resolve();
+  });
+  relay.listen(0, '127.0.0.1');
+  await once(relay, 'listening');
+  try {
+    const addr = relay.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const turn = () =>
+      fetch('http://127.0.0.1:' + addr.port, {
+        method: 'POST',
+        body: JSON.stringify({
+          model: job.model,
+          stream: true,
+          input: [],
+          tools: [{ name: 'mcp__hive__ticket_read' }],
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+    const first = await turn();
+    assert.equal(first.status, 200);
+    const reader = first.body!.getReader();
+    let stream = '';
+    while (!stream.includes('response.completed')) {
+      const chunk = await reader.read();
+      assert.ok(!chunk.done);
+      stream += Buffer.from(chunk.value).toString();
+    }
+    await reader.cancel();
+    await finished.promise;
+    const second = await turn();
+    assert.equal(second.status, 200);
+    await second.text();
+    assert.equal(receipts, 2);
+  } finally {
+    for (const server of [relay, host]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});
+
+test('a plain-text upstream rejection leaves a terminal relay reason', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-rejected-'));
+  const socket = join(dir.path, 'relay.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(413, { 'content-type': 'text/plain' }).end('Request too large');
+  });
+  relay.listen(socket);
+  await once(relay, 'listening');
+  const bridge = await gateway(socket, job, new AbortController().signal);
+  try {
+    const response = await fetch(bridge.url + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + bridge.apiKey },
+      body: JSON.stringify({ tools: [] }),
+    });
+    assert.equal(response.status, 413);
+    assert.equal(bridge.failure(), 'relay-unavailable');
+  } finally {
+    bridge.close();
+    relay.closeAllConnections();
+    relay.close();
+  }
 });
