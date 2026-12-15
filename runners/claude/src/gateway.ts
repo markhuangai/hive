@@ -205,6 +205,7 @@ export async function* claudeChunks(
   let fragment = '';
   // A partial relay comment would count against the worker's buffered event until its LF arrives.
   let markerPrefix: string | null = '';
+  let pendingCR = false;
   const decoder = new TextDecoder('utf-8', { fatal: true });
   for await (const chunk of upstream) {
     received += chunk.length;
@@ -227,12 +228,14 @@ export async function* claudeChunks(
       const tail = input.slice(start);
       const atLineStart: boolean = start > 0 || markerPrefix !== null;
       markerPrefix = atLineStart && limitMarker.startsWith(tail) ? tail : null;
-      if (markerPrefix) {
-        // The following colon disambiguates a bare CR even though the parser cannot see it yet.
-        const complete = input.slice(0, start);
-        if (complete) parser.feed(complete.endsWith('\r') ? complete + '\n' : complete);
-      } else {
-        parser.feed(input);
+      const complete = markerPrefix ? input.slice(0, start) : input;
+      if (complete) pendingCR = complete.endsWith('\r');
+      // A withheld colon confirms a bare CR, including one buffered in the previous chunk.
+      if (markerPrefix && pendingCR) {
+        parser.feed(complete + '\n');
+        pendingCR = false;
+      } else if (complete) {
+        parser.feed(complete);
       }
     } else {
       parser.feed(text);

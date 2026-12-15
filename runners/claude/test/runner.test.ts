@@ -2122,3 +2122,33 @@ test('Claude stream preserves ordinary split comments and enforces the limit on 
     message: 'invalid-event-stream',
   });
 });
+
+async function* streamChunks(...chunks: Buffer[]) {
+  yield* chunks;
+}
+
+for (const [event, reason] of [
+  [{ type: 'error' }, 'provider-stream-error'],
+  [{ type: 'message_delta', delta: { stop_reason: 'refusal' } }, 'refusal'],
+] as const) {
+  test(`Claude stream dispatches ${reason} before a partial comment after a bare CR`, async () => {
+    const input = Buffer.from('data: ' + JSON.stringify(event) + '\n\r:');
+    const hostFailures: string[] = [];
+    const workerFailures: string[] = [];
+    const host = claudeChunks(streamChunks(input), 'host', (value) => hostFailures.push(value));
+    const worker = claudeChunks(host, 'worker', (value) => workerFailures.push(value));
+    assert.deepEqual(await buffer(worker), input);
+    assert.deepEqual(hostFailures, [reason]);
+    assert.deepEqual(workerFailures, [reason]);
+  });
+}
+
+test('Claude stream keeps a split CRLF inside a multiline event', async () => {
+  const chunks = [
+    Buffer.from('data: {\r'),
+    Buffer.from('\n: hive:prov'),
+    Buffer.from('ider-other\ndata: "type":"ping"}\n\n'),
+  ];
+  const worker = claudeChunks(streamChunks(...chunks), 'worker', assert.fail);
+  assert.deepEqual(await buffer(worker), Buffer.concat(chunks));
+});
