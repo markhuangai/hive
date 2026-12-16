@@ -19,7 +19,7 @@ port=hive["ports"][0]
 assert port["host_ip"]=="127.0.0.1" and int(port["published"])==4183 and port["target"]==4183
 assert not hive.get("secrets") and "healthcheck" in hive
 '
-node tests/self-host/drill.mjs
+HIVE_TEST_CLAUDE=$(realpath --relative-to="$PWD" "$HIVE_TEST_CLAUDE") node tests/self-host/drill.mjs
 bash tests/self-host/remote-smoke.sh
 bash tests/self-host/compose-roles.sh
 bash tests/self-host/session-smoke.sh
