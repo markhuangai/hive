@@ -3,7 +3,7 @@ services:
     profiles: [runner]
     image: ${HIVE_RUNNER_IMAGE:-hive-runner:local-codex}
     build:
-      context: .
+      context: ..
       target: codex
       args:
         HIVE_BUILD_REVISION: ${HIVE_BUILD_REVISION:-development}

@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { chmod, chown, lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
+import { z } from 'zod';
 import { stringify } from 'smol-toml';
 import { log, RunFailure, type Start, type Result } from './contract.ts';
 
@@ -106,11 +107,34 @@ export async function createSession(slot: number) {
   }
 }
 
-export function claudePath() {
-  const version = process.argv[2] === '--claude-version' ? process.argv[3] : undefined;
-  return version && /^\d+\.\d+\.\d+$/.test(version)
-    ? '/usr/local/share/hive-cli/' + version + '/claude'
-    : '/usr/local/bin/claude';
+export function claudeVersion(args = process.argv.slice(2), env = process.env): string | undefined {
+  const [mode, version, ...extra] = args;
+  if (mode === '--portable-container') {
+    if (
+      version !== undefined ||
+      env.HIVE_HARNESS !== 'claude' ||
+      [
+        'HIVE_RUNNER_URL',
+        'HIVE_WORKER_SOCKET',
+        'HIVE_RUNNER_FILE',
+        'HIVE_RUNNER_NAME',
+        'HIVE_CLAUDE_SHA256',
+      ].some((key) => env[key] !== undefined)
+    )
+      throw new RunFailure('conflicting-portable-configuration');
+    return '2.1.347';
+  }
+  if (mode !== '--claude-version') return undefined;
+  if (extra.length) throw new RunFailure('invalid-worker-configuration');
+  return z
+    .string()
+    .regex(/^\d+\.\d+\.\d+$/)
+    .parse(version);
+}
+
+export function claudePath(args = process.argv.slice(2), env = process.env) {
+  const version = claudeVersion(args, env);
+  return version ? '/usr/local/share/hive-cli/' + version + '/claude' : '/usr/local/bin/claude';
 }
 export async function probe(harness: 'codex' | 'claude', slot = 1) {
   const session = await createSession(slot);

@@ -81,6 +81,7 @@ const password = secret(),
   recoveredPassword = secret();
 const value = paid ? readFileSync(operator.HIVE_CLAUDE_KEY_FILE, 'utf8').trim() : secret();
 const hidden = [password, recoveredPassword, value];
+const claude = operator.HIVE_TEST_CLAUDE ?? operator.HIVE_CLAUDE_BINARY;
 const env = {
   ...operator,
   HIVE_PORT: String(port),
@@ -92,19 +93,19 @@ const env = {
   HIVE_CLAUDE_SHA256:
     codex || paid
       ? operator.HIVE_CLAUDE_SHA256
-      : createHash('sha256').update(readFileSync(operator.HIVE_TEST_CLAUDE)).digest('hex'),
-  HIVE_CLAUDE_BINARY: operator.HIVE_TEST_CLAUDE ?? operator.HIVE_CLAUDE_BINARY,
+      : createHash('sha256').update(readFileSync(claude)).digest('hex'),
+  HIVE_CLAUDE_BINARY: claude ? resolve(claude) : claude,
 
   HIVE_SERVICE_GID: String(process.getgid()),
   DRILL_UID: String(process.getuid()),
   DRILL_FIXTURE: fixture,
 };
-const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compose.yaml'];
+const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compat/compose.yaml'];
 const adapters = [
   ...base,
   '-f',
-  'compose.runner.yaml',
-  ...(codex ? [] : ['-f', 'compose.claude.yaml']),
+  'compat/compose.runner.yaml',
+  ...(codex ? [] : ['-f', 'compat/compose.claude.yaml']),
   '--profile',
   'runner',
 ];

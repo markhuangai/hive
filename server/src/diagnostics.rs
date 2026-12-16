@@ -261,6 +261,10 @@ impl Operation {
 }
 
 static LOG_LEVEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+pub fn effective_level() -> &'static str {
+    LOG_LEVEL.get().copied().unwrap_or("INFO")
+}
+
 pub fn initialize(
     configured: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -354,7 +358,7 @@ impl Operation {
                 attempt=1,executionAttemptId=%f.attempt,targetCapacity=f.capacity,activeCount=f.occupied,slot=f.slot,readyMs=f.ready_ms,originTicketId=%f.origin,assigneeId=%f.assignee,expectedRevision=f.expected,observedRevision=f.observed,messageId=%f.message,messageSequence=f.position,
                 candidateId=%f.candidate,actionId=%f.action,recipientId=%f.recipient,expectedAttemptId=%f.expected_attempt,
 expectedActivityCount=f.expected_activity,expectedMessageCount=f.expected_messages,activityCount=f.activities,messageCount=f.messages,
-effectiveLevel=LOG_LEVEL.get().copied().unwrap_or("INFO"),deliveryId=%f.delivery,evidenceCount=f.evidence,resultPresent=f.has_result,revisionId=%f.revision,reviewerId=%f.reviewer,beforeCount=f.before_count,afterCount=f.after_count,blockerId=%f.blocker,clarificationId=%f.clarification,respondentId=%f.respondent,sourceMessageId=%f.source,beforeState=f.before,afterState=f.after,decisionPart=f.part,decisionParts=f.parts,
+effectiveLevel=effective_level(),deliveryId=%f.delivery,evidenceCount=f.evidence,resultPresent=f.has_result,revisionId=%f.revision,reviewerId=%f.reviewer,beforeCount=f.before_count,afterCount=f.after_count,blockerId=%f.blocker,clarificationId=%f.clarification,respondentId=%f.respondent,sourceMessageId=%f.source,beforeState=f.before,afterState=f.after,decisionPart=f.part,decisionParts=f.parts,
                 committed=event.outcome=="committed",replayed=event.outcome=="replayed") }
         }
         match event.outcome {

@@ -114,7 +114,7 @@ try {
   mkdirSync(fixture);
   mkdirSync(join(dir, 'data'), { mode: 0o700 });
   mkdirSync(join(dir, 'config'), { mode: 0o700 });
-  copyFileSync('compose.local.yaml', join(dir, 'compose.yaml'));
+  copyFileSync('compat/compose.local.yaml', join(dir, 'compose.yaml'));
   writeFileSync(join(dir, 'tunnel.yaml'), 'services:\n  hive-server:\n    ports: !reset []\n');
   copyFileSync('runners/claude/test/provider.ts', join(dir, 'provider.ts'));
   writeFileSync(
@@ -233,6 +233,17 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     'fixture startup',
   );
   chmodSync(join(fixture, 'ca.pem'), 0o644);
+  execFileSync(
+    process.execPath,
+    [
+      'tests/self-host/first-boot.mjs',
+      image('server'),
+      image('claude'),
+      name + '_default',
+      join(dir, 'download.pem'),
+    ],
+    { stdio: 'inherit' },
+  );
   compose('up', '-d', '--wait', 'hive-server', 'hive-runner');
   const port = compose('port', 'tunnel', '22').split(':').at(-1);
   const host = compose('exec', '-T', 'tunnel', 'cat', '/etc/ssh/ssh_host_ed25519_key.pub');

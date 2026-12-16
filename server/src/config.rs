@@ -5,6 +5,9 @@ use url::Url;
 #[derive(Parser)]
 #[command(version, about = "Run your Hive instance")]
 pub struct Cli {
+    /// Drop container privileges and prepare private storage for the portable server.
+    #[arg(long, global = true)]
+    pub portable_container: bool,
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
     #[command(subcommand)]

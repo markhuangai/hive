@@ -10,7 +10,7 @@ services:
       PROVIDER_NAME: provider
     user: "${DRILL_UID}:${HIVE_SERVICE_GID}"
     volumes:
-      - ./runners/claude/test/provider.ts:/provider.ts:ro
+      - ../runners/claude/test/provider.ts:/provider.ts:ro
       - ${DRILL_FIXTURE}:/fixture
     networks: [hive]
   relay:

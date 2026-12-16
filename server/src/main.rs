@@ -2,6 +2,7 @@ mod adapter;
 mod api;
 mod assets;
 mod attachments;
+mod bootstrap;
 mod config;
 mod db;
 mod diagnostics;
@@ -30,29 +31,44 @@ use tower_sessions_sqlx_store::SqliteStore;
 
 const INACTIVITY: time::Duration = time::Duration::days(7);
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = config::Cli::parse();
-    let loaded = cli
-        .config
-        .as_deref()
-        .map(portable::Settings::load)
-        .transpose();
-    if let Err(error) = diagnostics::initialize(
-        loaded
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(portable::Settings::level),
-    ) {
+    let instance: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+    let operation = Operation::new(instance, None, "cli", "startup");
+    let mut preparation = bootstrap::Preparation::default();
+    let loaded = (|| {
+        let guard = if cli.portable_container {
+            preparation.prepare(&cli)?
+        } else {
+            None
+        };
+        let settings = cli
+            .config
+            .as_deref()
+            .map(portable::Settings::load)
+            .transpose()?;
+        Ok::<_, String>((settings, guard))
+    })();
+    let level = loaded
+        .as_ref()
+        .ok()
+        .and_then(|(s, _)| s.as_ref())
+        .map(portable::Settings::level);
+    if let Err(error) = diagnostics::initialize(level) {
         eprintln!("Cannot initialize Hive logging: {error}");
         std::process::exit(1)
     }
-    let instance: Arc<str> = uuid::Uuid::new_v4().to_string().into();
-    let operation = Operation::new(instance.clone(), None, "cli", "startup");
-    let settings = match loaded {
-        Ok(value) => value,
-        Err(reason) => {
+    if cli.portable_container
+        && (matches!(cli.command, config::Command::Serve { .. }) || loaded.is_err())
+    {
+        preparation.emit(
+            &operation,
+            loaded.as_ref().err().map(String::as_str),
+            diagnostics::effective_level(),
+        );
+    }
+    let (settings, guard) = loaded.unwrap_or_else(|reason| {
+        if !cli.portable_container {
             operation.emit(
                 tracing::Level::ERROR,
                 Event {
@@ -64,9 +80,19 @@ async fn main() {
                 500,
                 false,
             );
-            std::process::exit(1);
         }
-    };
+        std::process::exit(1);
+    });
+    run(cli, operation, settings, guard);
+}
+
+#[tokio::main]
+async fn run(
+    cli: config::Cli,
+    operation: Operation,
+    settings: Option<portable::Settings>,
+    guard: Option<std::fs::File>,
+) {
     let result: RuntimeResult = match cli.command {
         config::Command::CheckConfig => {
             settings.map(|_| ()).ok_or_else(|| "config-required".into())
@@ -96,7 +122,7 @@ async fn main() {
                 public_origin,
                 compose_port.or(container.then_some(4183)),
                 (settings, container),
-                instance,
+                guard,
                 &operation,
             )
             .await
@@ -154,13 +180,24 @@ async fn issue_code(path: &Path, valid_seconds: u64, operation: &Operation) -> R
     Ok(())
 }
 
+fn conflicting_configuration() -> bool {
+    [
+        "HIVE_WORKER_SOCKET",
+        "HIVE_SOCKET_DIR",
+        "HIVE_SERVICE_KEY_FILE",
+        "HIVE_RECOVERY_KEY_ID",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some())
+}
+
 async fn serve(
     path: &Path,
     address: std::net::SocketAddr,
     public: Vec<String>,
     compose_port: Option<u16>,
     mode: (Option<portable::Settings>, bool),
-    instance: Arc<str>,
+    guard: Option<std::fs::File>,
     operation: &Operation,
 ) -> RuntimeResult {
     if !address.ip().is_loopback() && public.is_empty() && compose_port.is_none() {
@@ -174,20 +211,14 @@ async fn serve(
         .map(|s| portable::Host::new(s, container.then(|| "/run/workers".into())))
         .transpose()?
         .map(Arc::new);
-    if portable.is_some()
-        && [
-            "HIVE_WORKER_SOCKET",
-            "HIVE_SOCKET_DIR",
-            "HIVE_SERVICE_KEY_FILE",
-            "HIVE_RECOVERY_KEY_ID",
-        ]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some())
-    {
+    if portable.is_some() && conflicting_configuration() {
         return Err("conflicting-configuration".into());
     }
     std::fs::create_dir_all(path)?;
-    let _guard = recovery::offline(path)?;
+    let _guard = match guard {
+        Some(guard) => guard,
+        None => recovery::offline(path)?,
+    };
     let fresh = !path.join("hive.sqlite3").try_exists()?;
     if fresh && portable.is_some() {
         let stage = tempfile::Builder::new()
@@ -229,7 +260,7 @@ async fn serve(
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
         loopback_http,
-        instance_id: instance,
+        instance_id: operation.instance_id.clone(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
     sqlx::query("UPDATE provider_writes SET status='cancelled' WHERE status='pending'")

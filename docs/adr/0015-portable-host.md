@@ -17,6 +17,12 @@ flowchart LR
 
 This qualifies [owner access](0008-owner-access-and-release-checks.md), [runtime and recovery](0012-live-runtime.md), [provider isolation](0013-agent-execution.md) and [native workers](0014-native-runners.md) only for new installations started with `--config`. Existing installations retain their original enrollment, encrypted credentials, financial limits and relay. The database records the installation mode and rejects implicit conversion.
 
+## First boot and release selection
+
+A single [Compose file](../../docker-compose.yml) can travel with its data directory. The server checks the three server mounts and sets permissions before starting threads. It drops privileges, locks the company directory and publishes private settings only for an empty installation. A missing file next to existing state requires operator recovery because generating another password would change access. The runner owns the verified CLI cache and the CLI version pin.
+
+The sample tracks the server `latest` and runner `latest-claude` tags. Only a verified manual stable promotion moves them. Registries update tags individually, so retain the build revision check and use matching immutable digests during recovery. Keep older deployment files in [compat](../../compat/compose.yaml) for existing companies.
+
 ## Risk
 
 Anyone who can read the configuration can sign in and use its provider keys. Restrict permissions and back up the file separately. A stopped write can leave the database and file at different revisions. Record pending changes before renaming and block dispatch until the published revision is identified. Enabled agents can incur unbounded charges. Require explicit opt-in and configure spending limits upstream.

@@ -40,14 +40,49 @@ function existing(ref) {
   }
 }
 
+export function publishLatest(prefix, record, currentTag) {
+  const started = Date.now();
+  const { source, tag } = record;
+  const run = process.env.GITHUB_RUN_ID ?? 'local';
+  const attempt = process.env.GITHUB_RUN_ATTEMPT ?? '1';
+  let stage = 'eligibility';
+  let outcome = 'failed';
+  try {
+    assert.match(tag, /^v\d+\.\d+\.\d+$/);
+    assert.equal(tag, currentTag, 'Stale promotion');
+    stage = 'verify';
+    images(prefix, record, 'verify');
+    stage = 'publish';
+    applyImages(prefix, record, 'latest');
+    outcome = 'verified';
+  } finally {
+    console.log(
+      JSON.stringify({
+        run,
+        attempt,
+        source,
+        tag,
+        stage,
+        outcome,
+        durationMs: Date.now() - started,
+      }),
+    );
+  }
+}
+
 export function images(prefix, record, action, dir) {
   assert.ok(['preflight', 'import', 'verify', 'promote', 'stable'].includes(action));
+  return applyImages(prefix, record, action, dir);
+}
+
+function applyImages(prefix, record, action, dir) {
   const { tag, source, images } = record;
-  const refs = variants.map((variant) => {
+  const alias = action === 'stable' || action === 'latest';
+  const selected = action === 'latest' ? ['server', 'claude'] : variants;
+  const refs = selected.map((variant) => {
     const server = variant === 'server';
     const repository = prefix + (server ? '-server' : '-runner');
-    const target =
-      repository + ':' + (action === 'stable' ? 'stable' : tag) + (server ? '' : '-' + variant);
+    const target = repository + ':' + (alias ? action : tag) + (server ? '' : '-' + variant);
     const digest = images[variant];
     assert.match(digest, /^sha256:[a-f0-9]{64}$/);
     const pinned = repository + '@' + digest;
@@ -63,7 +98,7 @@ export function images(prefix, record, action, dir) {
         action,
       }),
     );
-    if (action === 'verify' || (observed && action !== 'stable'))
+    if (action === 'verify' || (observed && !alias))
       assert.equal(
         observed,
         digest,
@@ -92,11 +127,20 @@ export function images(prefix, record, action, dir) {
           { stdio: 'inherit' },
         );
     }
-    assert.equal(
-      existing(target),
-      digest,
-      'Digest readback failed. Resume only from the original artifact.',
-    );
+    const actual = existing(target);
+    if (action === 'latest')
+      console.log(
+        JSON.stringify({
+          source,
+          tag,
+          variant,
+          target,
+          digest,
+          observed: actual,
+          stage: 'readback',
+        }),
+      );
+    assert.equal(actual, digest, 'Digest readback failed. Resume only from the original artifact.');
     const config = JSON.parse(reg('image', 'inspect', pinned, '--format', '{{json .}}'));
     assert.equal(config.os, 'linux');
     assert.equal(config.architecture, 'amd64');
