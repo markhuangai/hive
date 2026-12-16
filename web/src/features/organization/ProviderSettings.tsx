@@ -212,9 +212,9 @@ function ConnectionForm({
         Choose named agents and approve the exact destination separately. Saved agents keep their
         selected key.
       </small>
-      <label>
-        <input type="checkbox" name="enabled" defaultChecked={connection?.enabled ?? true} />{' '}
-        Enabled
+      <label className="checkbox-field">
+        <input type="checkbox" name="enabled" defaultChecked={connection?.enabled ?? true} />
+        <span>Enabled</span>
       </label>
       <div className="provider-actions">
         <button className="btn btn-primary">Save connection</button>
@@ -229,74 +229,85 @@ function ConnectionForm({
 function Connections({ catalog, save }: EditorProps) {
   const [editing, setEditing] = useState<Connection | null>();
   return (
-    <section className="provider-area" aria-label="Connections">
-      <div className="agent-work-heading">
+    <section className="settings-section" aria-label="Connections">
+      <div className="settings-aside">
         <h2>Connections</h2>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => {
-            setEditing(null);
-          }}
-        >
-          New connection
-        </button>
+        <p className="muted-note">Provider endpoints available to agent automation.</p>
+        <div className="provider-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              setEditing(null);
+            }}
+          >
+            New connection
+          </button>
+        </div>
       </div>
-      {editing !== undefined && (
-        <ConnectionForm
-          key={editing?.id ?? 'new'}
-          connection={editing}
-          catalog={catalog}
-          save={save}
-          onClose={() => {
-            setEditing(undefined);
-          }}
-        />
-      )}
-      {!catalog.connections.length && editing === undefined && <p>No connections saved.</p>}
-      {catalog.connections.map((connection) => {
-        const key = catalog.keys.find((key) => key.id === connection.sharedKeyId);
-        return (
-          <article key={connection.id} className="agent-work-panel">
-            <div className="agent-work-heading">
-              <h3>{connection.name}</h3>
-              <span>{connection.enabled ? 'Enabled' : 'Disabled'}</span>
-            </div>
-            <p>
-              {connection.protocol === 'messages'
-                ? 'Anthropic Messages'
-                : connection.protocol === 'responses'
-                  ? 'OpenAI Responses'
-                  : 'Chat Completions · Inactive, change the protocol to enable automation'}{' '}
-              · <code>{connection.baseUrl}</code>
-            </p>
-            <p>
-              {key
-                ? 'Shared key · ' + key.name + (key.revoked ? ' · Revoked' : '')
-                : 'No shared key'}
-            </p>
-            <div className="provider-actions">
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  setEditing(connection);
-                }}
-              >
-                Edit {connection.name}
-              </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  void save({ kind: 'remove', id: connection.id });
-                }}
-              >
-                Remove {connection.name}
-              </button>
-            </div>
-            <ModelSettings connection={connection} catalog={catalog} save={save} />
-          </article>
-        );
-      })}
+      <div className="settings-panel">
+        {editing !== undefined && (
+          <ConnectionForm
+            key={editing?.id ?? 'new'}
+            connection={editing}
+            catalog={catalog}
+            save={save}
+            onClose={() => {
+              setEditing(undefined);
+            }}
+          />
+        )}
+        {!catalog.connections.length && editing === undefined && (
+          <p className="empty-slot">No connections saved.</p>
+        )}
+        {catalog.connections.map((connection) => {
+          const key = catalog.keys.find((key) => key.id === connection.sharedKeyId);
+          return (
+            <article key={connection.id} className="agent-work-panel">
+              <div className="agent-work-heading">
+                <h3>{connection.name}</h3>
+                <span className={connection.enabled ? 'chip chip-live' : 'chip'}>
+                  {connection.enabled ? 'Enabled' : 'Disabled'}
+                </span>
+              </div>
+              <p className="muted-note">
+                {connection.protocol === 'messages'
+                  ? 'Anthropic Messages'
+                  : connection.protocol === 'responses'
+                    ? 'OpenAI Responses'
+                    : 'Chat Completions · Inactive, change the protocol to enable automation'}{' '}
+                · <code>{connection.baseUrl}</code>
+              </p>
+              <p className="muted-note">
+                {key
+                  ? 'Shared key · ' + key.name + (key.revoked ? ' · Revoked' : '')
+                  : 'No shared key'}
+              </p>
+              <div className="provider-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setEditing(connection);
+                  }}
+                >
+                  Edit {connection.name}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void save({ kind: 'remove', id: connection.id });
+                  }}
+                >
+                  Remove {connection.name}
+                </button>
+              </div>
+              <ModelSettings connection={connection} catalog={catalog} save={save} />
+            </article>
+          );
+        })}
+      </div>
     </section>
   );
 }
@@ -317,25 +328,20 @@ function KeyInventory({
       key: readKey(event.currentTarget, privateOwner, editing ?? undefined),
     });
   }
-  return (
-    <section className="provider-area" aria-label={title}>
-      <div className="agent-work-heading">
-        <h2>{title}</h2>
-        <button
-          className="btn"
-          disabled={!canEncrypt(catalog)}
-          onClick={() => {
-            setEditing(null);
-          }}
-        >
-          {privateOwner ? 'Add private key' : 'Add organization key'}
-        </button>
-      </div>
-      <small>
-        {privateOwner
-          ? 'Only this agent can use a private key.'
-          : 'New keys have no grants. Grant access to each agent by name.'}
-      </small>
+  const addButton = (
+    <button
+      type="button"
+      className="btn btn-sm"
+      disabled={!canEncrypt(catalog)}
+      onClick={() => {
+        setEditing(null);
+      }}
+    >
+      {privateOwner ? 'Add private key' : 'Add organization key'}
+    </button>
+  );
+  const content = (
+    <>
       {editing !== undefined && (
         <form
           className="agent-form"
@@ -359,6 +365,9 @@ function KeyInventory({
           </div>
         </form>
       )}
+      {keys.length === 0 && editing === undefined && (
+        <p className="muted-note">No keys saved yet.</p>
+      )}
       {keys.map((key) => (
         <article className="agent-work-panel" key={key.id} aria-label={key.name}>
           <h3>
@@ -367,16 +376,19 @@ function KeyInventory({
           </h3>
           {!key.revoked && (
             <>
-              <h4>Destinations</h4>
-              {!catalog.connections.length && <p>Save a connection before approval.</p>}
+              <h4 className="detail-subheading">Destinations</h4>
+              {!catalog.connections.length && (
+                <p className="muted-note">Save a connection before approval.</p>
+              )}
               {catalog.connections.map((connection) => (
                 <div key={connection.id} className="provider-actions">
                   <strong>{connection.name}</strong>
                   <code>{connection.baseUrl}</code>
                   {approved(key, connection) ? (
-                    <span>Approved</span>
+                    <span className="chip chip-live">Approved</span>
                   ) : (
                     <button
+                      type="button"
                       className="btn btn-sm"
                       disabled={!connection.enabled}
                       onClick={() => {
@@ -395,7 +407,7 @@ function KeyInventory({
               ))}
               {!privateOwner && (
                 <>
-                  <h4>Agent grants</h4>
+                  <h4 className="detail-subheading">Agent grants</h4>
                   <div className="provider-actions">
                     {agents.map((agent) => {
                       const granted = key.grants.includes(agent.id);
@@ -406,6 +418,7 @@ function KeyInventory({
                         : agent.name;
                       return (
                         <button
+                          type="button"
                           key={agent.id}
                           className="btn btn-sm"
                           onClick={() => {
@@ -427,7 +440,8 @@ function KeyInventory({
               )}
               <div className="provider-actions">
                 <button
-                  className="btn"
+                  type="button"
+                  className="btn btn-sm"
                   disabled={!canEncrypt(catalog)}
                   onClick={() => {
                     setEditing(key);
@@ -436,7 +450,8 @@ function KeyInventory({
                   Rotate {key.name}
                 </button>
                 <button
-                  className="btn"
+                  type="button"
+                  className="btn btn-sm"
                   onClick={() => {
                     void save({ kind: 'revoke', id: key.id });
                   }}
@@ -448,6 +463,28 @@ function KeyInventory({
           )}
         </article>
       ))}
+    </>
+  );
+  if (privateOwner) {
+    return (
+      <section className="settings-subsection" aria-label={title}>
+        <div className="agent-work-heading">
+          <h2>{title}</h2>
+          {addButton}
+        </div>
+        <small>Only this agent can use a private key.</small>
+        {content}
+      </section>
+    );
+  }
+  return (
+    <section className="settings-section" aria-label={title}>
+      <div className="settings-aside">
+        <h2>{title}</h2>
+        <p className="muted-note">New keys have no grants. Grant access to each agent by name.</p>
+        <div className="provider-actions">{addButton}</div>
+      </div>
+      <div className="settings-panel">{content}</div>
     </section>
   );
 }
@@ -457,148 +494,169 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
   const [rotation, setRotation] = useState<(typeof secrets)[number]>();
   const runners = catalog.enrolled ?? [];
   const grants = catalog.environmentGrants?.filter((item) => item.agentId === agent?.id) ?? [];
-  return (
-    <section className="agent-work-panel" aria-label="Session secrets">
-      <h2>Session secrets</h2>
-      <p>
-        Only grant non-provider secrets. The agent, its shell and all child processes can read these
-        values and send them over the network. Revoking access cannot recall a disclosed value.
-      </p>
-      {agent ? (
-        <>
-          {grants.map((item) => (
-            <div className="provider-actions" key={item.variable}>
-              <span>
-                {item.variable} · {secrets.find((s) => s.id === item.id)?.name} ·{' '}
-                {runners.find((r) => r.id === item.runnerId)?.name ?? 'Revoked runner'}
-              </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void save({ ...item, kind: 'environmentGrant', grant: false })}
-              >
-                Remove {item.variable}
-              </button>
-            </div>
-          ))}
-          {secrets.length && runners.length ? (
-            <form
-              className="agent-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const data = new FormData(event.currentTarget);
-                void save({
-                  kind: 'environmentGrant',
-                  grant: true,
-                  agentId: agent.id,
-                  id: z.string().parse(data.get('secretId')),
-                  runnerId: z.string().parse(data.get('runnerId')),
-                  variable: z.string().parse(data.get('variable')),
-                });
+  const body = agent ? (
+    <>
+      {grants.map((item) => (
+        <div className="provider-actions" key={item.variable}>
+          <span>
+            {item.variable} · {secrets.find((s) => s.id === item.id)?.name} ·{' '}
+            {runners.find((r) => r.id === item.runnerId)?.name ?? 'Revoked runner'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void save({ ...item, kind: 'environmentGrant', grant: false })}
+          >
+            Remove {item.variable}
+          </button>
+        </div>
+      ))}
+      {secrets.length && runners.length ? (
+        <form
+          className="agent-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            void save({
+              kind: 'environmentGrant',
+              grant: true,
+              agentId: agent.id,
+              id: z.string().parse(data.get('secretId')),
+              runnerId: z.string().parse(data.get('runnerId')),
+              variable: z.string().parse(data.get('variable')),
+            });
+          }}
+        >
+          <div className="provider-row">
+            <label className="field">
+              Session secret
+              <select required name="secretId" defaultValue="">
+                <option value="">Select secret</option>
+                {secrets.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              Authorized runner
+              <select required name="runnerId" defaultValue={grants[0]?.runnerId ?? ''}>
+                <option value="">Select runner</option>
+                {runners.map((item) => (
+                  <option
+                    key={item.id}
+                    value={item.id}
+                    disabled={!!grants.length && grants[0]?.runnerId !== item.id}
+                  >
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="field">
+            Variable name
+            <input
+              required
+              name="variable"
+              maxLength={64}
+              placeholder="PROJECT_TOKEN"
+              pattern="[A-Z][A-Z0-9_]*_(TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY)"
+            />
+          </label>
+          <small>
+            All grants for this agent must use one runner. Use an uppercase name such as
+            PROJECT_TOKEN. Runtime and provider variables are reserved.
+          </small>
+          <div className="provider-actions">
+            <button className="btn btn-primary">Grant session access</button>
+          </div>
+        </form>
+      ) : (
+        <p className="muted-note">Add a secret and enroll a runner in Settings to grant access.</p>
+      )}
+    </>
+  ) : (
+    <>
+      <form
+        className="agent-form"
+        key={rotation?.id ?? 'new'}
+        autoComplete="off"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!canEncrypt(catalog)) return;
+          void save({ kind: 'environment', key: readKey(event.currentTarget, null, rotation) });
+        }}
+      >
+        {rotation && <strong>Rotate {rotation.name}</strong>}
+        {canEncrypt(catalog) && <KeyFields environment rotation={!!rotation} />}
+        <div className="provider-actions">
+          <button className="btn btn-primary" disabled={!canEncrypt(catalog)}>
+            Save session secret
+          </button>
+          {rotation && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setRotation(undefined);
               }}
             >
-              <label className="field">
-                Session secret
-                <select required name="secretId" defaultValue="">
-                  <option value="">Select secret</option>
-                  {secrets.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                Authorized runner
-                <select required name="runnerId" defaultValue={grants[0]?.runnerId ?? ''}>
-                  <option value="">Select runner</option>
-                  {runners.map((item) => (
-                    <option
-                      key={item.id}
-                      value={item.id}
-                      disabled={!!grants.length && grants[0]?.runnerId !== item.id}
-                    >
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                Variable name
-                <input
-                  required
-                  name="variable"
-                  maxLength={64}
-                  placeholder="PROJECT_TOKEN"
-                  pattern="[A-Z][A-Z0-9_]*_(TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY)"
-                />
-              </label>
-              <small>
-                All grants for this agent must use one runner. Use an uppercase name such as
-                PROJECT_TOKEN. Runtime and provider variables are reserved.
-              </small>
-              <button className="btn btn-primary">Grant session access</button>
-            </form>
-          ) : (
-            <p>Add a secret and enroll a runner in Settings to grant access.</p>
+              Cancel
+            </button>
           )}
-        </>
-      ) : (
-        <>
-          <form
-            className="agent-form"
-            key={rotation?.id ?? 'new'}
-            autoComplete="off"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!canEncrypt(catalog)) return;
-              void save({ kind: 'environment', key: readKey(event.currentTarget, null, rotation) });
+        </div>
+      </form>
+      {secrets.map((item) => (
+        <div key={item.id} className="provider-actions">
+          <span>
+            {item.name} · Version {item.version}
+          </span>
+          <button
+            className="btn btn-sm"
+            type="button"
+            onClick={() => {
+              setRotation(item);
             }}
           >
-            {rotation && <strong>Rotate {rotation.name}</strong>}
-            {canEncrypt(catalog) && <KeyFields environment rotation={!!rotation} />}
-            <div className="provider-actions">
-              <button className="btn btn-primary" disabled={!canEncrypt(catalog)}>
-                Save session secret
-              </button>
-              {rotation && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setRotation(undefined);
-                  }}
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-          </form>
-          {secrets.map((item) => (
-            <div key={item.id} className="provider-actions">
-              <span>
-                {item.name} · Version {item.version}
-              </span>
-              <button
-                className="btn btn-sm"
-                type="button"
-                onClick={() => {
-                  setRotation(item);
-                }}
-              >
-                Rotate {item.name}
-              </button>
-              <button
-                className="btn btn-sm"
-                type="button"
-                onClick={() => void save({ kind: 'environmentRevoke', id: item.id })}
-              >
-                Revoke {item.name}
-              </button>
-            </div>
-          ))}
-        </>
-      )}
+            Rotate {item.name}
+          </button>
+          <button
+            className="btn btn-sm"
+            type="button"
+            onClick={() => void save({ kind: 'environmentRevoke', id: item.id })}
+          >
+            Revoke {item.name}
+          </button>
+        </div>
+      ))}
+    </>
+  );
+  if (agent) {
+    return (
+      <section className="settings-subsection" aria-label="Session secrets">
+        <h2>Session secrets</h2>
+        <p className="muted-note">
+          Only grant non-provider secrets. The agent, its shell and all child processes can read
+          these values and send them over the network. Revoking access cannot recall a disclosed
+          value.
+        </p>
+        {body}
+      </section>
+    );
+  }
+  return (
+    <section className="settings-section" aria-label="Session secrets">
+      <div className="settings-aside">
+        <h2>Session secrets</h2>
+        <p className="muted-note">
+          Only grant non-provider secrets. The agent, its shell and all child processes can read
+          these values and send them over the network. Revoking access cannot recall a disclosed
+          value.
+        </p>
+      </div>
+      <div className="settings-panel">{body}</div>
     </section>
   );
 }
@@ -632,13 +690,12 @@ export function ProviderSettings({
     if (!catalog || revision.current === undefined) return false;
     return controls.save((operation) => encodeChange(catalog, change, operation), revision.current);
   };
-  return (
-    <section className="provider-area" aria-label={agent ? 'Provider settings' : 'Settings'}>
-      {agent ? <h2>Provider settings</h2> : <h1>Settings</h1>}
-      <ControlFeedback controls={controls} label="settings" />
+  const body = (
+    <>
+      {!catalog && !controls.error && <p className="muted-note">Loading settings…</p>}
       {catalog?.portable && catalog.companyId === organization.companyId && (
         <fieldset
-          className="provider-area"
+          className="settings-fieldset"
           key={
             agent
               ? catalog.revision
@@ -646,7 +703,7 @@ export function ProviderSettings({
           }
           disabled={controls.locked || catalog.paused}
         >
-          {catalog.paused && <p>{explain('paused')}</p>}
+          {catalog.paused && <p className="notice">{explain('paused')}</p>}
           <PortableSettings
             catalog={catalog}
             agent={agent}
@@ -657,17 +714,19 @@ export function ProviderSettings({
       )}
       {catalog && !catalog.portable && catalog.companyId === organization.companyId && (
         <>
-          <div>
-            Host relay · {catalog.runnerAvailable ? 'Online' : 'Offline'}
-            {catalog.paused && <p>{explain('paused')}</p>}
+          <div className="settings-status-bar">
+            <span className={catalog.runnerAvailable ? 'chip chip-live' : 'chip'}>
+              Host relay · {catalog.runnerAvailable ? 'Online' : 'Offline'}
+            </span>
+            {catalog.paused && <p className="notice">{explain('paused')}</p>}
             {!canEncrypt(catalog) && (
-              <p>
+              <p className="muted-note">
                 Adding or rotating keys requires HTTPS or localhost and a verified runner recovery
                 key.
               </p>
             )}
           </div>
-          <fieldset className="provider-area" key={catalog.revision} disabled={controls.locked}>
+          <fieldset className="settings-fieldset" key={catalog.revision} disabled={controls.locked}>
             {agent ? (
               <ProviderForm agent={agent} catalog={catalog} save={save} />
             ) : (
@@ -683,6 +742,30 @@ export function ProviderSettings({
           </fieldset>
         </>
       )}
+    </>
+  );
+  if (agent) {
+    return (
+      <section className="provider-area settings-section" aria-label="Provider settings">
+        <div className="settings-aside">
+          <h2>Provider settings</h2>
+          <p className="muted-note">Model binding, limits, secrets, and private keys.</p>
+          <ControlFeedback controls={controls} label="settings" />
+        </div>
+        <div className="settings-panel">{body}</div>
+      </section>
+    );
+  }
+  return (
+    <section className="settings-page" aria-label="Settings">
+      <header className="sheet-header">
+        <div>
+          <h1>Settings</h1>
+          <span className="org-kind">Providers, keys, and worker status</span>
+        </div>
+        <ControlFeedback controls={controls} label="settings" />
+      </header>
+      {body}
     </section>
   );
 }

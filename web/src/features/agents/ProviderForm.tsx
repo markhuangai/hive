@@ -378,7 +378,7 @@ export function ProviderForm({
               </label>
             </div>
             <small>Spend is estimated. The final request may exceed the limit.</small>
-            <label>
+            <label className="checkbox-field">
               <input
                 type="checkbox"
                 name="automate"
@@ -387,15 +387,17 @@ export function ProviderForm({
                 onChange={(event) => {
                   setAutomate(event.target.checked);
                 }}
-              />{' '}
-              Enable automation
+              />
+              <span>Enable automation</span>
             </label>
-            <button
-              className="btn btn-primary"
-              disabled={unavailable || !authorized || !model.trim() || catalog.paused}
-            >
-              Save provider settings
-            </button>
+            <div className="provider-actions">
+              <button
+                className="btn btn-primary"
+                disabled={unavailable || !authorized || !model.trim() || catalog.paused}
+              >
+                Save provider settings
+              </button>
+            </div>
           </>
         )}
       </fieldset>

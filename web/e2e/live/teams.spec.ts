@@ -120,3 +120,54 @@ test('phone and keyboard can reach all five columns, preview, full ticket and re
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
 });
+
+test('live routes keep their heading, current destination and viewport', async ({ page, live }) => {
+  const { ids } = await company(page, live);
+  await page.goto(live.url + '/owner/teams');
+  const team = await page
+    .getByRole('link', { name: /Finance board/ })
+    .first()
+    .getAttribute('href');
+  if (!team) throw new Error('Missing team board');
+  for (const [path, destination] of [
+    ['/', 'Board'],
+    [team, 'Board'],
+    ['/owner/tickets/NS-1', 'Board'],
+    ['/owner/teams', 'Teams'],
+    ['/owner/agents', 'Agents'],
+    ['/owner/agents/' + ids.Ben, 'Agents'],
+    ['/owner/reviews', 'Reviews'],
+    ['/owner/settings', 'Settings'],
+  ] as const) {
+    await page.goto(live.url + path);
+    const main = page.getByRole('main');
+    await expect(main).toHaveCount(1);
+    await expect(main.getByRole('heading', { level: 1 })).toHaveCount(1);
+    if (path.includes('tickets')) await expect(page.getByTestId('ticket-id')).toBeVisible();
+    const current = page.getByRole('navigation', { name: 'Workspace' }).locator('[aria-current]');
+    await expect(current).toHaveText(destination);
+    for (const width of [1440, 768, 390]) {
+      await page.setViewportSize({
+        width,
+        height: width === 768 ? 1024 : width === 390 ? 844 : 900,
+      });
+      await page.evaluate(() => document.fonts.ready);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+        path,
+      ).toBeLessThanOrEqual(width);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
+});
+
+test('ticket permissions stay unique when the theme changes', async ({ page, live }) => {
+  await company(page, live);
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const permissions = page.getByRole('region', { name: 'Ticket permissions' });
+  await expect(permissions.first()).toBeVisible();
+  for (const name of ['Dark theme', 'Light theme']) {
+    await page.getByRole('button', { name }).click();
+    await expect(permissions).toHaveCount(1);
+  }
+});

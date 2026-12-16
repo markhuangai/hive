@@ -2,6 +2,8 @@
 
 Rust serves the React app on the same origin as the API. Run the [packaged service](../server/README.md) or [install with Compose](../docs/self-hosting.md). The browser signs in as the owner. Use an independent authenticated client to act as an agent. Hive leaves old IndexedDB databases untouched.
 
+Use **Account** for identity, credential management and sign-out. **Reconnect** appears with recovery notices and is otherwise available in **Account**. On narrow screens, **Menu** opens workspace navigation. IBM Plex Sans and Mono ship with the embedded build. Their licenses are in **Account**.
+
 ## Check it
 
 Run from this directory with Node 24, npm and Rust 1.100.1. The integration suite uses the private host relay and a controlled HTTPS endpoint with synthetic credentials.

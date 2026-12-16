@@ -10,7 +10,7 @@ import { teams, type TeamRead, type TeamWork } from '../../live/teams';
 import type { Route } from '../../routing';
 import { z } from 'zod';
 import type { WorkspaceStore } from '../../workspace/store';
-import { AgentIdSchema, type Agent, type AgentId } from '../agents/agent';
+import { AgentIdSchema, getInitials, type Agent, type AgentId } from '../agents/agent';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
 import { formatActorName, type OwnerActor, type TicketKey } from '../tickets/ticket';
@@ -293,30 +293,51 @@ export function OrganizationView(props: OrganizationViewProps) {
   }
   if (route.kind === 'agent') {
     const agent = organization.agents.find((item) => item.id === route.agentId);
-    if (!agent) return <h1>Agent not found</h1>;
+    if (!agent)
+      return (
+        <section className="unavailable">
+          <h1>Agent not found</h1>
+          <p>This agent is no longer part of the organization.</p>
+        </section>
+      );
     return (
       <section className="org-page" aria-labelledby="profile-heading">
         <header className="sheet-header">
-          <div>
-            <h1 id="profile-heading">{agent.name}</h1>
-            <span className="org-kind">
-              {agent.kind === 'sme'
-                ? 'Subject-matter expert'
-                : agent.managerId
-                  ? 'Manager'
-                  : 'Root manager'}
+          <div className="sheet-title-group">
+            <span className="avatar" aria-hidden="true">
+              {getInitials(agent.name)}
             </span>
+            <div className="sheet-headings">
+              <h1 id="profile-heading">{agent.name}</h1>
+              <span className="org-kind">
+                {agent.kind === 'sme'
+                  ? 'Subject-matter expert'
+                  : agent.managerId
+                    ? 'Manager'
+                    : 'Root manager'}
+              </span>
+            </div>
           </div>
           {boardLink(agent.kind === 'manager' ? agent.id : agent.managerId)}
         </header>
-        <AgentForm
-          target={agent}
-          owner={actor}
-          store={store}
-          organization={organization}
-          onSaved={onSaved}
-        />
-        {props.agentPanel(agent)}
+        <section className="settings-section" aria-label="Profile">
+          <div className="settings-aside">
+            <h2>Profile</h2>
+            <p className="muted-note">
+              Reporting line, instructions, and responsibilities for {agent.name}.
+            </p>
+          </div>
+          <div className="settings-panel">
+            <AgentForm
+              target={agent}
+              owner={actor}
+              store={store}
+              organization={organization}
+              onSaved={onSaved}
+            />
+          </div>
+        </section>
+        <div className="agent-sections">{props.agentPanel(agent)}</div>
       </section>
     );
   }
@@ -334,6 +355,7 @@ export function OrganizationView(props: OrganizationViewProps) {
           <div className="header-actions">
             <button
               type="button"
+              className="btn"
               onClick={() => {
                 setAdding('sme');
               }}
@@ -353,56 +375,65 @@ export function OrganizationView(props: OrganizationViewProps) {
         )}
       </header>
       {adding ? (
-        <AgentForm
-          key={adding}
-          owner={actor}
-          target={adding}
-          store={store}
-          organization={organization}
-          onCancel={() => {
-            setAdding(null);
-          }}
-          onSaved={(org) => {
-            const added = org.agents.find((agent) => !agents.has(agent.id));
-            if (added) setExpanded((current) => revealParents(current, org, added.id));
-            onSaved(org);
-            setAdding(null);
-          }}
-        />
+        <div className="settings-panel org-form-panel">
+          <AgentForm
+            key={adding}
+            owner={actor}
+            target={adding}
+            store={store}
+            organization={organization}
+            onCancel={() => {
+              setAdding(null);
+            }}
+            onSaved={(org) => {
+              const added = org.agents.find((agent) => !agents.has(agent.id));
+              if (added) setExpanded((current) => revealParents(current, org, added.id));
+              onSaved(org);
+              setAdding(null);
+            }}
+          />
+        </div>
       ) : route.kind === 'agents' ? (
         <Agents workspace={workspace} navigate={navigate} organization={organization} />
       ) : (
         <>
-          <div className="org-switch" role="group" aria-label="Teams view">
-            <button
-              type="button"
-              aria-pressed={!showList}
-              onClick={() => {
-                setShowList(false);
-              }}
-            >
-              Org chart
-            </button>
-            <button
-              type="button"
-              aria-pressed={showList}
-              onClick={() => {
-                setShowList(true);
-              }}
-            >
-              Reporting lines
-            </button>
+          <div className="org-toolbar">
+            <div className="org-switch" role="group" aria-label="Teams view">
+              <button
+                type="button"
+                aria-pressed={!showList}
+                onClick={() => {
+                  setShowList(false);
+                }}
+              >
+                Org chart
+              </button>
+              <button
+                type="button"
+                aria-pressed={showList}
+                onClick={() => {
+                  setShowList(true);
+                }}
+              >
+                Reporting lines
+              </button>
+            </div>
+            <div className="org-refresh">
+              <span className="muted-note">Refresh for changes made by external clients.</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => window.dispatchEvent(new Event('hive:reconnected'))}
+              >
+                Refresh status
+              </button>
+            </div>
           </div>
-          <p>
-            Refresh for changes made by external clients.{' '}
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new Event('hive:reconnected'))}
-            >
-              Refresh status
-            </button>
-          </p>
-          {offline && <p role="status">Live updates are off. Reload to refresh.</p>}
+          {offline && (
+            <p role="status" className="notice">
+              Live updates are off. Reload to refresh.
+            </p>
+          )}
           {snapshot?.status === 'failed' && (
             <p role="alert" className="failure">
               Status unavailable ({snapshot.failure.errorType}). Reload to try again.

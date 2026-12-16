@@ -44,13 +44,14 @@ HIVE_RELEASE=fixture docker compose --env-file /dev/null -f compat/compose.local
   $w.command==["--claude-version","2.1.347"] and
   $w.depends_on["hive-server"].condition=="service_healthy"' >/dev/null
 
-unset HIVE_RELEASE
+unset HIVE_RELEASE USER_UID USER_GID HIVE_CONFIG_DIR
 check_sample() {
   docker compose --env-file /dev/null config --format json | jq -e --arg root "$PWD" '
   .services as $s | $s["hive-server"] as $h | $s["hive-runner"] as $w |
   ($s|keys)==["hive-runner","hive-server"] and
   $h.image=="ghcr.io/markhuangai/hive-server:latest" and
   $w.image=="ghcr.io/markhuangai/hive-runner:latest-claude" and
+  $h.environment.USER_UID=="1000" and $h.environment.USER_GID=="1000" and
   $h.pull_policy=="always" and $w.pull_policy=="always" and
   $h.read_only and $w.read_only and $h.cap_drop==["ALL"] and $w.cap_drop==["ALL"] and
   ($h.cap_add|sort)==["CHOWN","SETGID","SETUID"] and
@@ -68,6 +69,10 @@ copy=$(mktemp -d)
 trap 'unlink "$copy/docker-compose.yml"; rmdir "$copy"' EXIT
 cp docker-compose.yml "$copy/"
 (cd "$copy" && check_sample)
+USER_UID=1101 USER_GID=1102 HIVE_CONFIG_DIR="$copy/settings" docker compose --env-file /dev/null config --format json |
+  jq -e --arg config "$copy/settings" '.services["hive-server"] |
+    .environment.USER_UID=="1101" and .environment.USER_GID=="1102" and
+    (.volumes|any(.target=="/etc/hive" and .source==$config and (.read_only|not)))' >/dev/null
 DRILL_UID=1000 HIVE_SERVICE_GID=1000 DRILL_FIXTURE="$PWD" docker compose -p original --profile runner \
   -f compat/compose.yaml -f compat/compose.runner.yaml -f tests/self-host/controlled.yaml config --format json |
   jq -e --arg root "$PWD" '

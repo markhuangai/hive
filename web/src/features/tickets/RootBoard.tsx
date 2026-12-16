@@ -1,5 +1,5 @@
 import { getInitials, type Agent } from '../agents/agent';
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../routing';
 import type { Workspace } from '../../workspace/store';
 import { type Ticket, type TicketId, type TicketKey } from './ticket';
@@ -14,6 +14,8 @@ interface RootBoardProps {
   agents: readonly Agent[];
   notice: string | null;
   actionError: string | null;
+  headerAction?: ReactNode;
+  alerts?: ReactNode;
   selectedDrawerTicketId: TicketId | null;
   chatOpen: boolean;
   chatTriggerRef: RefObject<HTMLButtonElement | null>;
@@ -32,6 +34,8 @@ export function RootBoard({
   agents,
   notice,
   actionError,
+  headerAction,
+  alerts,
   selectedDrawerTicketId,
   chatOpen,
   chatTriggerRef,
@@ -112,6 +116,7 @@ export function RootBoard({
         </div>
 
         <div className="header-actions">
+          {headerAction}
           {isRoot && (
             <button
               ref={chatTriggerRef}
@@ -126,6 +131,7 @@ export function RootBoard({
         </div>
       </div>
 
+      {alerts}
       {notice && <p className="notice">{notice}</p>}
       {actionError && (
         <div className="failure board-error" role="alert">
@@ -137,7 +143,7 @@ export function RootBoard({
         <p className="empty">No tickets yet. Work assigned to {manager.name} will appear here.</p>
       )}
 
-      <div className="kanban-5col">
+      <div className={tickets.length === 0 ? 'kanban-5col is-empty' : 'kanban-5col'}>
         {lanes.map((lane) => (
           <section className="kanban-col" key={lane.title} aria-label={lane.title}>
             <div className="col-head">

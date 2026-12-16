@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
-import { loadTheme, saveTheme } from '../theme';
+import { useEffect, useMemo, useState, type RefObject } from 'react';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { ProviderSettings } from '../features/organization/ProviderSettings';
@@ -23,19 +22,25 @@ import { RemoteRunners } from './RemoteRunners';
 import { AgentAccess } from './AgentAccess';
 import { ToolPermissions } from '../features/agents/ToolPermissions';
 
+const destinations = [
+  ['board', 'Board', 'M3 4h18v16H3zM9 4v16m6-16v16'],
+  ['teams', 'Teams', 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4'],
+  ['agents', 'Agents', 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 6 0 0 1 16 0'],
+  ['reviews', 'Reviews', 'M8 5H4v16h16V5h-4M8 3h8v4H8zm0 11 3 3 5-6'],
+  ['settings', 'Settings', 'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zm6 10h4v4h-4z'],
+] as const;
+
 export function LiveWorkspace({
+  menu,
   ownerId,
   company,
   onCompany,
 }: {
+  menu: RefObject<HTMLDialogElement | null>;
   ownerId: string;
   company: Company | null;
   onCompany: (company: Company) => void;
 }) {
-  const [theme, setTheme] = useState(() => loadTheme());
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
   const delivery = useTicketDelivery(ownerId, company?.id);
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [fields, setFields] = useState<SetupField[]>([]);
@@ -81,6 +86,7 @@ export function LiveWorkspace({
   }, []);
 
   function navigate(next: Route) {
+    menu.current?.close();
     window.history.pushState({}, '', formatRoute(next));
     setRoute(next);
   }
@@ -128,8 +134,12 @@ export function LiveWorkspace({
 
   if (!company)
     return (
-      <>
-        {error && <p role="alert">{error}</p>}
+      <main className="welcome">
+        {error && (
+          <p className="failure" role="alert">
+            {error}
+          </p>
+        )}
         <SetupForm
           fieldErrors={fields}
           saving={saving}
@@ -137,105 +147,131 @@ export function LiveWorkspace({
             void submit(input);
           }}
         />
-      </>
+      </main>
     );
-  if (!snapshot) return <p role={error ? 'alert' : 'status'}>{error || 'Loading company…'}</p>;
+  if (!snapshot)
+    return (
+      <main className="welcome">
+        {error ? <h1 role="alert">{error}</h1> : <p role="status">Loading company…</p>}
+      </main>
+    );
   const { organization } = snapshot;
   const root = organization.agents.find((agent) => agent.id === organization.rootAgentId);
   const rootBoard = organization.boards.find((item) => item.id === organization.boardId);
-  if (!root || !rootBoard) return <p role="alert">The company has an invalid root board.</p>;
+  if (!root || !rootBoard)
+    return (
+      <main>
+        <h1>The company has an invalid root board.</h1>
+      </main>
+    );
   const board =
     route.kind === 'team'
       ? organization.boards.find((item) => item.id === route.boardId)
       : rootBoard;
   const manager = organization.agents.find((agent) => agent.id === board?.ownerAgentId);
-  return (
-    <>
-      <nav aria-label="Workspace">
-        <WorkspaceLink to={{ kind: 'board', workspace: 'owner' }} navigate={navigate}>
-          Board
-        </WorkspaceLink>
-        {' · '}
-        <WorkspaceLink to={{ kind: 'teams', workspace: 'owner' }} navigate={navigate}>
-          Teams
-        </WorkspaceLink>
-        {' · '}
-        <WorkspaceLink to={{ kind: 'agents', workspace: 'owner' }} navigate={navigate}>
-          Agents
-        </WorkspaceLink>
-        {' · '}
-        <WorkspaceLink to={{ kind: 'reviews', workspace: 'owner' }} navigate={navigate}>
-          Reviews
-        </WorkspaceLink>
-        {' · '}
-        <WorkspaceLink to={{ kind: 'settings', workspace: 'owner' }} navigate={navigate}>
-          Settings
-        </WorkspaceLink>
-        <button
-          type="button"
-          onClick={() => {
-            const next = theme === 'light' ? 'dark' : 'light';
-            saveTheme(next);
-            setTheme(next);
-          }}
+  const section =
+    route.kind === 'ticket' || route.kind === 'team'
+      ? 'board'
+      : route.kind === 'agent'
+        ? 'agents'
+        : route.kind;
+  const navigation = (
+    <nav className="nav-group" aria-label="Workspace">
+      {destinations.map(([kind, label, path]) => (
+        <WorkspaceLink
+          key={kind}
+          to={{ kind, workspace: 'owner' }}
+          navigate={navigate}
+          current={section === kind}
+          className={section === kind ? 'nav-item is-active' : 'nav-item'}
         >
-          {theme === 'light' ? 'Dark' : 'Light'} theme
-        </button>
-      </nav>
-      {route.kind === 'settings' ? (
-        <>
-          <ProviderSettings organization={organization} />
-          <RemoteRunners />
-        </>
-      ) : route.kind === 'reviews' ? (
-        <section>
-          <h1>Reviews</h1>
-          <Worklist agentId="owner" navigate={navigate} />
-        </section>
-      ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
-        <OrganizationView
-          key={formatRoute(route)}
-          store={store}
-          route={route}
-          organization={organization}
-          agentPanel={(agent) => (
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          >
+            <path d={path} />
+          </svg>
+          {label}
+        </WorkspaceLink>
+      ))}
+    </nav>
+  );
+  return (
+    <div className="app-body has-sidebar">
+      <aside className="sidebar">{navigation}</aside>
+      <dialog ref={menu} className="mobile-menu" aria-label="Workspace menu">
+        <form method="dialog">
+          <button type="submit">Close menu</button>
+        </form>
+        {navigation}
+      </dialog>
+      <div className="sheet-wrap">
+        <main className="sheet main-detail">
+          {route.kind === 'settings' ? (
             <>
-              <Worklist
-                key={agent.id + String(organization.orgRevision)}
-                agentId={agent.id}
-                navigate={navigate}
-              />
-              <RunHistory organization={organization} agentId={agent.id} />
-              <ProviderSettings organization={organization} agent={agent} />
-              <ToolPermissions companyId={organization.companyId} agentId={agent.id} />
-              <AgentAccess agentId={agent.id} />
+              <ProviderSettings organization={organization} />
+              <RemoteRunners />
             </>
+          ) : route.kind === 'reviews' ? (
+            <section>
+              <div className="sheet-header">
+                <h1>Reviews</h1>
+              </div>
+              <Worklist agentId="owner" navigate={navigate} />
+            </section>
+          ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
+            <OrganizationView
+              key={formatRoute(route)}
+              store={store}
+              route={route}
+              organization={organization}
+              agentPanel={(agent) => (
+                <>
+                  <Worklist
+                    key={agent.id + String(organization.orgRevision)}
+                    agentId={agent.id}
+                    navigate={navigate}
+                  />
+                  <RunHistory organization={organization} agentId={agent.id} />
+                  <ProviderSettings organization={organization} agent={agent} />
+                  <ToolPermissions companyId={organization.companyId} agentId={agent.id} />
+                  <AgentAccess agentId={agent.id} />
+                </>
+              )}
+              actor={{ kind: 'owner' }}
+              navigate={navigate}
+              onSaved={(updated) => {
+                setSnapshot((current) =>
+                  current &&
+                  current.organization.companyId === updated.companyId &&
+                  current.organization.orgRevision <= updated.orgRevision
+                    ? { ...current, organization: updated }
+                    : current,
+                );
+              }}
+            />
+          ) : board && manager ? (
+            <RootTickets
+              key={ownerId + company.id + board.id}
+              selectedBoard={board}
+              delivery={delivery}
+              workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
+              organization={organization}
+              route={route}
+              navigate={navigate}
+            />
+          ) : (
+            <h1>The selected board is unavailable.</h1>
           )}
-          actor={{ kind: 'owner' }}
-          navigate={navigate}
-          onSaved={(updated) => {
-            setSnapshot((current) =>
-              current &&
-              current.organization.companyId === updated.companyId &&
-              current.organization.orgRevision <= updated.orgRevision
-                ? { ...current, organization: updated }
-                : current,
-            );
-          }}
-        />
-      ) : board && manager ? (
-        <RootTickets
-          key={ownerId + company.id + board.id}
-          selectedBoard={board}
-          delivery={delivery}
-          workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
-          organization={organization}
-          route={route}
-          navigate={navigate}
-        />
-      ) : (
-        <p role="alert">The selected board is unavailable.</p>
-      )}
-    </>
+        </main>
+      </div>
+    </div>
   );
 }

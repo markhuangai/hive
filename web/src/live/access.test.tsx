@@ -46,7 +46,13 @@ test(
       .toHaveTextContent('The password was not accepted.');
     await page.getByLabelText('Password', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.getByText('Account', { exact: true }).click();
     await expect.element(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+    await userEvent.keyboard('{Tab}');
+    await expect.element(page.getByRole('button', { name: 'Reconnect' })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    await expect.element(page.getByText('Account', { exact: true })).toHaveFocus();
+    await userEvent.keyboard('{Enter}');
     await page.getByRole('button', { name: 'Create credential' }).click();
     await expect.element(page.getByLabelText('MCP credential', { exact: true })).toBeVisible();
     const token = document.querySelector<HTMLTextAreaElement>('#mcp-credential')?.value;
@@ -55,6 +61,7 @@ test(
     await expect.element(page.getByRole('button', { name: 'Create credential' })).toBeVisible();
     await page.getByRole('button', { name: 'Reconnect' }).click();
     await expect.element(page.getByRole('status')).toHaveTextContent('State confirmed by Hive.');
+    await page.getByText('Account', { exact: true }).click();
     await page.getByRole('button', { name: 'Create company' }).click();
     await expect.element(page.getByLabelText('Company name')).toHaveFocus();
     await page.getByLabelText('Company name').fill('Northstar Studio');
@@ -226,6 +233,8 @@ test(
       'hive.pending-owner-credential-mint',
       JSON.stringify({ subject: root.id, operationId: active.operationId }),
     );
+    window.dispatchEvent(new Event('hive:pending-write'));
+    await expect.element(page.getByRole('button', { name: 'Reconnect' })).toBeVisible();
     await page.getByRole('link', { name: 'Rowan', exact: true }).click();
     const revoke = page.getByRole('button', { name: 'Revoke agent credential' });
     await expect.element(revoke).toBeDisabled();
@@ -241,6 +250,7 @@ test(
     await revoke.click();
     await expect.element(create).toBeEnabled();
     expect(await readAgentCredential(root.id)).toBeNull();
+    await page.getByText('Account', { exact: true }).click();
     await page.getByRole('button', { name: 'Sign out', exact: true }).click();
     await expect.element(page.getByRole('heading', { name: 'Sign in to Hive' })).toBeVisible();
   },

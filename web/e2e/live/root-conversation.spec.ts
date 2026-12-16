@@ -72,6 +72,7 @@ test('the owner and authenticated root share one conversation across restart', a
   browser,
 }) => {
   const password = await openCompany(page, live);
+  await page.getByText('Account', { exact: true }).click();
   await page.getByRole('button', { name: 'Create credential', exact: true }).click();
   const ownerCredential = await page.getByLabel('MCP credential', { exact: true }).inputValue();
   const owner = await client(live, ownerCredential);
@@ -204,7 +205,12 @@ test('uncertain sends replay once after reload and intentional duplicates have s
   const retry = page.getByRole('button', { name: 'Retry send' });
   await expect(retry).toBeVisible();
   await page.reload();
-  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await page.getByText('Account', { exact: true }).click();
+  await page
+    .getByRole('region', { name: 'Owner access' })
+    .getByRole('button', { name: 'Reconnect' })
+    .click();
+  await page.getByText('Account', { exact: true }).click();
   await expect(
     page.getByRole('status').filter({ hasText: 'State confirmed by Hive.' }),
   ).toBeVisible();

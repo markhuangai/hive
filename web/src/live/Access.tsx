@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import sansLicense from '@fontsource/ibm-plex-sans/LICENSE?url';
+import monoLicense from '@fontsource/ibm-plex-mono/LICENSE?url';
+import { loadTheme, saveTheme } from '../theme';
 import { clearPendingTicket } from './tickets';
 import { LiveWorkspace } from './Workspace';
 import {
@@ -46,6 +49,10 @@ export function Access() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
+  const [theme, setTheme] = useState(() => loadTheme());
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const menu = useRef<HTMLDialogElement>(null);
+  const account = useRef<HTMLDetailsElement>(null);
   const revision = useRef(0);
   const [, updatePending] = useState(0);
 
@@ -53,9 +60,9 @@ export function Access() {
     const changed = () => {
       updatePending((value) => value + 1);
     };
-    window.addEventListener('hive:pending-mint', changed);
+    window.addEventListener('hive:pending-write', changed);
     return () => {
-      window.removeEventListener('hive:pending-mint', changed);
+      window.removeEventListener('hive:pending-write', changed);
     };
   }, []);
 
@@ -98,6 +105,13 @@ export function Access() {
         ? (messages[error.code] ??
           'Hive could not complete this request. Reconnect to check its state.')
         : 'Hive returned an unexpected result. Reconnect to check its state.';
+    setNeedsRefresh(
+      !(error instanceof AccessFailure) ||
+        error.unconfirmed ||
+        !['invalid-code', 'code-expired', 'invalid-enrollment', 'invalid-password'].includes(
+          error.code,
+        ),
+    );
     setFailure(
       error instanceof AccessFailure && error.unconfirmed ? `Write unconfirmed. ${text}` : text,
     );
@@ -116,15 +130,16 @@ export function Access() {
     };
   }, [refresh, showFailure]);
 
-  async function act(work: () => Promise<void>, success: string) {
+  async function act(work: () => Promise<void>, success: string | null) {
     if (busy) return;
     revision.current += 1;
     setBusy(true);
     setFailure('');
+    setNeedsRefresh(false);
     setNotice('');
     try {
       await work();
-      if (success) {
+      if (success !== null) {
         setNotice(success);
         await refresh();
       }
@@ -155,175 +170,292 @@ export function Access() {
           setCredential(undefined);
         }
       },
-      session?.status === 'enrollment-required'
-        ? 'Owner enrolled. Sign in to continue.'
-        : 'Signed in.',
+      session?.status === 'enrollment-required' ? 'Owner enrolled. Sign in to continue.' : '',
     );
   }
 
-  const AccessHeading = session?.status === 'authenticated' ? 'h2' : 'h1';
+  const owner = session?.status === 'authenticated' ? session : null;
+  const recovering = needsRefresh || Boolean(unconfirmedWrite());
   const cannotWrite = busy || recoveryUnavailable() || Boolean(unconfirmedWrite());
   const cannotSignIn = busy || (Boolean(unconfirmedWrite()) && !pendingMintOperation());
 
+  const reconnect = (
+    <button
+      disabled={busy}
+      className="btn"
+      onClick={() =>
+        void act(async () => {
+          const settling = pendingMintOperation();
+          await refresh(true);
+          if (!settling) setNotice('State confirmed by Hive.');
+        }, null)
+      }
+    >
+      Reconnect
+    </button>
+  );
+  const feedback = (
+    <div className="access-feedback" aria-live="polite">
+      {recoveryUnavailable() && (
+        <p className="failure" role="alert">
+          Hive cannot read credential recovery information. Check active credentials before
+          replacing any lost secret.
+        </p>
+      )}
+      {failure && (
+        <p className="failure" role="alert">
+          {failure}
+        </p>
+      )}
+      {notice && <p role="status">{notice}</p>}
+      {!session && !failure && <p role="status">Connecting to Hive…</p>}
+      {pendingMintOperation() && (
+        <p>
+          Reconnect confirms a completed credential creation or cancels it if it has not completed.
+          A lost secret must be replaced.
+        </p>
+      )}
+
+      {unconfirmedWrite() && !pendingMintOperation() && !failure && (
+        <p>Write unconfirmed. Reconnect to check its state.</p>
+      )}
+      {(recovering || !session) && reconnect}
+    </div>
+  );
+  const themeLabel = theme === 'light' ? 'Dark theme' : 'Light theme';
   return (
-    <main className="app-shell">
-      <section className="setup" aria-label="Owner access">
-        <p className="eyebrow">HIVE</p>
-        <AccessHeading>
-          {session?.status === 'enrollment-required'
-            ? 'Enroll owner'
-            : session?.status === 'authenticated'
-              ? 'Your Hive'
-              : 'Sign in to Hive'}
-        </AccessHeading>
-        {recoveryUnavailable() && (
-          <p role="alert">
-            Hive cannot read credential recovery information. Check active credentials before
-            replacing any lost secret.
-          </p>
+    <div className="app">
+      <header className="topbar">
+        {owner?.company && (
+          <button
+            className="menu-trigger btn-quiet"
+            type="button"
+            aria-haspopup="dialog"
+            onClick={() => menu.current?.showModal()}
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+              <path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+            Menu
+          </button>
         )}
-        {failure && <p role="alert">{failure}</p>}
-        {notice && <p role="status">{notice}</p>}
-        {!session && !failure && <p role="status">Connecting to Hive…</p>}
-        {session?.status !== 'authenticated' && session && (
-          <form className="setup-form" onSubmit={submit}>
-            {session.status === 'enrollment-required' && (
-              <>
-                <p>Generate an enrollment code on the Hive host to claim this instance.</p>
-                <label>
-                  Enrollment code
-                  <input
-                    autoComplete="off"
-                    value={code}
-                    onChange={(e) => {
-                      setCode(e.target.value);
-                    }}
-                    required
-                    disabled={cannotSignIn}
-                  />
-                </label>
-              </>
-            )}
-            <label>
-              Password
-              <input
-                type="password"
-                autoComplete={
-                  session.status === 'enrollment-required' ? 'new-password' : 'current-password'
+        <span className="brand">
+          <svg className="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M12 2.5L20 7.2V16.8L12 21.5L4 16.8V7.2L12 2.5Z"
+              stroke="currentColor"
+              strokeWidth="1.8"
+            />
+            <path d="M12 7.5L16 9.8V14.2L12 16.5L8 14.2V9.8L12 7.5Z" fill="var(--accent)" />
+          </svg>
+          Hive
+        </span>
+        {owner?.company && <span className="topbar-breadcrumb">{owner.company.name}</span>}
+        <div className="topbar-controls">
+          <button
+            type="button"
+            className="theme-button btn-quiet"
+            aria-label={themeLabel}
+            title={themeLabel}
+            onClick={() => {
+              const next = theme === 'light' ? 'dark' : 'light';
+              document.documentElement.dataset.theme = next;
+              saveTheme(next);
+              setTheme(next);
+            }}
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+            >
+              {theme === 'light' ? (
+                <path d="M20.6 13.6A9 9 0 0 1 10.4 3.4a9 9 0 1 0 10.2 10.2Z" />
+              ) : (
+                <>
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" />
+                </>
+              )}
+            </svg>
+          </button>
+          {owner && (
+            <details
+              className="account"
+              ref={account}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.currentTarget.open = false;
+                  event.currentTarget.querySelector('summary')?.focus();
                 }
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                }}
-                required
-                disabled={cannotSignIn}
-              />
-            </label>
-            <button type="submit" disabled={cannotSignIn}>
-              {session.status === 'enrollment-required' ? 'Enroll owner' : 'Sign in'}
-            </button>
-          </form>
-        )}
-        {session?.status === 'authenticated' && (
-          <>
-            <p>
-              {session.company
-                ? 'You are signed in.'
-                : 'You are signed in. This company has not been initialized.'}
-            </p>
-            <p>
-              Owner <span data-testid="owner-id">{session.ownerId}</span>
-            </p>
-            <h2>MCP access</h2>
-            {credential === undefined ? (
-              <p>Reconnect to check MCP access.</p>
-            ) : credential ? (
-              <>
-                <p>One credential is active.</p>
-                {issued && issued.id === credential.id ? (
+              }}
+            >
+              <summary>Account</summary>
+              <section className="account-panel field" aria-label="Owner access">
+                <h2>Your Hive</h2>
+                <p>
+                  Owner <span data-testid="owner-id">{owner.ownerId}</span>
+                </p>
+                {!recovering && reconnect}
+                <h3>MCP access</h3>
+                {credential === undefined ? (
+                  <p>Reconnect to check MCP access.</p>
+                ) : credential ? (
                   <>
-                    <label htmlFor="mcp-credential">MCP credential</label>
-                    <textarea id="mcp-credential" readOnly value={issued.token} />
+                    <p>One credential is active.</p>
+                    {issued && issued.id === credential.id ? (
+                      <>
+                        <label htmlFor="mcp-credential">MCP credential</label>
+                        <textarea id="mcp-credential" readOnly value={issued.token} />
+                      </>
+                    ) : (
+                      <p>
+                        The secret is shown only when created. Revoke this credential if you did not
+                        receive it.
+                      </p>
+                    )}
+                    <button
+                      disabled={cannotWrite}
+                      onClick={() => {
+                        setIssued(null);
+                        void act(async () => {
+                          await revokeCredential(credential.id);
+                          setCredential(null);
+                        }, 'Credential revoked.');
+                      }}
+                    >
+                      Revoke credential
+                    </button>
                   </>
                 ) : (
-                  <p>
-                    The secret is shown only when created. Revoke this credential if you did not
-                    receive it.
-                  </p>
+                  <button
+                    disabled={cannotWrite}
+                    onClick={() =>
+                      void act(async () => {
+                        const minted = await mintCredential();
+                        setIssued(minted);
+                        setCredential({ id: minted.id, operationId: minted.operationId });
+                      }, 'Credential created. Store it securely. It is shown once.')
+                    }
+                  >
+                    Create credential
+                  </button>
                 )}
                 <button
-                  disabled={cannotWrite}
+                  disabled={busy || Boolean(unconfirmedWrite())}
                   onClick={() => {
                     setIssued(null);
                     void act(async () => {
-                      await revokeCredential(credential.id);
+                      await signOut();
+                      if (owner.company) clearPendingTicket(owner.ownerId, owner.company.id);
+                      setSession({ status: 'sign-in-required' });
                       setCredential(null);
-                    }, 'Credential revoked.');
+                    }, 'Signed out.');
                   }}
                 >
-                  Revoke credential
+                  Sign out
                 </button>
-              </>
-            ) : (
-              <button
-                disabled={cannotWrite}
-                onClick={() =>
-                  void act(async () => {
-                    const minted = await mintCredential();
-                    setIssued(minted);
-                    setCredential({ id: minted.id, operationId: minted.operationId });
-                  }, 'Credential created. Store it securely. It is shown once.')
-                }
-              >
-                Create credential
-              </button>
-            )}
-            <button
-              disabled={busy || Boolean(unconfirmedWrite())}
-              onClick={() => {
-                setIssued(null);
-                void act(async () => {
-                  await signOut();
-                  if (session.company) clearPendingTicket(session.ownerId, session.company.id);
-                  setSession({ status: 'sign-in-required' });
-                  setCredential(null);
-                }, 'Signed out.');
+
+                <small>
+                  Font licenses ·{' '}
+                  <a download="IBM-Plex-Sans.txt" href={sansLicense}>
+                    Sans
+                  </a>{' '}
+                  ·{' '}
+                  <a download="IBM-Plex-Mono.txt" href={monoLicense}>
+                    Mono
+                  </a>
+                </small>
+              </section>
+            </details>
+          )}
+        </div>
+      </header>
+      <div
+        className="app-content"
+        onPointerDown={(event) => {
+          if (
+            account.current &&
+            event.target instanceof Element &&
+            !event.target.closest('.access-feedback')
+          )
+            account.current.open = false;
+        }}
+      >
+        {owner ? (
+          <>
+            {feedback}
+            <LiveWorkspace
+              menu={menu}
+              ownerId={owner.ownerId}
+              company={owner.company}
+              onCompany={(company) => {
+                setSession((current) =>
+                  current?.status === 'authenticated' ? { ...current, company } : current,
+                );
               }}
-            >
-              Sign out
-            </button>
+            />
           </>
+        ) : (
+          <main className="welcome">
+            <section className="setup" aria-label="Owner access">
+              <h1>
+                {session?.status === 'enrollment-required' ? 'Enroll owner' : 'Sign in to Hive'}
+              </h1>
+              {session?.status === 'sign-in-required' && (
+                <p className="lede">Use the portal password for this Hive server.</p>
+              )}
+              {feedback}
+              {session?.status !== 'authenticated' && session && (
+                <form className="setup-form" onSubmit={submit}>
+                  {session.status === 'enrollment-required' && (
+                    <>
+                      <p>Generate an enrollment code on the Hive host to claim this instance.</p>
+                      <label className="field">
+                        Enrollment code
+                        <input
+                          autoComplete="off"
+                          value={code}
+                          onChange={(e) => {
+                            setCode(e.target.value);
+                          }}
+                          required
+                          disabled={cannotSignIn}
+                        />
+                      </label>
+                    </>
+                  )}
+                  <label className="field">
+                    Password
+                    <input
+                      type="password"
+                      autoComplete={
+                        session.status === 'enrollment-required'
+                          ? 'new-password'
+                          : 'current-password'
+                      }
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                      }}
+                      required
+                      disabled={cannotSignIn}
+                    />
+                  </label>
+                  <button className="primary" type="submit" disabled={cannotSignIn}>
+                    {session.status === 'enrollment-required' ? 'Enroll owner' : 'Sign in'}
+                  </button>
+                </form>
+              )}
+            </section>
+          </main>
         )}
-        {pendingMintOperation() && (
-          <p>
-            Reconnect confirms a completed credential creation or cancels it if it has not
-            completed. A lost secret must be replaced.
-          </p>
-        )}
-        <button
-          disabled={busy}
-          onClick={() =>
-            void act(async () => {
-              const settling = pendingMintOperation();
-              await refresh(true);
-              if (!settling) setNotice('State confirmed by Hive.');
-            }, '')
-          }
-        >
-          Reconnect
-        </button>
-      </section>
-      {session?.status === 'authenticated' && (
-        <LiveWorkspace
-          ownerId={session.ownerId}
-          company={session.company}
-          onCompany={(company) => {
-            setSession((current) =>
-              current?.status === 'authenticated' ? { ...current, company } : current,
-            );
-          }}
-        />
-      )}
-    </main>
+      </div>
+    </div>
   );
 }

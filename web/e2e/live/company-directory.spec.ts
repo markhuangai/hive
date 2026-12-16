@@ -37,6 +37,7 @@ test('an owner sets up a persistent company in the embedded browser', async ({
   await expect(client.callTool({ name: 'directory' })).rejects.toThrow();
   await client.close();
 
+  await page.getByText('Account', { exact: true }).click();
   await page.getByRole('button', { name: 'Create credential', exact: true }).click();
   const ownerCredential = await page.getByLabel('MCP credential', { exact: true }).inputValue();
   const owner = new Client({ name: 'hive-owner-acceptance', version: '1' });
@@ -147,7 +148,10 @@ test('Reconnect refreshes agent access and clears recovered errors', async ({ pa
     );
     await button.click();
     await expect(panel.getByRole('alert')).toBeVisible();
-    await page.getByRole('button', { name: 'Reconnect' }).click();
+    const reconnect = page.getByRole('button', { name: 'Reconnect' });
+    await expect(reconnect).toHaveCount(1);
+    await reconnect.click();
+    await expect(reconnect).toHaveCount(0);
     await expect(next).toBeEnabled();
     await expect(panel.getByRole('alert')).toHaveCount(0);
   }
@@ -170,7 +174,12 @@ test('late organization reads cannot undo a saved profile', async ({ page, live 
     await wait;
     await route.fulfill({ response });
   });
-  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await page.getByText('Account', { exact: true }).click();
+  await page
+    .getByRole('region', { name: 'Owner access' })
+    .getByRole('button', { name: 'Reconnect' })
+    .click();
+  await page.getByText('Account', { exact: true }).click();
   await ready;
   try {
     await page.getByLabel('Scale', { exact: true }).fill('2');

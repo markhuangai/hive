@@ -118,7 +118,9 @@ runtimeTest(
     await button('Save key').click();
     await expect(button('Check operation')).toBeVisible();
     await expect(value).toHaveValue('');
+    await page.getByText('Account', { exact: true }).click();
     await button('Reconnect').click();
+    await page.getByText('Account', { exact: true }).click();
     await expect(button('Check operation')).toBeVisible();
     await page.reload();
     await button('Check operation').click();
@@ -186,11 +188,15 @@ runtimeTest(
     await expect(panel.getByRole('alert')).toContainText('The host relay is offline');
     await expect(button('Check operation')).toHaveCount(0);
     await expect(page.getByLabel('Provider key value')).toHaveValue('');
+    await page.getByText('Account', { exact: true }).click();
     await button('Reconnect').click();
+    await page.getByText('Account', { exact: true }).click();
     await expect(panel).toContainText('Host relay · Offline');
     await expect(runs).toContainText('Host relay offline');
     await runner.start();
+    await page.getByText('Account', { exact: true }).click();
     await button('Reconnect').click();
+    await page.getByText('Account', { exact: true }).click();
     await expect(panel).toContainText('Host relay · Online');
     await expect(runs).not.toContainText('Host relay offline');
     expect((await settings(page, live)).keys).toHaveLength(0);

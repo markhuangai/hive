@@ -2,9 +2,22 @@ use std::process::Command;
 
 #[test]
 fn container_prepares_private_storage_before_serving() {
-    let result = Command::new("docker")
+    check_container(None);
+    check_container(Some(("1101", "1102")));
+}
+
+fn check_container(ids: Option<(&str, &str)>) {
+    let mut docker = Command::new("docker");
+    docker.args(["run", "--rm"]);
+    if let Some((uid, gid)) = ids {
+        docker.args([
+            format!("--env=USER_UID={uid}"),
+            format!("--env=USER_GID={gid}"),
+        ]);
+    }
+    let result = docker
         .args([
-            "run", "--rm", "--network=none", "--read-only", "--security-opt=no-new-privileges",
+            "--network=none", "--read-only", "--security-opt=no-new-privileges",
             "--cap-drop=ALL", "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
             "--tmpfs=/data", "--tmpfs=/etc/hive", "--tmpfs=/run/workers", "--tmpfs=/tmp",
             "--workdir=/tmp", "--env=HIVE_DATA_DIR=/data",
@@ -12,7 +25,12 @@ fn container_prepares_private_storage_before_serving() {
             concat!("--mount=type=bind,src=", env!("CARGO_BIN_EXE_hive"), ",dst=/bin/hive,readonly"),
             "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
             "bash", "-eu", "-c", r#"
-            owner() { setpriv --reuid=10001 --regid=10001 --clear-groups "$@"; }
+            uid=${USER_UID:-10001}
+            gid=${USER_GID:-10001}
+            owner() { setpriv --reuid="$uid" --regid="$gid" --clear-groups "$@"; }
+            if env -u USER_GID USER_UID=1101 hive --portable-container serve --container --config /etc/hive/config.yaml 2>error; then exit 1; fi
+            grep -q 'set both USER_UID and USER_GID' error
+            test "$(stat -c %u /data)" = 0
             LLVM_PROFILE_FILE=/tmp/server.profraw hive --portable-container serve --container --config /etc/hive/config.yaml >&2 &
             pid=$!
             attempts=0
@@ -20,9 +38,24 @@ fn container_prepares_private_storage_before_serving() {
                 (( ++attempts < 50 )) && jobs -pr | grep -qx "$pid" || exit 1
                 sleep 0.2
             done
-            test "$(owner stat -c %u:%g:%a /etc/hive/config.yaml)" = 10001:10001:600
+            for dir in /data /etc/hive /run/workers; do
+                test "$(owner stat -c %u:%g:%a "$dir")" = "$uid:$gid:700"
+            done
+            test "$(owner stat -c %u:%g:%a /etc/hive/config.yaml)" = "$uid:$gid:600"
+            owner test -r /data/hive.sqlite3
+            for group in "$gid" 1104; do
+                setpriv --reuid=1103 --regid="$group" --clear-groups bash -ec '
+                    for dir in /data /etc/hive /run/workers; do
+                        test ! -x "$dir"
+                        test ! -r "$dir"
+                    done
+                    test ! -r /etc/hive/config.yaml
+                    test ! -r /data/hive.sqlite3
+                '
+            done
+            hive --portable-container check-config --config /etc/hive/config.yaml >&2
             # LLVM creates the file as root at startup but writes it after Hive drops privileges.
-            if test -f server.profraw; then chown 10001:10001 server.profraw; fi
+            if test -f server.profraw; then chown "$uid:$gid" server.profraw; fi
             owner bash -c 'kill -TERM "$1"' _ "$pid"
             wait "$pid"
             if test -f server.profraw; then owner cat server.profraw; fi

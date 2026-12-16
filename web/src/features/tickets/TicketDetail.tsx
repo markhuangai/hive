@@ -3,6 +3,7 @@ import {
   useRef,
   useState,
   type ReactElement,
+  type ReactNode,
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
@@ -42,6 +43,8 @@ interface TicketDetailBaseProps {
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
+  headerAction?: ReactNode;
+  alerts?: ReactNode;
   composer: ReactElement;
 }
 type DetailContent = TicketDetailBaseProps &
@@ -260,19 +263,19 @@ export function TicketDetail(props: TicketDetailProps) {
               )}
             </dl>
             {ticket.kind === 'work' && detail.progress && (
-              <section aria-label="Work progress">
+              <section className="detail-subsection" aria-label="Work progress">
                 <h3>Work progress</h3>
-                <small>
+                <small className="detail-meta-note">
                   {organization.agents.find((a) => a.id === detail.progress?.agentId)?.name} ·{' '}
                   {formatDateTime(detail.progress.at)}
                 </small>
-                <p>{detail.progress.completed}</p>
-                <h4>Next step or blocker</h4>
-                <p>{detail.progress.next}</p>
+                <p className="overview-body">{detail.progress.completed}</p>
+                <h4 className="detail-subheading">Next step or blocker</h4>
+                <p className="overview-body">{detail.progress.next}</p>
               </section>
             )}
             <TicketPermission
-              key={ticket.key}
+              key={'permissions-' + ticket.key}
               companyId={organization.companyId}
               ticketKey={ticket.key}
             />
@@ -303,11 +306,12 @@ export function TicketDetail(props: TicketDetailProps) {
               </dl>
             )}
             {(detail.parent || detail.children?.length) && (
-              <section aria-label="Related tickets">
+              <section className="detail-subsection" aria-label="Related tickets">
                 {detail.parent && (
                   <>
                     <h2>Parent</h2>
                     <a
+                      className="ticket-key-link"
                       href={formatRoute({
                         kind: 'ticket',
                         workspace: workspaceKind,
@@ -327,10 +331,11 @@ export function TicketDetail(props: TicketDetailProps) {
                 {detail.children && (
                   <>
                     <h2>Child tickets</h2>
-                    <ul>
+                    <ul className="related-ticket-list">
                       {detail.children.map(({ ticket: child, origin: childOrigin }) => (
-                        <li key={child.id}>
+                        <li key={child.id} className="related-ticket-item">
                           <a
+                            className="ticket-key-link"
                             href={formatRoute({
                               kind: 'ticket',
                               workspace: workspaceKind,
@@ -347,7 +352,7 @@ export function TicketDetail(props: TicketDetailProps) {
                               ? `Question ${child.key}`
                               : `Child deliverable ${child.key}`}
                           </a>
-                          <span>
+                          <span className="muted-note">
                             {' '}
                             · {child.brief?.title} · First recipient{' '}
                             {formatActorName(
@@ -375,7 +380,7 @@ export function TicketDetail(props: TicketDetailProps) {
               </section>
             )}
             {origin && (
-              <p>
+              <p className="muted-note">
                 First recipient ·{' '}
                 {formatActorName(
                   { kind: 'agent', agentId: origin.firstManagerId },
@@ -780,12 +785,15 @@ export function TicketDetail(props: TicketDetailProps) {
             }
           }}
         >
-          <span aria-hidden="true">← </span>Back to {manager.name}’s board
+          <span aria-hidden="true">←</span>Back to {manager.name}’s board
         </a>
         <div className="header-actions">
           <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
+          {props.headerAction}
         </div>
       </div>
+
+      {props.alerts}
 
       <header className="ticket-header" data-testid="ticket-header">
         <div className="ticket-header-top">

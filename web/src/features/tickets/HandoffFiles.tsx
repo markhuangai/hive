@@ -33,30 +33,36 @@ export function HandoffFiles({ ticketKey }: { ticketKey: TicketKey }) {
     };
   }, [path, version]);
   return (
-    <section className="provider-area" aria-label="Handoff files">
-      <h2>Handoff files</h2>
-      {files === null && <p role="alert">Could not load handoff files.</p>}
-      {files === undefined && <p>Loading handoff files…</p>}
-      {files?.attachments.length === 0 && <p>No files attached.</p>}
+    <section className="detail-subsection" aria-label="Handoff files">
+      <div className="section-head">
+        <h2>Handoff files</h2>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => {
+            refresh((v) => v + 1);
+          }}
+        >
+          Refresh files
+        </button>
+      </div>
+      {files === null && (
+        <p role="alert" className="failure">
+          Could not load handoff files.
+        </p>
+      )}
+      {files === undefined && <p className="muted-note">Loading handoff files…</p>}
+      {files?.attachments.length === 0 && <p className="muted-note">No files attached.</p>}
       {files?.attachments.map((file) => (
-        <div className="agent-work-panel" key={file.id}>
-          <a href={path + '/' + file.id} download={file.name}>
+        <div className="agent-work-panel file-row" key={file.id}>
+          <a className="ticket-key-link" href={path + '/' + file.id} download={file.name}>
             Download {file.name}
           </a>
-          <small>
+          <small className="detail-meta-note">
             {file.size.toLocaleString()} bytes · SHA-256 <code>{file.digest}</code>
           </small>
         </div>
       ))}
-      <button
-        type="button"
-        className="btn btn-sm"
-        onClick={() => {
-          refresh((v) => v + 1);
-        }}
-      >
-        Refresh files
-      </button>
     </section>
   );
 }
