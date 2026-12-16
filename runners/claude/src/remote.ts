@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { probe, verifyScratch } from './session.ts';
+import { claudeVersion, probe, verifyScratch } from './session.ts';
 import { once } from 'node:events';
 import { mkdtempDisposable, readFile } from 'node:fs/promises';
 import { request as localRequest, createServer, type IncomingMessage } from 'node:http';
@@ -54,6 +54,7 @@ const headers = (message: IncomingMessage, names: string[]) =>
     }),
   );
 
+let knownCliVersion: string | undefined;
 async function remote() {
   const revision = await readFile(new URL('../revision', import.meta.url), 'utf8').catch(
     (error: NodeJS.ErrnoException) => {
@@ -61,13 +62,8 @@ async function remote() {
       throw error;
     },
   );
-  const pin =
-    process.argv[2] === '--claude-version'
-      ? z
-          .string()
-          .regex(/^\d+\.\d+\.\d+$/)
-          .parse(process.argv[3])
-      : undefined;
+  const pin = claudeVersion();
+  knownCliVersion = pin;
   const local = pin && !process.env.HIVE_RUNNER_URL && !process.env.HIVE_WORKER_SOCKET;
   const settings = config.parse({
     ...process.env,
@@ -107,6 +103,7 @@ async function remote() {
     try {
       log('info', 'runner.install', {
         stage: 'verification',
+        buildRevision,
         cliVersion: pin,
         outcome: 'started',
       });
@@ -117,6 +114,7 @@ async function remote() {
       );
       log('info', 'runner.install', {
         stage: 'verification',
+        buildRevision,
         cliVersion: pin,
         outcome: 'verified',
       });
@@ -139,6 +137,7 @@ async function remote() {
   const cliVersion = (
     harness === 'codex' ? /^codex-cli (\d+\.\d+\.\d+)$/ : /^(\d+\.\d+\.\d+) \(Claude Code\)$/
   ).exec(version)?.[1];
+  knownCliVersion = cliVersion ?? pin;
   const required =
     harness === 'codex'
       ? ['--ephemeral', '--json', '--dangerously-bypass-approvals-and-sandbox']
@@ -381,6 +380,7 @@ try {
 } catch (error) {
   log('error', 'runner.status', {
     reason: error instanceof RunFailure ? error.message : 'invalid-worker-configuration',
+    cliVersion: knownCliVersion,
     runnerCapacity: 0,
     admitted: false,
     outcome: 'stopped',

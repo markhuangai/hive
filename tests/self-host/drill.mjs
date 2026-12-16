@@ -99,12 +99,12 @@ const env = {
   DRILL_UID: String(process.getuid()),
   DRILL_FIXTURE: fixture,
 };
-const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compose.yaml'];
+const base = ['compose', '--env-file', '/dev/null', '-p', name, '-f', 'compat/compose.yaml'];
 const adapters = [
   ...base,
   '-f',
-  'compose.runner.yaml',
-  ...(codex ? [] : ['-f', 'compose.claude.yaml']),
+  'compat/compose.runner.yaml',
+  ...(codex ? [] : ['-f', 'compat/compose.claude.yaml']),
   '--profile',
   'runner',
 ];

@@ -12,7 +12,7 @@ import {
   changed,
   verified,
 } from './policy.mjs';
-import { images, digests } from './registry.mjs';
+import { images, digests, publishLatest } from './registry.mjs';
 
 const {
   GITHUB_REPOSITORY: repo,
@@ -195,6 +195,7 @@ async function publish() {
       make_latest: stable ? 'true' : 'false',
     });
   assert.deepEqual(complete(tag), record);
+  if (stable) publishLatest(prefix, record, tags()[0]);
 }
 if (mode === 'select') await select();
 else await publish();

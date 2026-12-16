@@ -4,21 +4,20 @@ Run a company with a team of AI agents. One Linux host keeps the company records
 
 ## Start a company
 
-For a new private installation, [run Hive and one Claude worker](docs/self-hosting.md#private-server-and-claude-worker) with an SSH tunnel and one portable YAML file. The following setup is for manual enrollment.
-
-With Docker Engine and Compose installed, run these commands from the repository root. Keep the enrollment code private.
+On a private Linux x86-64 host with Docker Engine 28+, Compose 2.24.4+ and Landlock, save [docker-compose.yml](docker-compose.yml) in an empty folder. This setup requires the first stable release with automatic first boot. Earlier release candidates cannot run it.
 
 ```sh
-docker compose up -d --build
-docker compose exec hive hive enroll-code
+docker compose up -d --wait
 ```
 
-Open [Hive](http://127.0.0.1:4183), enroll, sign in, and name the company and root manager. Choose **Talk to** on the board to open your first Work ticket. The company lives in a named SQLite volume. The browser, [ticket API and MCP tools](server/README.md#work-with-tickets) work without a provider account.
+[Read the generated password privately](docs/self-hosting.md#private-server-and-claude-worker), open [Hive](http://127.0.0.1:4183), and name the company and root manager. Hive keeps the company, settings, worker pairing and verified Claude CLI under `./data/` beside the file. The server and Claude worker start together. Existing companies should [keep their original layout](docs/self-hosting.md#existing-and-manual-installations).
 
-Automation starts off. [Connect a worker](docs/self-hosting.md#enable-automation) to run Claude Code or Codex. Hive keeps provider keys on the server and saves progress, review decisions and published files on each ticket. Workers need Linux with Landlock. Each session has network access and unattended shell permissions, so use a trusted host.
+Choose **Talk to** on the board to open your first Work ticket. The browser, [ticket API and MCP tools](server/README.md#work-with-tickets) work without a provider account.
+
+Automation starts off. [Configure a provider](docs/self-hosting.md#private-server-and-claude-worker) when ready. Hive keeps provider keys on the server and saves progress, review decisions and published files on each ticket. Workers need Linux with Landlock. Each session has network access and unattended shell permissions, so use a trusted host.
 
 Native execution requires approval for the installation and the agent. An approved agent can publish a selected handoff file to a Work ticket before its temporary workspace is removed. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
 
-Keep the operator recovery key separately from [company backups](docs/self-hosting.md). A restored company starts paused so you can review later work and permission changes before resuming.
+Protect [company backups](docs/self-hosting.md) and keep a separate copy of your settings or recovery key. A restored company starts paused so you can review later work and permission changes before resuming.
 
 [Build from source](server/README.md) · [Test the UI](web/README.md) · [Project decisions](docs/README.md)

@@ -18,6 +18,43 @@ import { promisify } from 'node:util';
 import { CompactEncrypt, importSPKI } from 'jose';
 import { json, read } from '../src/http.ts';
 import { loadVault } from '../src/vault.ts';
+import { claudePath, claudeVersion } from '../src/session.ts';
+
+test('portable Claude uses one verified pin and refuses conflicting worker modes', () => {
+  const portable = ['--portable-container'];
+  const claude = { HIVE_HARNESS: 'claude' };
+  assert.equal(claudeVersion(portable, claude), '2.1.347');
+  assert.equal(claudePath(portable, claude), '/usr/local/share/hive-cli/2.1.347/claude');
+  for (const key of [
+    'HIVE_RUNNER_URL',
+    'HIVE_RUNNER_FILE',
+    'HIVE_RUNNER_NAME',
+    'HIVE_WORKER_SOCKET',
+    'HIVE_CLAUDE_SHA256',
+  ]) {
+    assert.throws(
+      () => claudeVersion(portable, { ...claude, [key]: 'fixture' }),
+      /conflicting-portable/,
+    );
+  }
+  const codex = { HIVE_HARNESS: 'codex' };
+  assert.throws(() => claudeVersion(portable, codex), /conflicting-portable/);
+  assert.equal(claudeVersion([], codex), undefined);
+  assert.equal(
+    claudePath([], { ...claude, HIVE_CLAUDE_SHA256: 'fixture' }),
+    '/usr/local/bin/claude',
+  );
+  const pin = ['--claude-version', '2.1.300'];
+  assert.equal(claudePath(pin, claude), '/usr/local/share/hive-cli/2.1.300/claude');
+  for (const args of [
+    [...portable, ...pin],
+    [...pin, ...portable],
+    ['--claude-version', 'latest'],
+    ['--claude-version'],
+  ]) {
+    assert.throws(() => claudeVersion(args, claude));
+  }
+});
 
 type Runner = {
   id: string;
@@ -737,7 +774,7 @@ test(
                 '--profile',
                 'runner',
                 '-f',
-                'compose.remote.yaml',
+                'compat/compose.remote.yaml',
                 '-f',
                 'tests/self-host/remote-worker.yaml',
                 ...args,

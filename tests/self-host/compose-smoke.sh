@@ -9,7 +9,7 @@ for file in claude signer.asc manifest.json manifest.json.sig; do
     exit 1
   fi
 done
-HIVE_PORT=4183 docker compose --env-file /dev/null -f compose.yaml config --format json | python3 -c '
+HIVE_PORT=4183 docker compose --env-file /dev/null -f compat/compose.yaml config --format json | python3 -c '
 import json,sys
 app=json.load(sys.stdin)
 assert set(app["services"])=={"hive"}

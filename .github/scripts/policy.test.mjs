@@ -55,6 +55,11 @@ test('retain unshipped product changes across skipped heads', () => {
   assert.equal(changed(dir.path, first, head), true);
   assert.equal(changed(dir.path, product, head), false);
   assert.throws(() => changed(dir.path, head, product));
+  const sample = commit('docker-compose.yml');
+  assert.equal(changed(dir.path, head, sample), true);
+  mkdirSync(join(dir.path, 'compat'));
+  const legacy = commit('compat/compose.remote.yaml');
+  assert.equal(changed(dir.path, sample, legacy), true);
   const tag = 'v0.1.0-rc.0';
   const record = { tag, source: product, runId: '7', runs: { ci: [3, 1], codeql: [4, 1] } };
   git('update-ref', 'refs/heads/main', product);
