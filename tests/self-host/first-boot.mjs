@@ -380,7 +380,8 @@ networks:
   const helper = ['run', '--rm', '-T', '--no-deps'];
   compose(...helper, hive, 'check-config', '--config', config);
   mkdirSync(join(dir, 'data/archive'), { mode: 0o700 });
-  refused(/USER_UID/, '-e', 'USER_UID=20256', hive);
+  const otherUid = uid === 20256 ? 1000 : 20256;
+  refused(/check USER_UID and USER_GID/, '-e', 'USER_UID=' + otherUid, hive);
   const archive = join(dir, 'data/archive') + ':/snapshots';
   const snapshot = JSON.parse(
     compose(
