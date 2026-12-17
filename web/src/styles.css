@@ -3202,21 +3202,92 @@ button.primary:hover:not(:disabled),
   border-color: var(--danger);
 }
 
-.model-checklist {
+.portable-discovery {
   display: grid;
-  gap: 0.55rem;
+  gap: 0.5rem;
+  min-width: 0;
+  justify-items: start;
+}
+
+.portable-discovery p,
+.portable-http-warning {
   margin: 0;
-  padding: 0.85rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.settings-panel .agent-form .portable-model-picker {
+  container-type: inline-size;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem 0.8rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--sheet);
 }
 
-.model-checklist legend {
+.portable-model-picker legend {
   padding: 0 0.35rem;
   font-size: 13px;
   font-weight: 600;
+  color: var(--ink);
+}
+
+.portable-model-picker p {
+  margin: 0;
+}
+
+.portable-model-counts,
+.portable-model-missing p {
+  font-size: 13px;
   color: var(--muted);
+}
+
+.portable-model-results {
+  max-block-size: min(20rem, 45vh);
+  overflow: auto;
+  padding: 0.25rem;
+  border: 1px solid var(--control);
+  border-radius: var(--radius-control);
+}
+
+.portable-model-grid {
+  display: grid;
+  gap: 0.2rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.portable-model-grid .checkbox-field {
+  min-width: 0;
+  min-block-size: 2rem;
+  padding: 0.3rem 0.4rem;
+  border-radius: var(--radius-control);
+  background: var(--raised);
+}
+
+.portable-model-grid .checkbox-field:has(input:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.portable-model-grid code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.portable-model-missing {
+  display: grid;
+  gap: 0.3rem;
+  padding-top: 0.4rem;
+}
+
+.portable-model-grid + .portable-model-missing {
+  margin-top: 0.45rem;
+  border-top: 1px solid var(--rule);
+}
+
+@container (min-width: 28rem) {
+  .portable-model-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .checkbox-field {

@@ -154,7 +154,10 @@ pub fn routes() -> Router<AppState> {
             "/api/providers/file",
             post(save_file).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
-        .route("/api/providers/discover", post(discover))
+        .route(
+            "/api/providers/discover",
+            post(discover).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/providers/model", post(model))
         .route("/api/providers/models", post(models))
         .route("/api/providers/pricing", post(pricing))
@@ -1415,16 +1418,54 @@ async fn save_file(
     }
     c.settings(result, true)
 }
+struct DiscoveryCaller(TicketCaller);
+
+impl FromRequestParts<AppState> for DiscoveryCaller {
+    type Rejection = Failure;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Failure> {
+        TicketCaller::from_request_parts(parts, state)
+            .await
+            .map(Self)
+            .inspect_err(|e| {
+                if e.status.is_client_error()
+                    && let Some(op) = parts.extensions.get::<Operation>()
+                {
+                    crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="provider.discovery",
+                        operationId=%op.id,parentOperationId=op.parent_id.as_deref(),
+                        stage="authorization",reason=e.code,outcome="rejected",dispatched=false,
+                        committed=false,omissionReason="revisions-not-read");
+                }
+            })
+    }
+}
+
 async fn discover(
     State(app): State<AppState>,
-    c: TicketCaller,
-    Json(input): Json<crate::portable::Discovery>,
+    DiscoveryCaller(c): DiscoveryCaller,
+    session: Session,
+    input: Result<Json<crate::portable::Discovery>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
-    let result = file_host(&app, &c)?
-        .discover(&c.pool, input, &c.operation)
+    let prepare = || {
+        let host = file_host(&app, &c)?;
+        let id = session
+            .id()
+            .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+        let Json(input) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+        Ok::<_, Failure>((host, id.to_string(), input))
+    };
+    let (host, id, input) = prepare().inspect_err(|e| {
+        crate::diagnostics::runtime_event!(c.operation,tracing::Level::WARN,event="provider.discovery",
+            operationId=%c.operation.id,parentOperationId=c.operation.parent_id.as_deref(),
+            ownerId=c.principal.owner_id(),stage="validation",reason=e.code,
+            outcome="rejected",dispatched=false,committed=false);
+    })?;
+    let write = !input.is_draft();
+    let result = host
+        .discover(&c.pool, input, &c.operation, c.principal.owner_id(), &id)
         .await;
-    if let Err(e) = &result {
-        crate::diagnostics::runtime_event!(c.operation,tracing::Level::WARN,event="provider.discovery",operationId=%c.operation.id,reason=e.0,outcome="failed");
-    }
-    c.settings(result, true)
+    c.settings(result, write)
 }

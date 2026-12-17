@@ -144,29 +144,43 @@ const server = createServer(
     }
     const responses = path.endsWith('/responses');
     const chat = path.endsWith('/chat/completions');
-    const listing = req.method === 'GET' && path.endsWith('/models');
+    const modelsRoute = path.endsWith('/models');
+    const listing = req.method === 'GET' && modelsRoute;
     const lookup = req.method === 'GET' && path.includes('/v1/models/');
     let body = '';
     req.setEncoding('utf8');
     for await (const chunk of req) body += chunk;
     const data = body ? JSON.parse(body) : {};
     const model = lookup ? decodeURIComponent(path.split('/').at(-1)!) : data.model;
+    const authorization = req.headers.authorization;
+    const bearer = authorization?.match(/^Bearer (.+)$/)?.[1];
+    const apiKey = req.headers['x-api-key'];
+    const auth =
+      bearer && apiKey === undefined
+        ? 'bearer'
+        : authorization === undefined && typeof apiKey === 'string'
+          ? 'x-api-key'
+          : 'other';
     const provided =
-      chat || responses || (listing && Boolean(req.headers.authorization))
-        ? req.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
-        : req.headers['x-api-key'];
-    const mapped = existsSync(modelKeys)
-      ? JSON.parse(readFileSync(modelKeys, 'utf8'))[model]
-      : undefined;
+      modelsRoute && auth === 'other'
+        ? undefined
+        : chat || responses || (modelsRoute && auth === 'bearer')
+          ? bearer
+          : apiKey;
+    const mapped =
+      model !== undefined && existsSync(modelKeys)
+        ? JSON.parse(readFileSync(modelKeys, 'utf8'))[model]
+        : undefined;
     const keyMatched = mapped
       ? provided === mapped
       : existsSync(expected)
         ? provided === readFileSync(expected, 'utf8').trim()
-        : Boolean(provided);
+        : !modelsRoute && Boolean(provided);
     appendFileSync(
       requests,
       JSON.stringify({
-        path: listing ? req.url : path,
+        ...(modelsRoute ? { method: req.method ?? '', auth } : {}),
+        path: modelsRoute ? req.url : path,
         model,
         effort:
           (chat

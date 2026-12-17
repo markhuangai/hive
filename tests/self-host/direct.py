@@ -1,4 +1,5 @@
-"""Exercise actual worker admission, HTTPS, config publication and offline cutover."""
+"""Exercise provider discovery and proxying, worker admission, and offline cutover."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ import http.client
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -34,8 +36,14 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        calls.append((self.path, self.headers.get("x-api-key") == key or
-                      self.headers.get("Authorization") == "Bearer " + key))
+        messages = self.path.partition("?")[0] == "/prefix/v1/models"
+        auth = "bearer" if messages == mode.startswith("gateway") else "x-api-key"
+        if auth == "bearer":
+            valid = self.headers.get("Authorization") == "Bearer " + key and "x-api-key" not in self.headers
+        else:
+            valid = self.headers.get("x-api-key") == key and "Authorization" not in self.headers
+        version = self.headers.get("anthropic-version")
+        calls.append((self.path, valid and version == ("2023-06-01" if messages else None)))
         more = "?" not in self.path
         model = "exact.A" if more or scenario == "duplicate" else "exact.B"
         self.send_response(200)
@@ -100,12 +108,14 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(raw[split:])
 
 
-def call(path, body=None, status=200, runner=None):
+def call(path, body=None, status=200, runner=None, *, operation=None, hidden=()):
     client = browser if runner is None else build_opener()
     h = {"Origin": base} if runner is None else {**headers, **runner}
     h["Content-Type"] = "application/json"
     if isinstance(body, dict) and "operationId" in body:
         h["X-Operation-Id"] = body["operationId"]
+    if operation is not None:
+        h["X-Operation-Id"] = operation
     if runner is None:
         for cookie in browser.handlers:
             if isinstance(cookie, HTTPCookieProcessor):
@@ -116,9 +126,10 @@ def call(path, body=None, status=200, runner=None):
     except HTTPError as error:
         response = error
     with response:
-        assert response.status == status, (path, status, response.status)
+        expected = status if isinstance(status, range) else (status,)
+        assert response.status in expected, (path, status, response.status)
         content = response.read()
-        assert key.encode() not in content
+        assert all(value.encode() not in content for value in (key,) + hidden)
         return json.loads(content) if content and response.headers.get_content_type() == "application/json" else content
 
 
@@ -131,19 +142,34 @@ def cli(cmd, *args, store=None, stdin=None, fail=False):
 
 
 @contextmanager
-def serve():
+def serve(portable=True, quiet=False):
     global base, browser
     jar = CookieJar()
     browser = build_opener(HTTPCookieProcessor(jar))
     log = root / uid()
+    port = 0
+    if quiet:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+    args = [binary, "serve", "--data-dir", data, "--listen", f"127.0.0.1:{port}",
+            "--public-origin", headers["Origin"]]
+    if portable:
+        args.extend(["--config", config])
     with log.open("wb") as output:
-        child = subprocess.Popen([binary, "serve", "--config", config, "--data-dir", data, "--listen",
-                                  "127.0.0.1:0", "--public-origin", headers["Origin"]],
-                                 env={**os.environ, "SSL_CERT_FILE": str(cert), "HIVE_BUILD_REVISION": "test"},
+        child = subprocess.Popen(args, env={**os.environ, "SSL_CERT_FILE": str(cert), "HIVE_BUILD_REVISION": "test"},
                                  stderr=output)
     try:
         for _ in range(300):
             assert child.poll() is None, "startup failed"
+            if quiet:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=.1):
+                        base = f"http://127.0.0.1:{port}"
+                        break
+                except OSError:
+                    time.sleep(.05)
+                    continue
             ready = next((e for e in map(json.loads, log.read_text().split("\n")[:-1]) if e["event"] == "listening"), None)
             if ready:
                 base = "http://" + ready["address"]
@@ -151,7 +177,7 @@ def serve():
             time.sleep(.05)
         else:
             raise AssertionError("no listener")
-        yield
+        yield log
     finally:
         child.terminate()
         child.wait(timeout=12)
@@ -163,6 +189,452 @@ def enroll(name):
     r = call("/api/runners", op)
     assert "token" not in call("/api/runners", op)
     return r, {"X-Hive-Runner": r["token"], "X-Hive-Instance": uid(), "X-Hive-Epoch": "0"}
+
+
+@contextmanager
+def listing_source(tls, credential, protocol, header, body_marker):
+    class Listing(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self):
+            auth = self.headers.get("Authorization")
+            api_key = self.headers.get("x-api-key")
+            version = self.headers.get("anthropic-version")
+            valid = (auth == "Bearer " + server.credential and api_key is None
+                     if server.header == "bearer" else api_key == server.credential and auth is None)
+            observed_auth = ("bearer" if auth and auth.startswith("Bearer ") and api_key is None else
+                             "x-api-key" if api_key is not None and auth is None else "other")
+            server.requests.append((self.command, self.path, observed_auth, valid,
+                                    version == ("2023-06-01" if protocol == "messages" else None)))
+            run = uid()
+            mode, status = server.mode, server.status
+            if mode == "wait":
+                server.arrived.set()
+                if not server.resume.wait(9):
+                    return
+            server.models = [f"Vendor/{run}:Z", f"vendor/{run}:a"] + server.fixed
+            if mode == "empty":
+                server.models = []
+            elif mode == "large":
+                server.models = [f"Vendor/{i:04d}-".ljust(200, 'X') for i in range(4096)]
+            elif mode == "too-many":
+                server.models = [f"vendor/{i}" for i in range(4097)]
+            elif mode == "echo":
+                server.models.append(f"reflected/{server.credential}")
+            listing = [{"id": m} for m in server.models]
+            if listing:
+                listing[0]["capabilities"] = {"effort": {"high": {"supported": True}}}
+            page = {"data": listing, "has_more": False}
+            raw = json.dumps(page).encode()
+            if status != 200:
+                raw = json.dumps({"message": body_marker, "reflection": server.credential}).encode()
+            elif mode == "oversized":
+                raw = b" " * (1024 * 1024 + 1)
+            elif mode == "bad-second-page":
+                raw = (b"" if "?" in self.path else
+                       json.dumps({"data": [{"id": server.cursor}], "has_more": True, "last_id": server.cursor}).encode())
+            self.send_response(status)
+            if mode == "redirect":
+                self.send_header("Location", server.redirect)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                if mode != "wait":
+                    raise
+
+        do_GET = do_POST = reply
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Listing) as server:
+        if tls:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server.requests, server.models, server.status = [], [], 200
+        server.credential, server.header = credential, header
+        server.mode, server.fixed, server.cursor = "normal", [], "cursor." + uid()
+        server.arrived, server.resume = threading.Event(), threading.Event()
+        server.url = f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def discovery_state():
+    with sqlite3.connect(f"file:{data / 'hive.sqlite3'}?mode=ro", uri=True) as db:
+        receipts = db.execute("SELECT operation_id,revision,status FROM provider_writes ORDER BY operation_id").fetchall()
+        eligible = db.execute("SELECT connection_id,model FROM eligible_models ORDER BY connection_id,model").fetchall()
+        pending = db.execute("SELECT operation_id FROM portable_pending").fetchall()
+        disabled = db.execute("SELECT providers_disabled FROM portable_store").fetchone()
+    return (config.stat().st_ino, hashlib.sha256(config.read_bytes()).digest(), call("/api/providers"),
+            receipts, eligible, pending, disabled)
+
+
+def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret, auth_rejections):
+    capture = root / ("capture-" + level)
+    collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"
+    raw = log.read_bytes()
+    assert all(value.encode() not in raw for value in hidden)
+    subprocess.run([sys.executable, collector, capture], input=raw, capture_output=True, check=True, timeout=10)
+    assert capture.stat().st_mode & 0o777 == 0o700
+    assert all(file.stat().st_mode & 0o777 == 0o600 for file in capture.glob("service.jsonl*"))
+    if level == "info":
+        public = root / "public-diagnostic-directory"
+        public.mkdir()
+        public.chmod(0o755)
+        private = root / "private-diagnostics-with-public-file"
+        private.mkdir(mode=0o700)
+        public_file = private / "service.jsonl"
+        public_file.write_bytes(b"existing fixture")
+        public_file.chmod(0o644)
+        first_event = raw.splitlines()[0] + b"\n"
+        for target in (public, private):
+            refused = subprocess.run([sys.executable, collector, target], input=first_event,
+                                     capture_output=True, timeout=10)
+            assert refused.returncode != 0
+        assert not list(public.iterdir())
+        assert list(private.iterdir()) == [public_file] and public_file.read_bytes() == b"existing fixture"
+    result = subprocess.run([sys.executable, collector, "--read", capture], capture_output=True, check=True, timeout=10)
+    assert all(value.encode() not in result.stdout for value in hidden)
+    all_events = [json.loads(line) for line in result.stdout.splitlines()]
+    events = [e for e in all_events if e["event"] == "provider.discovery"]
+    assert "incompleteModelCaptures" not in json.loads(result.stderr)
+    denial = [e for e in events if e.get("operationId") == failed and e.get("status") == 405]
+    assert any(e.get("reason") == "provider-method-not-allowed" and e.get("stage") == "headers"
+               and type(e.get("durationMs")) is int and not e["committed"] for e in denial)
+    for op, (stage, dispatched) in auth_rejections.items():
+        trace = [e for e in events if e.get("operationId") == op]
+        rejected = [e for e in trace if e["outcome"] == "rejected"]
+        assert len(rejected) == 1
+        rejection = rejected[0]
+        assert rejection["level"] == "WARN" and rejection["reason"] == "unauthenticated"
+        assert rejection["stage"] == stage and rejection["dispatched"] is dispatched and rejection["committed"] is False
+        if not dispatched:
+            assert rejection["omissionReason"] == "revisions-not-read"
+            assert not {"ownerId", "expectedRevision", "observedRevision"} & rejection.keys()
+        if level != "warn":
+            assert sum(e["outcome"] == "dispatched" for e in trace) == int(dispatched)
+    if level == "warn":
+        assert events and all(e["level"] in ("WARN", "ERROR") for e in events)
+        assert not any("modelData" in e or e["outcome"] in ("preview", "committed") for e in events)
+        return
+    for op, (models, b_port) in requests.items():
+        trace = [e for e in events if e.get("operationId") == op]
+        terminal = [e for e in trace if e["outcome"] == "preview"]
+        target = [e for e in trace if e["outcome"] == "dispatched"]
+        parts = sorted((e for e in trace if "modelData" in e), key=lambda e: e["modelPart"])
+        assert len(target) == len(terminal) == 1
+        assert {k: target[0][k] for k in ("pageTimeoutMs", "overallTimeoutMs", "limitBytes", "pageLimit")} == {
+            "pageTimeoutMs": 5000, "overallTimeoutMs": 20000, "limitBytes": 1024 * 1024, "pageLimit": 16}
+        assert {k: target[0][k] for k in ("method", "providerScheme", "providerHost", "providerPort",
+                 "prefixSegments", "routeSuffix", "authType", "keySource")} == {
+                     "method": "GET", "providerScheme": "http", "providerHost": "127.0.0.1", "providerPort": b_port,
+                     "prefixSegments": 2, "routeSuffix": "/models", "authType": "bearer", "keySource": "entered"}
+        assert terminal[0]["modelCount"] == len(models) and terminal[0]["modelParts"] == len(parts)
+        recovered = [model for part in parts for model in json.loads(part["modelData"])]
+        assert recovered == [[model, ["high"] if i == 0 else []] for i, model in enumerate(models)]
+    if level == "trace":
+        assert any(e["level"] == "DEBUG" and e["outcome"] == "validated" for e in events)
+        assert any(e["level"] == "TRACE" and e["stage"] == "body" and type(e.get("durationMs")) is int for e in events)
+    for op, (connection, models, field) in saves.items():
+        save_events = [e for e in all_events if e["event"] == "config.save" and e["operationId"] == op]
+        terminal = [e for e in save_events if e["outcome"] == "committed"]
+        parts = sorted((e for e in save_events if "modelData" in e), key=lambda e: e["modelPart"])
+        assert len(terminal) == 1 and all(e["connectionId"] == connection for e in terminal + parts)
+        assert terminal[0]["modelCount"] == len(models) and terminal[0]["modelParts"] == len(parts)
+        assert field in terminal[0]["changedFields"].split(",")
+        assert [model for part in parts for model in json.loads(part["modelData"])] == [[model, []] for model in models]
+    if rejected_rotation:
+        record = [e for e in all_events if e.get("operationId") == rejected_rotation]
+        assert record and rotation_secret not in json.dumps(record)
+        assert any(e.get("reason") == "model-credential-echo" and not e.get("committed", False) for e in record)
+        assert not any(e.get("committed") or "modelData" in e or e.get("outcome") == "pending" for e in record)
+    if len(requests) > 2:
+        # Re-read a deliberately incomplete capture to exercise the operator's omission signal.
+        largest = max(requests, key=lambda op: len(requests[op][0]))
+        assert len([e for e in events if e.get("operationId") == largest and "modelPart" in e]) > 1
+        truncated = root / "partial-capture"
+        partial = b"\n".join(line for line in result.stdout.splitlines()
+            if not ((e := json.loads(line)).get("operationId") == largest and e.get("modelPart") == 1)) + b"\n"
+        subprocess.run([sys.executable, collector, truncated], input=partial, capture_output=True, check=True, timeout=10)
+        result = subprocess.run([sys.executable, collector, "--read", truncated], capture_output=True, check=True, timeout=10)
+        assert any(e["operationId"] == largest and e["expectedParts"] == e["retainedParts"] + 1 and e["terminalRetained"]
+                   for e in json.loads(result.stderr)["incompleteModelCaptures"])
+
+
+def discovery_acceptance(tls, case, level="info"):
+    global data, config
+    data = root / ("discovery-" + level)
+    config = root / ("discovery-" + level + ".yaml")
+    config.write_text(f'portal:\n  secret: "{password}"\nlogging:\n  level: {level}\n')
+    fresh_key = secret()
+    body_marker = "private-error-body-" + uid()
+    secret_prefix = "private-prefix-" + uid()
+    requests, saves = {}, {}
+    rejected_rotation = None
+    rotation_secret = "rotated-" + uid()
+    path = "/api/providers/discover"
+    failed = uid()
+    signed_out = uid()
+    auth_rejections = {signed_out: ("authorization", False)}
+    with (listing_source(tls, key, "messages", "x-api-key", body_marker) as a,
+          listing_source(None, fresh_key, "responses", "bearer", body_marker) as b, serve(quiet=level == "warn") as log):
+        hidden = (fresh_key, body_marker, a.cursor, b.cursor, secret_prefix)
+
+        def discover(body, status=200, op=None):
+            return call(path, body, status, operation=op, hidden=hidden)
+
+        denied = discover({"expectedRevision": 0, "draft": {"baseUrl": b.url + "/gateway/v1/", "protocol": "responses",
+                                                           "auth": "bearer", "apiKey": fresh_key}}, 401, signed_out)
+        assert denied["code"] == "unauthenticated" and not a.requests and not b.requests
+        call("/api/sign-in", {"password": password})
+        company = call("/api/company", {"operationId": uid(), "companyName": "Fixture", "rootManagerName": "Rowan"})
+        revision = call("/api/providers")["revision"]
+        a.fixed = ["only.a"]
+        missing_id = f"prior/{rotation_secret}:missing"
+        edit = {"name": "A", "protocol": "messages", "baseUrl": a.url + "/saved",
+                "allowedModels": ["only.a", missing_id]}
+        added = uid()
+        call("/api/providers/file", dict(edit, operationId=added, expectedRevision=revision, apiKey=key))
+        catalog = call("/api/providers")
+        provider = catalog["configured"][0]["id"]
+        saves[added] = (provider, edit["allowedModels"], "baseUrl")
+        prior = catalog["revision"]
+        refreshed = discover({"id": provider, "expectedRevision": prior})
+        assert a.requests == [("GET", "/saved/v1/models", "x-api-key", True, True)] and not b.requests
+        assert refreshed == {"models": a.models, "revision": prior + 1}
+        catalog = call("/api/providers")
+        assert catalog["configured"][0]["models"] == a.models and catalog["revision"] == refreshed["revision"]
+        assert missing_id not in a.models and missing_id in catalog["configured"][0]["allowedModels"]
+        call("/api/providers", {"kind": "direct", "agentId": company["organization"]["rootAgentId"],
+             "connectionId": provider, "model": "only.a", "enabled": True, "seconds": 60, "maxTurns": 2,
+             "operationId": uid(), "expectedRevision": catalog["revision"]})
+        catalog = call("/api/providers")
+        assert catalog["bindings"][0]["enabled"] and catalog["capabilities"]
+        unchanged = discovery_state()
+        saved = {"id": provider, "expectedRevision": catalog["revision"]}
+        prefix = f"/{secret_prefix}/v1"
+        draft = {"id": provider, "protocol": "responses", "auth": "bearer", "baseUrl": b.url + prefix + "/"}
+        body = {"expectedRevision": catalog["revision"], "draft": dict(draft, apiKey=fresh_key)}
+
+        if case != "--discovery-405":
+            previous = a.models
+            for count in (1, 2):
+                op = uid()
+                result = discover(body, op=op)
+                requests[op] = (result["models"], b.server_port)
+                assert b.requests == [("GET", prefix + "/models", "bearer", True, True)] * count
+                assert result == {"models": b.models, "revision": catalog["revision"]} and b.models != previous
+                previous = b.models
+                assert len(a.requests) == 1 and discovery_state() == unchanged
+            assert discover(dict(body, draft=draft), 409)["code"] == "replacement-key-required"
+            assert len(a.requests) == 1 and len(b.requests) == 2 and discovery_state() == unchanged
+
+        if case != "--discovery-preview":
+            a.status = 405
+            error = discover(saved, range(400, 600), failed)
+            assert a.requests == [("GET", "/saved/v1/models", "x-api-key", True, True)] * 2 and discovery_state() == unchanged
+            assert error["code"] == "provider-method-not-allowed", error["code"]
+            a.status = 200
+
+        if case is None:
+            b.mode = "echo"
+            assert discover(body, 409)["code"] == "model-credential-echo"
+            b.mode = "normal"
+            assert discovery_state() == unchanged
+            if level == "info":
+                rejected_rotation = uid()
+                rotation = dict(edit, **saved, apiKey=rotation_secret, operationId=rejected_rotation)
+                assert call("/api/providers/file", rotation, 409, hidden=(rotation_secret,))["code"] == "model-credential-echo"
+                assert discovery_state() == unchanged
+                in_flight = uid()
+                discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, saves, in_flight)
+                auth_rejections[in_flight] = ("reauthorization", True)
+    if case is None:
+        discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret, auth_rejections)
+
+
+def discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, saves, in_flight):
+    def no_dispatch(request, status, reason):
+        before = len(a.requests), len(b.requests)
+        assert discover(request, status)["code"] == reason
+        assert (len(a.requests), len(b.requests)) == before and discovery_state() == unchanged
+
+    no_dispatch(dict(body, id=saved["id"]), 422, "invalid-input")
+    no_dispatch(dict(body, draft=dict(body["draft"], name="not a connection field")), 422, "invalid-input")
+    no_dispatch(dict(body, draft=dict(body["draft"], id=None)), 422, "invalid-input")
+    no_dispatch(dict(body, expectedRevision=body["expectedRevision"] - 1), 409, "stale-revision")
+    no_dispatch(dict(body, draft=dict(body["draft"], baseUrl=b.url + "/gateway?query=ignored")), 422, "invalid-url")
+    no_dispatch(dict(body, draft=dict(body["draft"], protocol="chat_completions")), 422, "invalid-provider")
+    no_dispatch(dict(body, draft=dict(body["draft"], apiKey="x" * 8193)), 422, "invalid-provider")
+    no_dispatch(dict(body, unexpected="x" * (32 * 1024)), 413, "invalid-input")
+    db_path = data / "hive.sqlite3"
+    pending_id = uid()
+    guards = [
+        ("paused", [("UPDATE hive_runtime SET paused=1", ())],
+         [("UPDATE hive_runtime SET paused=0", ())]),
+        ("providers-disabled", [("UPDATE portable_store SET providers_disabled=1", ())],
+         [("UPDATE portable_store SET providers_disabled=0", ())]),
+        ("pending-write",
+         [("INSERT INTO provider_writes SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (pending_id,)),
+          ("INSERT INTO portable_pending VALUES(1,?,randomblob(32),'.tmp-discovery-guard',1)", (pending_id,))],
+         [("DELETE FROM portable_pending WHERE operation_id=?", (pending_id,)),
+          ("DELETE FROM provider_writes WHERE operation_id=?", (pending_id,))]),
+    ]
+    for reason, setup, cleanup in guards:
+        with sqlite3.connect(db_path) as db:
+            for command, args in setup:
+                db.execute(command, args)
+        try:
+            guarded = discovery_state()
+            calls_before = len(a.requests), len(b.requests)
+            for request in (body, saved):
+                assert discover(request, 409)["code"] == reason
+            assert (len(a.requests), len(b.requests)) == calls_before and discovery_state() == guarded
+        finally:
+            with sqlite3.connect(db_path) as db:
+                for command, args in cleanup:
+                    db.execute(command, args)
+    assert discovery_state() == unchanged
+    for change in ({"baseUrl": a.url + "/different"}, {"protocol": "responses"}, {"baseUrl": b.url},
+                   {"baseUrl": edit["baseUrl"].replace("https://", "http://", 1)}):
+        without_key = {"id": saved["id"], "baseUrl": edit["baseUrl"], "protocol": "messages", "auth": "bearer"}
+        no_dispatch(dict(body, draft=dict(without_key, **change)), 409, "replacement-key-required")
+
+    a.header = "bearer"
+    reusable = {"id": saved["id"], "baseUrl": edit["baseUrl"], "protocol": "messages", "auth": "bearer", "apiKey": ""}
+    assert discover(dict(body, draft=reusable))["models"] == a.models
+    assert a.requests[-1] == ("GET", "/saved/v1/models", "bearer", True, True)
+    a.header = "x-api-key"
+    assert discovery_state() == unchanged
+
+    new_entry = {k: v for k, v in body["draft"].items() if k != "id"}
+    assert discover(dict(body, draft=new_entry)) == {"models": b.models, "revision": saved["expectedRevision"]}
+    no_dispatch(dict(body, draft={k: v for k, v in new_entry.items() if k != "apiKey"}), 409, "replacement-key-required")
+    b.mode = "empty"
+    assert discover(body) == {"models": [], "revision": saved["expectedRevision"]}
+    b.mode = "large"
+    op = uid()
+    large = discover(body, op=op)
+    assert large == {"models": b.models, "revision": saved["expectedRevision"]}
+    assert len(large["models"]) == 4096 and all(len(model) == 200 for model in large["models"])
+    requests[op] = (large["models"], b.server_port)
+    for mode, reason in [("too-many", "invalid-model-list"), ("oversized", "model-page-limit"),
+                         ("bad-second-page", "invalid-model-page")]:
+        b.mode = mode
+        assert discover(body, 409)["code"] == reason and discovery_state() == unchanged
+    assert b.requests[-1] == ("GET", b.requests[-2][1] + "?after=" + b.cursor, "bearer", True, True)
+
+    b.mode = "redirect"
+    b.redirect = a.url + "/redirect-target"
+    before = len(a.requests)
+    b.status = 307
+    assert discover(body, 409)["code"] == "provider-redirect" and len(a.requests) == before
+    b.mode = "normal"
+    for status, reason in [(401, "provider-authentication"), (403, "provider-authentication"),
+                           (404, "provider-not-found"), (429, "provider-rate-limit"), (500, "provider-rejected")]:
+        b.status = status
+        before = len(b.requests)
+        assert discover(body, 409)["code"] == reason and len(b.requests) == before + 1
+    b.status = 200
+    before = len(b.requests)
+    tls_only = dict(body["draft"], baseUrl=body["draft"]["baseUrl"].replace("http://", "https://", 1))
+    assert discover(dict(body, draft=tls_only), 409)["code"] == "provider-transport"
+    assert len(b.requests) == before
+    ordinary = b.credential
+    b.credential = ordinary.ljust(8192, '"')
+    assert discover(dict(body, draft=dict(body["draft"], apiKey=b.credential)))["models"] == b.models
+    assert b.requests[-1][2:] == ("bearer", True, True)
+    b.credential = ordinary
+    assert discovery_state() == unchanged
+
+    original = config.read_bytes()
+    config.write_bytes(original + b"\n# fixture changed while running\n")
+    before = len(b.requests)
+    assert discover(body, 409)["code"] == "config-changed" and len(b.requests) == before
+    config.write_bytes(original)
+    assert discovery_state() == unchanged
+
+    @contextmanager
+    def paused_request(provider, request, status=409, op=None):
+        provider.mode = "wait"
+        provider.arrived.clear()
+        provider.resume.clear()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(discover, request, status, op)
+            try:
+                assert provider.arrived.wait(4), "Hive made no listing request"
+                yield pending
+            finally:
+                provider.resume.set()
+                provider.mode = "normal"
+
+    with paused_request(a, saved) as pending:
+        config.write_bytes(original + b"\n# fixture changed during saved refresh\n")
+        a.resume.set()
+        assert pending.result(timeout=7)["code"] == "config-changed"
+        config.write_bytes(original)
+    assert discovery_state() == unchanged
+
+    b.status = 405
+    before_a, before_b = len(a.requests), len(b.requests)
+    with paused_request(b, body, 401, in_flight) as pending:
+        call("/api/sign-out", {})
+        b.resume.set()
+        assert pending.result(timeout=7)["code"] == "unauthenticated"
+    assert len(a.requests) == before_a and len(b.requests) == before_b + 1
+    call("/api/sign-in", {"password": password})
+    assert discovery_state() == unchanged
+
+    with paused_request(b, body) as pending:
+        updated = call("/api/providers/file", dict(edit, **saved, operationId=uid()))
+        after_save = discovery_state()
+        b.resume.set()
+        assert pending.result(timeout=7)["code"] == "stale-revision"
+    assert discovery_state() == after_save
+    body = dict(body, expectedRevision=updated["revision"])
+
+    b.status = 200
+    with paused_request(b, body) as pending:
+        assert pending.result(timeout=7)["code"] == "provider-timeout"
+    assert discovery_state() == after_save
+
+    rename = uid()
+    renamed = call("/api/providers/file", dict(edit, name="Renamed", id=saved["id"], operationId=rename,
+                   expectedRevision=updated["revision"]))
+    assert next(c for c in call("/api/providers")["connections"] if c["id"] == saved["id"])["name"] == "Renamed"
+    saves[rename] = (saved["id"], edit["allowedModels"], "name")
+    remove = uid()
+    removed = call("/api/providers/file", {"removeId": saved["id"], "operationId": remove,
+                   "expectedRevision": renamed["revision"]})
+    saves[remove] = (saved["id"], [], "remove")
+    before = len(b.requests)
+    after_remove = discovery_state()
+    assert discover(dict(body, expectedRevision=removed["revision"]), 404)["code"] == "not-found"
+    assert len(b.requests) == before and discovery_state() == after_remove
+
+
+def legacy_https_only(http_port):
+    global data
+    data = root / "legacy"
+    code = subprocess.run([binary, "enroll-code", "--data-dir", data], capture_output=True,
+                          check=True, timeout=15).stdout.decode().strip()
+    with serve(portable=False):
+        call("/api/enroll", {"code": code, "password": password})
+        call("/api/sign-in", {"password": password})
+        call("/api/company", {"operationId": uid(), "companyName": "Legacy", "rootManagerName": "Rowan"})
+        catalog = call("/api/providers")
+        assert not catalog["portable"]
+        change = {"operationId": uid(), "expectedRevision": catalog["revision"], "kind": "connection", "id": uid(),
+                  "name": "Legacy", "provider": "claude", "protocol": "messages", "enabled": True,
+                  "baseUrl": f"http://127.0.0.1:{http_port}/prefix"}
+        assert call("/api/providers", change, 422)["code"] == "invalid-url"
+        assert call("/api/providers") == catalog
 
 
 def setup(harness):
@@ -190,7 +662,9 @@ def setup(harness):
     page = {"id": provider, "expectedRevision": rev + 1}
     models = call("/api/providers/discover", page)
     assert models["models"] == ["exact.A", "exact.B"]
-    assert len(calls) == 2 and all(ok for _, ok in calls)
+    models_path, cursor_param = (("/prefix/v1/models", "after_id") if harness == "claude"
+                                 else ("/prefix/models", "after"))
+    assert calls == [(models_path, True), (models_path + "?" + cursor_param + "=exact.A", True)]
     scenario = "duplicate"
     call("/api/providers/discover", dict(page, expectedRevision=rev + 2), 409)
     assert call("/api/providers")["configured"][0]["models"] == models["models"]
@@ -274,13 +748,25 @@ with tempfile.TemporaryDirectory() as tmp:
     openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", private, "-out", csr)
     openssl("x509", "-req", "-in", csr, "-CA", cert, "-CAkey", ca_key, "-CAcreateserial",
             "-days", "1", "-extfile", extensions, "-out", leaf)
-    server = ThreadingHTTPServer(("127.0.0.1",0),Provider)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(leaf, private)
+    case = sys.argv[2] if len(sys.argv) > 2 else None
+    assert case in (None, "--discovery-preview", "--discovery-405")
+    discovery_acceptance(tls, case)
+    if case is not None:
+        sys.exit(0)
+    discovery_acceptance(tls, None, "trace")
+    discovery_acceptance(tls, None, "warn")
+    server = ThreadingHTTPServer(("127.0.0.1",0),Provider)
+    http_server = ThreadingHTTPServer(("127.0.0.1",0),Provider)
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    endpoint = f"https://127.0.0.1:{server.server_port}/prefix"
-    for mode in ["continuous","pending","retry","responses","redirect","revoke","stall","bad","gateway","gateway-responses","remove"]:
+    threading.Thread(target=http_server.serve_forever,daemon=True).start()
+    legacy_https_only(http_server.server_port)
+    for mode in ["continuous","pending","retry","responses","redirect","revoke","stall","bad","gateway",
+                 "gateway-responses","remove","http-messages","http-responses"]:
+        endpoint = (f"http://127.0.0.1:{http_server.server_port}/prefix" if mode.startswith("http-")
+                    else f"https://127.0.0.1:{server.server_port}/prefix")
         data = root / mode
         config = root / (mode + ".yaml")
         config.write_text(f'portal:\n  secret: "{password}"\n')
@@ -302,7 +788,6 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert not calls
             elif mode in ("revoke","stall","continuous"):
                 release.clear()
-                from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor() as executor:
                     pending = executor.submit(call,route,body,400 if mode=="revoke" else 200,runner)
                     assert started.wait(4)
@@ -356,6 +841,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for file in data.glob("*.sqlite3*"):
             assert key.encode() not in file.read_bytes()
     server.shutdown()
+    http_server.shutdown()
+    endpoint = f"https://127.0.0.1:{server.server_port}/prefix"
 
     data=root/"source"
     config=root/"portable.yaml"

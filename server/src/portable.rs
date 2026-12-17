@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type Result<T> = std::result::Result<T, Error>;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -55,6 +55,51 @@ pub enum Auth {
     Bearer,
     XApiKey,
 }
+impl Auth {
+    fn header_type(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x-api-key",
+        }
+    }
+}
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+#[serde(transparent)]
+struct EnteredKey(String);
+
+fn destination(base_url: &str, protocol: Protocol) -> Result<url::Url> {
+    if protocol == Protocol::ChatCompletions {
+        return Err(Error("invalid-provider"));
+    }
+    providers::portable_url(base_url)
+}
+
+fn validate_key(key: &str) -> Result<()> {
+    if !(1..=8192).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error("invalid-provider"));
+    }
+    Ok(())
+}
+
+fn connection_key(
+    prior: Option<&Upstream>,
+    base_url: &str,
+    protocol: Protocol,
+    entered: Option<&EnteredKey>,
+) -> Result<(String, &'static str)> {
+    let (key, source) = match entered.filter(|v| !v.0.is_empty()) {
+        Some(key) => (key.0.as_str(), "entered"),
+        None => {
+            let p = prior
+                .filter(|p| p.base_url == base_url && p.protocol == protocol)
+                .ok_or(Error("replacement-key-required"))?;
+            (p.api_key.as_str(), "stored")
+        }
+    };
+    validate_key(key)?;
+    Ok((key.to_owned(), source))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
@@ -79,6 +124,15 @@ impl Upstream {
         } else {
             Auth::Bearer
         })
+    }
+    pub fn echoes_key(&self, text: &str) -> bool {
+        !self.api_key.is_empty() && text.contains(self.api_key.as_str())
+    }
+    fn reject_key_echo(&self, model: &str) -> Result<()> {
+        if self.echoes_key(model) {
+            return Err(Error("model-credential-echo"));
+        }
+        Ok(())
     }
     fn verifier(&self) -> Vec<u8> {
         self.verifier_for(&self.name)
@@ -120,13 +174,8 @@ impl Document {
             {
                 return Err(Error("invalid-provider-name"));
             }
-            providers::url(&p.base_url)?;
-            if p.protocol == Protocol::ChatCompletions
-                || !(1..=8192).contains(&p.api_key.len())
-                || !p.api_key.bytes().all(|b| b.is_ascii_graphic())
-            {
-                return Err(Error("invalid-provider"));
-            }
+            destination(&p.base_url, p.protocol)?;
+            validate_key(&p.api_key)?;
             let mut ids = HashSet::new();
             for model in &p.allowed_models {
                 providers::model_id(model)?;
@@ -220,10 +269,25 @@ pub struct Host {
     pub shutdown: tokio::sync::watch::Sender<bool>,
     pub link: Option<PathBuf>,
 }
+
+async fn published_connection(db: &mut SqliteConnection, p: &Upstream) -> Result<String> {
+    let mut ids = sqlx::query_scalar::<_, String>(
+        "SELECT c.id FROM provider_connections c JOIN portable_providers p ON c.id=p.connection_id
+         WHERE c.enabled AND c.name=? AND p.verifier=? LIMIT 2",
+    )
+    .bind(&p.name)
+    .bind(p.verifier())
+    .fetch_all(db)
+    .await?;
+    if ids.len() != 1 {
+        return Err(Error("config-reference-mismatch"));
+    }
+    ids.pop().ok_or(Error("config-reference-mismatch"))
+}
+
 impl Host {
     pub fn new(settings: Settings, link: Option<PathBuf>) -> RuntimeResult<Self> {
         let client = reqwest::Client::builder()
-            .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -425,11 +489,7 @@ async fn reconcile(
         } else {
             "openai"
         };
-        let auth = if p.scheme() == Auth::Bearer {
-            "bearer"
-        } else {
-            "x-api-key"
-        };
+        let auth = p.scheme().header_type();
         sqlx::query("INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,destination_revision,protocol) VALUES(?,?,?,?,1,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,base_url=excluded.base_url,protocol=excluded.protocol,revision=excluded.revision,
             destination_revision=CASE WHEN ? THEN excluded.destination_revision ELSE provider_connections.destination_revision END")
@@ -469,7 +529,11 @@ pub async fn allowed(db: &mut SqliteConnection, id: &str, model: &str) -> sqlx::
 }
 
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const PAGE_LIMIT: usize = 16;
+const PAGE_BYTES: usize = 1024 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Edit {
@@ -490,19 +554,49 @@ enum FileChange {
         base_url: String,
         protocol: Protocol,
         auth: Option<Auth>,
-        api_key: Option<String>,
+        api_key: Option<EnteredKey>,
         allowed_models: Vec<String>,
     },
 }
 #[derive(Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum Discovery {
+    Saved {
+        id: Uuid,
+        expected_revision: i64,
+    },
+    Draft {
+        expected_revision: i64,
+        draft: ConnectionDraft,
+    },
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Discovery {
-    id: Uuid,
-    expected_revision: i64,
+pub struct ConnectionDraft {
+    #[serde(default, deserialize_with = "present")]
+    id: Option<Uuid>,
+    base_url: String,
+    protocol: Protocol,
+    auth: Auth,
+    #[serde(default, deserialize_with = "present")]
+    api_key: Option<EnteredKey>,
+}
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+impl Discovery {
+    pub fn is_draft(&self) -> bool {
+        matches!(self, Self::Draft { .. })
+    }
 }
 async fn revision(db: &mut SqliteConnection, expected: i64) -> Result<()> {
     settled(db).await?;
     let state = providers::state(db).await?;
+    check_revision(&state, expected)
+}
+fn check_revision(state: &providers::State, expected: i64) -> Result<()> {
     if state.paused {
         return Err(Error("paused"));
     }
@@ -517,6 +611,22 @@ impl Settings {
             return Err(Error("config-changed"));
         }
         Ok(())
+    }
+    async fn configured(&self, db: &mut SqliteConnection, id: &str) -> Result<(usize, i64)> {
+        let (name, proof, revision) = sqlx::query_as::<_, (String, Vec<u8>, i64)>(
+            "SELECT c.name,p.verifier,c.destination_revision FROM provider_connections c
+             JOIN portable_providers p ON c.id=p.connection_id WHERE c.id=? AND c.enabled",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(Error("not-found"))?;
+        self.document
+            .providers
+            .iter()
+            .position(|p| p.name == name && p.verifier() == proof)
+            .map(|index| (index, revision))
+            .ok_or(Error("config-reference-mismatch"))
     }
 }
 impl Host {
@@ -550,16 +660,18 @@ impl Host {
         }
         revision(&mut tx, edit.expected_revision).await?;
         let mut document = live.document.clone();
-        match edit.change {
+        let (changed, selected, known_id) = match edit.change {
             FileChange::Remove { remove_id } => {
+                let remove_id = remove_id.to_string();
                 let name = sqlx::query_scalar::<_,String>("SELECT name FROM provider_connections c JOIN portable_providers p ON p.connection_id=c.id WHERE c.id=? AND (c.enabled OR p.review_denied)")
-                    .bind(remove_id.to_string()).fetch_optional(&mut *tx).await?.ok_or(Error("not-found"))?;
+                    .bind(&remove_id).fetch_optional(&mut *tx).await?.ok_or(Error("not-found"))?;
                 let index = document
                     .providers
                     .iter()
                     .position(|p| p.name == name)
                     .ok_or(Error("not-found"))?;
                 document.providers.remove(index);
+                ("remove".into(), None, Some(remove_id))
             }
             FileChange::Save {
                 id,
@@ -570,26 +682,19 @@ impl Host {
                 auth,
                 allowed_models,
             } => {
-                let prior = if let Some(uuid) = id {
-                    let c = providers::connection(&mut tx, &uuid.to_string()).await?;
-                    Some(
-                        document
-                            .providers
-                            .iter_mut()
-                            .find(|v| v.name == c.name && c.enabled)
-                            .ok_or(Error("not-found"))?,
-                    )
+                let id = id.map(|uuid| uuid.to_string());
+                let index = if let Some(id) = id.as_deref() {
+                    Some(live.configured(&mut tx, id).await?.0)
                 } else {
                     None
                 };
-                let api_key = api_key
-                    .or_else(|| {
-                        prior
-                            .as_ref()
-                            .filter(|p| p.base_url == base_url && p.protocol == protocol)
-                            .map(|p| p.api_key.clone())
-                    })
-                    .ok_or(Error("replacement-key-required"))?;
+                destination(&base_url, protocol)?;
+                let (api_key, _) = connection_key(
+                    index.map(|i| &document.providers[i]),
+                    &base_url,
+                    protocol,
+                    api_key.as_ref(),
+                )?;
                 let updated = Upstream {
                     name,
                     base_url,
@@ -598,13 +703,40 @@ impl Host {
                     auth,
                     allowed_models,
                 };
-                if let Some(entry) = prior {
-                    *entry = updated;
+                for model in &updated.allowed_models {
+                    updated.reject_key_echo(model)?;
+                }
+                let old = index.map(|index| &document.providers[index]);
+                let changed = [
+                    ("name", old.is_none_or(|v| v.name != updated.name)),
+                    (
+                        "baseUrl",
+                        old.is_none_or(|v| v.base_url != updated.base_url),
+                    ),
+                    (
+                        "protocol",
+                        old.is_none_or(|v| v.protocol != updated.protocol),
+                    ),
+                    ("auth", old.is_none_or(|v| v.scheme() != updated.scheme())),
+                    ("apiKey", old.is_none_or(|v| v.api_key != updated.api_key)),
+                    (
+                        "allowedModels",
+                        old.is_none_or(|v| v.allowed_models != updated.allowed_models),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(field, changed)| changed.then_some(field))
+                .collect::<Vec<_>>()
+                .join(",");
+                let index = index.unwrap_or(document.providers.len());
+                if index < document.providers.len() {
+                    document.providers[index] = updated;
                 } else {
                     document.providers.push(updated);
                 }
+                (changed, Some(index), id)
             }
-        }
+        };
         document.validate()?;
         let text = Zeroizing::new(
             serde_saphyr::to_string(&document).map_err(|_| Error("config-serialize"))?,
@@ -621,7 +753,8 @@ impl Host {
             file_hash: db::digest(&text),
         };
         let n = edit.expected_revision + 1;
-        if next.hash == live.hash {
+        let connection_id = if next.hash == live.hash {
+            let connection_id = known_id.ok_or(Error("config-reference-mismatch"))?;
             sqlx::query("UPDATE hive_runtime SET revision=?")
                 .bind(n)
                 .execute(&mut *tx)
@@ -633,6 +766,7 @@ impl Host {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            connection_id
         } else {
             let parent = next.path.parent().ok_or(Error("config-directory"))?;
             let mut stage =
@@ -668,8 +802,11 @@ impl Host {
                 .await?;
             live.unchanged()?;
             tx.commit().await?;
-            runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,stage="publish",expectedRevision=edit.expected_revision,outcome="pending");
-            let publication: Result<()> = async {
+            runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,parentOperationId=op.parent_id.as_deref(),
+                connectionId=known_id.as_deref(),
+                stage="publish",expectedRevision=edit.expected_revision,changedFields=changed.as_str(),
+                outcome="pending",committed=false);
+            let publication: Result<String> = async {
                 live.unchanged()?;
                 stage
                     .persist(&next.path)
@@ -680,17 +817,34 @@ impl Host {
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 next.unchanged()?;
                 reconcile(&mut tx, &next, false, op).await?;
+                let connection_id = match known_id.as_ref() {
+                    Some(id) => id.clone(),
+                    None => {
+                        let provider = selected
+                            .and_then(|i| next.document.providers.get(i))
+                            .ok_or(Error("config-reference-mismatch"))?;
+                        published_connection(&mut tx, provider).await?
+                    }
+                };
                 tx.commit().await?;
-                Ok(())
+                Ok(connection_id)
             }
             .await;
-            if let Err(error) = publication {
+            let connection_id = publication.map_err(|error| {
                 runtime_event!(op,tracing::Level::ERROR,event="config.save",operationId=%id,stage="publish",reason=error.0,outcome="pending");
-                return Err(Error("config-publication-unconfirmed"));
-            }
+                Error("config-publication-unconfirmed")
+            })?;
             *live = next;
-        }
-        runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,resultingRevision=n,outcome="committed",committed=true);
+            connection_id
+        };
+        log_save(
+            op,
+            &id,
+            &connection_id,
+            n,
+            &changed,
+            selected.map(|i| &live.document.providers[i]),
+        );
         Ok(json!({"operationId":id,"revision":n}))
     }
     pub async fn settle(&self, pool: &SqlitePool, id: Uuid, op: &Operation) -> Result<()> {
@@ -715,15 +869,55 @@ impl Host {
     }
 }
 impl Upstream {
-    pub fn request(&self, client: &reqwest::Client, models: bool) -> reqwest::RequestBuilder {
-        let path = match (self.protocol, models) {
+    fn suffix(&self, models: bool) -> &'static str {
+        match (self.protocol, models) {
             (Protocol::Messages, true) => "/v1/models",
             (Protocol::Messages, false) => "/v1/messages",
             (Protocol::Responses, true) => "/models",
             (Protocol::Responses, false) => "/responses",
             _ => unreachable!("validated configuration"),
+        }
+    }
+    pub fn target(&self, models: bool) -> Result<ProviderTarget> {
+        let url = destination(&self.base_url, self.protocol)?;
+        let host = url.host_str().filter(|host| {
+            self.api_key.is_empty()
+                || !host
+                    .as_bytes()
+                    .windows(self.api_key.len())
+                    .any(|part| part.eq_ignore_ascii_case(self.api_key.as_bytes()))
+        });
+        let prefix = url.path().trim_matches('/');
+        let prefix_segments = if prefix.is_empty() {
+            0
+        } else {
+            prefix.split('/').count()
         };
-        let endpoint = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let omitted = match (host.is_none(), prefix_segments > 0) {
+            (false, false) => None,
+            (false, true) => Some("sensitive-prefix"),
+            (true, false) => Some("credential-echo"),
+            (true, true) => Some("credential-echo-and-sensitive-prefix"),
+        };
+        Ok(ProviderTarget {
+            scheme: if url.scheme() == "https" {
+                "https"
+            } else {
+                "http"
+            },
+            host: host.map(str::to_owned),
+            port: url.port_or_known_default().unwrap_or(0),
+            suffix: self.suffix(models),
+            prefix_segments,
+            omitted,
+        })
+    }
+    pub fn request(&self, client: &reqwest::Client, models: bool) -> reqwest::RequestBuilder {
+        let endpoint = format!(
+            "{}{}",
+            self.base_url.trim_end_matches('/'),
+            self.suffix(models)
+        );
         let mut req = if models {
             client.get(endpoint)
         } else {
@@ -737,6 +931,14 @@ impl Upstream {
             Auth::XApiKey => req.header("x-api-key", &self.api_key),
         }
     }
+}
+pub struct ProviderTarget {
+    pub scheme: &'static str,
+    pub host: Option<String>,
+    pub port: u16,
+    pub suffix: &'static str,
+    pub prefix_segments: usize,
+    pub omitted: Option<&'static str>,
 }
 #[derive(Deserialize)]
 struct Page {
@@ -763,15 +965,215 @@ impl Model {
         } && e[*v]["supported"]==true).collect()
     }
 }
+struct AdmittedModel {
+    id: String,
+    efforts: Vec<&'static str>,
+}
+
+fn model_parts<'a>(models: impl IntoIterator<Item = (&'a str, &'a [&'static str])>) -> Vec<String> {
+    let mut parts = vec![];
+    let mut part = String::from("[");
+    for model in models {
+        let item = serde_json::to_string(&model).expect("validated model data");
+        if part.len() + item.len() + 2 > 4096 {
+            part.push(']');
+            parts.push(std::mem::replace(&mut part, String::from("[")));
+        }
+        if part.len() > 1 {
+            part.push(',');
+        }
+        part.push_str(&item);
+    }
+    if part.len() > 1 {
+        part.push(']');
+        parts.push(part);
+    }
+    parts
+}
+
+fn log_save(
+    op: &Operation,
+    id: &str,
+    connection_id: &str,
+    revision: i64,
+    changed: &str,
+    selected: Option<&Upstream>,
+) {
+    if !tracing::enabled!(target:"hive", tracing::Level::INFO) {
+        return;
+    }
+    let (mut count, mut omitted) = (0usize, 0usize);
+    let payloads = if let Some(p) = selected {
+        model_parts(p.allowed_models.iter().filter_map(|model| {
+            if p.echoes_key(model) {
+                omitted += 1;
+                None
+            } else {
+                count += 1;
+                Some((model.as_str(), &[] as &[&'static str]))
+            }
+        }))
+    } else {
+        vec![]
+    };
+    let parts = payloads.len();
+    for (i, payload) in payloads.iter().enumerate() {
+        runtime_event!(
+            op,
+            tracing::Level::INFO,
+            event = "config.save",
+            operationId = id,
+            connectionId = connection_id,
+            parentOperationId = op.parent_id.as_deref(),
+            stage = "result",
+            outcome = "models",
+            modelPart = i + 1,
+            modelParts = parts,
+            modelData = payload.as_str()
+        );
+    }
+    runtime_event!(
+        op,
+        tracing::Level::INFO,
+        event = "config.save",
+        operationId = id,
+        connectionId = connection_id,
+        parentOperationId = op.parent_id.as_deref(),
+        stage = "result",
+        outcome = "committed",
+        changedFields = changed,
+        resultingRevision = revision,
+        modelCount = count,
+        modelParts = parts,
+        omittedModelCount = omitted,
+        committed = true
+    );
+}
+
+struct DiscoveryRun<'a> {
+    op: &'a Operation,
+    owner: &'a str,
+    session: &'a str,
+    id: Option<String>,
+    expected: i64,
+    draft: bool,
+    company: Option<String>,
+    observed: Option<i64>,
+    dispatched: bool,
+    stage: &'static str,
+    page: usize,
+    status: Option<u16>,
+    page_started: Option<Instant>,
+    page_duration: Option<u64>,
+}
+impl DiscoveryRun<'_> {
+    fn mode(&self) -> &'static str {
+        if self.draft { "preview" } else { "refresh" }
+    }
+    async fn check(&mut self, db: &mut SqliteConnection) -> Result<()> {
+        settled(db).await?;
+        let state = providers::state(db).await?;
+        self.observed = Some(state.revision);
+        let result = check_revision(&state, self.expected);
+        self.company = Some(state.company_id);
+        result?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tower_sessions,owners WHERE id=? AND expiry_date>? AND owner_id=?)",
+        )
+        .bind(self.session)
+        .bind(time::OffsetDateTime::now_utc())
+        .bind(self.owner)
+        .fetch_one(&mut *db)
+        .await?
+        {
+            return Err(Error("unauthenticated"));
+        }
+        if sqlx::query_scalar::<_, bool>("SELECT providers_disabled FROM portable_store")
+            .fetch_one(db)
+            .await?
+        {
+            return Err(Error("providers-disabled"));
+        }
+        Ok(())
+    }
+    fn failed(&self, error: &Error) {
+        macro_rules! rejected {
+            ($level:expr,$outcome:expr) => {
+                runtime_event!(self.op,$level,event="provider.discovery",operationId=%self.op.id,
+                    parentOperationId=self.op.parent_id.as_deref(),ownerId=self.owner,companyId=self.company.as_deref(),
+                    connectionId=self.id.as_deref(),mode=self.mode(),method="GET",stage=self.stage,
+                    expectedRevision=self.expected,observedRevision=self.observed,page=self.page,
+                    status=self.status,durationMs=self.page_duration,reason=error.0,outcome=$outcome,
+                    dispatched=self.dispatched,committed=false)
+            };
+        }
+        match error.0 {
+            "provider-transport"
+            | "provider-timeout"
+            | "invalid-model-page"
+            | "invalid-model-list"
+            | "invalid-model-cursor"
+            | "model-page-limit"
+            | "storage-failed" => {
+                rejected!(tracing::Level::ERROR, "failed")
+            }
+            _ => rejected!(tracing::Level::WARN, "rejected"),
+        }
+    }
+    fn completed(&self, models: &[AdmittedModel], revision: i64) {
+        if !tracing::enabled!(target:"hive", tracing::Level::INFO) {
+            return;
+        }
+        let payloads = model_parts(models.iter().map(|m| (m.id.as_str(), m.efforts.as_slice())));
+        let model_parts = payloads.len();
+        for (index, payload) in payloads.iter().enumerate() {
+            runtime_event!(self.op,tracing::Level::INFO,event="provider.discovery",operationId=%self.op.id,
+                parentOperationId=self.op.parent_id.as_deref(),connectionId=self.id.as_deref(),
+                mode=self.mode(),stage="result",outcome="models",modelPart=index+1,modelParts=model_parts,modelData=payload.as_str());
+        }
+        runtime_event!(self.op,tracing::Level::INFO,event="provider.discovery",operationId=%self.op.id,
+            parentOperationId=self.op.parent_id.as_deref(),ownerId=self.owner,companyId=self.company.as_deref(),
+            connectionId=self.id.as_deref(),mode=self.mode(),method="GET",stage="result",
+            expectedRevision=self.expected,observedRevision=self.observed,resultingRevision=revision,
+            modelCount=models.len(),modelParts=model_parts,dispatched=true,
+            outcome=if self.draft {"preview"} else {"committed"},committed=!self.draft);
+    }
+}
+
+fn listing_status(status: reqwest::StatusCode) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(Error(match status.as_u16() {
+        300..=399 => "provider-redirect",
+        401 | 403 => "provider-authentication",
+        404 => "provider-not-found",
+        405 => "provider-method-not-allowed",
+        429 => "provider-rate-limit",
+        _ => "provider-rejected",
+    }))
+}
+fn listing_transport(error: reqwest::Error) -> Error {
+    Error(if error.is_timeout() {
+        "provider-timeout"
+    } else {
+        "provider-transport"
+    })
+}
+
 impl Host {
-    async fn pages(&self, p: &Upstream, op: &Operation) -> Result<Vec<Model>> {
+    async fn pages(
+        &self,
+        p: &Upstream,
+        key_source: &'static str,
+        run: &mut DiscoveryRun<'_>,
+    ) -> Result<Vec<AdmittedModel>> {
         let mut models = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
-        for page in 1..=16 {
-            let mut req = p
-                .request(&self.client, true)
-                .timeout(Duration::from_secs(5));
+        let target = p.target(true)?;
+        for page in 1..=PAGE_LIMIT {
+            let mut req = p.request(&self.client, true).timeout(PAGE_TIMEOUT);
             if let Some(after) = &cursor {
                 req = req.query(&[(
                     if p.protocol == Protocol::Messages {
@@ -782,22 +1184,44 @@ impl Host {
                     after,
                 )])
             }
-            let mut response = req.send().await.map_err(|_| Error("provider-transport"))?;
-            runtime_event!(op,tracing::Level::INFO,event="provider.discovery",operationId=%op.id,page,protocol=?p.protocol,status=response.status().as_u16(),outcome="received");
-            if !response.status().is_success() {
-                return Err(Error("provider-rejected"));
-            }
-            let mut raw = vec![];
-            while let Some(bytes) = response
-                .chunk()
-                .await
-                .map_err(|_| Error("provider-transport"))?
-            {
-                if raw.len() + bytes.len() > 1024 * 1024 {
+            run.page = page;
+            run.status = None;
+            run.stage = "dispatch";
+            run.dispatched = true;
+            runtime_event!(run.op,tracing::Level::INFO,event="provider.discovery",operationId=%run.op.id,
+                parentOperationId=run.op.parent_id.as_deref(),connectionId=run.id.as_deref(),
+                mode=run.mode(),method="GET",page,cursorPosition=page-1,protocol=?p.protocol,
+                pageTimeoutMs=PAGE_TIMEOUT.as_millis() as u64,overallTimeoutMs=DISCOVERY_TIMEOUT.as_millis() as u64,
+                limitBytes=PAGE_BYTES,pageLimit=PAGE_LIMIT,
+                providerScheme=target.scheme,providerHost=target.host.as_deref(),providerPort=target.port,
+                routeSuffix=target.suffix,prefixSegments=target.prefix_segments,
+                omittedSegments=target.prefix_segments,omissionReason=target.omitted,
+                authType=p.scheme().header_type(),keySource=key_source,
+                stage=run.stage,outcome="dispatched");
+            let sent = Instant::now();
+            run.page_started = Some(sent);
+            let mut response = req.send().await.map_err(listing_transport)?;
+            let status = response.status();
+            run.stage = "headers";
+            run.status = Some(status.as_u16());
+            runtime_event!(run.op,tracing::Level::INFO,event="provider.discovery",operationId=%run.op.id,
+                parentOperationId=run.op.parent_id.as_deref(),connectionId=run.id.as_deref(),mode=run.mode(),method="GET",
+                page,protocol=?p.protocol,status=status.as_u16(),durationMs=sent.elapsed().as_millis() as u64,
+                stage=run.stage,outcome="received",dispatched=true,committed=false);
+            listing_status(status)?;
+            run.stage = "body";
+            let reading = Instant::now();
+            let mut raw = Zeroizing::new(Vec::new());
+            while let Some(bytes) = response.chunk().await.map_err(listing_transport)? {
+                if raw.len() + bytes.len() > PAGE_BYTES {
                     return Err(Error("model-page-limit"));
                 }
                 raw.extend_from_slice(&bytes);
             }
+            runtime_event!(run.op,tracing::Level::TRACE,event="provider.discovery",operationId=%run.op.id,
+                parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,status=status.as_u16(),
+                byteCount=raw.len(),durationMs=reading.elapsed().as_millis() as u64,stage=run.stage,outcome="read");
+            run.stage = "page-validation";
             let data: Page =
                 serde_json::from_slice(&raw).map_err(|_| Error("invalid-model-page"))?;
             if p.protocol == Protocol::Messages && data.has_more.is_none() {
@@ -809,13 +1233,23 @@ impl Host {
             {
                 return Err(Error("invalid-model-cursor"));
             }
+            let count = data.data.len();
             for model in data.data {
-                providers::model_id(&model.id)?;
+                p.reject_key_echo(&model.id)?;
+                providers::model_id(&model.id).map_err(|_| Error("invalid-model-list"))?;
                 if !seen.insert(model.id.clone()) || seen.len() > 4096 {
                     return Err(Error("invalid-model-list"));
                 }
-                models.push(model)
+                let efforts = model.levels(p.protocol);
+                models.push(AdmittedModel {
+                    id: model.id,
+                    efforts,
+                });
             }
+            runtime_event!(run.op,tracing::Level::DEBUG,event="provider.discovery",operationId=%run.op.id,
+                parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,cursorPosition=page-1,
+                byteCount=raw.len(),limitBytes=PAGE_BYTES,modelCount=count,
+                durationMs=sent.elapsed().as_millis() as u64,stage=run.stage,outcome="validated");
             if data.has_more != Some(true) {
                 return Ok(models);
             }
@@ -828,59 +1262,179 @@ impl Host {
         pool: &SqlitePool,
         input: Discovery,
         op: &Operation,
+        owner: &str,
+        session: &str,
     ) -> Result<Value> {
-        let id = input.id.to_string();
+        let (id, expected) = match &input {
+            Discovery::Saved {
+                id,
+                expected_revision,
+            } => (Some(*id), *expected_revision),
+            Discovery::Draft {
+                draft,
+                expected_revision,
+            } => (draft.id, *expected_revision),
+        };
+        let mut run = DiscoveryRun {
+            op,
+            owner,
+            session,
+            id: id.map(|v| v.to_string()),
+            expected,
+            draft: input.is_draft(),
+            company: None,
+            observed: None,
+            dispatched: false,
+            stage: "validation",
+            page: 0,
+            status: None,
+            page_started: None,
+            page_duration: None,
+        };
+        runtime_event!(op,tracing::Level::INFO,event="provider.discovery",operationId=%op.id,
+            parentOperationId=op.parent_id.as_deref(),ownerId=owner,
+            connectionId=run.id.as_deref(),mode=run.mode(),method="GET",expectedRevision=expected,
+            stage=run.stage,outcome="started",dispatched=false,committed=false);
+        let result = self.discover_models(pool, input, &mut run).await;
+        if let Err(error) = &result {
+            run.failed(error);
+        }
+        result
+    }
+
+    async fn discover_models(
+        &self,
+        pool: &SqlitePool,
+        input: Discovery,
+        run: &mut DiscoveryRun<'_>,
+    ) -> Result<Value> {
+        let (p, key_source, connection_revision, file_hash) = {
+            let live = self.settings.read().await;
+            live.unchanged()?;
+            let mut tx = pool.begin().await?;
+            run.check(&mut tx).await?;
+            let configured = match &run.id {
+                Some(id) => Some(live.configured(&mut tx, id).await?),
+                None => None,
+            };
+            let prior = configured.map(|(index, _)| &live.document.providers[index]);
+            let (p, source) = match input {
+                Discovery::Saved { .. } => (prior.ok_or(Error("not-found"))?.clone(), "stored"),
+                Discovery::Draft { draft, .. } => {
+                    destination(&draft.base_url, draft.protocol)?;
+                    let (api_key, source) = connection_key(
+                        prior,
+                        &draft.base_url,
+                        draft.protocol,
+                        draft.api_key.as_ref(),
+                    )?;
+                    (
+                        Upstream {
+                            name: String::new(),
+                            allowed_models: vec![],
+                            protocol: draft.protocol,
+                            base_url: draft.base_url,
+                            auth: Some(draft.auth),
+                            api_key,
+                        },
+                        source,
+                    )
+                }
+            };
+            tx.commit().await?;
+            (
+                p,
+                source,
+                configured.map(|(_, revision)| revision),
+                live.file_hash.clone(),
+            )
+        };
+        let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, self.pages(&p, key_source, run))
+            .await
+            .unwrap_or(Err(Error("provider-timeout")));
+        run.page_duration = run.page_started.map(|at| at.elapsed().as_millis() as u64);
+        let network_stage = run.stage;
+        run.stage = "reauthorization";
         let live = self.settings.read().await;
         live.unchanged()?;
-        let mut tx = pool.begin().await?;
-        revision(&mut tx, input.expected_revision).await?;
-        let c = providers::connection(&mut tx, &id).await?;
-        let p = live
-            .document
-            .providers
-            .iter()
-            .find(|p| c.enabled && p.name == c.name)
-            .ok_or(Error("not-found"))?
-            .clone();
+        if live.file_hash != file_hash {
+            return Err(Error("config-changed"));
+        }
+        let mut tx = if run.draft || outcome.is_err() {
+            pool.begin().await?
+        } else {
+            pool.begin_with("BEGIN IMMEDIATE").await?
+        };
+        run.check(&mut tx).await?;
+        if let Some(id) = &run.id
+            && Some(live.configured(&mut tx, id).await?.1) != connection_revision
+        {
+            return Err(Error("stale-revision"));
+        }
+        let models = match outcome {
+            Ok(models) => models,
+            Err(error) => {
+                live.unchanged()?;
+                tx.commit().await?;
+                run.stage = network_stage;
+                return Err(error);
+            }
+        };
+        let revision = if !run.draft {
+            run.stage = "commit";
+            Self::commit_models(
+                &mut tx,
+                run.id.as_deref().ok_or(Error("not-found"))?,
+                connection_revision.ok_or(Error("not-found"))?,
+                &models,
+            )
+            .await?
+        } else {
+            run.expected
+        };
+        live.unchanged()?;
         tx.commit().await?;
         drop(live);
-        let models = tokio::time::timeout(Duration::from_secs(20), self.pages(&p, op))
-            .await
-            .map_err(|_| Error("provider-timeout"))??;
+        run.completed(&models, revision);
         let ids = models.iter().map(|m| &m.id).collect::<Vec<_>>();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        revision(&mut tx, input.expected_revision).await?;
+        Ok(json!({"models":ids,"revision":revision}))
+    }
+
+    async fn commit_models(
+        db: &mut SqliteConnection,
+        id: &str,
+        destination_revision: i64,
+        models: &[AdmittedModel],
+    ) -> Result<i64> {
+        let ids = models.iter().map(|m| &m.id).collect::<Vec<_>>();
         sqlx::query("UPDATE portable_providers SET discovered=? WHERE connection_id=?")
             .bind(sqlx::types::Json(&ids))
-            .bind(&id)
-            .execute(&mut *tx)
+            .bind(id)
+            .execute(&mut *db)
             .await?;
         sqlx::query("DELETE FROM model_capabilities WHERE connection_id=?")
-            .bind(&id)
-            .execute(&mut *tx)
+            .bind(id)
+            .execute(&mut *db)
             .await?;
-        for model in &models {
-            let levels = model.levels(p.protocol);
-            if !levels.is_empty() {
+        for model in models {
+            if !model.efforts.is_empty() {
                 sqlx::query("INSERT INTO model_capabilities VALUES(?,?,?,?,1)")
-                    .bind(&id)
-                    .bind(c.destination_revision)
+                    .bind(id)
+                    .bind(destination_revision)
                     .bind(&model.id)
-                    .bind(sqlx::types::Json(levels))
-                    .execute(&mut *tx)
+                    .bind(sqlx::types::Json(&model.efforts))
+                    .execute(&mut *db)
                     .await?;
             }
         }
         sqlx::query("UPDATE portable_bindings AS b SET enabled=0 WHERE connection_id=? AND enabled AND
         (model NOT IN (SELECT model FROM eligible_models WHERE connection_id=b.connection_id) OR
          (effort IS NOT NULL AND NOT EXISTS (SELECT 1 FROM model_capabilities m,json_each(m.levels) l WHERE m.connection_id=b.connection_id AND m.model=b.model AND l.value=b.effort)))")
-          .bind(&id).execute(&mut *tx).await?;
-        let n: i64 =
+          .bind(id).execute(&mut *db).await?;
+        Ok(
             sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        runtime_event!(op,tracing::Level::INFO,event="provider.discovery",operationId=%op.id,connectionId=%id,modelCount=ids.len(),resultingRevision=n,outcome="committed",committed=true);
-        Ok(json!({"models":ids,"revision":n}))
+                .fetch_one(db)
+                .await?,
+        )
     }
 }

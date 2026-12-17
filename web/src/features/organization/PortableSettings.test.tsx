@@ -97,7 +97,7 @@ test('agent selection uses exact allowed models, resets stale choices and requir
     .element(page.getByRole('combobox', { name: 'Thinking level', exact: true }))
     .toHaveValue('');
 });
-test('provider edits flag missing IDs and omit an unchanged write-only key', async () => {
+test('filtering keeps picks and auth-only edits can leave the stored key unchanged', async () => {
   const changes: ProviderChange[] = [];
   await render(
     <PortableSettings
@@ -111,19 +111,48 @@ test('provider edits flag missing IDs and omit an unchanged write-only key', asy
     />,
   );
   await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOptions('Studio');
-  await expect.element(page.getByText(/Old · Unavailable/u)).toBeVisible();
+  const unavailable = page.getByRole('group', { name: 'Unlisted selections' });
+  await expect.element(unavailable.getByText('Unavailable in this list')).toBeVisible();
+  await expect.element(unavailable.getByRole('checkbox', { name: 'Old' })).toBeChecked();
   await field('Model.B').click();
-  await page.getByRole('button', { name: 'Load models' }).click();
-  await expect.element(page.getByRole('alert')).toBeVisible();
-  await expect.element(field('Model.B')).toBeChecked();
+  await page.getByRole('searchbox', { name: 'Search models' }).fill('no match here');
+  await expect.element(page.getByText('No models match your search.')).toBeVisible();
+  await expect.element(page.getByText('3 selected · 2 available')).toBeVisible();
   await page.getByRole('combobox', { name: 'Authentication', exact: true }).selectOptions('bearer');
   await page.getByRole('button', { name: 'Save provider' }).click();
   expect(changes[0]).toMatchObject({
     kind: 'file',
     auth: 'bearer',
-    allowedModels: ['Model.A', 'Model.B', 'Old'],
+    allowedModels: ['Model.A', 'Old', 'Model.B'],
   });
   expect(changes[0]).not.toHaveProperty('apiKey');
+});
+
+test('destination edits and provider switching clear the typed key and stale access choices', async () => {
+  await render(
+    <PortableSettings
+      catalog={catalog}
+      agent={undefined}
+      save={() => Promise.resolve(false)}
+      refresh={() => {}}
+    />,
+  );
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  const apiKey = field('API key');
+  await provider.selectOptions('Studio');
+  await apiKey.fill('synthetic-local-key');
+  await field('Base URL').fill('http://127.0.0.1:21300/prefix');
+  await expect.element(apiKey).toHaveValue('');
+  await expect.element(page.getByRole('checkbox', { name: 'Model.A' })).not.toBeInTheDocument();
+  await expect.element(page.getByText(/HTTP sends API keys, prompts and responses/u)).toBeVisible();
+  await page.getByRole('button', { name: 'Load models', exact: true }).click();
+  await expect
+    .element(page.getByRole('alert'))
+    .toHaveTextContent('Enter the API key for this URL and protocol.');
+  await apiKey.fill('another-synthetic-local-key');
+  await provider.selectOptions('Other');
+  await expect.element(apiKey).toHaveValue('');
+  await expect.element(field('Base URL')).toHaveValue('https://example.org');
 });
 
 test('a denied provider can be removed explicitly without re-enabling it', async () => {
