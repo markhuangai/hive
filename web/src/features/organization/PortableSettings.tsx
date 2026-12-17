@@ -49,179 +49,218 @@ function Providers({ catalog, save, refresh }: Props) {
     ...new Set([...(configured?.models ?? []), ...(configured?.allowedModels ?? [])]),
   ];
   return (
-    <>
-      <h2>Providers</h2>
-      <p>Hive saves provider keys in plain text in config.yaml. Only the server needs this file.</p>
-      <label className="field">
-        Provider
-        <select
-          value={id}
-          disabled={busy}
-          onChange={(e) => {
-            select(e.target.value);
-            setRemoving(false);
-            setError('');
-            setMessages(
-              catalog.connections.find((c) => c.id === e.target.value)?.protocol !== 'responses',
-            );
-          }}
-        >
-          <option value="">Add provider</option>
-          {catalog.connections
-            .filter((c) => c.enabled || catalog.configured?.some((p) => p.id === c.id))
-            .map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-                {c.enabled ? '' : ' (disabled during recovery)'}
-              </option>
-            ))}
-        </select>
-      </label>
-      {current && !current.enabled ? (
-        <p>Recovery disabled this provider. Remove it and add it again to review access.</p>
-      ) : (
-        <form
-          key={id}
-          className="agent-form"
-          autoComplete="off"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (busy || removing) return;
-            const fields = new FormData(e.currentTarget);
-            const key = z.string().parse(fields.get('apiKey'));
-            void save({
-              kind: 'file',
-              id: id || null,
-              name: z.string().parse(fields.get('name')),
-              baseUrl: z.string().parse(fields.get('baseUrl')),
-              protocol: messages ? 'messages' : 'responses',
-              auth: fields.get('auth') === 'bearer' ? 'bearer' : 'x-api-key',
-              ...(key ? { apiKey: key } : {}),
-              allowedModels: fields.getAll('model').map(String),
-            });
-          }}
-        >
-          <label className="field">
-            Provider name
-            <input required name="name" defaultValue={current?.name} />
-          </label>
-          <label className="field">
-            Protocol
-            <select
-              value={messages ? 'messages' : 'responses'}
-              onChange={(e) => {
-                setMessages(e.target.value === 'messages');
-              }}
-            >
-              <option value="messages">Messages · Claude</option>
-              <option value="responses">Responses · Codex</option>
-            </select>
-          </label>
-          <label className="field">
-            Base URL
-            <input type="url" required name="baseUrl" defaultValue={current?.baseUrl} />
-          </label>
-          <small>
-            Hive appends{' '}
-            {messages
-              ? '/v1/models and /v1/messages'
-              : '/models and /responses. Include /v1 in the base URL when required'}
-            .
-          </small>
-          <label className="field">
-            API key
-            <input type="password" name="apiKey" autoComplete="new-password" required={!current} />
-          </label>
-          {current && (
-            <small>
-              Leave blank to keep the current key. Enter a new key when changing the URL or
-              protocol.
-            </small>
-          )}
-          <label className="field">
-            Authentication
-            <select
-              key={String(messages)}
-              name="auth"
-              defaultValue={
-                current?.protocol === (messages ? 'messages' : 'responses')
-                  ? configured?.auth
-                  : messages
-                    ? 'x-api-key'
-                    : 'bearer'
-              }
-            >
-              <option value="bearer">Authorization · Bearer</option>
-              <option value="x-api-key">x-api-key</option>
-            </select>
-          </label>
-          {current && (
-            <>
-              <button className="btn" type="button" disabled={busy} onClick={() => void discover()}>
-                {busy ? 'Loading…' : 'Load models'}
-              </button>
-              <small>Load models uses the saved URL and key. Save changes first.</small>
-              {error && <p role="alert">{error}</p>}
-              <fieldset>
-                <legend>Allowed models</legend>
-                {models.length === 0 && <p>No models allowed.</p>}
-                {models.map((model) => (
-                  <label key={model}>
-                    <input
-                      type="checkbox"
-                      name="model"
-                      value={model}
-                      defaultChecked={configured?.allowedModels.includes(model)}
-                    />
-                    {model}
-                    {configured?.models && !configured.models.includes(model) && ' · Unavailable'}
-                  </label>
-                ))}
-              </fieldset>
-            </>
-          )}
-          <button className="btn" disabled={busy || removing}>
-            Save provider
-          </button>
-        </form>
-      )}
-      {current &&
-        (removing ? (
-          <div>
-            <p>
-              Remove {current.name} and its key from config.yaml? This disables its agent bindings.
-            </p>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => void save({ kind: 'file', removeId: current.id })}
-            >
-              Confirm removal
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setRemoving(false);
-              }}
-            >
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="btn"
+    <div className="settings-section">
+      <div className="settings-aside">
+        <h2>Providers</h2>
+        <p className="muted-note">
+          Hive saves provider keys in plain text in config.yaml. Only the server needs this file.
+        </p>
+        <label className="field">
+          Provider
+          <select
+            value={id}
             disabled={busy}
-            onClick={() => {
-              setRemoving(true);
+            onChange={(e) => {
+              select(e.target.value);
+              setRemoving(false);
+              setError('');
+              setMessages(
+                catalog.connections.find((c) => c.id === e.target.value)?.protocol !== 'responses',
+              );
             }}
           >
-            Remove provider
-          </button>
-        ))}
-    </>
+            <option value="">Add provider</option>
+            {catalog.connections
+              .filter((c) => c.enabled || catalog.configured?.some((p) => p.id === c.id))
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                  {c.enabled ? '' : ' (disabled during recovery)'}
+                </option>
+              ))}
+          </select>
+        </label>
+      </div>
+      <div className="settings-panel">
+        {current && !current.enabled ? (
+          <p className="notice">
+            Recovery disabled this provider. Remove it and add it again to review access.
+          </p>
+        ) : (
+          <form
+            key={id}
+            className="agent-form"
+            autoComplete="off"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (busy || removing) return;
+              const fields = new FormData(e.currentTarget);
+              const key = z.string().parse(fields.get('apiKey'));
+              void save({
+                kind: 'file',
+                id: id || null,
+                name: z.string().parse(fields.get('name')),
+                baseUrl: z.string().parse(fields.get('baseUrl')),
+                protocol: messages ? 'messages' : 'responses',
+                auth: fields.get('auth') === 'bearer' ? 'bearer' : 'x-api-key',
+                ...(key ? { apiKey: key } : {}),
+                allowedModels: fields.getAll('model').map(String),
+              });
+            }}
+          >
+            <div className="provider-row">
+              <label className="field">
+                Provider name
+                <input required name="name" defaultValue={current?.name} />
+              </label>
+              <label className="field">
+                Protocol
+                <select
+                  value={messages ? 'messages' : 'responses'}
+                  onChange={(e) => {
+                    setMessages(e.target.value === 'messages');
+                  }}
+                >
+                  <option value="messages">Messages · Claude</option>
+                  <option value="responses">Responses · Codex</option>
+                </select>
+              </label>
+            </div>
+            <label className="field">
+              Base URL
+              <input type="url" required name="baseUrl" defaultValue={current?.baseUrl} />
+            </label>
+            <small>
+              Hive appends{' '}
+              {messages
+                ? '/v1/models and /v1/messages'
+                : '/models and /responses. Include /v1 in the base URL when required'}
+              .
+            </small>
+            <div className="provider-row">
+              <label className="field">
+                API key
+                <input
+                  type="password"
+                  name="apiKey"
+                  autoComplete="new-password"
+                  required={!current}
+                />
+              </label>
+              <label className="field">
+                Authentication
+                <select
+                  key={String(messages)}
+                  name="auth"
+                  defaultValue={
+                    current?.protocol === (messages ? 'messages' : 'responses')
+                      ? configured?.auth
+                      : messages
+                        ? 'x-api-key'
+                        : 'bearer'
+                  }
+                >
+                  <option value="bearer">Authorization · Bearer</option>
+                  <option value="x-api-key">x-api-key</option>
+                </select>
+              </label>
+            </div>
+            {current && (
+              <small>
+                Leave blank to keep the current key. Enter a new key when changing the URL or
+                protocol.
+              </small>
+            )}
+            {current && (
+              <>
+                <div className="provider-actions">
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void discover()}
+                  >
+                    {busy ? 'Loading…' : 'Load models'}
+                  </button>
+                  <small>Load models uses the saved URL and key. Save changes first.</small>
+                </div>
+                {error && (
+                  <p role="alert" className="failure">
+                    {error}
+                  </p>
+                )}
+                <fieldset className="model-checklist">
+                  <legend>Allowed models</legend>
+                  {models.length === 0 && <p className="muted-note">No models allowed.</p>}
+                  {models.map((model) => (
+                    <label key={model} className="checkbox-field">
+                      <input
+                        type="checkbox"
+                        name="model"
+                        value={model}
+                        defaultChecked={configured?.allowedModels.includes(model)}
+                      />
+                      <span>
+                        {model}
+                        {configured?.models &&
+                          !configured.models.includes(model) &&
+                          ' · Unavailable'}
+                      </span>
+                    </label>
+                  ))}
+                </fieldset>
+              </>
+            )}
+            <div className="provider-actions">
+              <button className="btn btn-primary" disabled={busy || removing}>
+                Save provider
+              </button>
+            </div>
+          </form>
+        )}
+        {current &&
+          (removing ? (
+            <div className="settings-confirm">
+              <p>
+                Remove {current.name} and its key from config.yaml? This disables its agent
+                bindings.
+              </p>
+              <div className="provider-actions">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy}
+                  onClick={() => void save({ kind: 'file', removeId: current.id })}
+                >
+                  Confirm removal
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setRemoving(false);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="provider-actions settings-danger-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={() => {
+                  setRemoving(true);
+                }}
+              >
+                Remove provider
+              </button>
+            </div>
+          ))}
+      </div>
+    </div>
   );
 }
 function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
@@ -255,82 +294,86 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
         });
       }}
     >
-      <label className="field">
-        Provider
-        <select
-          required
-          value={id}
-          onChange={(e) => {
-            select(e.target.value);
-            setModel('');
-            setEffort(null);
-            enable(false);
-          }}
-        >
-          <option value="">Choose provider</option>
-          {catalog.connections
-            .filter((c) => c.enabled)
-            .map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
+      <div className="provider-row">
+        <label className="field">
+          Provider
+          <select
+            required
+            value={id}
+            onChange={(e) => {
+              select(e.target.value);
+              setModel('');
+              setEffort(null);
+              enable(false);
+            }}
+          >
+            <option value="">Choose provider</option>
+            {catalog.connections
+              .filter((c) => c.enabled)
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label className="field">
+          Model
+          <select
+            required
+            value={model}
+            onChange={(e) => {
+              setModel(e.target.value);
+              setEffort(null);
+              enable(false);
+            }}
+          >
+            <option value="">Choose allowed model</option>
+            {models.map((m) => (
+              <option key={m}>{m}</option>
             ))}
-        </select>
-      </label>
-      <label className="field">
-        Model
-        <select
-          required
-          value={model}
-          onChange={(e) => {
-            setModel(e.target.value);
-            setEffort(null);
-            enable(false);
-          }}
-        >
-          <option value="">Choose allowed model</option>
-          {models.map((m) => (
-            <option key={m}>{m}</option>
-          ))}
-        </select>
-      </label>
-      <label className="field">
-        Thinking level
-        <select
-          value={effort ?? ''}
-          onChange={(e) => {
-            setEffort(levels.find((l) => l === e.target.value) ?? null);
-          }}
-        >
-          <option value="">Provider default</option>
-          {levels.map((l) => (
-            <option key={l}>{l}</option>
-          ))}
-        </select>
-      </label>
-      <label className="field">
-        Maximum turns
-        <input
-          name="turns"
-          required
-          type="number"
-          min="1"
-          max="10000"
-          defaultValue={b?.maxTurns ?? 10}
-        />
-      </label>
-      <label className="field">
-        Time limit in seconds
-        <input
-          name="seconds"
-          required
-          type="number"
-          min="1"
-          max="86400"
-          defaultValue={b?.seconds ?? 300}
-        />
-      </label>
-      <label>
+          </select>
+        </label>
+      </div>
+      <div className="provider-row">
+        <label className="field">
+          Thinking level
+          <select
+            value={effort ?? ''}
+            onChange={(e) => {
+              setEffort(levels.find((l) => l === e.target.value) ?? null);
+            }}
+          >
+            <option value="">Provider default</option>
+            {levels.map((l) => (
+              <option key={l}>{l}</option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          Maximum turns
+          <input
+            name="turns"
+            required
+            type="number"
+            min="1"
+            max="10000"
+            defaultValue={b?.maxTurns ?? 10}
+          />
+        </label>
+        <label className="field">
+          Time limit in seconds
+          <input
+            name="seconds"
+            required
+            type="number"
+            min="1"
+            max="86400"
+            defaultValue={b?.seconds ?? 300}
+          />
+        </label>
+      </div>
+      <label className="checkbox-field">
         <input
           type="checkbox"
           checked={enabled}
@@ -338,30 +381,32 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
             enable(e.target.checked);
           }}
         />
-        Enable paid automation
+        <span>Enable paid automation</span>
       </label>
-      <p>
+      <p className="muted-note">
         Set spending limits with your provider. Hive limits turns and time only. Native tool access
         requires separate approval.
       </p>
       {b?.reason === 'runner-offline' && (
-        <p>No compatible runner online. Check Remote runners in Settings.</p>
+        <p className="notice">No compatible runner online. Check Remote runners in Settings.</p>
       )}
-      <button
-        className="btn"
-        disabled={!models.includes(model) || (effort !== null && !levels.includes(effort))}
-      >
-        Save automation
-      </button>
-      {b?.enabled && (
+      <div className="provider-actions">
         <button
-          type="button"
-          className="btn"
-          onClick={() => void save({ kind: 'off', agentId: agent.id })}
+          className="btn btn-primary"
+          disabled={!models.includes(model) || (effort !== null && !levels.includes(effort))}
         >
-          Turn off automation
+          Save automation
         </button>
-      )}
+        {b?.enabled && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void save({ kind: 'off', agentId: agent.id })}
+          >
+            Turn off automation
+          </button>
+        )}
+      </div>
     </form>
   );
 }

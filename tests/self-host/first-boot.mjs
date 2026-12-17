@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID, randomBytes } from 'node:crypto';
+import { createServer } from 'node:net';
+import {
+  readFileSync,
+  mkdirSync,
+  accessSync,
+  constants,
+  statSync,
+  copyFileSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
@@ -13,9 +24,23 @@ const project = 'boot-' + randomUUID();
 const dir = mkdtempSync(join(tmpdir(), project));
 const hive = 'hive-server';
 const worker = 'hive-runner';
-const user = '10001:10001';
+const uid = process.getuid();
+const gid = process.getgid();
+const user = uid + ':' + gid;
+delete process.env.USER_UID;
+delete process.env.USER_GID;
+delete process.env.HIVE_CONFIG_DIR;
+if (uid !== 1000 || gid !== 1000) {
+  process.env.USER_UID = String(uid);
+  process.env.USER_GID = String(gid);
+}
 const config = '/etc/hive/config.yaml';
-const origin = 'http://127.0.0.1:4183';
+const probe = createServer();
+await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve));
+const port = probe.address().port;
+await new Promise((resolve) => probe.close(resolve));
+const origin = 'http://127.0.0.1:' + port;
+const hostConfig = join(dir, 'data/config/config.yaml');
 const hidden = [];
 function run(program, args, input, expected = 0) {
   const result = spawnSync(program, args, {
@@ -101,7 +126,7 @@ function refused(reason, ...args) {
   assert.ok(!records.some((e) => e.event === 'startup' && e.outcome === 'ready'));
 }
 
-let port, cookie;
+let cookie, expectedPassword, firstIdentity;
 function api(path, body) {
   return new Promise((resolve, reject) => {
     const req = request(
@@ -111,7 +136,7 @@ function api(path, body) {
         path: '/api/' + path,
         method: body ? 'POST' : 'GET',
         headers: {
-          host: '127.0.0.1:4183',
+          host: '127.0.0.1:' + port,
           origin,
           'content-type': 'application/json',
           ...(cookie ? { cookie } : {}),
@@ -137,13 +162,17 @@ function api(path, body) {
 
 async function start() {
   compose('up', '-d', '--wait', '--wait-timeout', '60');
-  port = compose('port', hive, '4183').split(':').at(-1);
-  const password = exec('awk', '/^  secret:/ {print $2; exit}', config).replace(/^['"]|['"]$/g, '');
+  assert.equal(compose('port', hive, '4183'), '127.0.0.1:' + port);
+  const password = readFileSync(hostConfig, 'utf8').match(/^  secret: ['"]?([A-Za-z0-9_-]+)/m)?.[1];
   assert.ok(/^[A-Za-z0-9_-]{43}$/.test(password));
-  const identity = exec('cat', '/run/workers/identity');
+  const identity = readFileSync(join(dir, 'data/workers/identity'), 'utf8');
   assert.ok(identity.length === 43);
-  if (hidden.length) assert.ok(password === hidden[0] && identity === hidden[1]);
-  else hidden.push(password, identity);
+  if (expectedPassword) assert.ok(password === expectedPassword && identity === firstIdentity);
+  else {
+    expectedPassword = password;
+    firstIdentity = identity;
+    hidden.push(password, identity);
+  }
   cookie = undefined;
   const { ownerId } = await api('sign-in', { password });
   assert.ok(ownerId);
@@ -156,6 +185,7 @@ async function start() {
 }
 
 try {
+  mkdirSync(join(dir, 'data'), { mode: 0o700 });
   copyFileSync('docker-compose.yml', join(dir, 'docker-compose.yml'));
   copyFileSync(certificate, join(dir, 'download.pem'));
   writeFileSync(
@@ -164,7 +194,8 @@ try {
   hive-server:
     image: ${server}
     pull_policy: never
-    ports: !override ["127.0.0.1::4183"]
+    ports: !override ["127.0.0.1:${port}:4183"]
+    environment: { HIVE_COMPOSE_PORT: "${port}" }
   hive-runner:
     image: ${runner}
     pull_policy: never
@@ -182,6 +213,31 @@ networks:
     const mounts = rendered.services[service].volumes;
     for (const path of paths) assert.ok(mounts.some((m) => m.source === join(dir, 'data', path)));
   }
+  assert.equal(rendered.services[hive].environment.USER_UID, String(uid));
+  assert.equal(rendered.services[hive].environment.USER_GID, String(gid));
+  for (const bad of ['USER_UID=0', 'USER_GID=20000', 'USER_UID=', 'USER_GID=4294967295']) {
+    refused(/USER_[UG]ID/, '-e', bad, hive);
+  }
+  for (const role of ['company', 'config', 'workers'])
+    assert.equal(statSync(join(dir, 'data', role)).uid, 0);
+  compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
+  for (const file of ['company/hive.sqlite3', 'config/config.yaml', 'workers/identity']) {
+    const path = join(dir, 'data', file);
+    const parent = statSync(join(dir, 'data', file.split('/')[0]));
+    assert.equal(parent.uid, uid, file + ' directory must belong to the host operator');
+    assert.equal(parent.gid, gid);
+    accessSync(path, constants.R_OK | constants.W_OK);
+  }
+  const wrong = randomUUID();
+  hidden.push(wrong);
+  const badLogin = await fetch(origin + '/api/sign-in', {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ password: wrong }),
+  });
+  assert.equal(badLogin.status, 401);
+  assert.equal((await fetch(origin + '/assets/missing.js')).status, 404);
+  assert.ok((await fetch(origin + '/')).ok);
   const first = await start();
   assert.equal(
     exec('stat', '-c', '%u:%g:%a', '/data', '/etc/hive', '/run/workers', config),
@@ -198,7 +254,14 @@ networks:
             .slice(1)
             .every(
               (v) =>
-                Number(v) === (field.startsWith('Cap') ? 0 : field === 'NoNewPrivs' ? 1 : 10001),
+                Number(v) ===
+                (field.startsWith('Cap')
+                  ? 0
+                  : field === 'NoNewPrivs'
+                    ? 1
+                    : field === 'Uid'
+                      ? uid
+                      : gid),
             ),
         ),
       field,
@@ -215,8 +278,74 @@ networks:
   });
   refused(/stop-hive-before-recovery/, hive);
   refused(/conflicting-portable-configuration/, '-e', 'HIVE_WORKER_SOCKET=/conflict', worker);
-  const logs = () => collect(compose('logs', '--no-log-prefix', '--no-color', hive, worker));
+  const before = statSync(hostConfig);
+  const apiKey = randomUUID();
+  hidden.push(apiKey);
+  const edit = {
+    operationId: randomUUID(),
+    expectedRevision: (await api('providers')).revision,
+    protocol: 'messages',
+    name: 'Private',
+    baseUrl: 'https://example.org',
+    apiKey,
+    allowedModels: [],
+  };
+  await api('providers/file', edit);
+  const after = statSync(hostConfig);
+  assert.notEqual(after.ino, before.ino);
+  assert.equal(after.mode & 0o777, 0o600);
+  assert.equal(after.uid, uid);
+  assert.equal(after.gid, gid);
+  assert.ok(readFileSync(hostConfig, 'utf8').includes(apiKey));
+  await api('providers/file', edit);
+  assert.equal(statSync(hostConfig).ino, after.ino);
+  compose(
+    'exec',
+    '-T',
+    '-u',
+    '20000:20000',
+    worker,
+    'sh',
+    '-ec',
+    'test ! -r /run/workers/identity',
+  );
+  const logs = () => collect(compose('logs', '--no-log-prefix', '--no-color', hive));
+  collect(compose('logs', '--no-log-prefix', '--no-color', worker));
   const events = logs();
+  assert.ok(
+    events.some(
+      (e) =>
+        e.event === 'config.save' && e.operationId === edit.operationId && e.stage === 'publish',
+    ),
+  );
+  for (const [route, status] of [
+    ['/api/sign-in', 401],
+    ['/assets', 404],
+  ]) {
+    const failure = events.find(
+      (e) => e.level === 'WARN' && e.routeFamily === route && e.status === status,
+    );
+    assert.ok(failure?.reason && failure.uiBuild && failure.requestId && failure.operationId);
+    assert.ok(
+      events.some(
+        (e) =>
+          e.event === 'request' &&
+          e.level === 'INFO' &&
+          e.operationId === failure.operationId &&
+          e.requestId === failure.requestId,
+      ),
+    );
+  }
+  const build = events.find((e) => e.event === 'container.prepare');
+  assert.ok(build.uiBuild && build.buildRevision);
+  console.log(
+    'First boot',
+    build.buildRevision,
+    build.uiBuild,
+    'worker online',
+    compose('images', '-q', hive),
+    compose('images', '-q', worker),
+  );
   const prep = events.find((e) => e.event === 'container.prepare' && e.decision === 'created');
   assert.ok(
     prep?.operationId &&
@@ -229,7 +358,17 @@ networks:
   const cache = () => fixture('stat -c %i /fixture/cli/2.1.347/claude');
   const inode = cache();
   compose('down');
+  const rotated = randomBytes(32).toString('base64url');
+  const old = expectedPassword;
+  writeFileSync(hostConfig, readFileSync(hostConfig, 'utf8').replace(old, rotated));
+  hidden.push(rotated);
+  expectedPassword = rotated;
+  const previousCookie = cookie;
   assert.deepEqual(await start(), first);
+  const currentCookie = cookie;
+  cookie = previousCookie;
+  assert.equal((await api('session')).status, 'sign-in-required');
+  cookie = currentCookie;
   assert.equal(cache(), inode);
   assert.equal(
     (await api('organization')).snapshot.organization.rootAgentId,
@@ -240,7 +379,9 @@ networks:
   compose('down');
   const helper = ['run', '--rm', '-T', '--no-deps'];
   compose(...helper, hive, 'check-config', '--config', config);
-  fixture('mkdir -m 700 /fixture/archive && chown 10001:10001 /fixture/archive');
+  mkdirSync(join(dir, 'data/archive'), { mode: 0o700 });
+  const otherUid = uid === 20256 ? 1000 : 20256;
+  refused(/check USER_UID and USER_GID/, '-e', 'USER_UID=' + otherUid, hive);
   const archive = join(dir, 'data/archive') + ':/snapshots';
   const snapshot = JSON.parse(
     compose(
@@ -257,7 +398,10 @@ networks:
   );
   assert.match(snapshot.manifestSha256, /^[a-f0-9]{64}$/);
   const readOnly = join(dir, 'read-only.yaml');
-  writeFileSync(readOnly, 'services:\n  hive-server:\n    volumes: ["./data/config:/etc/hive:ro"]\n');
+  writeFileSync(
+    readOnly,
+    'services:\n  hive-server:\n    volumes: ["./data/config:/etc/hive:ro"]\n',
+  );
   base.push('-f', readOnly);
   try {
     const mounts = JSON.parse(compose('config', '--format', 'json')).services[hive].volumes;
@@ -272,13 +416,17 @@ networks:
   fixture('cd /fixture/config && test ! -e config.yaml && ln -s ../saved config.yaml');
   refused(/single-link/, hive);
   fixture(
-    "cd /fixture/config && unlink config.yaml && printf 'broken: [' > config.yaml && chown 10001:10001 config.yaml && chmod 600 config.yaml",
+    "cd /fixture/config && unlink config.yaml && printf 'broken: [' > config.yaml && chown " +
+      user +
+      ' config.yaml && chmod 600 config.yaml',
   );
   refused(/invalid-yaml/, hive);
   fixture('cd /fixture/config && mv ../saved config.yaml && chmod 755 /fixture/workers');
   refused(/0700/, hive);
   fixture(
-    "chmod 700 /fixture/workers && sed -i 's/level: info/level: error/' /fixture/config/config.yaml && chown 10001:10001 /fixture/config/config.yaml",
+    "chmod 700 /fixture/workers && sed -i 's/level: info/level: error/' /fixture/config/config.yaml && chown " +
+      user +
+      ' /fixture/config/config.yaml',
   );
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
   assert.ok(!compose('logs', '--no-log-prefix', hive).includes('container.prepare'));
@@ -287,10 +435,10 @@ networks:
   refused(/missing-database-with-existing-state/, hive);
   fixture('cd /fixture && mv workers previous-workers && mkdir workers');
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
-  assert.ok(exec('cat', config).includes(hidden[0]));
+  assert.ok(readFileSync(hostConfig, 'utf8').includes(rotated));
   assert.ok(!compose('logs', '--no-log-prefix', hive).includes('container.prepare'));
   compose('down');
-  fixture('cd /fixture && mv company seeded && mkdir -m 700 company && chown 10001:10001 company');
+  fixture('cd /fixture && mv company seeded && mkdir -m 700 company && chown ' + user + ' company');
   compose(
     ...helper,
     '-v',
@@ -305,22 +453,114 @@ networks:
     snapshot.manifestSha256,
   );
   const next = randomUUID();
-  run(
-    'docker',
-    [
-      ...base,
-      ...helper,
-      '--user',
-      user,
-      '--entrypoint',
-      'sh',
-      hive,
-      '-ec',
-      'cat > /etc/hive/config.yaml',
-    ],
-    'portal:\n  secret: "' + next + '"\nproviders: []\n',
-  );
+  writeFileSync(hostConfig, readFileSync(hostConfig, 'utf8').replace(rotated, next));
   run('docker', [...base, ...helper, hive, '--config', config, 'recover-owner'], next + '\n');
+  // Mount fresh company and worker directories for a separate operator-supplied configuration.
+  const custom = join(dir, 'custom');
+  mkdirSync(custom, { mode: 0o700 });
+  const supplied = join(custom, 'config.yaml');
+  const text = '# Preserve this file on boot\nportal:\n  secret: "' + next + '"\n';
+  hidden.push(next);
+  writeFileSync(supplied, text, { mode: 0o600 });
+  process.env.HIVE_CONFIG_DIR = custom;
+  const fresh = join(dir, 'fresh.yaml');
+  writeFileSync(
+    fresh,
+    'services:\n  hive-server:\n    volumes: ["./data/other:/data", "./data/links:/run/workers"]\n',
+  );
+  base.push('-f', fresh);
+  const sources = JSON.parse(compose('config', '--format', 'json')).services[hive].volumes.map(
+    (m) => m.source,
+  );
+  assert.deepEqual(
+    sources.sort(),
+    [custom, join(dir, 'data/other'), join(dir, 'data/links')].sort(),
+  );
+  compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
+  cookie = undefined;
+  assert.ok((await api('sign-in', { password: next })).ownerId);
+  assert.ok(readFileSync(supplied, 'utf8') === text);
+  assert.ok(logs().some((e) => e.event === 'container.prepare' && e.decision === 'reused'));
+  compose('down');
+  // Rehearse transfer from the original image owner without modifying the source archive.
+  delete process.env.HIVE_CONFIG_DIR;
+  const original = join(dir, 'data/legacy');
+  mkdirSync(original, { mode: 0o700 });
+  fixture('cd /fixture/legacy && mkdir -m 700 archive && chown 10001:10001 archive');
+  writeFileSync(
+    fresh,
+    `services:
+  hive-server:
+    environment: { USER_UID: "10001", USER_GID: "10001" }
+    volumes:
+      - ./data/legacy/company:/data
+      - ./data/legacy/config:/etc/hive
+      - ./data/legacy/workers:/run/workers
+`,
+  );
+  compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
+  cookie = undefined;
+  const sourcePassword = compose(
+    'exec',
+    '-T',
+    '-u',
+    '10001:10001',
+    hive,
+    'awk',
+    '/^  secret:/ {print $2; exit}',
+    config,
+  ).replace(/^['"]|['"]$/g, '');
+  hidden.push(sourcePassword);
+  await api('sign-in', { password: sourcePassword });
+  await api('company', {
+    operationId: randomUUID(),
+    companyName: 'Archive Studio',
+    rootManagerName: 'Rowan',
+  });
+  compose('down');
+  const legacy = join(original, 'archive');
+  const transfer = JSON.parse(
+    compose(
+      ...helper,
+      '-v',
+      legacy + ':/snapshots',
+      hive,
+      '--config',
+      config,
+      'backup',
+      '--output',
+      '/snapshots/company',
+    ),
+  );
+  fixture('cd /fixture/legacy && cp -a archive transfer && chown -R ' + user + ' transfer');
+  assert.equal(statSync(legacy).uid, 10001);
+  process.env.HIVE_CONFIG_DIR = custom;
+  writeFileSync(
+    fresh,
+    'services:\n  hive-server:\n    volumes: ["./data/destination:/data", "./data/recovered-workers:/run/workers"]\n',
+  );
+  mkdirSync(join(dir, 'data/destination'), { mode: 0o700 });
+  compose(
+    ...helper,
+    '-v',
+    join(original, 'transfer') + ':/snapshots:ro',
+    hive,
+    '--config',
+    config,
+    'restore',
+    '--input',
+    '/snapshots/company',
+    '--manifest-sha256',
+    transfer.manifestSha256,
+  );
+  accessSync(join(dir, 'data/destination/hive.sqlite3'), constants.R_OK | constants.W_OK);
+  run('docker', [...base, ...helper, hive, '--config', config, 'recover-owner'], next + '\n');
+  compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
+  cookie = undefined;
+  await api('sign-in', { password: next });
+  assert.equal((await api('organization')).snapshot.company.name, 'Archive Studio');
+  assert.equal((await api('runtime')).paused, true);
+  assert.equal(statSync(legacy).uid, 10001);
   console.log('Fresh Hive boot, isolated runner, recreation and startup refusals passed');
 } finally {
   compose('down');

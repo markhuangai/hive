@@ -112,20 +112,26 @@ function PriceEditor({ connection, catalog, save, model }: Props & { model: stri
           />
         </label>
       </div>
-      <button
-        className="btn"
-        type="button"
-        disabled={!catalog.runnerAvailable || !provider.trim() || !catalogModel.trim()}
-        onClick={() => {
-          void lookup();
-        }}
-      >
-        {busy ? 'Loading prices…' : 'Look up price'}
-      </button>
-      {error && <p role="alert">{error}</p>}
+      <div className="provider-actions">
+        <button
+          className="btn btn-sm"
+          type="button"
+          disabled={!catalog.runnerAvailable || !provider.trim() || !catalogModel.trim()}
+          onClick={() => {
+            void lookup();
+          }}
+        >
+          {busy ? 'Loading prices…' : 'Look up price'}
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="failure">
+          {error}
+        </p>
+      )}
       {preview && (
         <>
-          <p>
+          <p className="muted-note">
             Preview · {preview.catalog.catalogProvider} / {preview.catalog.catalogModel} ·{' '}
             {new Date(preview.catalog.fetchedAt * 1000).toLocaleString()} ·{' '}
             <Rates rates={preview.catalog.rates} />
@@ -133,33 +139,37 @@ function PriceEditor({ connection, catalog, save, model }: Props & { model: stri
           {custom && (
             <small>Your custom rate remains active until you restore catalog pricing.</small>
           )}
-          <button
-            className="btn"
-            type="button"
-            onClick={() => {
-              void save({ ...base, quoteId: preview.quoteId });
-            }}
-          >
-            Save catalog price
-          </button>
+          <div className="provider-actions">
+            <button
+              className="btn btn-sm"
+              type="button"
+              onClick={() => {
+                void save({ ...base, quoteId: preview.quoteId });
+              }}
+            >
+              Save catalog price
+            </button>
+          </div>
         </>
       )}
       {existing && (
-        <p>
+        <p className="muted-note">
           Saved models.dev price · {existing.catalogProvider} / {existing.catalogModel} ·{' '}
           {new Date(existing.fetchedAt * 1000).toLocaleString()} · <Rates rates={existing.rates} />
         </p>
       )}
       {existing && custom && (
-        <button
-          className="btn"
-          type="button"
-          onClick={() => {
-            void save({ ...base, reset: true });
-          }}
-        >
-          Restore catalog price
-        </button>
+        <div className="provider-actions">
+          <button
+            className="btn btn-sm"
+            type="button"
+            onClick={() => {
+              void save({ ...base, reset: true });
+            }}
+          >
+            Restore catalog price
+          </button>
+        </div>
       )}
       <form className="agent-form" onSubmit={manual}>
         <strong>Custom price</strong>
@@ -190,7 +200,9 @@ function PriceEditor({ connection, catalog, save, model }: Props & { model: stri
             </label>
           ))}
         </div>
-        <button className="btn btn-primary">Save custom price</button>
+        <div className="provider-actions">
+          <button className="btn btn-primary">Save custom price</button>
+        </div>
       </form>
     </fieldset>
   );
@@ -283,21 +295,23 @@ export function ModelSettings({ connection, catalog, save }: Props) {
               )}
               <div className="provider-actions">
                 {options.map((level) => (
-                  <label key={level}>
+                  <label key={level} className="checkbox-field">
                     <input
                       disabled={!model || declared?.verified}
                       name="levels"
                       value={level}
                       type="checkbox"
                       defaultChecked={declared?.levels.includes(level)}
-                    />{' '}
-                    {level}
+                    />
+                    <span>{level}</span>
                   </label>
                 ))}
               </div>
-              <button className="btn btn-primary" disabled={!model || declared?.verified}>
-                Save model support
-              </button>
+              <div className="provider-actions">
+                <button className="btn btn-primary" disabled={!model || declared?.verified}>
+                  Save model support
+                </button>
+              </div>
             </form>
           )}
         </section>

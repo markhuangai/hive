@@ -43,6 +43,11 @@ export class AccessFailure extends Error {
 
 let sequence = 0;
 let unconfirmedOperation: string | undefined;
+function setUnconfirmedOperation(value: string | undefined) {
+  if (value === unconfirmedOperation) return;
+  unconfirmedOperation = value;
+  window.dispatchEvent(new Event('hive:pending-write'));
+}
 function pendingMint() {
   try {
     const raw = window.sessionStorage.getItem(PENDING_MINT_KEY);
@@ -68,9 +73,9 @@ export function confirmReconciliation(expected: string | undefined, settledMint 
   if (expected && pendingMintOperation() === expected) {
     if (!settledMint) return;
     window.sessionStorage.removeItem(PENDING_MINT_KEY);
-    window.dispatchEvent(new Event('hive:pending-mint'));
+    window.dispatchEvent(new Event('hive:pending-write'));
   }
-  if (unconfirmedOperation === expected) unconfirmedOperation = undefined;
+  if (unconfirmedOperation === expected) setUnconfirmedOperation(undefined);
 }
 export async function request<T>(
   path: string,
@@ -145,7 +150,7 @@ export async function request<T>(
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
-    if (sessionWrite && !mint) unconfirmedOperation = operationId;
+    if (sessionWrite && !mint) setUnconfirmedOperation(operationId);
     event('unconfirmed', 'warn', 'connection-failed');
     throw new AccessFailure('connection-failed', Boolean(body));
   }
@@ -154,13 +159,13 @@ export async function request<T>(
       .object({ code: z.string() })
       .safeParse(await response.json().catch(() => null));
     const code = parsed.success ? parsed.data.code : `http-${String(response.status)}`;
-    if (sessionWrite && response.status >= 500 && !mint) unconfirmedOperation = operationId;
+    if (sessionWrite && response.status >= 500 && !mint) setUnconfirmedOperation(operationId);
     event('rejected', 'warn', code);
     throw new AccessFailure(code, response.status >= 500 && Boolean(body));
   }
   const parsed = schema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
-    if (sessionWrite && !mint) unconfirmedOperation = operationId;
+    if (sessionWrite && !mint) setUnconfirmedOperation(operationId);
     event('unconfirmed', 'warn', 'invalid-response');
     throw new AccessFailure('invalid-response', Boolean(body));
   }
@@ -232,7 +237,7 @@ async function mintForSubject(subject: 'owner' | AgentId): Promise<MintedCredent
   if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', true);
   try {
     window.sessionStorage.setItem(PENDING_MINT_KEY, JSON.stringify({ subject, operationId }));
-    window.dispatchEvent(new Event('hive:pending-mint'));
+    window.dispatchEvent(new Event('hive:pending-write'));
   } catch {
     throw new AccessFailure('recovery-storage', false);
   }

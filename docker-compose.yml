@@ -16,13 +16,16 @@ services:
     <<: *defaults
     image: ghcr.io/markhuangai/hive-server:latest
     user: "0:0"
+    environment:
+      USER_UID: "${USER_UID-1000}"
+      USER_GID: "${USER_GID-1000}"
     cap_add: [CHOWN, SETGID, SETUID]
     entrypoint: ["hive", "--portable-container"]
     command: ["serve", "--container", "--config", "/etc/hive/config.yaml"]
     ports: ["127.0.0.1:4183:4183"]
     volumes:
       - ./data/company:/data
-      - ./data/config:/etc/hive
+      - "${HIVE_CONFIG_DIR:-./data/config}:/etc/hive"
       - ./data/workers:/run/workers
     tmpfs: ["/tmp:mode=1777"]
     healthcheck:

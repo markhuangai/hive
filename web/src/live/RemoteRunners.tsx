@@ -115,107 +115,145 @@ export function RemoteRunners() {
   }
 
   return (
-    <section className="provider-area" aria-label="Remote runners">
-      <h2>Remote runners</h2>
-      <p>
-        Enroll a trusted machine to run assignments. It receives assigned ticket content. Provider
-        keys stay on this Hive host.
-      </p>
-      <form
-        className="agent-form"
-        autoComplete="off"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const form = event.currentTarget;
-          const name = z.string().trim().parse(new FormData(form).get('name'));
-          if (!name) return;
-          form.reset();
-          void change({ action: 'enroll', name });
-        }}
-      >
-        <label className="field">
-          Runner name
-          <input required name="name" maxLength={80} />
-        </label>
-        <button className="btn" disabled={busy || Boolean(issued)}>
-          Add runner
-        </button>
-      </form>
-      {problem && <p role="alert">{problem}</p>}
-      {offline && (
-        <p role="alert">Runner status is unavailable. Hive will reconnect automatically.</p>
-      )}
-      {issued?.token && (
-        <>
+    <section className="provider-area settings-section" aria-label="Remote runners">
+      <div className="settings-aside">
+        <h2>Remote runners</h2>
+        <p className="muted-note">
+          Enroll a trusted machine to run assignments. It receives assigned ticket content. Provider
+          keys stay on this Hive host.
+        </p>
+        <form
+          className="agent-form"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const name = z.string().trim().parse(new FormData(form).get('name'));
+            if (!name) return;
+            form.reset();
+            void change({ action: 'enroll', name });
+          }}
+        >
           <label className="field">
-            Runner credential
-            <textarea readOnly spellCheck={false} value={issued.token} />
+            Runner name
+            <input required name="name" maxLength={80} />
           </label>
-          <p>Save this once in the worker’s private credential file.</p>
-          <button
-            className="btn"
-            onClick={() => {
-              setIssued(null);
-            }}
-          >
-            Hide credential
-          </button>
-        </>
-      )}
-      {rows?.length === 0 && <p>No remote runners yet.</p>}
-      {rows?.map((row) => (
-        <article className="agent-work-panel" key={row.id}>
-          <h3>{row.name}</h3>
-          <small>{row.id}</small>
-          <p>
-            {row.revoked
-              ? 'Revoked'
-              : offline
-                ? 'Status unknown'
-                : row.buildRevision && !row.compatible
-                  ? 'Incompatible build or protocol'
-                  : row.available
-                    ? 'Online'
-                    : 'Offline'}
-          </p>
-          {row.revoked && row.localOnly && inventory?.canReplaceLocal && (
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => void change({ action: 'replace' })}
-            >
-              Replace local pairing
+          <div className="provider-actions">
+            <button className="btn" disabled={busy || Boolean(issued)}>
+              Add runner
             </button>
-          )}
-          {!row.revoked && (
-            <>
-              <p>
-                {row.occupied} occupied · {row.quarantined} quarantined · {row.capacity} slots
-              </p>
-              <p>
-                {row.harness ? (
-                  <>
-                    {row.harness === 'codex' ? 'Codex' : 'Claude Code'} {row.cliVersion} · Protocol{' '}
-                    {row.protocolVersion} · Build <code>{row.buildRevision}</code>
-                  </>
-                ) : (
-                  'Waiting for capabilities'
-                )}
-              </p>
-              {row.assignments.length > 0 && (
-                <p>Assigned tickets · {(row.assignedAgents ?? row.assignments).join(', ')}</p>
-              )}
+          </div>
+        </form>
+      </div>
+      <div className="settings-panel">
+        {problem && (
+          <p role="alert" className="failure">
+            {problem}
+          </p>
+        )}
+        {offline && (
+          <p role="alert" className="failure">
+            Runner status is unavailable. Hive will reconnect automatically.
+          </p>
+        )}
+        {issued?.token && (
+          <div className="credential-reveal">
+            <label className="field">
+              Runner credential
+              <textarea readOnly spellCheck={false} value={issued.token} />
+            </label>
+            <p className="muted-note">Save this once in the worker’s private credential file.</p>
+            <div className="provider-actions">
               <button
-                className="btn"
-                disabled={busy}
-                onClick={() => void change({ action: 'revoke', id: row.id })}
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setIssued(null);
+                }}
               >
-                Revoke {row.name}
+                Hide credential
               </button>
-            </>
-          )}
-        </article>
-      ))}
+            </div>
+          </div>
+        )}
+        {rows === undefined && !offline && <p className="muted-note">Loading runners…</p>}
+        {rows?.length === 0 && <p className="empty-slot">No remote runners yet.</p>}
+        {rows && rows.length > 0 && (
+          <div className="runner-list">
+            {rows.map((row) => {
+              const statusText = row.revoked
+                ? 'Revoked'
+                : offline
+                  ? 'Status unknown'
+                  : row.buildRevision && !row.compatible
+                    ? 'Incompatible build or protocol'
+                    : row.available
+                      ? 'Online'
+                      : 'Offline';
+              const statusClass =
+                !row.revoked && !offline && row.available && (!row.buildRevision || row.compatible)
+                  ? 'chip chip-live'
+                  : row.revoked || (row.buildRevision && !row.compatible)
+                    ? 'chip chip-danger'
+                    : 'chip';
+              return (
+                <article className="agent-work-panel runner-card" key={row.id}>
+                  <div className="agent-work-heading">
+                    <h3>{row.name}</h3>
+                    <span className={statusClass}>{statusText}</span>
+                  </div>
+                  <small className="runner-id">{row.id}</small>
+                  {row.revoked && row.localOnly && inventory.canReplaceLocal && (
+                    <div className="provider-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => void change({ action: 'replace' })}
+                      >
+                        Replace local pairing
+                      </button>
+                    </div>
+                  )}
+                  {!row.revoked && (
+                    <>
+                      <p className="runner-slots">
+                        {row.occupied} occupied · {row.quarantined} quarantined · {row.capacity}{' '}
+                        slots
+                      </p>
+                      <p className="muted-note">
+                        {row.harness ? (
+                          <>
+                            {row.harness === 'codex' ? 'Codex' : 'Claude Code'} {row.cliVersion} ·
+                            Protocol {row.protocolVersion} · Build <code>{row.buildRevision}</code>
+                          </>
+                        ) : (
+                          'Waiting for capabilities'
+                        )}
+                      </p>
+                      {row.assignments.length > 0 && (
+                        <p className="muted-note">
+                          Assigned tickets · {(row.assignedAgents ?? row.assignments).join(', ')}
+                        </p>
+                      )}
+                      <div className="provider-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={() => void change({ action: 'revoke', id: row.id })}
+                        >
+                          Revoke {row.name}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

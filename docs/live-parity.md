@@ -4,6 +4,7 @@ The [Playwright suite](../web/e2e/live/) exercises the packaged service with tem
 
 | Accepted journey | Live proof |
 | --- | --- |
+| First sign-in, recovery and workspace navigation | [Owner access](../web/e2e/owner-access.spec.ts) checks three viewport widths, local fonts, theme, keyboard navigation, two-tab enrollment and the manager action. [Portable settings](../web/e2e/live/portable.spec.ts) covers file saves and password changes. |
 | #1, #3, #6, #7 · enrollment, simultaneous setup, recovery, persistent company, nested teams and Scale | [Owner access](../web/e2e/owner-access.spec.ts) and [company directory](../web/e2e/live/company-directory.spec.ts) cover startup, stale edits, cycles, revocation, independent clients and restart. |
 | #2, #8 · independent conversations, uncertain delivery, drafts, phone, keyboard, board, full page and drawer | [Root conversations](../web/e2e/live/root-conversation.spec.ts) and [Teams](../web/e2e/live/teams.spec.ts) cover late reads, reauthentication, focus and theme persistence. |
 | #15, #26 · ready order, capacity, current activity, drains and stale reads | [Teams](../web/e2e/live/teams.spec.ts) compares the chart, reporting lines and profile. [Board claims](../server/tests/board_claims.rs) covers ties and racing pickup. |

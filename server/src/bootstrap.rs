@@ -19,10 +19,69 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ID: u32 = 10001;
+const LEGACY_ID: u32 = 10001;
 const DATA: &str = "/data";
 const WORKERS: &str = "/run/workers";
 const CONFIG: &str = "/etc/hive/config.yaml";
+
+#[derive(Clone, Copy)]
+struct Owner {
+    uid: Uid,
+    gid: Gid,
+}
+
+impl Owner {
+    fn configured() -> Result<Self, String> {
+        use std::env::var_os;
+        let (uid, gid) = match (var_os("USER_UID"), var_os("USER_GID")) {
+            (None, None) => (LEGACY_ID, LEGACY_ID),
+            (Some(uid), Some(gid)) => (
+                parse_id(uid.to_str(), "USER_UID")?,
+                parse_id(gid.to_str(), "USER_GID")?,
+            ),
+            _ => return Err("set both USER_UID and USER_GID".into()),
+        };
+        for (name, id, path) in [
+            ("USER_UID", uid, "/proc/self/uid_map"),
+            ("USER_GID", gid, "/proc/self/gid_map"),
+        ] {
+            let map = std::fs::read_to_string(path).map_err(os_error)?;
+            if !mapped(id, &map) {
+                return Err(format!("{name} {id} is unmapped in the container"));
+            }
+        }
+        Ok(Self {
+            uid: Uid::from_raw(uid),
+            gid: Gid::from_raw(gid),
+        })
+    }
+}
+
+fn parse_id(raw: Option<&str>, name: &str) -> Result<u32, String> {
+    let id = raw
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|id| !matches!(*id, 0 | u32::MAX | 20000..=20255));
+    id.ok_or_else(|| {
+        format!(
+            "{name} must be a positive decimal ID below 4294967295 outside worker IDs 20000-20255"
+        )
+    })
+}
+
+// The first and third columns are the start and length inside this user namespace.
+fn mapped(id: u32, map: &str) -> bool {
+    map.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(start) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return false;
+        };
+        let Some(count) = fields.nth(1).and_then(|v| v.parse::<u32>().ok()) else {
+            return false;
+        };
+        id >= start && id - start < count
+    })
+}
 
 #[derive(Default)]
 pub struct Preparation {
@@ -60,6 +119,8 @@ impl Preparation {
         if !thread::no_new_privs().map_err(os_error)? {
             return Err("no-new-privileges-required".into());
         }
+        self.stage = "owner";
+        let owner = Owner::configured()?;
         if let Command::Serve {
             container,
             data_dir,
@@ -74,11 +135,11 @@ impl Preparation {
             {
                 return Err("conflicting-configuration".into());
             }
-            self.directories()?;
+            self.directories(owner)?;
         }
         // Linux rustix credentials are per-thread. No runtime may exist at this point.
         self.stage = "privileges";
-        drop_privileges().map_err(os_error)?;
+        drop_privileges(owner).map_err(os_error)?;
         if !matches!(cli.command, Command::Serve { .. }) {
             self.stage = "load-settings";
             return Ok(None);
@@ -97,6 +158,7 @@ impl Preparation {
         {
             return Err("missing-database-with-existing-state".into());
         }
+        self.stage = "config";
         match config.symlink_metadata() {
             Ok(m)
                 if m.is_file()
@@ -104,7 +166,16 @@ impl Preparation {
                     && m.uid() == process::geteuid().as_raw()
                     && m.gid() == process::getegid().as_raw()
                     && m.mode() & 0o7777 == 0o600 => {}
-            Ok(m) => return Err(permissions(&m, "regular single-link 10001:10001 0600")),
+            Ok(m) => {
+                return Err(permissions(
+                    &m,
+                    &format!(
+                        "regular single-link {}:{} 0600",
+                        process::geteuid().as_raw(),
+                        process::getegid().as_raw()
+                    ),
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if !empty(data)?
                     || !empty(workers)?
@@ -122,7 +193,7 @@ impl Preparation {
         Ok(())
     }
 
-    fn directories(&mut self) -> Result<(), String> {
+    fn directories(&mut self, owner: Owner) -> Result<(), String> {
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         for (role, path) in [
@@ -145,11 +216,21 @@ impl Preparation {
             if !seen.insert((meta.dev(), meta.ino())) {
                 return Err("duplicate-directory".into());
             }
-            if private(&meta, 0o700) {
+            if meta.uid() == owner.uid.as_raw()
+                && meta.gid() == owner.gid.as_raw()
+                && meta.mode() & 0o7777 == 0o700
+            {
                 continue;
             }
             if meta.uid() != 0 || meta.gid() != 0 {
-                return Err(permissions(&meta, "empty 0:0 or 10001:10001 0700"));
+                return Err(permissions(
+                    &meta,
+                    &format!(
+                        "empty 0:0 or {}:{} 0700 (check USER_UID and USER_GID)",
+                        owner.uid.as_raw(),
+                        owner.gid.as_raw()
+                    ),
+                ));
             }
             let fd =
                 fs::openat(&dir, ".", flags | OFlags::RDONLY, Mode::empty()).map_err(os_error)?;
@@ -166,7 +247,7 @@ impl Preparation {
         for (role, fd) in fresh {
             self.stage = role;
             fs::fchmod(&fd, Mode::RWXU).map_err(os_error)?;
-            fs::fchown(&fd, Some(Uid::from_raw(ID)), Some(Gid::from_raw(ID))).map_err(os_error)?;
+            fs::fchown(&fd, Some(owner.uid), Some(owner.gid)).map_err(os_error)?;
             self.claimed.push(role);
         }
         Ok(())
@@ -175,10 +256,6 @@ impl Preparation {
 
 fn os_error(error: impl Into<io::Error>) -> String {
     error.into().to_string()
-}
-
-fn private(m: &std::fs::Metadata, mode: u32) -> bool {
-    m.uid() == ID && m.gid() == ID && m.mode() & 0o7777 == mode
 }
 
 fn permissions(m: &std::fs::Metadata, expected: &str) -> String {
@@ -191,9 +268,7 @@ fn permissions(m: &std::fs::Metadata, expected: &str) -> String {
     )
 }
 
-fn drop_privileges() -> io::Result<()> {
-    let uid = Uid::from_raw(ID);
-    let gid = Gid::from_raw(ID);
+fn drop_privileges(Owner { uid, gid }: Owner) -> io::Result<()> {
     thread::set_thread_groups(&[])?;
     thread::set_thread_res_gid(gid, gid, gid)?;
     thread::set_thread_res_uid(uid, uid, uid)?;
@@ -291,4 +366,33 @@ fn existing_state_requires_matching_private_settings() {
     assert!(std::fs::read(&path).unwrap() == original);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(prepare().unwrap_err().contains("0600"));
+}
+
+#[test]
+fn portable_account_ids_exclude_root_worker_slots_and_unmapped_values() {
+    for invalid in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("+1"),
+        Some(" 1"),
+        Some("-1"),
+        Some("20000"),
+        Some("20255"),
+        Some("4294967295"),
+        Some("4294967296"),
+    ] {
+        assert!(parse_id(invalid, "USER_UID").is_err());
+    }
+    for valid in [1000, LEGACY_ID, 19999, 20256] {
+        assert_eq!(
+            parse_id(Some(&valid.to_string()), "USER_GID").unwrap(),
+            valid
+        );
+    }
+    let ranges = " 0 1000 1\n 1 100000 65536\n 70000 200000 5\n";
+    assert!(mapped(65536, ranges));
+    assert!(!mapped(65537, ranges));
+    assert!(mapped(70004, ranges));
+    assert!(!mapped(70005, ranges));
 }

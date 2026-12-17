@@ -19,6 +19,7 @@ test('a fresh host retains the root review but requires new owner access before 
     result: 'Forecast complete',
     evidence: [{ kind: 'note', body: '17 units' }],
   });
+  await page.getByText('Account', { exact: true }).click();
   const name = await page.getByTestId('owner-id').innerText();
   const destination = await mkdtemp(join(tmpdir(), 'hive-restored-'));
   const snapshot = join(live.directory, 'snapshot');
@@ -55,6 +56,7 @@ test('a fresh host retains the root review but requires new owner access before 
     await fresh.goto(copy.url);
     await fresh.getByLabel('Password', { exact: true }).fill(password);
     await fresh.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await fresh.getByText('Account', { exact: true }).click();
     await expect(fresh.getByTestId('owner-id')).toHaveText(name);
     await fresh.goto(copy.url + '/owner/tickets/NS-1');
     await expect(fresh.getByText('17 units')).toBeVisible();

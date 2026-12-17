@@ -203,36 +203,65 @@ export function RootTickets({
     </form>
   );
   const boardTickets = rootView ? [...tickets, ...rootItems] : tickets;
-  const feedback = (
-    <>
-      <button type="button" className="btn btn-sm" onClick={refresh}>
-        Refresh tickets
-      </button>
-      {review.error && <p role="alert">{review.error}</p>}
-      {review.pending && (
-        <button
-          className="btn"
-          onClick={() => {
-            void review.save(review.pending);
-          }}
-        >
-          Retry unconfirmed review
-        </button>
+  const refreshButton = (
+    <button type="button" className="btn btn-sm" onClick={refresh}>
+      Refresh tickets
+    </button>
+  );
+  const hasAlerts = Boolean(
+    review.error ||
+    review.pending ||
+    failure ||
+    sendError ||
+    pending.temporary ||
+    (pending.input && !sending),
+  );
+  const alerts = hasAlerts ? (
+    <div className="live-feedback">
+      {review.error && (
+        <p role="alert" className="failure">
+          {review.error}
+        </p>
       )}
-      {failure && <p role="alert">{failure}</p>}
-      {sendError && <p role="alert">{sendError}</p>}
+      {review.pending && (
+        <div className="failure live-alert-row">
+          <span>Unconfirmed review decision. Retry to settle it.</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              void review.save(review.pending);
+            }}
+          >
+            Retry unconfirmed review
+          </button>
+        </div>
+      )}
+      {failure && (
+        <p role="alert" className="failure">
+          {failure}
+        </p>
+      )}
+      {sendError && (
+        <p role="alert" className="failure">
+          {sendError}
+        </p>
+      )}
       {pending.temporary && (
-        <p role="alert">
+        <p role="alert" className="failure">
           Recovery storage unavailable. Keep this tab open until the send is confirmed.
         </p>
       )}
       {pending.input && !sending && (
-        <div role="alert" className="failure">
-          Unconfirmed {pending.input.ticketKey ? 'reply to ' + pending.input.ticketKey : 'request'}.
-          Retry the original message.
+        <div role="alert" className="failure live-alert-row">
+          <span>
+            Unconfirmed{' '}
+            {pending.input.ticketKey ? 'reply to ' + pending.input.ticketKey : 'request'}. Retry the
+            original message.
+          </span>
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             onClick={() => {
               if (pending.input) void send(pending.input);
             }}
@@ -241,10 +270,17 @@ export function RootTickets({
           </button>
         </div>
       )}
-    </>
-  );
+    </div>
+  ) : null;
   if (!currentBoard || !currentManager)
-    return <p role="alert">Board unavailable. Reconnect to refresh the organization.</p>;
+    return (
+      <section className="unavailable">
+        <h1>Board not found</h1>
+        <p role="alert" className="failure">
+          Board unavailable. Reconnect to refresh the organization.
+        </p>
+      </section>
+    );
   const selection = { board: currentBoard, manager: currentManager };
   const shared = {
     workspace,
@@ -270,36 +306,44 @@ export function RootTickets({
   if (page)
     return (
       <section className="live-tickets">
-        {feedback}
         {active ? (
           <TicketDetail
             key={active.ticket.key}
             {...detailProps}
+            headerAction={refreshButton}
+            alerts={alerts}
             variant="page"
             detail={active}
             onBackToBoard={back}
           />
         ) : (
-          <>
+          <div className="unavailable">
+            <h1>{failure ? `Ticket ${route.ticketKey}` : `Loading ${route.ticketKey}`}</h1>
+            {alerts}
             <p>{failure ? 'This ticket is unavailable.' : 'Loading ticket…'}</p>
-            <button
-              className="btn"
-              onClick={() => {
-                back();
-              }}
-            >
-              Back to {rootAgent.name}’s board
-            </button>
-          </>
+            <div className="header-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  back();
+                }}
+              >
+                Back to {rootAgent.name}’s board
+              </button>
+              {refreshButton}
+            </div>
+          </div>
         )}
       </section>
     );
   return (
     <section className="live-tickets workspace-sheet-body">
       <div className="board-layer" inert={!!drawer}>
-        {!drawer && <div>{feedback}</div>}
         <RootBoard
           {...shared}
+          headerAction={drawer ? null : refreshButton}
+          alerts={drawer ? null : alerts}
           notice={null}
           tickets={boardTickets
             .filter((t) => t.boardId === selectedBoard.id)
@@ -331,7 +375,10 @@ export function RootTickets({
         >
           <div className="drawer-backdrop" aria-hidden="true" onClick={close} />
           <aside className="right-drawer is-open">
-            <div className="live-ticket-tools">{feedback}</div>
+            <div className="live-ticket-tools">
+              {refreshButton}
+              {alerts}
+            </div>
             {drawer.kind === 'chat' ? (
               <RootChatPanel
                 {...shared}
@@ -359,9 +406,14 @@ export function RootTickets({
                 onCloseDrawer={close}
               />
             ) : (
-              <button type="button" onClick={close}>
-                Close preview
-              </button>
+              <div className="drawer-panel drawer-empty-state">
+                <p className="muted-note">
+                  {failure ? 'This ticket is unavailable.' : 'Loading ticket…'}
+                </p>
+                <button type="button" className="btn btn-sm" onClick={close}>
+                  Close preview
+                </button>
+              </div>
             )}
           </aside>
         </dialog>

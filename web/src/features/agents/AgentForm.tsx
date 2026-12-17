@@ -190,7 +190,7 @@ export function AgentForm({
           </div>
         )}
         {agent?.id === organization.rootAgentId ? (
-          <span>Reports to Owner</span>
+          <p className="field-static">Reports to Owner</p>
         ) : (
           <div className="field">
             <label htmlFor="direct-manager">Direct manager</label>
@@ -247,6 +247,7 @@ export function AgentForm({
           {error.stale && (
             <button
               type="button"
+              className="btn btn-sm"
               onClick={() => {
                 window.location.reload();
               }}
@@ -267,7 +268,7 @@ export function AgentForm({
                 : 'Create SME'}
         </button>
         {onCancel && (
-          <button type="button" disabled={saving} onClick={onCancel}>
+          <button type="button" className="btn" disabled={saving} onClick={onCancel}>
             Cancel
           </button>
         )}

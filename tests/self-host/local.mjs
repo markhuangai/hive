@@ -108,7 +108,18 @@ let failure;
 try {
   for (const variant of ['server', 'claude', 'codex']) {
     if (revision) continue;
-    docker('buildx', 'build', '--load', '--target', variant, '-t', image(variant), '.');
+    docker(
+      'buildx',
+      'build',
+      '--load',
+      '--target',
+      variant,
+      '--build-arg',
+      'HIVE_BUILD_REVISION=' + name,
+      '-t',
+      image(variant),
+      '.',
+    );
     images.push(image(variant));
   }
   mkdirSync(fixture);
