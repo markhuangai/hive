@@ -17,9 +17,10 @@ impl Error {
             | "session-access-denied"
             | "key-access-denied"
             | "destination-unapproved" => StatusCode::FORBIDDEN,
+            "unauthenticated" => StatusCode::UNAUTHORIZED,
             "not-found" => StatusCode::NOT_FOUND,
-            "invalid-input" | "invalid-url" | "unsupported-effort" | "invalid-envelope"
-            | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
+            "invalid-input" | "invalid-url" | "invalid-provider" | "unsupported-effort"
+            | "invalid-envelope" | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             "storage-failed" | "corrupt-settings" | "config-publication-unconfirmed" => {
@@ -223,16 +224,30 @@ pub(crate) fn label(value: &str) -> Result<&str> {
     }
 }
 pub(crate) fn url(value: &str) -> Result<&str> {
-    let parsed = url::Url::parse(value).map_err(|_| Error("invalid-url"))?;
+    checked_url(value, false)?;
+    Ok(value)
+}
+pub(crate) fn portable_url(value: &str) -> Result<url::Url> {
+    checked_url(value, true)
+}
+fn checked_url(value: &str, portable: bool) -> Result<url::Url> {
+    let authority = match value.split_once("://") {
+        Some(("https", rest)) => rest,
+        Some(("http", rest)) if portable => rest,
+        _ => return Err(Error("invalid-url")),
+    };
     if value.len() > 2048
-        || value
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next())
+        || authority
+            .split('/')
+            .next()
             .is_none_or(|host| host.is_empty() || host.contains('@'))
-        || value.chars().any(char::is_whitespace)
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value.contains('\\')
-        || parsed.scheme() != "https"
-        || parsed.host_str().is_none()
+    {
+        return Err(Error("invalid-url"));
+    }
+    let parsed = url::Url::parse(value).map_err(|_| Error("invalid-url"))?;
+    if parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -240,7 +255,7 @@ pub(crate) fn url(value: &str) -> Result<&str> {
     {
         return Err(Error("invalid-url"));
     }
-    Ok(value)
+    Ok(parsed)
 }
 async fn agent(db: &mut SqliteConnection, id: &str) -> Result<()> {
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)")

@@ -1,114 +1,582 @@
-import { test, expect } from '@playwright/test';
+import { test as base, expect, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtempDisposable, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { z } from 'zod';
 import { LiveService } from './service';
-import { startRunner } from './runner';
+import { startListingProvider, startRunner } from './runner';
+
+type Portable = {
+  config: string;
+  directory: string;
+  service: LiveService;
+  password: string;
+  runner: Awaited<ReturnType<typeof startRunner>>;
+};
+const test = base.extend<{ portable: Portable }>({
+  portable: async ({ page }, runFixture) => {
+    const home = await mkdtempDisposable(join(tmpdir(), 'portable-web-'));
+    const directory = join(home.path, 'config');
+    const config = join(directory, 'config.yaml');
+    const service = new LiveService(home.path, config);
+    const runner = await startRunner({ startRelay: false });
+    const password = randomUUID();
+    try {
+      await mkdir(directory, { mode: 0o700 });
+      await writeFile(config, 'portal:\n  secret: "' + password + '"\n', { mode: 0o600 });
+      await service.start({ SSL_CERT_FILE: runner.ca });
+      const label = (name: string) => page.getByLabel(name, { exact: true });
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      await page.goto(service.url);
+      await label('Password').fill(password);
+      await button('Sign in').click();
+      await label('Company name').waitFor();
+      const setup = await page.request.post(service.url + '/api/company', {
+        headers: { Origin: service.url },
+        data: { operationId: randomUUID(), companyName: 'Example', rootManagerName: 'Rowan' },
+      });
+      expect(setup.ok()).toBe(true);
+      await page.goto(service.url + '/owner/settings');
+      await label('Provider name').waitFor();
+      await runFixture({ config, directory, service, password, runner });
+    } finally {
+      try {
+        await service.stop();
+      } finally {
+        try {
+          await runner.close();
+        } finally {
+          await home.remove();
+        }
+      }
+    }
+  },
+});
+
+async function unchangedProviderState(page: Page, { service, config }: Portable) {
+  const catalog = async () => {
+    const result = await page.request.get(service.url + '/api/providers');
+    expect(result.ok()).toBe(true);
+    return result.body();
+  };
+  const originalView = await catalog();
+  const originalFile = await readFile(config);
+  return async () => {
+    expect((await readFile(config)).equals(originalFile), 'preview changed config.yaml').toBe(true);
+    expect((await catalog()).equals(originalView), 'preview changed the saved catalog').toBe(true);
+  };
+}
+
+async function modelResponse(page: Page) {
+  const [reply] = await Promise.all([
+    page.waitForResponse(
+      (r) => r.url().endsWith('/api/providers/discover') && r.request().method() === 'POST',
+    ),
+    page.getByRole('button', { name: 'Load models', exact: true }).click(),
+  ]);
+  return reply;
+}
+
+async function loadModels(page: Page) {
+  return (await modelResponse(page)).ok();
+}
+
+function checkBrowserDiagnostics(page: Page, markers: readonly string[]) {
+  let leaked = false;
+  const check = (value: string) => {
+    leaked ||= markers.some((marker) => value.includes(marker));
+  };
+  page.on('console', (message) => {
+    check(message.text());
+  });
+  page.on('pageerror', (error) => {
+    check(error.message);
+  });
+  return () => {
+    expect(leaked, 'browser diagnostics exposed a synthetic credential').toBe(false);
+  };
+}
+
+const syntheticModel = /^studio\//iu;
+
+async function checkModelPicker(page: Page) {
+  const results = page.getByRole('region', { name: 'Model results', exact: true });
+  const grid = results.getByRole('group', { name: 'Returned models' });
+  const save = page.getByRole('button', { name: 'Save provider', exact: true });
+  const search = page.getByRole('searchbox', { name: 'Search models' });
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(results).toBeVisible();
+    const geometry = await results.evaluate((region) => {
+      const root = document.documentElement;
+      const limit = Math.min(20 * parseFloat(getComputedStyle(root).fontSize), 0.45 * innerHeight);
+      return {
+        scrolls: region.scrollHeight > region.clientHeight,
+        fits: region.scrollWidth <= region.clientWidth && root.scrollWidth <= innerWidth,
+        height: region.getBoundingClientRect().height,
+        limit,
+      };
+    });
+    expect(geometry.scrolls).toBe(true);
+    expect(geometry.fits).toBe(true);
+    expect(geometry.height).toBeLessThanOrEqual(geometry.limit + 1);
+    const columns = await grid.evaluate(
+      (element) => getComputedStyle(element).gridTemplateColumns.split(' ').length,
+    );
+    expect(columns).toBe(width === 375 ? 1 : 2);
+    expect(
+      await results
+        .getByRole('checkbox')
+        .first()
+        .evaluate((input) => {
+          const row = input.closest('label');
+          const id = row?.querySelector('code');
+          if (!row || !id) return false;
+          const luminance = (color: string) => {
+            const channels = color.match(/\d+(?:\.\d+)?/gu)?.map(Number) ?? [];
+            return [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
+              const channel = (channels[index] ?? 0) / 255;
+              return (
+                sum +
+                weight * (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+              );
+            }, 0);
+          };
+          const foreground = luminance(getComputedStyle(id).color);
+          const background = luminance(getComputedStyle(row).backgroundColor);
+          const contrast =
+            (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+          return (
+            contrast >= 4.5 && (innerWidth !== 375 || row.getBoundingClientRect().height >= 44)
+          );
+        }),
+    ).toBe(true);
+    await expect(results.getByRole('button', { name: 'Save provider' })).toHaveCount(0);
+    await save.scrollIntoViewIfNeeded();
+    await expect(save).toBeInViewport();
+    await search.press('Tab');
+    await expect(results).toBeFocused();
+    await page.keyboard.press('Tab');
+    const first = results.getByRole('checkbox').first();
+    await expect(first).toBeFocused();
+    expect(
+      await first.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 2;
+      }),
+    ).toBe(true);
+    await page.keyboard.press('Space');
+    await expect(first).toBeChecked();
+    if (width === 1280) {
+      await page.keyboard.press('Space');
+      await expect(first).not.toBeChecked();
+    }
+  }
+}
+
+async function observePreview405(live: LiveService, operation: string) {
+  const failure = z.object({
+    event: z.literal('provider.discovery'),
+    operationId: z.literal(operation),
+    mode: z.literal('preview'),
+    method: z.literal('GET'),
+    status: z.literal(405),
+    outcome: z.literal('rejected'),
+    dispatched: z.literal(true),
+    committed: z.literal(false),
+  });
+  await expect
+    .poll(async () =>
+      (await live.logs())
+        .split('\n')
+        .slice(0, -1)
+        .some((line) => failure.safeParse(JSON.parse(line) as unknown).success),
+    )
+    .toBe(true);
+}
+
+test('unsaved portable Add previews the current HTTP listing without a name or a save', async ({
+  page,
+  portable,
+}) => {
+  const path = '/gateway/v1/models';
+  const target = await startListingProvider(path, 'x-api-key');
+  const otherKey = randomUUID();
+  const checkConsole = checkBrowserDiagnostics(page, [target.key, otherKey, portable.password]);
+  try {
+    const unchanged = await unchangedProviderState(page, portable);
+    const load = page.getByRole('button', { name: 'Load models', exact: true });
+    const rows = page.getByRole('checkbox', { name: syntheticModel });
+    let saves = 0;
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/providers/file') && request.method() === 'POST') saves++;
+    });
+    await expect(load).toBeVisible();
+    await page.getByLabel('Base URL', { exact: true }).fill(target.url + '/gateway/');
+    await page.getByLabel('API key', { exact: true }).fill(target.key);
+    await expect(page.getByLabel('Provider name', { exact: true })).toHaveValue('');
+    await expect(page.getByText(target.url + path, { exact: false })).toBeVisible();
+    await expect(
+      page.getByText(/HTTP sends API keys, prompts and responses in cleartext/u),
+    ).toBeVisible();
+    expect(target.calls).toHaveLength(0);
+    const request = { method: 'GET', path, auth: 'x-api-key', keyMatched: true };
+    expect(await loadModels(page)).toBe(true);
+    expect(target.calls).toEqual([request]);
+    const first = [...target.state.ids];
+    await expect(rows).toHaveCount(38);
+    expect(first.every((id) => id.length === 200)).toBe(true);
+    expect(first[0]?.toLowerCase()).toBe(first[1]?.toLowerCase());
+    expect(first[0]).not.toBe(first[1]);
+    for (const [i, id] of first.entries()) await expect(rows.nth(i)).toHaveAccessibleName(id);
+    await expect(page.getByRole('checkbox', { name: syntheticModel, checked: true })).toHaveCount(
+      0,
+    );
+    await expect(page.getByRole('status').filter({ hasText: 'Connected via GET' })).toContainText(
+      '38 models · Preview',
+    );
+    expect(await loadModels(page)).toBe(true);
+    expect(target.calls).toEqual([request, request]);
+    expect(target.state.ids).not.toEqual(first);
+    await expect(rows).toHaveCount(38);
+    for (const [i, id] of target.state.ids.entries())
+      await expect(rows.nth(i)).toHaveAccessibleName(id);
+    await checkModelPicker(page);
+    const search = page.getByRole('searchbox', { name: 'Search models' });
+    await search.fill('does not exist');
+    await expect(rows).toHaveCount(0);
+    await expect(page.getByText('No models match your search.')).toBeVisible();
+    await expect(page.getByText('1 selected · 38 available')).toBeVisible();
+    await page.getByLabel('Provider name', { exact: true }).fill('Still a draft');
+    await search.press('Enter');
+    await search.fill('');
+    await expect(rows.first()).toBeChecked();
+    target.state.status = 405;
+    const denied = await modelResponse(page);
+    expect(denied.ok()).toBe(false);
+    const browserOperation = z.uuid().parse(denied.request().headers()['x-operation-id']);
+    await observePreview405(portable.service, browserOperation);
+    await expect(page.getByRole('alert')).toContainText('405');
+    await expect(page.getByRole('status').filter({ hasText: 'Previous results' })).toContainText(
+      '38 models',
+    );
+    await expect(rows.first()).toBeChecked();
+    expect(target.calls).toEqual([request, request, request]);
+    target.state.status = 200;
+    target.state.replyIds = ['fixture-echo/' + target.key];
+    const rejected = await modelResponse(page);
+    expect(rejected.ok()).toBe(false);
+    expect(
+      (await rejected.text()).includes(target.key),
+      'preview response exposed a credential',
+    ).toBe(false);
+    await expect
+      .poll(async () => (await page.getByRole('alert').textContent())?.includes('safe model IDs'))
+      .toBe(true);
+    expect(
+      (await page.getByRole('main').textContent())?.includes(target.key),
+      'preview rendered a credential as text',
+    ).toBe(false);
+    target.state.replyIds = null;
+    target.state.count = 0;
+    expect(await loadModels(page)).toBe(true);
+    await expect(page.getByRole('status').filter({ hasText: 'Connected via GET' })).toContainText(
+      '0 models · Preview',
+    );
+    const missing = page.getByRole('group', { name: 'Unlisted selections' });
+    const unavailable = missing.getByRole('checkbox', { name: syntheticModel });
+    await expect(unavailable).toBeChecked();
+    await unavailable.click();
+    await expect(unavailable).toHaveCount(0);
+    await expect(page.getByText('The provider returned no models.')).toBeVisible();
+    expect(target.calls).toEqual([request, request, request, request, request]);
+    target.state.count = 2;
+    expect(await loadModels(page)).toBe(true);
+    await rows.first().check();
+    await search.fill('no models match this');
+    await expect(page.getByText('1 selected · 2 available')).toBeVisible();
+    await page.getByLabel('API key', { exact: true }).fill(otherKey);
+    await expect(page.getByText('0 selected · No list loaded')).toBeVisible();
+    await expect(
+      page.getByText('API key changed. Load and select models for this key.'),
+    ).toBeVisible();
+    await search.fill('');
+    await expect(rows).toHaveCount(0);
+    expect(target.calls).toEqual([request, request, request, request, request, request]);
+    expect(saves).toBe(0);
+    await unchanged();
+    await page.reload();
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('');
+    await expect(rows).toHaveCount(0);
+    await unchanged();
+    checkConsole();
+  } finally {
+    await target.close();
+  }
+});
+
+test('portable picker saves only exact checked IDs from a 4096-model preview across reload and restart', async ({
+  page,
+  portable: { service },
+}) => {
+  const path = '/large/v1/models';
+  const target = await startListingProvider(path, 'x-api-key');
+  const providerName = 'Portable 4096';
+  const request = { method: 'GET', path, auth: 'x-api-key', keyMatched: true };
+  const combobox = (name: string) => page.getByRole('combobox', { name, exact: true });
+  const selectProvider = () => combobox('Provider').selectOption({ label: providerName });
+  const save = page.getByRole('button', { name: 'Save provider', exact: true });
+  const savedView = z.object({
+    configured: z.array(
+      z.object({ allowedModels: z.array(z.string()), models: z.array(z.string()).nullable() }),
+    ),
+    capabilities: z.array(
+      z.object({ model: z.string(), levels: z.array(z.string()), verified: z.boolean() }),
+    ),
+  });
+  const catalog = async () => {
+    const response = await page.request.get(service.url + '/api/providers');
+    expect(response.ok()).toBe(true);
+    const body = await response.text();
+    expect(body.includes(target.key), 'saved catalog exposed a synthetic key').toBe(false);
+    return savedView.parse(JSON.parse(body) as unknown);
+  };
+  try {
+    target.state.count = 4096;
+    target.state.idLength = 64;
+    target.state.supportsHighEffort = true;
+    await page.getByLabel('Base URL', { exact: true }).fill(target.url + '/large');
+    await page.getByLabel('API key', { exact: true }).fill(target.key);
+    expect(await loadModels(page)).toBe(true);
+    expect(target.calls).toEqual([request]);
+    const { ids } = target.state;
+    const [first, middle, last] = [ids[0], ids[2048], ids[4095]];
+    if (!first || !middle || !last) throw new Error('Expected three samples from a full listing');
+    const picked = [first, last];
+    const rows = page.getByRole('group', { name: 'Returned models' }).getByRole('checkbox');
+    await expect(rows).toHaveCount(4096);
+    await expect(rows.first()).toHaveAccessibleName(first);
+    await expect(rows.nth(2048)).toHaveAccessibleName(middle);
+    await expect(rows.last()).toHaveAccessibleName(last);
+    await expect(page.getByText('0 selected · 4096 available')).toBeVisible();
+    await rows.first().check();
+    await page.getByRole('searchbox', { name: 'Search models' }).fill(last);
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toHaveAccessibleName(last);
+    await rows.first().check();
+    await expect(page.getByText('2 selected · 4096 available')).toBeVisible();
+
+    await page.getByLabel('Provider name', { exact: true }).fill(providerName);
+    const [receipt] = await Promise.all([
+      page.waitForResponse('**/api/providers/file'),
+      save.click(),
+    ]);
+    expect(receipt.ok()).toBe(true);
+    await selectProvider();
+    expect(target.calls).toEqual([request]);
+    await page.reload();
+    await selectProvider();
+    const choices = page.getByRole('group', { name: 'Unlisted selections' }).getByRole('checkbox');
+    await expect(choices).toHaveCount(2);
+    for (const id of picked) {
+      await expect(page.getByRole('checkbox', { name: id, exact: true })).toBeChecked();
+    }
+
+    await service.stop();
+    await service.start();
+    await page.reload();
+    expect(await catalog()).toEqual({
+      configured: [{ allowedModels: picked, models: null }],
+      capabilities: [],
+    });
+    const chooseAgentModel = async () => {
+      await page.getByRole('link', { name: 'Agents', exact: true }).click();
+      await page.getByRole('link', { name: 'Rowan', exact: true }).click();
+      await selectProvider();
+      await expect(combobox('Model').getByRole('option')).toHaveText([
+        'Choose allowed model',
+        ...picked,
+      ]);
+      await combobox('Model').selectOption(first);
+      return combobox('Thinking level').getByRole('option');
+    };
+    await expect(await chooseAgentModel()).toHaveText(['Provider default']);
+    expect(target.calls).toEqual([request]);
+
+    target.state.replyIds = [first, middle, last];
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    await selectProvider();
+    expect(await loadModels(page)).toBe(true);
+    await expect(save).toBeEnabled();
+    const refreshed = await catalog();
+    expect(refreshed.configured).toEqual([
+      { allowedModels: picked, models: target.state.replyIds },
+    ]);
+    expect(refreshed.capabilities).toHaveLength(3);
+    expect(refreshed.capabilities).toContainEqual({
+      model: first,
+      levels: ['high'],
+      verified: true,
+    });
+    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'high']);
+    expect(target.calls).toEqual([request, request]);
+  } finally {
+    await target.close();
+  }
+});
+
+test('edited portable connection uses B and its new key without refreshing saved A', async ({
+  page,
+  portable,
+}) => {
+  const { runner } = portable;
+  const path = '/proxy/v1/models';
+  const target = await startListingProvider(path, 'bearer');
+  try {
+    const label = (name: string) => page.getByLabel(name, { exact: true });
+    const combobox = (name: string) => page.getByRole('combobox', { name, exact: true });
+    await label('Provider name').fill('Saved A');
+    await label('Base URL').fill(runner.url + '/initial');
+    await label('API key').fill(runner.key);
+    await page.getByRole('button', { name: 'Save provider', exact: true }).click();
+    const chooseA = () => combobox('Provider').selectOption({ label: 'Saved A' });
+    await chooseA();
+    await expect(label('API key')).toHaveValue('');
+    await runner.script([{ page: { data: [{ id: 'Saved-A-only' }], has_more: false } }]);
+    const unchanged = await unchangedProviderState(page, portable);
+    await label('Base URL').fill(target.url + '/proxy/v1');
+    await combobox('Protocol').selectOption('responses');
+    const load = page.getByRole('button', { name: 'Load models', exact: true });
+    await load.click();
+    await expect(page.getByRole('alert')).toContainText('Enter the API key for this URL');
+    expect((await runner.calls()).length).toBe(0);
+    expect(target.calls).toHaveLength(0);
+    await label('API key').fill(target.key);
+    expect(target.calls).toHaveLength(0);
+    expect(await loadModels(page)).toBe(true);
+    expect((await runner.calls()).length, 'edited discovery contacted saved destination A').toBe(0);
+    expect(target.calls).toEqual([{ method: 'GET', path, auth: 'bearer', keyMatched: true }]);
+    await expect(page.getByRole('checkbox', { name: 'Saved-A-only' })).toHaveCount(0);
+    const rows = page.getByRole('checkbox', { name: syntheticModel });
+    await expect(rows).toHaveCount(38);
+    await expect(rows.first()).toHaveAccessibleName(target.state.ids[0] ?? 'missing first result');
+    await rows.first().check();
+    await unchanged();
+    let release!: () => void;
+    target.state.wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const late = page.waitForResponse('**/api/providers/discover');
+    try {
+      await load.click();
+      await expect.poll(() => target.calls.length).toBe(2);
+      await expect(load).toBeDisabled();
+      await combobox('Provider').selectOption({ label: 'Add provider' });
+      await expect(label('API key')).toHaveValue('');
+    } finally {
+      release();
+    }
+    expect((await late).ok()).toBe(true);
+    await expect(load).toBeEnabled();
+    await expect(rows).toHaveCount(0);
+    await page.reload();
+    await chooseA();
+    await expect(label('Base URL')).toHaveValue(runner.url + '/initial');
+    await expect(label('API key')).toHaveValue('');
+    await expect(rows).toHaveCount(0);
+    await unchanged();
+  } finally {
+    await target.close();
+  }
+});
 
 test('portal writes a portable provider, retains models after failed discovery and rotates login', async ({
   page,
+  portable: { directory, config, service, password, runner },
 }) => {
-  const home = await mkdtempDisposable(join(tmpdir(), 'portable-web-'));
-  const directory = join(home.path, 'config');
-  const config = join(directory, 'config.yaml');
-  const service = new LiveService(home.path, config);
-  const runner = await startRunner();
-  const password = randomUUID();
-  try {
-    await mkdir(directory, { mode: 0o700 });
-    await writeFile(config, 'portal:\n  secret: "' + password + '"\n', { mode: 0o600 });
-    await service.start({ SSL_CERT_FILE: runner.ca });
-    const label = (name: string) => page.getByLabel(name, { exact: true });
-    const button = (name: string) => page.getByRole('button', { name, exact: true });
-    await page.goto(service.url);
-    await label('Password').fill(password);
-    await button('Sign in').click();
-    await label('Company name').waitFor();
-    const setup = await page.request.post(service.url + '/api/company', {
-      headers: { Origin: service.url },
-      data: { operationId: randomUUID(), companyName: 'Example', rootManagerName: 'Rowan' },
-    });
-    expect(setup.ok()).toBe(true);
-    await page.goto(service.url + '/owner/settings');
-    await label('Provider name').fill('Studio');
-    await label('Base URL').fill(runner.url + '/prefix');
-    await label('API key').fill(runner.key);
-    if (process.getuid?.() !== 0) {
-      await chmod(directory, 0o300);
-      try {
-        await button('Save provider').click();
-        await expect(button('Cancel if uncommitted')).toBeVisible();
-      } finally {
-        await chmod(directory, 0o700);
-      }
-      await button('Cancel if uncommitted').click();
-    } else {
+  const label = (name: string) => page.getByLabel(name, { exact: true });
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await label('Provider name').fill('Studio');
+  await label('Base URL').fill(runner.url + '/prefix');
+  await label('API key').fill(runner.key);
+  if (process.getuid?.() !== 0) {
+    await chmod(directory, 0o300);
+    try {
       await button('Save provider').click();
-    }
-    const select = async () => {
-      await page
-        .getByRole('combobox', { name: 'Provider', exact: true })
-        .selectOption({ label: 'Studio' });
-    };
-    await select();
-    await expect(label('API key')).toHaveValue('');
-    expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(true);
-    await runner.script([
-      { page: { data: [{ id: 'exact-1' }], has_more: false } },
-      { page: { data: [{ id: 'exact-1' }, { id: 'exact-2' }], has_more: false } },
-      { status: 503 },
-    ]);
-    const discovery = page.waitForResponse((r) => r.url().endsWith('/api/providers/discover'));
-    let releaseCatalog!: () => void;
-    const holdCatalog = new Promise<void>((resolve) => {
-      releaseCatalog = resolve;
-    });
-    const loadingCatalog = page.waitForRequest('**/api/providers');
-    await page.route(
-      '**/api/providers',
-      async (route) => {
-        await holdCatalog;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    await button('Load models').click();
-    expect((await discovery).status()).toBe(200);
-    await loadingCatalog;
-    try {
-      await expect(button('Save provider')).toBeDisabled();
+      await expect(button('Cancel if uncommitted')).toBeVisible();
     } finally {
-      releaseCatalog();
+      await chmod(directory, 0o700);
     }
-    await label('exact-1').check();
-    await button('Load models').click();
-    await expect(label('exact-2')).toBeVisible();
-    await expect(label('exact-1')).toBeChecked();
+    await button('Cancel if uncommitted').click();
+  } else {
     await button('Save provider').click();
-    await expect(button('Load models')).toHaveCount(0);
-    await select();
-    await button('Load models').click();
-    await expect(page.getByRole('alert')).toContainText('provider rejected');
-    await expect(label('exact-1')).toBeChecked();
-    await button('Remove provider').click();
-    await button('Confirm removal').click();
-    await expect(page.getByRole('option', { name: 'Studio' })).toHaveCount(0);
-    expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(false);
-    await service.stop();
-    await writeFile(config, (await readFile(config, 'utf8')).replace(password, randomUUID()));
-    await service.start();
-    await page.reload();
-    await expect(button('Sign in')).toBeVisible();
-  } finally {
-    try {
-      await service.stop();
-    } finally {
-      try {
-        await runner.close();
-      } finally {
-        await home.remove();
-      }
-    }
   }
+  const select = async () => {
+    await page
+      .getByRole('combobox', { name: 'Provider', exact: true })
+      .selectOption({ label: 'Studio' });
+  };
+  await select();
+  await expect(label('API key')).toHaveValue('');
+  expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(true);
+  const savedRequest = {
+    method: 'GET',
+    path: '/prefix/v1/models',
+    auth: 'x-api-key',
+    keyMatched: true,
+  };
+  expect(await runner.calls()).toHaveLength(0);
+  await runner.script([
+    { page: { data: [{ id: 'exact-1' }], has_more: false } },
+    { page: { data: [{ id: 'exact-1' }, { id: 'exact-2' }], has_more: false } },
+    { status: 503 },
+  ]);
+  const discovery = page.waitForResponse((r) => r.url().endsWith('/api/providers/discover'));
+  let releaseCatalog!: () => void;
+  const holdCatalog = new Promise<void>((resolve) => {
+    releaseCatalog = resolve;
+  });
+  const loadingCatalog = page.waitForRequest('**/api/providers');
+  await page.route(
+    '**/api/providers',
+    async (route) => {
+      await holdCatalog;
+      await route.abort('failed');
+    },
+    { times: 1 },
+  );
+  await button('Load models').click();
+  expect((await discovery).status()).toBe(200);
+  await loadingCatalog;
+  try {
+    expect(await runner.calls()).toMatchObject([savedRequest]);
+    await expect(button('Save provider')).toBeDisabled();
+  } finally {
+    releaseCatalog();
+  }
+  await expect(page.getByRole('alert')).toContainText('Hive could not load these settings');
+  await expect(button('Save provider')).toBeDisabled();
+  await button('Refresh settings').click();
+  await label('exact-1').check();
+  await button('Load models').click();
+  await expect(label('exact-2')).toBeVisible();
+  expect(await runner.calls()).toMatchObject([savedRequest, savedRequest]);
+  await expect(label('exact-1')).toBeChecked();
+  await button('Save provider').click();
+  await expect(page.getByRole('combobox', { name: 'Provider', exact: true })).toHaveValue('');
+  await select();
+  await button('Load models').click();
+  await expect(page.getByRole('alert')).toContainText('rejected by the provider');
+  expect(await runner.calls()).toMatchObject([savedRequest, savedRequest, savedRequest]);
+  await expect(label('exact-1')).toBeChecked();
+  await button('Remove provider').click();
+  await button('Confirm removal').click();
+  await expect(page.getByRole('option', { name: 'Studio' })).toHaveCount(0);
+  expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(false);
+  await service.stop();
+  await writeFile(config, (await readFile(config, 'utf8')).replace(password, randomUUID()));
+  await service.start();
+  await page.reload();
+  await expect(button('Sign in')).toBeVisible();
 });

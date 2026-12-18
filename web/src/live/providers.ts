@@ -7,12 +7,26 @@ import { AccessFailure, request } from './api';
 const Revision = z.int().nonnegative();
 const Id = z.uuid();
 const Name = z.string().trim().min(1);
-export const Destination = z
+const URLText = z
   .string()
   .max(2048)
-  .regex(/^https:\/\/[^/@]+(?:\/|$)/iu)
-  .refine((value) => !/[?#\s\\]/u.test(value))
-  .pipe(z.url({ protocol: /^https$/ }));
+  .refine((value) => !/[?#\s\\]/u.test(value));
+export const Destination = URLText.regex(/^https:\/\/[^/@]+(?:\/|$)/iu).pipe(
+  z.url({ protocol: /^https$/ }),
+);
+export const PortableDestination = URLText.regex(/^https?:\/\/[^/@]+(?:\/|$)/u)
+  .refine((value) => !/\p{Cc}/u.test(value) && new TextEncoder().encode(value).byteLength <= 2048)
+  .pipe(z.url({ protocol: /^https?$/ }));
+export type PortableProtocol = 'messages' | 'responses';
+export type PortableAuth = 'bearer' | 'x-api-key';
+
+export function discoveryTarget(baseUrl: string, protocol: PortableProtocol) {
+  const parsed = PortableDestination.safeParse(baseUrl);
+  if (!parsed.success) return null;
+  const suffix = protocol === 'messages' ? '/v1/models' : '/models';
+  return new URL(parsed.data.replace(/\/+$/u, '') + suffix).href;
+}
+
 export const Provider = z.enum(['claude', 'openai']);
 export const Protocol = z.enum(['messages', 'responses', 'chat_completions']);
 export const Harness = z.enum(['claude', 'codex']);
@@ -21,7 +35,7 @@ const ConnectionSchema = z.object({
   name: Name,
   provider: Provider,
   protocol: Protocol,
-  baseUrl: Destination,
+  baseUrl: z.string(),
   enabled: z.boolean(),
   revision: Revision,
   destinationRevision: Revision,
@@ -75,59 +89,71 @@ export const Preview = z.object({ quoteId: Id, catalog: Quote });
 export type RateSheet = z.infer<typeof Rates>;
 const Match = z.object({ connectionId: Id, destinationRevision: Revision, model: Name });
 const ModelList = z.object({ models: z.array(Name).max(4096) });
-export const CatalogSchema = z.object({
-  portable: z.boolean().optional(),
-  configured: z
-    .array(
-      z.object({
-        id: Id,
-        auth: z.enum(['bearer', 'x-api-key']),
-        allowedModels: z.array(z.string()),
-        models: z.array(z.string()).nullable(),
+export const CatalogSchema = z
+  .object({
+    portable: z.boolean().optional(),
+    configured: z
+      .array(
+        z.object({
+          id: Id,
+          auth: z.enum(['bearer', 'x-api-key']),
+          allowedModels: z.array(z.string()),
+          models: z.array(z.string()).nullable(),
+        }),
+      )
+      .optional(),
+    environment: z.array(z.object({ id: Id, name: Name, version: Revision })).optional(),
+    environmentGrants: z
+      .array(z.object({ id: Id, agentId: AgentIdSchema, runnerId: Id, variable: Name }))
+      .optional(),
+    enrolled: z.array(z.object({ id: Id, name: Name })).optional(),
+    catalogs: z
+      .array(
+        ModelList.extend({
+          connectionId: Id,
+          keyId: Id,
+          stale: z.boolean(),
+          staleReason: z.string().nullish(),
+        }),
+      )
+      .optional(),
+    capabilities: z.array(Match.extend({ levels: z.array(Effort), verified: z.boolean() })),
+    prices: z.array(
+      Match.extend({
+        catalog: Quote.nullable(),
+        price: z.object({
+          source: z.enum(['models.dev', 'override', 'manual']),
+          revision: Revision,
+          rates: Rates,
+        }),
       }),
-    )
-    .optional(),
-  environment: z.array(z.object({ id: Id, name: Name, version: Revision })).optional(),
-  environmentGrants: z
-    .array(z.object({ id: Id, agentId: AgentIdSchema, runnerId: Id, variable: Name }))
-    .optional(),
-  enrolled: z.array(z.object({ id: Id, name: Name })).optional(),
-  catalogs: z
-    .array(
-      ModelList.extend({
-        connectionId: Id,
-        keyId: Id,
-        stale: z.boolean(),
-        staleReason: z.string().nullish(),
-      }),
-    )
-    .optional(),
-  capabilities: z.array(Match.extend({ levels: z.array(Effort), verified: z.boolean() })),
-  prices: z.array(
-    Match.extend({
-      catalog: Quote.nullable(),
-      price: z.object({
-        source: z.enum(['models.dev', 'override', 'manual']),
-        revision: Revision,
-        rates: Rates,
-      }),
-    }),
-  ),
+    ),
 
-  revision: Revision,
-  companyId: CompanyIdSchema,
-  vaultId: z.string().regex(/^[0-9a-f]{32}$/u),
-  publicKey: Name.nullable(),
-  recoveryKeyId: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/u)
-    .nullable(),
-  runnerAvailable: z.boolean(),
-  paused: z.boolean(),
-  connections: z.array(ConnectionSchema),
-  keys: z.array(KeySchema),
-  bindings: z.array(BindingSchema),
-});
+    revision: Revision,
+    companyId: CompanyIdSchema,
+    vaultId: z.string().regex(/^[0-9a-f]{32}$/u),
+    publicKey: Name.nullable(),
+    recoveryKeyId: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/u)
+      .nullable(),
+    runnerAvailable: z.boolean(),
+    paused: z.boolean(),
+    connections: z.array(ConnectionSchema),
+    keys: z.array(KeySchema),
+    bindings: z.array(BindingSchema),
+  })
+  .superRefine((catalog, ctx) => {
+    const destination = catalog.portable ? PortableDestination : Destination;
+    catalog.connections.forEach((connection, index) => {
+      if (!destination.safeParse(connection.baseUrl).success)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['connections', index, 'baseUrl'],
+          message: 'Invalid provider base URL',
+        });
+    });
+  });
 export type Catalog = z.infer<typeof CatalogSchema>;
 export type Connection = z.infer<typeof ConnectionSchema>;
 export type ProviderKey = z.infer<typeof KeySchema>;
@@ -140,10 +166,10 @@ export type ProviderChange =
       kind: 'file';
       id: string | null;
       name: string;
-      protocol: 'messages' | 'responses';
+      protocol: PortableProtocol;
       baseUrl: string;
       apiKey?: string;
-      auth: 'bearer' | 'x-api-key';
+      auth: PortableAuth;
       allowedModels: string[];
     }
   | ({ kind: 'direct' } & Pick<
@@ -239,4 +265,40 @@ export async function modelLevels(
 
 export function refreshModels(input: Pick<Binding, 'agentId' | 'keyId' | 'connectionId'>) {
   return request('/api/providers/models', ModelList, input);
+}
+
+type Discovery = { expectedRevision: number } & (
+  | { id: string }
+  | {
+      draft: {
+        id?: string;
+        baseUrl: string;
+        protocol: PortableProtocol;
+        auth: PortableAuth;
+        apiKey?: string;
+      };
+    }
+);
+const PortableIDs = z
+  .array(
+    z
+      .string()
+      .max(200)
+      .regex(/^[A-Za-z0-9_.:/@][A-Za-z0-9_.:/@-]*$/u)
+      .refine((id) => id !== '.' && id !== '..'),
+  )
+  .max(4096)
+  .refine((ids) => new Set(ids).size === ids.length);
+
+export function discoverPortable(input: Discovery) {
+  const preview = 'draft' in input;
+  const revision = input.expectedRevision + (preview ? 0 : 1);
+  return request(
+    '/api/providers/discover',
+    z.strictObject({
+      models: PortableIDs,
+      revision: z.literal(revision),
+    }),
+    input,
+  );
 }

@@ -1,7 +1,9 @@
 import { appendFileSync } from 'node:fs';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,8 +12,10 @@ import { monitorProcess, stopProcesses, type MonitoredProcess } from './process.
 
 const root = resolve(import.meta.dirname, '../../../runners/claude');
 const providerCall = z.object({
+  method: z.string().optional(),
   path: z.string(),
-  model: z.string(),
+  auth: z.enum(['bearer', 'x-api-key', 'other']).optional(),
+  model: z.string().optional(),
   effort: z.string().nullable(),
   tools: z.array(z.string()),
   keyMatched: z.boolean(),
@@ -24,6 +28,70 @@ type Step =
   | { text: string }
   | { status: number; location?: string }
   | { stall: true };
+
+export async function startListingProvider(path: string, auth: 'bearer' | 'x-api-key') {
+  const key = randomUUID();
+  const calls: { method: string; path: string; auth: string; keyMatched: boolean }[] = [];
+  const state = {
+    ids: [] as string[],
+    status: 200,
+    count: 38,
+    idLength: 200,
+    replyIds: null as string[] | null,
+    supportsHighEffort: false,
+    wait: null as Promise<void> | null,
+  };
+  const server = createServer((req, res) => {
+    const bearer = req.headers.authorization;
+    const header = req.headers['x-api-key'];
+    const received = bearer && !header ? 'bearer' : header && !bearer ? 'x-api-key' : 'other';
+    const keyMatched =
+      auth === received && (auth === 'bearer' ? bearer === 'Bearer ' + key : header === key);
+    calls.push({
+      method: req.method ?? '',
+      path: req.url === path ? path : '[unexpected path]',
+      auth: received,
+      keyMatched,
+    });
+    const status =
+      req.method !== 'GET' || req.url !== path ? 405 : !keyMatched ? 401 : state.status;
+    if (status !== 200) {
+      res.writeHead(status).end();
+      return;
+    }
+    const respond = () => {
+      const batch = randomUUID();
+      state.ids =
+        state.replyIds ??
+        Array.from({ length: state.count }, (_, i) => {
+          const prefix = i === 1 ? 'studio' : 'Studio';
+          const number = state.count - (i === 1 ? 0 : i);
+          return (prefix + '/' + batch + ':' + String(number) + '/').padEnd(state.idLength, 'x');
+        });
+      if (res.destroyed) return;
+      const capabilities = { effort: { supported: true, high: { supported: true } } };
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+        JSON.stringify({
+          data: state.ids.map((id) => (state.supportsHighEffort ? { id, capabilities } : { id })),
+          has_more: false,
+        }),
+      );
+    };
+    if (state.wait) void state.wait.then(respond);
+    else respond();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP provider');
+  return {
+    url: 'http://127.0.0.1:' + String(address.port),
+    key,
+    calls,
+    state,
+    close: () => server[Symbol.asyncDispose](),
+  };
+}
 
 async function ready(watched: MonitoredProcess, stream: 'stdout' | 'stderr') {
   const source = watched.child[stream];
@@ -58,7 +126,7 @@ async function stop(child: MonitoredProcess | null) {
   }
 }
 
-export async function startRunner() {
+export async function startRunner({ startRelay = true } = {}) {
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-sdk-'));
   const path = directory.path;
   const worker = await mkdtempDisposable(resolve(root, '../../server/target/hive-worker-'));
@@ -214,7 +282,7 @@ export async function startRunner() {
     if (!/^https:\/\/127\.0\.0\.1:\d+$/u.test(url))
       throw new Error('Expected a loopback HTTPS provider');
     catalogPort = new URL(url).port;
-    await start();
+    if (startRelay) await start();
     return {
       url,
       ca: join(path, 'ca.pem'),

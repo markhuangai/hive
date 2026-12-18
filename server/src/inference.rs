@@ -168,7 +168,7 @@ impl Exchange {
         tx.commit().await?;
         let p = host.upstream(&name, &proof).await?;
         self.live().await?;
-        runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,parentOperationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,runnerId=s.runner_id.as_deref(),runnerEpoch=s.runner_epoch,connectionId=%b.connection_id,destinationRevision=b.destination_revision,model=%b.model,retryCount=u8::from(retry),outcome="admitted");
+        runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,parentOperationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,runnerId=s.runner_id.as_deref(),runnerEpoch=s.runner_epoch,connectionId=%b.connection_id,destinationRevision=b.destination_revision,model=(!p.echoes_key(&b.model)).then_some(b.model.as_str()),retryCount=u8::from(retry),outcome="admitted");
         Ok(p)
     }
     async fn live(&self) -> Result<()> {
@@ -220,6 +220,7 @@ impl Exchange {
             if upstream.protocol != protocol {
                 return Err(Error("incompatible-protocol"));
             }
+            let target = upstream.target(false)?;
             let mut request = upstream
                 .request(&host.client, false)
                 .header("content-type", "application/json")
@@ -227,6 +228,11 @@ impl Exchange {
             if let Some(beta) = beta {
                 request = request.header("anthropic-beta", beta);
             }
+            runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,
+                parentOperationId=%self.scope.operation_id,executionAttemptId=%self.scope.id,retryCount=u8::from(retry),
+                method="POST",providerScheme=target.scheme,providerHost=target.host.as_deref(),providerPort=target.port,
+                routeSuffix=target.suffix,prefixSegments=target.prefix_segments,omittedSegments=target.prefix_segments,
+                omissionReason=target.omitted,stage="dispatch",dispatched=true,outcome="dispatched");
             let response = tokio::select! {
                 response=request.send()=>response.map_err(|_|Error("provider-transport"))?,
                 e=self.cancelled()=>return Err(e),
@@ -238,7 +244,8 @@ impl Exchange {
                 .or_else(|| response.headers().get("x-request-id"))
                 .and_then(|v| v.to_str().ok())
                 .filter(|s| {
-                    s.len() <= 100
+                    !upstream.echoes_key(s)
+                        && s.len() <= 100
                         && s.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
                 });

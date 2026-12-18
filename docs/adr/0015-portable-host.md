@@ -4,13 +4,13 @@ status: proposed
 
 # Run a private Hive server and one automatically paired Claude worker
 
-An operator who wants one worker on the same host currently has to provision a recovery key, run the relay, enroll the owner and register the worker. In the portable installation the Rust process owns provider HTTPS connections and keeps the operator's plaintext settings in a writable directory. Only the supervisor can reach the private worker socket and read its enrollment file. The worker receives a separate credential for each assignment.
+An operator who wants one worker on the same host currently has to provision a recovery key, run the relay, enroll the owner and register the worker. In the portable installation the Rust process owns provider connections and keeps the operator's plaintext settings in a writable directory. HTTPS is preferred; explicitly configured HTTP is allowed only for portable providers. Only the supervisor can reach the private worker socket and read its enrollment file. The worker receives a separate credential for each assignment.
 
 ```mermaid
 flowchart LR
   Owner -->|SSH tunnel| Hive
   Worker -->|Private socket| Hive
-  Hive -->|HTTPS| Provider
+  Hive -->|HTTPS or explicit HTTP| Provider
   Hive -->|Operations and grants| SQLite
   Hive -->|Settings and keys| YAML
 ```
@@ -25,8 +25,14 @@ Docker creates missing bind directories as root, so they cannot identify the ope
 
 The sample tracks the server `latest` and runner `latest-claude` tags. Only a verified manual stable promotion moves them. Registries update tags individually, so retain the build revision check and use matching immutable digests during recovery. Keep older deployment files in [compat](../../compat/compose.yaml) for existing companies.
 
+## Provider discovery and permissions
+
+An owner can preview model discovery with the current connection form. The server performs only the protocol's listing GET. A preview does not write a provider file, catalog or permission, and cannot authorize inference. The existing saved refresh is revisioned and can change model eligibility. Both paths check current settings before and after the network request. A different URL or protocol requires a fresh key. Save remains a separate, explicit action and does not repeat discovery.
+
+Only the portable provider client accepts an explicit HTTP destination. Keys, prompts and responses are readable in transit over HTTP. The portal warns before use, and the client does not follow redirects or automatically downgrade from HTTPS. This decision does not change the legacy relay's transport rules, remote enrollment or execution authorization.
+
 ## Risk
 
 Anyone who can read the configuration can sign in and use its provider keys. Restrict permissions and back up the file separately. A stopped write can leave the database and file at different revisions. Record pending changes before renaming and block dispatch until the published revision is identified. Enabled agents can incur unbounded charges. Require explicit opt-in and configure spending limits upstream.
 
-See the [installation and recovery guide](../self-hosting.md#private-server-and-claude-worker).
+See the [installation and recovery guide](../self-hosting.md#private-server-and-claude-worker) and [portable provider troubleshooting](../self-hosting.md#test-a-portable-provider).

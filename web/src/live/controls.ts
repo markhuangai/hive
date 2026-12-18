@@ -51,6 +51,39 @@ export function explain(code: string) {
   return messages[code] ?? code.replaceAll('-', ' ');
 }
 
+const portableMessages: Readonly<Record<string, string>> = {
+  'invalid-url':
+    'Enter an explicit HTTP or HTTPS base URL without credentials, a query or a fragment.',
+  'invalid-input': 'Check the provider settings and try again.',
+  'invalid-provider': 'Check the protocol and enter a valid API key.',
+  'replacement-key-required': 'Enter the API key for this URL and protocol.',
+  'config-changed': 'The provider file changed outside Hive. Reconcile it before trying again.',
+  'not-found': 'This saved provider is not available. Refresh settings before trying again.',
+  'owner-required': 'Sign in as the owner to manage provider settings.',
+  'providers-disabled': 'Provider settings are unavailable during recovery.',
+  'provider-not-found': 'GET returned 404. Check the base URL and protocol.',
+  'provider-method-not-allowed': 'GET returned 405. Check the base URL and protocol.',
+  'provider-redirect': 'GET returned a redirect. Enter the final base URL instead.',
+  'provider-rejected': 'GET was rejected by the provider. Check its status and base URL.',
+  'provider-timeout': 'The provider did not finish listing models in time. Check its connection.',
+  'invalid-model-page': 'The provider returned an invalid model list. Check the URL and protocol.',
+  'invalid-model-cursor': 'The provider returned invalid pagination. No partial list was loaded.',
+  'model-page-limit': 'The provider returned too much model data. No partial list was loaded.',
+  'invalid-model-list': 'The provider returned invalid model IDs. Check its model list.',
+  'model-credential-echo':
+    'The provider returned sensitive data instead of safe model IDs. Check the endpoint.',
+  'invalid-response': 'Hive could not verify the response. Refresh settings before retrying.',
+  'connection-failed': 'Hive did not return a response. Check your connection to Hive.',
+};
+
+export function explainPortable(code: string) {
+  const known = Object.hasOwn(portableMessages, code) ? portableMessages : messages;
+  return (
+    (Object.hasOwn(known, code) ? known[code] : undefined) ??
+    'Could not complete this provider request. Check the settings and try again.'
+  );
+}
+
 const Receipt = z.object({ operationId: z.uuid(), revision: z.int().positive() });
 const Pending = z.object({
   operationId: z.uuid(),
@@ -102,13 +135,13 @@ export function useControls<T>(
 
   async function run(operation: Pending, payload?: Record<string, unknown>, cancel = false) {
     const { operationId, expectedRevision } = operation;
+    const file = path === '/api/providers' && payload?.kind === 'file';
     const confirmation = Receipt.refine(
       (value) =>
         value.operationId === operationId &&
         (expectedRevision === null || value.revision === expectedRevision + 1),
     );
     try {
-      const file = path === '/api/providers' && payload?.kind === 'file';
       const receipt = payload
         ? await request(file ? '/api/providers/file' : path, confirmation, {
             ...payload,
@@ -143,7 +176,7 @@ export function useControls<T>(
       ) {
         sessionStorage.removeItem(key);
         setPending(null);
-        setError(explain(error.code));
+        setError(file ? explainPortable(error.code) : explain(error.code));
       } else {
         setPending(operation);
         setError(

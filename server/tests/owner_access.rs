@@ -1628,19 +1628,31 @@ async fn collector_completeness_accepts_out_of_order_real_events() {
 #[tokio::test]
 async fn collector_rejects_a_failed_rotation_without_accepting_lost_events() {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::process::{Command, Stdio};
     let mut service = Service::start().await;
     service.stop();
     let capture = service.logs();
     let line = format!("{}\n", capture.lines().next().unwrap());
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(
-        directory.path().join("service.jsonl"),
-        line.repeat((1024 * 1024 - 1) / line.len()),
-    )
-    .unwrap();
-    std::fs::write(directory.path().join("service.jsonl.2"), &line).unwrap();
-    std::fs::create_dir(directory.path().join("service.jsonl.3")).unwrap();
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let active = directory.path().join("service.jsonl");
+    let initial = line.repeat(((1024 * 1024 - 1) / line.len()).saturating_sub(2));
+    for (path, content) in [
+        (active.clone(), initial.as_bytes()),
+        (directory.path().join("service.jsonl.2"), line.as_bytes()),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+    }
     let mut collector = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1652,12 +1664,28 @@ async fn collector_rejects_a_failed_rotation_without_accepting_lost_events() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    collector
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(line.as_bytes())
-        .unwrap();
+    let mut input = collector.stdin.take().unwrap();
+    input.write_all(line.as_bytes()).unwrap();
+    // Introduce the obstruction only after the private destination passed startup
+    // validation, so the test still exercises rotation rather than preflight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::fs::metadata(&active).unwrap().len() <= initial.len() as u64 {
+        if std::time::Instant::now() >= deadline {
+            drop(input);
+            let _ = collector.kill();
+            let output = collector.wait_with_output().unwrap();
+            panic!(
+                "collector did not accept the initial event: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    std::fs::create_dir(directory.path().join("service.jsonl.3")).unwrap();
+    if let Err(error) = input.write_all(line.repeat(16).as_bytes()) {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    drop(input);
     let result = collector.wait_with_output().unwrap();
     assert!(
         !result.status.success(),
