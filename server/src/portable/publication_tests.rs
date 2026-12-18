@@ -673,3 +673,264 @@ async fn effort_withdrawal_stays_distinct_from_intentional_off_until_a_valid_sav
         0
     );
 }
+
+#[tokio::test]
+async fn model_withdrawal_and_destination_change_remain_distinct_until_explicit_rebind() {
+    let f = Fixture::new().await;
+    let mut initial = f.request(None, None).await;
+    initial["allowedModels"] = json!([MODEL, EXTRA]);
+    f.save(&initial).await.unwrap();
+    let id = f.id().await;
+    let agent: String = sqlx::query_scalar("SELECT root_agent_id FROM companies")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let principal = Principal::Owner {
+        owner_id: f.owner.clone(),
+    };
+    let bind = async |model: &str| {
+        let edit = serde_json::from_value(json!({
+            "kind": "direct",
+            "agentId": agent,
+            "connectionId": id,
+            "model": model,
+            "maxTurns": 2,
+            "seconds": 30,
+            "expectedRevision": f.revision().await,
+            "operationId": Uuid::new_v4()
+        }))
+        .unwrap();
+        providers::write(&f.pool, Some(&f.host), &principal, &f.op, edit).await
+    };
+    let stopped = async |model: &str, reason: &str, guidance: &str| {
+        let catalog = providers::read(&f.pool, &principal).await.unwrap();
+        let binding = &catalog["bindings"][0];
+        assert_eq!(binding["agentId"], agent);
+        assert_eq!(binding["connectionId"], id.to_string());
+        assert_eq!(binding["model"], model);
+        assert_eq!(binding["enabled"], false);
+        assert_eq!(binding["reason"], reason);
+        let mut db = f.pool.acquire().await.unwrap();
+        let readiness = crate::tickets::start::readiness_for(&mut db, Some(&agent), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(readiness["status"], "invalid-binding");
+        assert_eq!(readiness["nextAction"], "review-binding");
+        assert_eq!(readiness["reason"], reason);
+        assert!(readiness["message"].as_str().unwrap().contains(guidance));
+    };
+    let install_listing = async |models: &[&str]| {
+        // Inject only the completed listing at the existing post-GET storage boundary.
+        // These are names, not settings changes, model calls, or agent authorizations.
+        let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let id = id.to_string();
+        let revision: i64 =
+            sqlx::query_scalar("SELECT destination_revision FROM provider_connections WHERE id=?")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        replace_discovered(&mut tx, &id, models).await.unwrap();
+        stop_invalid(&mut tx, &id, revision, Protocol::Messages)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    install_listing(&[MODEL, EXTRA]).await;
+    bind(MODEL).await.unwrap();
+    install_listing(&[EXTRA]).await;
+    stopped(
+        MODEL,
+        "provider-model-withdrawn",
+        "saved model was withdrawn",
+    )
+    .await;
+
+    let revision = f.revision().await;
+    assert_eq!(bind(MODEL).await.unwrap_err().0, "model-not-allowed");
+    assert_eq!(f.revision().await, revision);
+    install_listing(&[MODEL, EXTRA]).await;
+    stopped(
+        MODEL,
+        "provider-model-withdrawn",
+        "saved model was withdrawn",
+    )
+    .await;
+    bind(EXTRA).await.unwrap();
+
+    let mut moved = f.request(Some(id), None).await;
+    moved["baseUrl"] = json!("http://127.0.0.1:10");
+    moved["allowedModels"] = json!([MODEL, EXTRA]);
+    f.save(&moved).await.unwrap();
+    stopped(
+        EXTRA,
+        "provider-destination-changed",
+        "saved provider destination changed",
+    )
+    .await;
+    assert_eq!(f.id().await, id);
+    bind(EXTRA).await.unwrap();
+    let active = providers::read(&f.pool, &principal).await.unwrap();
+    assert_eq!(active["bindings"][0]["enabled"], true);
+    assert_eq!(active["runnerAvailable"], false);
+    assert_eq!(active["bindings"][0]["reason"], "runner-offline");
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM runtime_attempts")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+}
+
+#[tokio::test]
+async fn active_settings_settlement_keeps_an_interrupted_save_distinct_from_a_new_save() {
+    let f = Fixture::new().await;
+    let add = f.request(None, None).await;
+    f.save(&add).await.unwrap();
+    let id = f.id().await;
+    let original_file = std::fs::read(&f.path).unwrap();
+    let revision = f.revision().await;
+    let mut request = f.request(Some(id), None).await;
+    request["allowedModels"] = json!([EXTRA]);
+    let operation = Uuid::parse_str(request["operationId"].as_str().unwrap()).unwrap();
+
+    // The process was interrupted after journaling and before renaming its staged file.
+    let mut staged_document = Settings::load(&f.path).unwrap().document;
+    staged_document.providers[0].allowed_models = vec![EXTRA.into()];
+    let mut stage = tempfile::NamedTempFile::new_in(f.dir.path()).unwrap();
+    stage
+        .write_all(
+            serde_saphyr::to_string(&staged_document)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+    stage.as_file().sync_all().unwrap();
+    let inode = stage.as_file().metadata().unwrap().ino() as i64;
+    let (_, stage) = stage.keep().unwrap();
+    let parsed: Edit = serde_json::from_value(request.clone()).unwrap();
+    let intent = db::digest(&serde_json::to_string(&parsed).unwrap());
+    let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
+        .bind(operation.to_string())
+        .bind(revision + 1)
+        .bind(intent)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO portable_pending VALUES(1,?,?,?,?)")
+        .bind(operation.to_string())
+        .bind(staged_document.proof())
+        .bind(stage.file_name().unwrap().to_str().unwrap())
+        .bind(inode)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let write_status = async || -> String {
+        sqlx::query_scalar("SELECT status FROM provider_writes WHERE operation_id=?")
+            .bind(operation.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+    f.host.settle(&f.pool, Uuid::new_v4(), &f.op).await.unwrap();
+    assert_eq!(write_status().await, "pending");
+    assert_eq!(f.save(&request).await.unwrap_err().0, "pending-write");
+    assert_eq!(std::fs::read(&f.path).unwrap(), original_file);
+
+    // A separately opened settings file no longer describes the same pending edit.
+    let mut independent = Settings::load(&f.path).unwrap().document;
+    independent.logging.level = "debug".into();
+    std::fs::write(&f.path, serde_saphyr::to_string(&independent).unwrap()).unwrap();
+    assert_eq!(
+        f.host
+            .settle(&f.pool, operation, &f.op)
+            .await
+            .unwrap_err()
+            .0,
+        "config-write-ambiguous"
+    );
+    assert_eq!(write_status().await, "pending");
+    assert_eq!(f.revision().await, revision);
+    assert!(stage.is_file());
+
+    std::fs::write(&f.path, &original_file).unwrap();
+    f.host.settle(&f.pool, operation, &f.op).await.unwrap();
+    assert_eq!(write_status().await, "cancelled");
+    assert_eq!(f.revision().await, revision);
+    assert_eq!(std::fs::read(&f.path).unwrap(), original_file);
+    assert!(!stage.exists());
+    assert_eq!(f.save(&request).await.unwrap_err().0, "cancelled-write");
+    let next = Uuid::new_v4();
+    request["operationId"] = json!(next);
+    assert_eq!(
+        f.save(&request).await.unwrap(),
+        json!({"operationId": next, "revision": revision + 1})
+    );
+    let current = Settings::load(&f.path).unwrap();
+    assert_eq!(current.document.providers[0].allowed_models, [EXTRA]);
+    assert_eq!(write_status().await, "cancelled");
+}
+
+#[test]
+fn portable_file_validation_reports_which_operator_setting_needs_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let valid = Document {
+        portal: Portal {
+            secret: Uuid::new_v4().to_string(),
+        },
+        logging: Logging::default(),
+        providers: vec![Upstream {
+            name: "Local catalog fixture".into(),
+            protocol: Protocol::Messages,
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: Uuid::new_v4().to_string(),
+            auth: None,
+            allowed_models: vec![MODEL.into(), EXTRA.into()],
+        }],
+    };
+    let valid_text = serde_saphyr::to_string(&valid).unwrap();
+    std::fs::write(file.path(), valid_text.as_bytes()).unwrap();
+    assert!(Settings::load(file.path()).is_ok());
+
+    let mut empty_portal = valid.clone();
+    empty_portal.portal.secret.clear();
+    let mut unsupported_log = valid.clone();
+    unsupported_log.logging.level = "verbose".into();
+    let mut duplicate_provider = valid.clone();
+    duplicate_provider
+        .providers
+        .push(valid.providers[0].clone());
+    let mut unsupported_protocol = valid.clone();
+    unsupported_protocol.providers[0].protocol = Protocol::ChatCompletions;
+    let mut empty_key = valid.clone();
+    empty_key.providers[0].api_key.clear();
+    let mut duplicate_model = valid.clone();
+    duplicate_model.providers[0]
+        .allowed_models
+        .push(MODEL.into());
+    for (candidate, reason) in [
+        (empty_portal, "invalid-portal-secret"),
+        (unsupported_log, "invalid-log-level"),
+        (duplicate_provider, "invalid-provider-name"),
+        (unsupported_protocol, "invalid-provider"),
+        (empty_key, "invalid-provider"),
+        (duplicate_model, "invalid-model-list"),
+    ] {
+        std::fs::write(file.path(), serde_saphyr::to_string(&candidate).unwrap()).unwrap();
+        assert_eq!(Settings::load(file.path()).err().as_deref(), Some(reason));
+    }
+
+    // A document made oversized only by an extra comment is rejected before parsing.
+    let oversized = format!("{valid_text}\n#{}", "x".repeat(MAX_BYTES as usize));
+    std::fs::write(file.path(), oversized).unwrap();
+    assert_eq!(
+        Settings::load(file.path()).err().as_deref(),
+        Some("config-too-large")
+    );
+    std::fs::write(file.path(), valid_text).unwrap();
+    assert!(Settings::load(file.path()).is_ok());
+}
