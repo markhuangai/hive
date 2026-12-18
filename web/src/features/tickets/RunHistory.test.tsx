@@ -113,9 +113,9 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
       />,
     );
     const article = page.getByRole('article');
-    await expect.element(article).toHaveTextContent(oldId);
-    await expect.element(article).toHaveTextContent('timed out');
-    await expect.element(article).toHaveTextContent('no longer the current retryable work');
+    await expect.element(article).toMatchTextContent(`Attempt ${oldId} · Generation 1 ·`);
+    await expect.element(article).toMatchTextContent('timed out');
+    await expect.element(article).toMatchTextContent('no longer the current retryable work');
     await expect.element(article.getByRole('button', { name: /^retry work$/i })).toBeDisabled();
     await expect.element(page.getByText(newer, { exact: false })).not.toBeInTheDocument();
     for (const [uri, init] of fetch.mock.calls) {
@@ -192,11 +192,11 @@ test('agent history shows exact action scope and refuses a ticket-restricted ret
     const article = history.getByRole('article');
     await expect.element(history.getByText('NS-1 · assignment', { exact: true })).toBeVisible();
     await expect.element(article.getByRole('button', { name: 'Retry work' })).toBeDisabled();
-    await expect.element(article).toHaveTextContent('review this ticket’s execution restriction');
+    await expect.element(article).toMatchTextContent('review this ticket’s execution restriction');
     await expect.element(history.getByText('NS-2', { exact: false })).not.toBeInTheDocument();
     idle = true;
     await history.getByRole('button', { name: 'Refresh runs' }).click();
-    await expect.element(history).toHaveTextContent('No action is waiting.');
+    await expect.element(history).toMatchTextContent('No action is waiting.');
     await expect.element(history.getByText(/queued/iu)).not.toBeInTheDocument();
     await expect.element(history.getByRole('article')).not.toBeInTheDocument();
     await view.unmount();
