@@ -1,6 +1,7 @@
 import { test, expect } from './service';
 import { company } from './workflow';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { createShared, dropResponse, grant, profile, runtimeTest, settings } from './providers';
 
 test('owner distinguishes provider access from Hive credentials even when the runner is offline', async ({
@@ -176,10 +177,16 @@ runtimeTest(
   'offline validation rejects a key without locking settings and Reconnect reloads both panels',
   async ({ page, live, runner }) => {
     const c = await company(page, live);
+    await page.clock.install();
     await page.goto(live.url + '/owner/agents/' + c.ids.Ben);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const panel = page.getByRole('region', { name: 'Provider settings' });
     const runs = page.getByRole('region', { name: 'Run history' });
+    const account = page.getByText('Account', { exact: true });
+    const runtimePath = '/api/runtime?' + new URLSearchParams({ agentId: c.ids.Ben }).toString();
+    const before = await settings(page, live);
+    await expect(panel).toContainText('Host relay · Online');
+    await expect(runs).toContainText('No provider is configured.');
     await button('Add private key').click();
     await page.getByLabel('Key name').fill('Private');
     await page.getByLabel('Provider key value').fill(runner.key);
@@ -188,17 +195,51 @@ runtimeTest(
     await expect(panel.getByRole('alert')).toContainText('The host relay is offline');
     await expect(button('Check operation')).toHaveCount(0);
     await expect(page.getByLabel('Provider key value')).toHaveValue('');
-    await page.getByText('Account', { exact: true }).click();
-    await button('Reconnect').click();
-    await page.getByText('Account', { exact: true }).click();
-    await expect(panel).toContainText('Host relay · Offline');
-    await expect(runs).toContainText('Host relay offline');
+
+    // Suspend periodic status reads so only the owner's Reconnect can satisfy both fresh reads.
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+    const readOnReconnect = async (path: string) => {
+      const request = await page.waitForRequest(
+        (r) => r.method() === 'GET' && r.url() === live.url + path,
+      );
+      const response = await request.response();
+      if (!response) throw new Error('Missing Reconnect response for ' + path);
+      expect(response.status(), path).toBe(200);
+      return (await response.json()) as unknown;
+    };
+    const reconnect = async (runnerAvailable: boolean) => {
+      await account.press('Enter');
+      const ownerId = await page.getByTestId('owner-id').textContent();
+      expect(ownerId).toBeTruthy();
+      const [session, credential, providers, runtime] = await Promise.all([
+        readOnReconnect('/api/session'),
+        readOnReconnect('/api/credential'),
+        readOnReconnect('/api/providers'),
+        readOnReconnect(runtimePath),
+        button('Reconnect').press('Enter'),
+      ]);
+      expect(session).toMatchObject({ status: 'authenticated', ownerId });
+      expect(credential).toMatchObject({ credential: null });
+      expect(providers).toMatchObject({ runnerAvailable, revision: before.revision, keys: [] });
+      expect(runtime).toMatchObject({
+        runnerAvailable,
+        readiness: { status: 'unconfigured', nextAction: 'save-provider' },
+        attempts: [],
+      });
+      await expect(page.getByText('State confirmed by Hive.', { exact: true })).toBeVisible();
+      await expect(panel).toContainText(
+        runnerAvailable ? 'Host relay · Online' : 'Host relay · Offline',
+      );
+      await expect(runs).toContainText('No provider is configured.');
+      await expect(runs).toContainText('Next: Save a provider and model.');
+      await expect(runs).not.toContainText(/host relay (?:is )?offline/iu);
+      await account.press('Enter');
+    };
+    await reconnect(false);
     await runner.start();
-    await page.getByText('Account', { exact: true }).click();
-    await button('Reconnect').click();
-    await page.getByText('Account', { exact: true }).click();
-    await expect(panel).toContainText('Host relay · Online');
-    await expect(runs).not.toContainText('Host relay offline');
+    await reconnect(true);
+    await expect(panel.getByRole('button', { name: 'Save key', exact: true })).toBeEnabled();
+    await page.clock.resume();
     expect((await settings(page, live)).keys).toHaveLength(0);
   },
 );
@@ -206,7 +247,7 @@ runtimeTest(
 runtimeTest(
   'empty Claude support points to the action that can change it',
   async ({ page, live, runner }) => {
-    await company(page, live);
+    const c = await company(page, live);
     await page.goto(live.url);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await createShared(page, runner);
@@ -222,18 +263,57 @@ runtimeTest(
     await button('Save connection').click();
     await expect(button('Edit Other Claude')).toBeVisible();
     await profile(page, 'Rowan');
+    const privateValue = randomUUID();
+    const privateKeys = page.getByRole('region', { name: 'Private keys' });
     await button('Add private key').click();
     await page.getByLabel('Key name').fill('Private');
-    await page.getByLabel('Provider key value').fill(randomUUID());
+    await page.getByLabel('Provider key value').fill(privateValue);
     await button('Save key').click();
     await expect(button('Rotate Private')).toBeVisible();
+    await privateKeys.getByRole('button', { name: 'Approve Company Claude', exact: true }).click();
+    await expect(privateKeys.getByText('Approved', { exact: true })).toBeVisible();
+
+    const catalog = await settings(page, live);
+    const connection = catalog.connections.find((item) => item.name === 'Company Claude');
+    const shared = catalog.keys.find(
+      (item) => item.name === 'Company key' && item.privateOwner === null,
+    );
+    const personal = catalog.keys.find(
+      (item) => item.name === 'Private' && item.privateOwner === c.ids.Rowan,
+    );
+    if (!connection || !shared || !personal) throw new Error('Missing scoped provider fixtures');
+    const connectionId = connection.id;
+    const key = page.getByLabel('Agent key');
     const model = page.getByLabel('Model ID', { exact: true });
+    const level = page.getByLabel('Thinking level');
+    const options = level.locator('option');
+    const defaultOnly = ['Provider default'];
+    const allLevels = [...defaultOnly, 'Low', 'Medium', 'High', 'Extra high', 'Max'];
     const settingsHint = page.getByText(/Set model support for this connection in Settings/);
     const lookupHint = page.getByText(/Use Look up model support to refresh/);
+    const noSupport = page.getByText('The provider reported no supported levels.');
+    const lookup = button('Look up model support');
+    const wireCall = { path: '/gateway/v1/models/model-a', keyMatched: true };
     const selectModel = async () => {
-      await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
-      await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
+      await page.getByLabel('Saved connection').selectOption(connectionId);
+      await key.selectOption(shared.id);
       await model.fill('model-a');
+    };
+    const lookUpWith = async (keyId: string) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(
+          (r) => r.url() === live.url + '/api/providers/model' && r.request().method() === 'POST',
+        ),
+        lookup.click(),
+      ]);
+      expect(response.status()).toBe(200);
+      const scope = z.strictObject({
+        agentId: z.literal(c.ids.Rowan),
+        connectionId: z.literal(connectionId),
+        keyId: z.literal(keyId),
+        model: z.literal('model-a'),
+      });
+      expect(scope.safeParse(response.request().postDataJSON() as unknown).success).toBe(true);
     };
     await selectModel();
     await expect(settingsHint).toBeVisible();
@@ -241,19 +321,22 @@ runtimeTest(
     await expect(settingsHint).toBeVisible();
     await model.fill('model-a');
     await runner.script([{ capabilities: null }]);
-    await button('Look up model support').click();
-    await expect(page.getByText('The provider reported no supported levels.')).toBeVisible();
+    await lookUpWith(shared.id);
+    await expect(noSupport).toBeVisible();
     await expect(lookupHint).toBeVisible();
     await expect(settingsHint).toHaveCount(0);
-    await expect(page.getByLabel('Thinking level').locator('option')).toHaveText([
-      'Provider default',
-    ]);
+    await expect(options).toHaveText(defaultOnly);
     await model.fill('unknown');
     await expect(settingsHint).toBeVisible();
     await model.fill('model-a');
     await expect(lookupHint).toBeVisible();
-    await page.getByLabel('Agent key').selectOption({ label: 'Private · Private' });
-    await expect(lookupHint).toBeVisible();
+    await key.selectOption(personal.id);
+    await expect(lookup).toBeEnabled();
+    await expect(settingsHint).toBeVisible();
+    await expect(lookupHint).toHaveCount(0);
+    await expect(noSupport).toHaveCount(0);
+    await expect(options).toHaveText(defaultOnly);
+    expect(await runner.calls()).toMatchObject([wireCall]);
     await page.getByLabel('Saved connection').selectOption({ label: 'Other Claude' });
     await model.fill('model-a');
     await expect(settingsHint).toBeVisible();
@@ -263,36 +346,55 @@ runtimeTest(
     await selectModel();
     await expect(lookupHint).toBeVisible();
     await expect(settingsHint).toHaveCount(0);
+
+    // The catalog's saved support belongs to the destination. A draft lookup belongs to its key.
+    await key.selectOption(personal.id);
+    await runner.expectKey(privateValue);
     await runner.script([]);
-    await button('Look up model support').click();
+    await lookUpWith(personal.id);
+    await expect(options).toHaveText(allLevels);
+    expect(await runner.calls()).toMatchObject([wireCall, wireCall]);
+    await key.selectOption(shared.id);
+    await expect(lookupHint).toBeVisible();
+    await expect(options).toHaveText(defaultOnly);
+    await key.selectOption(personal.id);
+    await expect(options).toHaveText(allLevels);
+    await key.selectOption(shared.id);
+
+    await runner.expectKey(runner.key);
+    await runner.script([]);
+    await lookUpWith(shared.id);
     await expect(page.getByText('Model metadata received.')).toBeVisible();
     await model.fill('unknown');
     await model.fill('model-a');
-    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(6);
+    await expect(options).toHaveText(allLevels);
     await page.reload();
     await selectModel();
     await expect(lookupHint).toHaveCount(0);
     await expect(settingsHint).toHaveCount(0);
-    const level = page.getByLabel('Thinking level');
     await level.selectOption('high');
     await runner.script([{ capabilities: null }]);
-    await button('Look up model support').click();
+    await lookUpWith(shared.id);
     await expect(lookupHint).toBeVisible();
     await expect(button('Save provider settings')).toBeDisabled();
     await level.selectOption('');
-    await page.getByLabel('Agent key').selectOption({ label: 'Private · Private' });
-    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
-    await expect(level.locator('option')).toHaveText(['Provider default']);
+    await key.selectOption(personal.id);
+    await expect(options).toHaveText(allLevels);
+    await key.selectOption(shared.id);
+    await expect(options).toHaveText(defaultOnly);
     const saved = page.waitForResponse(
       (r) => r.url() === live.url + '/api/providers' && r.request().method() === 'POST',
     );
     await button('Save provider settings').click();
     expect((await saved).status()).toBe(200);
     expect((await settings(page, live)).bindings[0]).toMatchObject({
+      agentId: c.ids.Rowan,
+      connectionId,
+      keyId: shared.id,
       model: 'model-a',
       effort: null,
     });
-    expect(await runner.calls()).toHaveLength(3);
+    expect(await runner.calls()).toMatchObject([wireCall, wireCall, wireCall, wireCall]);
   },
 );
 

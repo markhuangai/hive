@@ -1,3 +1,4 @@
+import type { Request, Route } from '@playwright/test';
 import { test, expect } from './service';
 import { company } from './workflow';
 import { z } from 'zod';
@@ -55,6 +56,7 @@ runtimeTest(
       attempts: z.array(
         z.object({
           id: z.uuid(),
+          generation: z.int().positive(),
           status: z.string(),
           reason: z.string(),
           tool: z.string().nullable(),
@@ -92,10 +94,19 @@ runtimeTest(
     await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
-    await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
+    const model = 'claude-sonnet-4-6';
+    await page.getByLabel('Model ID').fill(model);
+    await expect(page.getByLabel('Thinking level')).toHaveValue('');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     await expect(page.getByText('Automation enabled', { exact: true })).toBeVisible();
+    const binding = (await settings(page, live)).bindings.find(
+      (item) => item.agentId === c.ids.Rowan,
+    );
+    if (!binding) throw new Error('Rowan has no persisted provider binding');
+    expect(binding.enabled).toBe(true);
+    expect(binding.model === model).toBe(true);
+    expect(binding.effort, 'Provider default persists without a Hive override').toBeNull();
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
     await button('Refresh runs').click();
     await expect(history).toContainText('running');
@@ -135,11 +146,79 @@ runtimeTest(
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     const calls = await runner.calls();
     expect(calls).toHaveLength(3);
-    expect(
-      calls.every(
-        (call) => call.keyMatched && call.model === 'claude-sonnet-4-6' && call.effort === null,
-      ),
-    ).toBe(true);
+    // The pinned Claude CLI owns the API effort when Hive does not override it
+    // (the same finite default contract as runners/claude/test/native.mjs).
+    const vendorDefault = z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max']).nullable();
+    for (const [index, call] of calls.entries()) {
+      expect(
+        {
+          messagesRoute: call.path === '/gateway/v1/messages',
+          fixtureModel: call.model === model,
+          fixtureKey: call.keyMatched,
+          knownVendorDefault: vendorDefault.safeParse(call.effort).success,
+        },
+        'synthetic provider call ' + String(index + 1),
+      ).toEqual({
+        messagesRoute: true,
+        fixtureModel: true,
+        fixtureKey: true,
+        knownVendorDefault: true,
+      });
+    }
+
+    const ordered = (await attempts()).toSorted((a, b) => a.generation - b.generation);
+    expect(ordered.map(({ generation }) => generation)).toEqual([1, 2, 3]);
+    const ids = new Set(ordered.map(({ id }) => id));
+    const entry = z.record(z.string(), z.unknown());
+    await expect
+      .poll(async () => {
+        const log = await live.logs();
+        const admissions = log
+          .split('\n')
+          .slice(0, -1) // The collector may still be writing its final line.
+          .filter(Boolean)
+          .flatMap((line) => {
+            const row = entry.parse(JSON.parse(line) as unknown);
+            const { event, executionAttemptId } = row;
+            if (
+              (event !== 'runtime.launch' && event !== 'provider.use') ||
+              typeof executionAttemptId !== 'string' ||
+              !ids.has(executionAttemptId)
+            )
+              return [];
+            return [
+              {
+                event,
+                executionAttemptId,
+                generation: row.generation,
+                expectedBinding:
+                  row.agentId === c.ids.Rowan &&
+                  row.ticketKey === 'NS-1' &&
+                  row.keyId === binding.keyId &&
+                  row.connectionId === binding.connectionId,
+                authorized:
+                  row.outcome === 'authorized' && row.admitted === true && row.committed === true,
+                providerDefault: row.effort === 'default' && row.effectiveEffort === 'default',
+                modelOmitted: row.model === undefined && row.omittedModelCount === 1,
+              },
+            ];
+          });
+        return { fixtureKeyOmitted: !log.includes(runner.key), admissions };
+      })
+      .toEqual({
+        fixtureKeyOmitted: true,
+        admissions: ordered.flatMap(({ id, generation }) =>
+          ['runtime.launch', 'provider.use'].map((event) => ({
+            event,
+            executionAttemptId: id,
+            generation,
+            expectedBinding: true,
+            authorized: true,
+            providerDefault: true,
+            modelOmitted: true,
+          })),
+        ),
+      });
   },
 );
 
@@ -182,11 +261,6 @@ runtimeTest(
     await page.getByLabel('Reconciliation note').fill('Reviewed the ticket. No changes were made.');
     await button('Record resolution').click();
     await expect(history).toContainText('resolved');
-    await c.post('providers', {
-      kind: 'off',
-      agentId: c.ids.Ben,
-      expectedRevision: (await settings(page, live)).revision,
-    });
     expect(await runner.calls()).toHaveLength(1);
     await approveNative(page, live, replacement, c.ids.Rowan, 'claude');
     await button('Retry work').click();
@@ -194,14 +268,103 @@ runtimeTest(
     await button('Refresh runs').click();
     await expect(history).toContainText('no submission');
     expect(await runner.calls()).toHaveLength(2);
-    await button('Turn automation off').click();
-    await expect(page.getByRole('alert')).toContainText('Settings changed elsewhere');
-    const refreshed = page.waitForResponse(
-      (r) => new URL(r.url()).pathname === '/api/providers' && r.request().method() === 'GET',
+    // A runtime control can itself refresh the settings catalog. Resynchronize
+    // before the race, then commit Ben's real, unrelated Off only after the
+    // browser has constructed Rowan's request and before that request is sent.
+    await page.reload();
+    const providerArea = page.getByRole('region', { name: 'Provider settings' });
+    const turnOff = providerArea.getByRole('button', { name: 'Turn automation off', exact: true });
+    await expect(turnOff).toBeEnabled();
+    const providersUrl = live.url + '/api/providers';
+    const isProviderPost = (request: Request) =>
+      request.url() === providersUrl && request.method() === 'POST';
+    const offRequest = z.object({
+      kind: z.literal('off'),
+      agentId: z.literal(c.ids.Rowan),
+      operationId: z.uuid(),
+      expectedRevision: z.int(),
+    });
+    const receipt = z.object({ operationId: z.uuid(), revision: z.int() });
+    const before = await settings(page, live);
+    const binding = (catalog: typeof before, agentId: string) => {
+      const row = catalog.bindings.find((item) => item.agentId === agentId);
+      return row && { ...row, reason: undefined }; // Readiness is not a saved setting.
+    };
+    const rowanBinding = (catalog: typeof before) => binding(catalog, c.ids.Rowan);
+    const benBinding = (catalog: typeof before) => binding(catalog, c.ids.Ben);
+    expect(rowanBinding(before)?.enabled).toBe(true);
+    expect(benBinding(before)?.enabled ?? false).toBe(false);
+    const race: { receipt?: z.infer<typeof receipt>; error?: unknown } = {};
+    const interpose = async (route: Route) => {
+      const request = route.request();
+      if (isProviderPost(request)) {
+        try {
+          if (race.receipt || race.error !== undefined)
+            throw new Error('More than one Rowan Off request was intercepted');
+          const intent = offRequest.parse(request.postDataJSON() as unknown);
+          expect(request.headers()['x-operation-id']).toBe(intent.operationId);
+          expect(intent.expectedRevision).toBe(before.revision);
+          race.receipt = receipt.parse(
+            await c.post('providers', {
+              kind: 'off',
+              agentId: c.ids.Ben,
+              expectedRevision: before.revision,
+            }),
+          );
+        } catch (error) {
+          race.error = error;
+        }
+      }
+      await route.continue(); // Never rewrite the browser's intent or its response.
+    };
+    await page.route(providersUrl, interpose);
+    const [rejected] = await Promise.all([
+      page.waitForResponse((r) => isProviderPost(r.request())),
+      turnOff.click(),
+    ]).finally(() => page.unroute(providersUrl, interpose));
+    if (race.error !== undefined)
+      throw new Error('Could not interpose the Ben edit', { cause: race.error });
+    const competing = race.receipt;
+    if (!competing) throw new Error('No confirmed competing Ben edit');
+    expect(competing.revision).toBe(before.revision + 1);
+    expect(rejected.status()).toBe(409);
+    expect(z.object({ code: z.string() }).parse(await rejected.json()).code).toBe('stale-revision');
+    await expect(providerArea.getByRole('alert')).toContainText('Settings changed elsewhere');
+    const afterRejection = await settings(page, live);
+    expect(afterRejection.revision).toBe(competing.revision);
+    expect(rowanBinding(afterRejection)).toEqual(rowanBinding(before));
+    expect(benBinding(afterRejection)).toEqual(benBinding(before));
+
+    const [refreshed] = await Promise.all([
+      page.waitForResponse((r) => r.url() === providersUrl && r.request().method() === 'GET'),
+      providerArea.getByRole('button', { name: 'Refresh settings', exact: true }).click(),
+    ]);
+    expect(refreshed.status()).toBe(200);
+    expect(z.object({ revision: z.int() }).parse(await refreshed.json()).revision).toBe(
+      competing.revision,
     );
-    await button('Refresh settings').click();
-    expect(await (await refreshed).finished()).toBeNull();
-    await button('Turn automation off').click();
-    await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
+    const [accepted] = await Promise.all([
+      page.waitForResponse((r) => isProviderPost(r.request())),
+      turnOff.click(),
+    ]);
+    const retry = offRequest.parse(accepted.request().postDataJSON() as unknown);
+    expect(retry.expectedRevision).toBe(competing.revision);
+    expect(retry.operationId).not.toBe(
+      offRequest.parse(rejected.request().postDataJSON() as unknown).operationId,
+    );
+    expect(accepted.status()).toBe(200);
+    expect(receipt.parse(await accepted.json())).toEqual({
+      operationId: retry.operationId,
+      revision: competing.revision + 1,
+    });
+    await expect(providerArea.getByText('Automation off', { exact: true })).toBeVisible();
+    const afterOff = await settings(page, live);
+    expect(afterOff.revision).toBe(competing.revision + 1);
+    expect(rowanBinding(afterOff)?.enabled).toBe(false);
+    expect(benBinding(afterOff)).toEqual(benBinding(before));
+    const persisted = await page.request.get(providersUrl + '/operations/' + competing.operationId);
+    expect(persisted.status()).toBe(200);
+    expect(receipt.parse(await persisted.json())).toEqual(competing);
+    expect(await runner.calls()).toHaveLength(2);
   },
 );
