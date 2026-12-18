@@ -73,3 +73,27 @@ describe('routing', () => {
     }
   });
 });
+
+it('round-trips an exact owner attempt generation and never normalizes malformed targets to a run', () => {
+  const path = '/owner/tickets/NS-2';
+  const id = '2de216ca-1cc8-4a7f-aecb-a0797935a518';
+  const ticket = { kind: 'ticket', workspace: 'owner', ticketKey: 'NS-2' } as const;
+  const location = new URL(
+    formatRoute({ ...ticket, attempt: { id, generation: 2 } }),
+    'https://example.test',
+  );
+  expect(parseRoute(location.pathname, location.search)).toEqual({
+    ...ticket,
+    attempt: { id, generation: 2 },
+  });
+  for (const query of [
+    '?attemptId=' + id,
+    '?generation=2',
+    '?attemptId=nope&generation=2',
+    '?attemptId=' + id + '&generation=0',
+    '?attemptId=' + id + '&generation=1e9',
+    '?attemptId=' + id + '&generation=2&generation=3',
+    '?attemptId=' + id + '&generation=9007199254740992',
+  ])
+    expect(parseRoute(path, query)).toEqual({ ...ticket, attempt: null });
+});

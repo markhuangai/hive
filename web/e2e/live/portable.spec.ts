@@ -332,7 +332,12 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       z.object({ allowedModels: z.array(z.string()), models: z.array(z.string()).nullable() }),
     ),
     capabilities: z.array(
-      z.object({ model: z.string(), levels: z.array(z.string()), verified: z.boolean() }),
+      z.object({
+        model: z.string(),
+        levels: z.array(z.string()),
+        verified: z.boolean(),
+        source: z.string(),
+      }),
     ),
   });
   const catalog = async () => {
@@ -386,10 +391,16 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
     await service.stop();
     await service.start();
     await page.reload();
-    expect(await catalog()).toEqual({
-      configured: [{ allowedModels: picked, models: null }],
-      capabilities: [],
-    });
+    const persisted = await catalog();
+    expect(persisted.configured).toEqual([{ allowedModels: picked, models: null }]);
+    expect(persisted.capabilities).toHaveLength(2);
+    for (const model of picked)
+      expect(persisted.capabilities).toContainEqual({
+        model,
+        levels: ['high'],
+        verified: true,
+        source: 'provider',
+      });
     const chooseAgentModel = async () => {
       await page.getByRole('link', { name: 'Agents', exact: true }).click();
       await page.getByRole('link', { name: 'Rowan', exact: true }).click();
@@ -401,7 +412,7 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       await combobox('Model').selectOption(first);
       return combobox('Thinking level').getByRole('option');
     };
-    await expect(await chooseAgentModel()).toHaveText(['Provider default']);
+    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'High']);
     expect(target.calls).toEqual([request]);
 
     target.state.replyIds = [first, middle, last];
@@ -418,8 +429,9 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       model: first,
       levels: ['high'],
       verified: true,
+      source: 'provider',
     });
-    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'high']);
+    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'High']);
     expect(target.calls).toEqual([request, request]);
   } finally {
     await target.close();

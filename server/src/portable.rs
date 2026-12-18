@@ -1,8 +1,10 @@
+pub(crate) mod capabilities;
 use crate::{
     RuntimeResult, db,
     diagnostics::{Operation, runtime_event},
     providers::{self, Error, Protocol},
 };
+use capabilities::{Declaration, Observation, Previews, Scope as PreviewScope};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::{
@@ -125,15 +127,6 @@ impl Upstream {
             Auth::Bearer
         })
     }
-    pub fn echoes_key(&self, text: &str) -> bool {
-        !self.api_key.is_empty() && text.contains(self.api_key.as_str())
-    }
-    fn reject_key_echo(&self, model: &str) -> Result<()> {
-        if self.echoes_key(model) {
-            return Err(Error("model-credential-echo"));
-        }
-        Ok(())
-    }
     fn verifier(&self) -> Vec<u8> {
         self.verifier_for(&self.name)
     }
@@ -152,7 +145,50 @@ impl Upstream {
         Sha256::digest(&*value).to_vec()
     }
 }
+// The verified document already contains every stored key, including the one
+// being replaced. A draft may add a key, but never removes any from this check.
+#[derive(Clone, Copy)]
+struct KnownSecrets<'a> {
+    document: &'a Document,
+    candidate: Option<&'a str>,
+}
+impl KnownSecrets<'_> {
+    fn matches(self, echo: impl FnMut(&str) -> bool) -> bool {
+        std::iter::once(self.document.portal.secret.as_str())
+            .chain(self.document.providers.iter().map(|p| p.api_key.as_str()))
+            .chain(self.candidate)
+            .filter(|secret| !secret.is_empty())
+            .any(echo)
+    }
+    fn permits_text(self, text: &str) -> bool {
+        !self.matches(|secret| text.contains(secret))
+    }
+    fn permits_model(self, id: &str) -> bool {
+        providers::model_id(id).is_ok() && self.permits_text(id)
+    }
+    fn require_no_echo(self, id: &str) -> Result<()> {
+        if !self.permits_text(id) {
+            return Err(Error("model-credential-echo"));
+        }
+        Ok(())
+    }
+    fn permits_host(self, host: &str) -> bool {
+        // URL parsing normalizes the host case.
+        !self.matches(|secret| {
+            host.as_bytes()
+                .windows(secret.len())
+                .any(|part| part.eq_ignore_ascii_case(secret.as_bytes()))
+        })
+    }
+}
 impl Document {
+    fn known_secrets<'a>(&'a self, candidate: Option<&'a str>) -> KnownSecrets<'a> {
+        KnownSecrets {
+            document: self,
+            candidate,
+        }
+    }
+
     // Keep the low-entropy portal password out of fast comparison hashes stored in SQLite.
     fn proof(&self) -> Vec<u8> {
         db::digest(&Zeroizing::new(
@@ -179,12 +215,23 @@ impl Document {
             let mut ids = HashSet::new();
             for model in &p.allowed_models {
                 providers::model_id(model)?;
+                self.known_secrets(None).require_no_echo(model)?;
                 if !ids.insert(model) || ids.len() > 4096 {
                     return Err(Error("invalid-model-list"));
                 }
             }
         }
         Ok(())
+    }
+    // A model name is optional diagnostic data, not proof of a destination. Do not
+    // trust a historical SQLite allowlist or accidentally log a configured secret.
+    fn permits_model_log(&self, name: &str, proof: &[u8], model: &str) -> bool {
+        self.known_secrets(None).permits_model(model)
+            && self.providers.iter().any(|p| {
+                p.name == name
+                    && p.verifier() == proof
+                    && p.allowed_models.iter().any(|id| id == model)
+            })
     }
     fn parse(input: &str) -> std::result::Result<Self, String> {
         let doc: Self = serde_saphyr::from_str(input).map_err(|e| {
@@ -268,6 +315,7 @@ pub struct Host {
     pub client: reqwest::Client,
     pub shutdown: tokio::sync::watch::Sender<bool>,
     pub link: Option<PathBuf>,
+    previews: std::sync::Mutex<Previews>,
 }
 
 async fn published_connection(db: &mut SqliteConnection, p: &Upstream) -> Result<String> {
@@ -295,10 +343,59 @@ impl Host {
             .build()?;
         Ok(Self {
             settings: RwLock::new(settings),
+            previews: Default::default(),
             shutdown: tokio::sync::watch::channel(false).0,
             client,
             link,
         })
+    }
+    fn verified_document<T>(&self, f: impl FnOnce(&Document) -> T) -> Option<T> {
+        // Callers may already hold SQLite. Never wait on a settings writer.
+        // A stale on-disk document is likewise not proof for dynamic telemetry.
+        let settings = self.settings.try_read().ok()?;
+        settings.unchanged().ok()?;
+        Some(f(&settings.document))
+    }
+    pub(crate) fn permits_model_log(&self, name: &str, proof: &[u8], model: &str) -> bool {
+        self.verified_document(|doc| doc.permits_model_log(name, proof, model))
+            .unwrap_or(false)
+    }
+    pub(crate) fn diagnostic_text<'a>(
+        &self,
+        text: &'a str,
+        candidate: Option<&Upstream>,
+    ) -> Option<&'a str> {
+        self.verified_document(|doc| {
+            doc.known_secrets(candidate.map(|p| p.api_key.as_str()))
+                .permits_text(text)
+        })
+        .unwrap_or(false)
+        .then_some(text)
+    }
+    pub(crate) fn diagnostic_fields<'a, const N: usize>(
+        &self,
+        values: [Option<&'a str>; N],
+    ) -> [Option<&'a str>; N] {
+        self.verified_document(|doc| {
+            let secrets = doc.known_secrets(None);
+            values.map(|value| value.filter(|text| secrets.permits_text(text)))
+        })
+        .unwrap_or([None; N])
+    }
+    pub(crate) fn diagnostic_target(&self, p: &Upstream, models: bool) -> Result<ProviderTarget> {
+        let mut target = p.target(models)?;
+        self.review_target(p, &mut target);
+        Ok(target)
+    }
+    fn review_target(&self, p: &Upstream, target: &mut ProviderTarget) {
+        let Some(host) = target.host.as_deref() else {
+            return;
+        };
+        match self.verified_document(|doc| doc.known_secrets(Some(&p.api_key)).permits_host(host)) {
+            Some(true) => {}
+            Some(false) => target.withhold_host(false),
+            None => target.withhold_host(true),
+        }
     }
     pub async fn upstream(&self, name: &str, proof: &[u8]) -> Result<Upstream> {
         let settings = self.settings.read().await;
@@ -313,6 +410,29 @@ impl Host {
     }
 }
 
+pub(crate) async fn published_model_log<'a>(
+    host: Option<&Host>,
+    db: &mut SqliteConnection,
+    connection_id: &str,
+    destination_revision: i64,
+    model: &'a str,
+) -> Option<&'a str> {
+    let host = host?;
+    // Optional telemetry must not fail or admit the underlying operation.
+    let (name, proof): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT c.name,p.verifier FROM provider_connections c
+         JOIN portable_providers p ON p.connection_id=c.id
+         WHERE c.id=? AND c.destination_revision=? AND c.enabled",
+    )
+    .bind(connection_id)
+    .bind(destination_revision)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    host.permits_model_log(&name, &proof, model)
+        .then_some(model)
+}
 pub async fn active(db: &mut SqliteConnection) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM portable_store)")
         .fetch_one(db)
@@ -371,13 +491,15 @@ pub async fn initialize(
             runtime_event!(op,tracing::Level::INFO,event="portal.rotation",operationId=%op.id,rowsMatched=count,outcome="invalidated");
         }
     }
+    let mut settlement = None;
     if !paused {
-        reconcile(&mut tx, &settings, fresh, op).await?;
+        settlement = reconcile(&mut tx, &settings, fresh).await?;
         if let Some(dir) = &host.link {
             crate::workers::pair_local(&mut tx, dir, fresh, false, op).await?;
         }
     }
     tx.commit().await?;
+    log_settlement(op, settlement);
     if !paused
         && !fresh
         && let Some(dir) = &host.link
@@ -392,8 +514,7 @@ async fn reconcile(
     db: &mut SqliteConnection,
     settings: &Settings,
     fresh: bool,
-    op: &Operation,
-) -> Result<()> {
+) -> Result<Option<(String, &'static str)>> {
     let prev: Vec<u8> = sqlx::query_scalar("SELECT document_hash FROM portable_store")
         .fetch_one(&mut *db)
         .await?;
@@ -404,6 +525,8 @@ async fn reconcile(
     .await?;
     let changed = prev != settings.hash;
     let portal_edit = pending.is_some();
+    let mut pending_evidence = None;
+    let mut settlement = None;
     if let Some((id, next, staging, inode)) = pending {
         if changed && next != settings.hash {
             return Err(Error("config-write-ambiguous"));
@@ -434,16 +557,27 @@ async fn reconcile(
             .bind(&id)
             .execute(&mut *db)
             .await?;
+        if changed {
+            pending_evidence = sqlx::query_as::<_,(String,Vec<u8>,sqlx::types::Json<Vec<Observation>>,Option<String>)>(
+                "SELECT provider_name,verifier,evidence,prior_connection_id FROM portable_pending_evidence WHERE operation_id=?"
+            ).bind(&id).fetch_optional(&mut *db).await?;
+            if pending_evidence.is_some() && !sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT 1 FROM provider_writes w,hive_runtime h WHERE w.operation_id=? AND w.revision=h.revision+1)"
+            ).bind(&id).fetch_one(&mut *db).await? {
+                return Err(Error("config-write-ambiguous"));
+            }
+        }
+        // The child evidence disappears on either commit or cancellation in this same transaction.
         sqlx::query("DELETE FROM portable_pending")
             .execute(&mut *db)
             .await?;
-        runtime_event!(op,tracing::Level::INFO,event="config.settlement",operationId=%id,outcome=status);
+        settlement = Some((id, status));
     }
     sqlx::query("UPDATE portable_store SET providers_disabled=0 WHERE providers_disabled")
         .execute(&mut *db)
         .await?;
     if !fresh && !changed {
-        return Ok(());
+        return Ok(settlement);
     }
     let revision: i64 =
         sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
@@ -463,12 +597,13 @@ async fn reconcile(
             continue;
         }
         if !settings.document.providers.iter().any(|p| p.name == *name) {
-            sqlx::query("UPDATE portable_providers SET review_denied=0 WHERE connection_id=?")
+            sqlx::query("UPDATE portable_providers SET review_denied=0,selected_models='[]' WHERE connection_id=?")
                 .bind(id)
                 .execute(&mut *db)
                 .await?;
             sqlx::query("UPDATE provider_connections SET enabled=0,revision=?,destination_revision=? WHERE id=?").bind(revision).bind(revision).bind(id).execute(&mut *db).await?;
-            sqlx::query("UPDATE portable_bindings SET enabled=0 WHERE connection_id=? AND enabled")
+            sqlx::query("UPDATE portable_bindings SET enabled=0,invalidated_reason='provider-destination-changed'
+                WHERE connection_id=? AND enabled")
                 .bind(id)
                 .execute(&mut *db)
                 .await?;
@@ -494,16 +629,42 @@ async fn reconcile(
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,base_url=excluded.base_url,protocol=excluded.protocol,revision=excluded.revision,
             destination_revision=CASE WHEN ? THEN excluded.destination_revision ELSE provider_connections.destination_revision END")
             .bind(&id).bind(&p.name).bind(provider).bind(&p.base_url).bind(revision).bind(revision).bind(p.protocol).bind(replace).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO portable_providers(connection_id,verifier,auth,allowed) VALUES(?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET
-          verifier=excluded.verifier,auth=excluded.auth,allowed=excluded.allowed,discovered=CASE WHEN ? THEN NULL ELSE discovered END").bind(&id).bind(proof).bind(auth).bind(&allowed).bind(replace).execute(&mut *db).await?;
-        sqlx::query("UPDATE portable_bindings SET enabled=0 WHERE connection_id=? AND enabled AND (? OR model NOT IN (SELECT value FROM json_each(?)))")
-          .bind(&id).bind(replace).bind(allowed).execute(&mut *db).await?;
+        // A new destination drops prior presence evidence. Removing a pick also
+        // drops its focused confirmation, so a later manual re-add cannot reuse it.
+        sqlx::query("INSERT INTO portable_providers(connection_id,verifier,auth,allowed) VALUES(?,?,?,?)
+          ON CONFLICT(connection_id) DO UPDATE SET verifier=excluded.verifier,auth=excluded.auth,allowed=excluded.allowed,
+            discovered=CASE WHEN ? THEN NULL ELSE discovered END,
+            selected_models=CASE WHEN ? THEN '[]' ELSE (
+              SELECT json_group_array(s.value) FROM json_each(portable_providers.selected_models) s
+              WHERE s.value IN (SELECT value FROM json_each(excluded.allowed))
+            ) END")
+            .bind(&id).bind(proof).bind(auth).bind(&allowed).bind(replace).bind(replace).execute(&mut *db).await?;
+        sqlx::query("UPDATE portable_bindings SET enabled=0,invalidated_reason=CASE WHEN ?1
+              THEN 'provider-destination-changed' ELSE 'provider-model-withdrawn' END
+             WHERE connection_id=?2 AND enabled AND (?1 OR model NOT IN (SELECT value FROM json_each(?3)))")
+          .bind(replace).bind(&id).bind(allowed).execute(&mut *db).await?;
+    }
+    if let Some((name, verifier, rows, prior_id)) = pending_evidence {
+        let p = providers
+            .iter()
+            .find(|p| p.name == name && p.verifier() == verifier)
+            .ok_or(Error("config-reference-mismatch"))?;
+        let id = install_selected(db, &settings.document, p, &rows).await?;
+        if prior_id.is_some_and(|expected| id != expected) {
+            return Err(Error("config-reference-mismatch"));
+        }
     }
     sqlx::query("UPDATE portable_store SET document_hash=?")
         .bind(&settings.hash)
         .execute(db)
         .await?;
-    Ok(())
+    Ok(settlement)
+}
+
+fn log_settlement(op: &Operation, result: Option<(String, &'static str)>) {
+    if let Some((id, status)) = result {
+        runtime_event!(op,tracing::Level::INFO,event="config.settlement",operationId=%id,outcome=status);
+    }
 }
 
 pub async fn online(db: &mut SqliteConnection) -> sqlx::Result<bool> {
@@ -556,6 +717,18 @@ enum FileChange {
         auth: Option<Auth>,
         api_key: Option<EnteredKey>,
         allowed_models: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        preview_receipt: Option<Uuid>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        draft_id: Option<Uuid>,
     },
 }
 #[derive(Deserialize)]
@@ -630,15 +803,32 @@ impl Settings {
     }
 }
 impl Host {
-    pub async fn save(&self, pool: &SqlitePool, edit: Edit, op: &Operation) -> Result<Value> {
+    pub async fn save(
+        &self,
+        pool: &SqlitePool,
+        edit: Edit,
+        op: &Operation,
+        owner: &str,
+    ) -> Result<Value> {
         let mut live = self.settings.write().await;
         runtime_event!(op,tracing::Level::DEBUG,event="config.save",operationId=%edit.operation_id,stage="validation",expectedRevision=edit.expected_revision,outcome="started");
         live.unchanged()?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = edit.operation_id.to_string();
-        let intent = db::digest(&Zeroizing::new(
-            serde_json::to_string(&edit).map_err(|_| Error("invalid-input"))?,
-        ));
+        // Old manual writes retain RC.4's receipt format. A receipt-backed intent is also
+        // owner-bound on replay, before consulting the intentionally ephemeral preview cache.
+        let body = if matches!(
+            &edit.change,
+            FileChange::Save {
+                preview_receipt: Some(_),
+                ..
+            }
+        ) {
+            serde_json::to_string(&(owner, &edit))
+        } else {
+            serde_json::to_string(&edit)
+        };
+        let intent = db::digest(&Zeroizing::new(body.map_err(|_| Error("invalid-input"))?));
         if let Some((previous, status, n)) = sqlx::query_as::<_, (Vec<u8>, String, i64)>(
             "SELECT intent,status,revision FROM provider_writes WHERE operation_id=?",
         )
@@ -660,6 +850,8 @@ impl Host {
         }
         revision(&mut tx, edit.expected_revision).await?;
         let mut document = live.document.clone();
+        let mut observations = None;
+        let mut selection_report = vec![];
         let (changed, selected, known_id) = match edit.change {
             FileChange::Remove { remove_id } => {
                 let remove_id = remove_id.to_string();
@@ -681,16 +873,18 @@ impl Host {
                 api_key,
                 auth,
                 allowed_models,
+                preview_receipt,
+                draft_id,
             } => {
                 let id = id.map(|uuid| uuid.to_string());
                 let index = if let Some(id) = id.as_deref() {
-                    Some(live.configured(&mut tx, id).await?.0)
+                    Some(live.configured(&mut tx, id).await?)
                 } else {
                     None
                 };
                 destination(&base_url, protocol)?;
                 let (api_key, _) = connection_key(
-                    index.map(|i| &document.providers[i]),
+                    index.map(|(i, _)| &document.providers[i]),
                     &base_url,
                     protocol,
                     api_key.as_ref(),
@@ -703,10 +897,78 @@ impl Host {
                     auth,
                     allowed_models,
                 };
-                for model in &updated.allowed_models {
-                    updated.reject_key_echo(model)?;
+                let old = index.map(|(index, _)| &document.providers[index]);
+                if updated.allowed_models.len() > capabilities::MAX_MODELS {
+                    return Err(Error("invalid-model-list"));
                 }
-                let old = index.map(|index| &document.providers[index]);
+                for model in &updated.allowed_models {
+                    providers::model_id(model)?;
+                    document
+                        .known_secrets(Some(&updated.api_key))
+                        .require_no_echo(model)?;
+                }
+                match (preview_receipt, draft_id) {
+                    (None, Some(_)) => return Err(Error("preview-expired")),
+                    (Some(handle), _) => {
+                        if id.is_none() != draft_id.is_some() {
+                            return Err(Error("preview-expired"));
+                        }
+                        let scope = PreviewScope {
+                            owner: owner.to_owned(),
+                            id: id.clone(),
+                            draft: draft_id,
+                            revision: edit.expected_revision,
+                            verifier: updated.verifier_for(""),
+                        };
+                        observations = Some(
+                            self.previews
+                                .lock()
+                                .map_err(|_| Error("storage-failed"))?
+                                .selected(handle, scope, &updated.allowed_models, Instant::now())?,
+                        );
+                    }
+                    (None, None) => {}
+                }
+                if tracing::enabled!(target:"hive",tracing::Level::INFO) {
+                    let prior = match (&id, index, old) {
+                        (Some(id), Some((_, rev)), Some(old))
+                            if old.verifier_for("") == updated.verifier_for("") =>
+                        {
+                            let ids = updated
+                                .allowed_models
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>();
+                            capabilities::history(&mut tx, id, rev, &ids).await?
+                        }
+                        _ => Default::default(),
+                    };
+                    let received = observations
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|m| (m.id.as_str(), m))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    selection_report = updated
+                        .allowed_models
+                        .iter()
+                        .map(|model| {
+                            if let Some(m) = received.get(model.as_str()) {
+                                ModelReport::new(updated.protocol, m, &prior)
+                            } else {
+                                let p = prior.get(model).map(|(v, b)| (v.as_slice(), *b));
+                                let e = capabilities::resolve(updated.protocol, model, p);
+                                ModelReport(
+                                    model.clone(),
+                                    e.levels,
+                                    Declaration::Omitted,
+                                    e.source,
+                                    vec![],
+                                )
+                            }
+                        })
+                        .collect();
+                }
                 let changed = [
                     ("name", old.is_none_or(|v| v.name != updated.name)),
                     (
@@ -728,7 +990,7 @@ impl Host {
                 .filter_map(|(field, changed)| changed.then_some(field))
                 .collect::<Vec<_>>()
                 .join(",");
-                let index = index.unwrap_or(document.providers.len());
+                let index = index.map_or(document.providers.len(), |(i, _)| i);
                 if index < document.providers.len() {
                     document.providers[index] = updated;
                 } else {
@@ -738,6 +1000,11 @@ impl Host {
             }
         };
         document.validate()?;
+        // Keep an independent guard at serialization using both known documents.
+        let mut capture = ModelCapture::new(selection_report, |id| {
+            live.document.known_secrets(None).permits_model(id)
+                && document.known_secrets(None).permits_model(id)
+        });
         let text = Zeroizing::new(
             serde_saphyr::to_string(&document).map_err(|_| Error("config-serialize"))?,
         );
@@ -755,6 +1022,14 @@ impl Host {
         let n = edit.expected_revision + 1;
         let connection_id = if next.hash == live.hash {
             let connection_id = known_id.ok_or(Error("config-reference-mismatch"))?;
+            if let Some(rows) = observations.as_ref() {
+                let p = selected
+                    .and_then(|i| next.document.providers.get(i))
+                    .ok_or(Error("config-reference-mismatch"))?;
+                if install_selected(&mut tx, &next.document, p, rows).await? != connection_id {
+                    return Err(Error("config-reference-mismatch"));
+                }
+            }
             sqlx::query("UPDATE hive_runtime SET revision=?")
                 .bind(n)
                 .execute(&mut *tx)
@@ -800,6 +1075,14 @@ impl Host {
                 )
                 .execute(&mut *tx)
                 .await?;
+            if let Some(rows) = observations.as_ref() {
+                let p = selected
+                    .and_then(|i| next.document.providers.get(i))
+                    .ok_or(Error("config-reference-mismatch"))?;
+                sqlx::query("INSERT INTO portable_pending_evidence(operation_id,provider_name,verifier,evidence,prior_connection_id) VALUES(?,?,?,?,?)")
+                    .bind(&id).bind(&p.name).bind(p.verifier()).bind(sqlx::types::Json(rows)).bind(known_id.as_deref())
+                    .execute(&mut *tx).await?;
+            }
             live.unchanged()?;
             tx.commit().await?;
             runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,parentOperationId=op.parent_id.as_deref(),
@@ -816,7 +1099,7 @@ impl Host {
                     .map_err(|_| Error("config-directory-sync"))?;
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 next.unchanged()?;
-                reconcile(&mut tx, &next, false, op).await?;
+                let settlement = reconcile(&mut tx, &next, false).await?;
                 let connection_id = match known_id.as_ref() {
                     Some(id) => id.clone(),
                     None => {
@@ -827,6 +1110,7 @@ impl Host {
                     }
                 };
                 tx.commit().await?;
+                log_settlement(op, settlement);
                 Ok(connection_id)
             }
             .await;
@@ -837,14 +1121,10 @@ impl Host {
             *live = next;
             connection_id
         };
-        log_save(
-            op,
-            &id,
-            &connection_id,
-            n,
-            &changed,
-            selected.map(|i| &live.document.providers[i]),
-        );
+        if live.unchanged().is_err() {
+            capture.withhold_all();
+        }
+        log_save(op, &id, &connection_id, n, &changed, &capture);
         Ok(json!({"operationId":id,"revision":n}))
     }
     pub async fn settle(&self, pool: &SqlitePool, id: Uuid, op: &Operation) -> Result<()> {
@@ -861,8 +1141,9 @@ impl Host {
             if disk.document.portal != live.document.portal {
                 return Err(Error("config-changed"));
             }
-            reconcile(&mut tx, &disk, false, op).await?;
+            let settlement = reconcile(&mut tx, &disk, false).await?;
             tx.commit().await?;
+            log_settlement(op, settlement);
             *live = disk;
         }
         Ok(())
@@ -878,34 +1159,22 @@ impl Upstream {
             _ => unreachable!("validated configuration"),
         }
     }
-    pub fn target(&self, models: bool) -> Result<ProviderTarget> {
+    fn target(&self, models: bool) -> Result<ProviderTarget> {
         let url = destination(&self.base_url, self.protocol)?;
-        let host = url.host_str().filter(|host| {
-            self.api_key.is_empty()
-                || !host
-                    .as_bytes()
-                    .windows(self.api_key.len())
-                    .any(|part| part.eq_ignore_ascii_case(self.api_key.as_bytes()))
-        });
         let prefix = url.path().trim_matches('/');
         let prefix_segments = if prefix.is_empty() {
             0
         } else {
             prefix.split('/').count()
         };
-        let omitted = match (host.is_none(), prefix_segments > 0) {
-            (false, false) => None,
-            (false, true) => Some("sensitive-prefix"),
-            (true, false) => Some("credential-echo"),
-            (true, true) => Some("credential-echo-and-sensitive-prefix"),
-        };
+        let omitted = (prefix_segments > 0).then_some("sensitive-prefix");
         Ok(ProviderTarget {
             scheme: if url.scheme() == "https" {
                 "https"
             } else {
                 "http"
             },
-            host: host.map(str::to_owned),
+            host: url.host_str().map(str::to_owned),
             port: url.port_or_known_default().unwrap_or(0),
             suffix: self.suffix(models),
             prefix_segments,
@@ -932,6 +1201,7 @@ impl Upstream {
         }
     }
 }
+#[derive(Clone)]
 pub struct ProviderTarget {
     pub scheme: &'static str,
     pub host: Option<String>,
@@ -939,6 +1209,17 @@ pub struct ProviderTarget {
     pub suffix: &'static str,
     pub prefix_segments: usize,
     pub omitted: Option<&'static str>,
+}
+impl ProviderTarget {
+    fn withhold_host(&mut self, unverified: bool) {
+        self.host = None;
+        self.omitted = Some(match (unverified, self.prefix_segments > 0) {
+            (false, false) => "credential-echo",
+            (false, true) => "credential-echo-and-sensitive-prefix",
+            (true, false) => "configuration-unverified",
+            (true, true) => "configuration-unverified-and-sensitive-prefix",
+        });
+    }
 }
 #[derive(Deserialize)]
 struct Page {
@@ -949,32 +1230,60 @@ struct Page {
 #[derive(Deserialize)]
 struct Model {
     id: String,
+    #[serde(default, deserialize_with = "present")]
     capabilities: Option<Value>,
 }
-impl Model {
-    fn levels(&self, protocol: Protocol) -> Vec<&'static str> {
-        let Some(e) = self.capabilities.as_ref().and_then(|c| c.get("effort")) else {
-            return vec![];
-        };
-        if e["supported"] == false {
-            return vec![];
-        }
-        ["none","minimal","low","medium","high","xhigh","max"].into_iter().filter(|v|match protocol{
-            Protocol::Messages=>!matches!(*v,"none"|"minimal"),
-            _=>*v!="max",
-        } && e[*v]["supported"]==true).collect()
+
+#[derive(Serialize)]
+struct ModelReport(String, Vec<String>, Declaration, &'static str, Vec<String>);
+impl ModelReport {
+    fn new(protocol: Protocol, m: &Observation, prior: &capabilities::Prior) -> Self {
+        let e = capabilities::observed(protocol, m, prior);
+        Self(
+            m.id.clone(),
+            e.levels,
+            m.declared,
+            e.source,
+            m.levels.clone(),
+        )
     }
 }
-struct AdmittedModel {
-    id: String,
-    efforts: Vec<&'static str>,
-}
 
-fn model_parts<'a>(models: impl IntoIterator<Item = (&'a str, &'a [&'static str])>) -> Vec<String> {
+struct ModelCapture {
+    parts: Vec<String>,
+    visible: usize,
+    omitted: usize,
+}
+impl ModelCapture {
+    fn new(rows: impl IntoIterator<Item = ModelReport>, can_log: impl Fn(&str) -> bool) -> Self {
+        let mut omitted = 0;
+        let visible = rows
+            .into_iter()
+            .filter(|row| {
+                if can_log(&row.0) {
+                    return true;
+                }
+                omitted += 1;
+                false
+            })
+            .collect::<Vec<_>>();
+        Self {
+            parts: model_parts(&visible),
+            visible: visible.len(),
+            omitted,
+        }
+    }
+    fn withhold_all(&mut self) {
+        self.parts.clear();
+        self.omitted += self.visible;
+        self.visible = 0;
+    }
+}
+fn model_parts(models: &[ModelReport]) -> Vec<String> {
     let mut parts = vec![];
     let mut part = String::from("[");
     for model in models {
-        let item = serde_json::to_string(&model).expect("validated model data");
+        let item = serde_json::to_string(model).expect("validated model data");
         if part.len() + item.len() + 2 > 4096 {
             part.push(']');
             parts.push(std::mem::replace(&mut part, String::from("[")));
@@ -997,27 +1306,13 @@ fn log_save(
     connection_id: &str,
     revision: i64,
     changed: &str,
-    selected: Option<&Upstream>,
+    capture: &ModelCapture,
 ) {
     if !tracing::enabled!(target:"hive", tracing::Level::INFO) {
         return;
     }
-    let (mut count, mut omitted) = (0usize, 0usize);
-    let payloads = if let Some(p) = selected {
-        model_parts(p.allowed_models.iter().filter_map(|model| {
-            if p.echoes_key(model) {
-                omitted += 1;
-                None
-            } else {
-                count += 1;
-                Some((model.as_str(), &[] as &[&'static str]))
-            }
-        }))
-    } else {
-        vec![]
-    };
-    let parts = payloads.len();
-    for (i, payload) in payloads.iter().enumerate() {
+    let parts = capture.parts.len();
+    for (i, payload) in capture.parts.iter().enumerate() {
         runtime_event!(
             op,
             tracing::Level::INFO,
@@ -1043,9 +1338,9 @@ fn log_save(
         outcome = "committed",
         changedFields = changed,
         resultingRevision = revision,
-        modelCount = count,
+        modelCount = capture.visible,
         modelParts = parts,
-        omittedModelCount = omitted,
+        omittedModelCount = capture.omitted,
         committed = true
     );
 }
@@ -1120,13 +1415,23 @@ impl DiscoveryRun<'_> {
             _ => rejected!(tracing::Level::WARN, "rejected"),
         }
     }
-    fn completed(&self, models: &[AdmittedModel], revision: i64) {
+    fn completed(
+        &self,
+        models: &[Observation],
+        revision: i64,
+        protocol: Protocol,
+        prior: &capabilities::Prior,
+        secrets: Option<KnownSecrets<'_>>,
+    ) {
         if !tracing::enabled!(target:"hive", tracing::Level::INFO) {
             return;
         }
-        let payloads = model_parts(models.iter().map(|m| (m.id.as_str(), m.efforts.as_slice())));
-        let model_parts = payloads.len();
-        for (index, payload) in payloads.iter().enumerate() {
+        let capture = ModelCapture::new(
+            models.iter().map(|m| ModelReport::new(protocol, m, prior)),
+            |id| secrets.is_some_and(|known| known.permits_model(id)),
+        );
+        let model_parts = capture.parts.len();
+        for (index, payload) in capture.parts.iter().enumerate() {
             runtime_event!(self.op,tracing::Level::INFO,event="provider.discovery",operationId=%self.op.id,
                 parentOperationId=self.op.parent_id.as_deref(),connectionId=self.id.as_deref(),
                 mode=self.mode(),stage="result",outcome="models",modelPart=index+1,modelParts=model_parts,modelData=payload.as_str());
@@ -1135,7 +1440,7 @@ impl DiscoveryRun<'_> {
             parentOperationId=self.op.parent_id.as_deref(),ownerId=self.owner,companyId=self.company.as_deref(),
             connectionId=self.id.as_deref(),mode=self.mode(),method="GET",stage="result",
             expectedRevision=self.expected,observedRevision=self.observed,resultingRevision=revision,
-            modelCount=models.len(),modelParts=model_parts,dispatched=true,
+            modelCount=capture.visible,modelParts=model_parts,omittedModelCount=capture.omitted,dispatched=true,
             outcome=if self.draft {"preview"} else {"committed"},committed=!self.draft);
     }
 }
@@ -1166,13 +1471,16 @@ impl Host {
         &self,
         p: &Upstream,
         key_source: &'static str,
+        target: &ProviderTarget,
+        file_hash: &[u8],
         run: &mut DiscoveryRun<'_>,
-    ) -> Result<Vec<AdmittedModel>> {
+    ) -> Result<Vec<Observation>> {
         let mut models = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
-        let target = p.target(true)?;
         for page in 1..=PAGE_LIMIT {
+            let mut target = target.clone();
+            self.review_target(p, &mut target);
             let mut req = p.request(&self.client, true).timeout(PAGE_TIMEOUT);
             if let Some(after) = &cursor {
                 req = req.query(&[(
@@ -1234,17 +1542,20 @@ impl Host {
                 return Err(Error("invalid-model-cursor"));
             }
             let count = data.data.len();
-            for model in data.data {
-                p.reject_key_echo(&model.id)?;
-                providers::model_id(&model.id).map_err(|_| Error("invalid-model-list"))?;
-                if !seen.insert(model.id.clone()) || seen.len() > 4096 {
-                    return Err(Error("invalid-model-list"));
+            {
+                let live = self.settings.read().await;
+                if live.file_hash != file_hash || live.unchanged().is_err() {
+                    return Err(Error("config-changed"));
                 }
-                let efforts = model.levels(p.protocol);
-                models.push(AdmittedModel {
-                    id: model.id,
-                    efforts,
-                });
+                let secrets = live.document.known_secrets(Some(&p.api_key));
+                for model in data.data {
+                    secrets.require_no_echo(&model.id)?;
+                    providers::model_id(&model.id).map_err(|_| Error("invalid-model-list"))?;
+                    if !seen.insert(model.id.clone()) || seen.len() > 4096 {
+                        return Err(Error("invalid-model-list"));
+                    }
+                    models.push(Observation::from_provider(model.id, model.capabilities));
+                }
             }
             runtime_event!(run.op,tracing::Level::DEBUG,event="provider.discovery",operationId=%run.op.id,
                 parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,cursorPosition=page-1,
@@ -1308,7 +1619,7 @@ impl Host {
         input: Discovery,
         run: &mut DiscoveryRun<'_>,
     ) -> Result<Value> {
-        let (p, key_source, connection_revision, file_hash) = {
+        let (p, key_source, connection_revision, file_hash, target, same_destination) = {
             let live = self.settings.read().await;
             live.unchanged()?;
             let mut tx = pool.begin().await?;
@@ -1342,16 +1653,31 @@ impl Host {
                 }
             };
             tx.commit().await?;
+            let mut target = p.target(true)?;
+            if target.host.as_deref().is_some_and(|host| {
+                !live
+                    .document
+                    .known_secrets(Some(&p.api_key))
+                    .permits_host(host)
+            }) {
+                target.withhold_host(false);
+            }
+            let same_destination = prior.is_some_and(|v| v.verifier_for("") == p.verifier_for(""));
             (
                 p,
                 source,
                 configured.map(|(_, revision)| revision),
                 live.file_hash.clone(),
+                target,
+                same_destination,
             )
         };
-        let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, self.pages(&p, key_source, run))
-            .await
-            .unwrap_or(Err(Error("provider-timeout")));
+        let outcome = tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            self.pages(&p, key_source, &target, &file_hash, run),
+        )
+        .await
+        .unwrap_or(Err(Error("provider-timeout")));
         run.page_duration = run.page_started.map(|at| at.elapsed().as_millis() as u64);
         let network_stage = run.stage;
         run.stage = "reauthorization";
@@ -1380,61 +1706,206 @@ impl Host {
                 return Err(error);
             }
         };
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        let prior = match (run.id.as_deref(), connection_revision, same_destination) {
+            (Some(id), Some(rev), true) if tracing::enabled!(target:"hive",tracing::Level::INFO) => {
+                capabilities::history(&mut tx, id, rev, &ids).await?
+            }
+            _ => Default::default(),
+        };
         let revision = if !run.draft {
             run.stage = "commit";
-            Self::commit_models(
-                &mut tx,
-                run.id.as_deref().ok_or(Error("not-found"))?,
-                connection_revision.ok_or(Error("not-found"))?,
-                &models,
+            let id = run.id.as_deref().ok_or(Error("not-found"))?;
+            let rev = connection_revision.ok_or(Error("not-found"))?;
+            replace_discovered(&mut tx, id, &ids).await?;
+            capabilities::install(&mut tx, id, rev, p.protocol, &models).await?;
+            // Only explicit history must survive while an ID is unlisted. Bound inference rows.
+            sqlx::query(
+                "DELETE FROM model_capabilities WHERE connection_id=? AND destination_revision=?
+                AND NOT verified AND model NOT IN(SELECT value FROM json_each(?))",
             )
-            .await?
+            .bind(id)
+            .bind(rev)
+            .bind(sqlx::types::Json(&ids))
+            .execute(&mut *tx)
+            .await?;
+            stop_invalid(&mut tx, id, rev, p.protocol).await?;
+            sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
+                .fetch_one(&mut *tx)
+                .await?
         } else {
             run.expected
         };
         live.unchanged()?;
         tx.commit().await?;
-        drop(live);
-        run.completed(&models, revision);
-        let ids = models.iter().map(|m| &m.id).collect::<Vec<_>>();
-        Ok(json!({"models":ids,"revision":revision}))
-    }
-
-    async fn commit_models(
-        db: &mut SqliteConnection,
-        id: &str,
-        destination_revision: i64,
-        models: &[AdmittedModel],
-    ) -> Result<i64> {
-        let ids = models.iter().map(|m| &m.id).collect::<Vec<_>>();
-        sqlx::query("UPDATE portable_providers SET discovered=? WHERE connection_id=?")
-            .bind(sqlx::types::Json(&ids))
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
-        sqlx::query("DELETE FROM model_capabilities WHERE connection_id=?")
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
-        for model in models {
-            if !model.efforts.is_empty() {
-                sqlx::query("INSERT INTO model_capabilities VALUES(?,?,?,?,1)")
-                    .bind(id)
-                    .bind(destination_revision)
-                    .bind(&model.id)
-                    .bind(sqlx::types::Json(&model.efforts))
-                    .execute(&mut *db)
-                    .await?;
+        let mut result = json!({"models":ids,"revision":revision});
+        if run.draft {
+            let draft = run.id.is_none().then(Uuid::new_v4);
+            let scope = PreviewScope {
+                owner: run.owner.to_owned(),
+                id: run.id.clone(),
+                draft,
+                revision,
+                verifier: p.verifier_for(""),
+            };
+            let handle = self
+                .previews
+                .lock()
+                .map_err(|_| Error("storage-failed"))?
+                .record(scope, models.clone(), Instant::now())?;
+            result["previewReceipt"] = json!(handle);
+            if let Some(draft_id) = draft {
+                result["draftId"] = json!(draft_id);
             }
         }
-        sqlx::query("UPDATE portable_bindings AS b SET enabled=0 WHERE connection_id=? AND enabled AND
-        (model NOT IN (SELECT model FROM eligible_models WHERE connection_id=b.connection_id) OR
-         (effort IS NOT NULL AND NOT EXISTS (SELECT 1 FROM model_capabilities m,json_each(m.levels) l WHERE m.connection_id=b.connection_id AND m.model=b.model AND l.value=b.effort)))")
-          .bind(id).execute(&mut *db).await?;
-        Ok(
-            sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
-                .fetch_one(db)
-                .await?,
-        )
+        let secrets = live
+            .unchanged()
+            .is_ok()
+            .then(|| live.document.known_secrets(Some(&p.api_key)));
+        run.completed(&models, revision, p.protocol, &prior, secrets);
+        Ok(result)
     }
 }
+
+async fn replace_discovered(db: &mut SqliteConnection, id: &str, models: &[&str]) -> Result<()> {
+    // A new full observation supersedes the smaller positive selections.
+    sqlx::query(
+        "UPDATE portable_providers SET discovered=?,selected_models='[]' WHERE connection_id=?",
+    )
+    .bind(sqlx::types::Json(models))
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn install_selected(
+    db: &mut SqliteConnection,
+    document: &Document,
+    p: &Upstream,
+    rows: &[Observation],
+) -> Result<String> {
+    let id = published_connection(db, p).await?;
+    let rev: i64 =
+        sqlx::query_scalar("SELECT destination_revision FROM provider_connections WHERE id=?")
+            .bind(&id)
+            .fetch_one(&mut *db)
+            .await?;
+    let allowed: HashSet<_> = p.allowed_models.iter().map(String::as_str).collect();
+    if rows.len() > capabilities::MAX_MODELS
+        || rows.iter().any(|m| {
+            !allowed.contains(m.id.as_str()) || !document.known_secrets(None).permits_model(&m.id)
+        })
+    {
+        return Err(Error("config-reference-mismatch"));
+    }
+    // Only this explicit Save's applicable positive presence observations can
+    // fill gaps in the last full listing. Do not replace or grow that list.
+    // Construct the delta from the current bounded allowlist, never the raw preview.
+    if !rows.is_empty() {
+        let observed = rows.iter().map(|m| m.id.as_str()).collect::<Vec<_>>();
+        sqlx::query("UPDATE portable_providers SET selected_models=(
+            SELECT json_group_array(a.value) FROM json_each(portable_providers.allowed) a
+            WHERE NOT EXISTS (SELECT 1 FROM json_each(portable_providers.discovered) d WHERE d.value=a.value)
+              AND (a.value IN (SELECT value FROM json_each(portable_providers.selected_models))
+                OR a.value IN (SELECT value FROM json_each(?)))
+          ) WHERE connection_id=? AND discovered IS NOT NULL")
+            .bind(sqlx::types::Json(&observed))
+            .bind(&id)
+            .execute(&mut *db)
+            .await?;
+    }
+    capabilities::install(db, &id, rev, p.protocol, rows).await?;
+    stop_invalid(db, &id, rev, p.protocol).await?;
+    Ok(id)
+}
+
+#[derive(Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "TEXT")]
+pub(crate) enum BindingWithdrawal {
+    #[sqlx(rename = "provider-model-withdrawn")]
+    ModelWithdrawn,
+    #[sqlx(rename = "provider-effort-withdrawn")]
+    EffortWithdrawn,
+    #[sqlx(rename = "provider-destination-changed")]
+    DestinationChanged,
+}
+impl BindingWithdrawal {
+    pub(crate) fn cause(self) -> &'static str {
+        match self {
+            Self::ModelWithdrawn => "provider-model-withdrawn",
+            Self::EffortWithdrawn => "provider-effort-withdrawn",
+            Self::DestinationChanged => "provider-destination-changed",
+        }
+    }
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::ModelWithdrawn => {
+                "This binding stopped when the saved model was withdrawn. Choose an allowed model and save again."
+            }
+            Self::EffortWithdrawn => {
+                "This binding stopped when the saved thinking level was withdrawn. Choose a supported level or Provider default and save again."
+            }
+            Self::DestinationChanged => {
+                "The saved provider destination changed or was removed. Review it and save a valid binding."
+            }
+        }
+    }
+}
+
+pub(crate) async fn binding_withdrawal(
+    db: &mut SqliteConnection,
+    agent: &str,
+) -> Result<Option<BindingWithdrawal>> {
+    Ok(sqlx::query_scalar::<_, Option<BindingWithdrawal>>(
+        "SELECT invalidated_reason FROM portable_bindings WHERE agent_id=? AND NOT enabled",
+    )
+    .bind(agent)
+    .fetch_optional(db)
+    .await?
+    .flatten())
+}
+
+async fn stop_invalid(
+    db: &mut SqliteConnection,
+    id: &str,
+    rev: i64,
+    protocol: Protocol,
+) -> Result<()> {
+    let bindings=sqlx::query_as::<_,(String,String,Option<String>,i64,bool,Option<sqlx::types::Json<Vec<String>>>,Option<bool>)>(
+        "SELECT b.agent_id,b.model,b.effort,b.destination_revision,
+         EXISTS(SELECT 1 FROM eligible_models e WHERE e.connection_id=b.connection_id AND e.model=b.model),m.levels,m.verified
+         FROM portable_bindings b LEFT JOIN model_capabilities m ON m.connection_id=b.connection_id AND
+         m.destination_revision=b.destination_revision AND m.model=b.model WHERE b.connection_id=? AND b.enabled")
+        .bind(id).fetch_all(&mut *db).await?;
+    for (agent, model, effort, destination, eligible, levels, verified) in bindings {
+        let effective = capabilities::resolve(
+            protocol,
+            &model,
+            levels
+                .as_ref()
+                .zip(verified)
+                .map(|(l, v)| (l.as_slice(), v)),
+        );
+        let reason = if destination != rev {
+            Some(BindingWithdrawal::DestinationChanged)
+        } else if !eligible {
+            Some(BindingWithdrawal::ModelWithdrawn)
+        } else if effort.is_some_and(|v| !effective.levels.contains(&v)) {
+            Some(BindingWithdrawal::EffortWithdrawn)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            // Retain the selected effort; the owner, not a refresh, decides whether to reactivate.
+            sqlx::query("UPDATE portable_bindings SET enabled=0,invalidated_reason=? WHERE agent_id=? AND enabled")
+                .bind(reason.cause()).bind(agent)
+                .execute(&mut *db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod publication_tests;

@@ -276,10 +276,9 @@ async function exerciseRunnerSettings() {
 async function exerciseToolSettings() {
   const area = page.getByRole('region', { name: 'Tool permissions' });
   const button = (name: string) => area.getByRole('button', { name, exact: true });
-  await expect.element(button('Allow native execution for this agent')).toBeDisabled();
-  await button('Allow native execution for this installation').click();
-  await button('Allow native execution for this agent').click();
-  await expect.element(button('Disable native execution for this agent')).toBeEnabled();
+  await expect.element(button('Authorize native runtime')).toBeDisabled();
+  await expect.element(area.getByRole('combobox', { name: 'Enrolled runner' })).toBeVisible();
+  await expect.element(button('Revoke native runtime')).not.toBeInTheDocument();
 }
 
 async function exerciseModelSettings() {

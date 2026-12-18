@@ -8,6 +8,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestConte
 #[derive(Clone)]
 pub struct Identity {
     pub pool: sqlx::SqlitePool,
+    pub portable: Option<std::sync::Arc<crate::portable::Host>>,
 }
 
 fn tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
@@ -70,12 +71,12 @@ impl ServerHandler for Identity {
         let mut tools = vec![
             tool(
                 "tool_policy_read",
-                "Read owner tool permissions and installation limits",
+                "Read owner-reviewed runtime identity scopes and ticket restrictions",
                 serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             ),
             tool(
                 "tool_policy_write",
-                "Set one agent's permissions or limit an installation or ticket as the owner",
+                "As owner, authorize or revoke native side effects for an enrolled runner and named agent, or restrict a ticket",
                 crate::tool_policy::schema(),
             ),
             tool(
@@ -114,7 +115,27 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Direction>(
                 "ticket_direction",
-                "Resolve or forward your claimed clarification one step",
+                "Resolve or forward your claimed clarification on its origin. Use the expectedAttemptId and clarificationId from the trusted linkedOwnerReply instruction, with a fresh operationId. For an owner reply, resolve imports the latest saved response; do not infer a decision or read the linked ticket.",
+            ),
+            typed_tool::<crate::tickets::OwnerClarificationAnswer>(
+                "ticket_clarification_answer",
+                "As owner, answer one named direct brief question on its original ticket. Ordinary chat does not clear a wait.",
+            ),
+            typed_tool::<crate::tickets::TicketStart>(
+                "ticket_start",
+                "Select one currently ready occurrence for an agent in Manual mode. Does not claim the ticket or authorize any native side effect.",
+            ),
+            tool(
+                "agent_start_mode_read",
+                "Read the current per-agent Start mode as owner",
+                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"}},"required":["agentId"],"additionalProperties":false}),
+            ),
+            tool(
+                "agent_start_mode_write",
+                "Set Automatic or Manual for one agent as owner, without changing execution authority",
+                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"},
+                "expectedRevision":{"type":"integer","minimum":0},"mode":{"enum":["automatic","manual"]}},
+                "required":["agentId","operationId","expectedRevision","mode"],"additionalProperties":false}),
             ),
             typed_tool::<crate::tickets::ClarificationClaim>(
                 "ticket_clarification_claim",
@@ -218,6 +239,22 @@ impl ServerHandler for Identity {
                 serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"credentialId":{"type":"string","format":"uuid"}},"required":["agentId","credentialId"],"additionalProperties":false}),
             ),
         ];
+        if context
+            .extensions
+            .get::<Parts>()
+            .and_then(|p| p.extensions.get::<Principal>())
+            .is_some_and(|p| !matches!(p, Principal::Owner { .. }))
+        {
+            tools.retain(|tool| {
+                !matches!(
+                    tool.name.as_ref(),
+                    "agent_start_mode_read"
+                        | "agent_start_mode_write"
+                        | "ticket_clarification_answer"
+                        | "ticket_start"
+                )
+            });
+        }
         if let Some(scope) = context
             .extensions
             .get::<Parts>()
@@ -315,7 +352,42 @@ impl ServerHandler for Identity {
                 }
                 let edit = rmcp::handler::server::tool::parse_json_object(args)
                     .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
-                providers::write(&self.pool, principal, operation, edit).await
+                providers::write(
+                    &self.pool,
+                    self.portable.as_deref(),
+                    principal,
+                    operation,
+                    edit,
+                )
+                .await
+            };
+            return Ok(CallToolResult::structured(
+                result.map_err(|e| ErrorData::invalid_params(e.0, None))?,
+            )
+            .into());
+        }
+        if matches!(
+            request.name.as_ref(),
+            "agent_start_mode_read" | "agent_start_mode_write"
+        ) {
+            let mut args = request.arguments.unwrap_or_default();
+            let invalid = || ErrorData::invalid_params("invalid-input", None);
+            let agent = args
+                .remove("agentId")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(invalid)?;
+            let result = if request.name == "agent_start_mode_read" {
+                if !args.is_empty() {
+                    return Err(invalid());
+                }
+                crate::tickets::start::read_mode(&self.pool, principal, &agent).await
+            } else {
+                let input: crate::tickets::start::ModeEdit =
+                    rmcp::handler::server::tool::parse_json_object(args).map_err(|_| invalid())?;
+                let mut op = operation.clone();
+                op.parent_id = Some(op.id.clone());
+                op.id = input.operation_id.to_string();
+                crate::tickets::start::edit_mode(&self.pool, principal, &agent, input, &op).await
             };
             return Ok(CallToolResult::structured(
                 result.map_err(|e| ErrorData::invalid_params(e.0, None))?,
@@ -337,6 +409,8 @@ impl ServerHandler for Identity {
             | "ticket_clarify"
             | "ticket_clarification_claim"
             | "ticket_direction"
+            | "ticket_clarification_answer"
+            | "ticket_start"
             | "ticket_progress"
             | "ticket_submit"
             | "ticket_review_start"
@@ -596,9 +670,10 @@ fn provider_schema() -> serde_json::Value {
         "harness":{"enum":["claude","codex"]},"connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
         "effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},
         "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
-        "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"}
+        "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"},
+        "startMode":{"enum":["automatic","manual"]},"expectedStartModeRevision":{"type":"integer","minimum":0}
         },"required":["kind","operationId","expectedRevision"],"oneOf":[
-            {"required":["agentId","model","connectionId","maxTurns","seconds","enabled"],"properties":{"kind":{"const":"direct"},"agentId":{},"model":{},"connectionId":{},"maxTurns":{},"seconds":{},"enabled":{},"effort":{},"operationId":{},"expectedRevision":{}},"additionalProperties":false},
+            {"required":["agentId","model","connectionId","maxTurns","seconds"],"properties":{"kind":{"const":"direct"},"agentId":{},"model":{},"connectionId":{},"maxTurns":{},"seconds":{},"enabled":{},"effort":{},"operationId":{},"expectedRevision":{},"startMode":{},"expectedStartModeRevision":{}},"additionalProperties":false},
             {"required":["agentId"],"properties":{"kind":{"enum":["binding","off"]}}},
             {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}},
             {"required":["connectionId","model"],"properties":{"kind":{"const":"price"}},

@@ -18,12 +18,14 @@ import {
   WorkProgressSchema,
 } from '../features/tickets/ticket';
 import { request, AccessFailure, unconfirmedWrite } from './api';
+import { Readiness } from './start';
 
 const summary = TicketSchema;
 const detail = z
   .object({
     ticket: summary,
     progress: WorkProgressSchema.exactOptional(),
+    readiness: Readiness.nullish(),
     assistanceRequests: z.array(AssistanceRequestSchema),
     deliveries: z.array(DeliveredAnswerSchema),
     revisions: z.array(TicketRevisionSchema),
@@ -51,11 +53,14 @@ const detail = z
       activities.length === ticket.activityCount &&
       activities.every((a, i) => a.ticketId === ticket.id && a.sequence === i + 1),
   );
-const pendingSchema = z.strictObject({
-  operationId: z.uuid(),
-  ticketKey: TicketKeySchema.nullable(),
-  body: z.string().trim().min(1),
-});
+const pendingSchema = z
+  .strictObject({
+    operationId: z.uuid(),
+    ticketKey: TicketKeySchema.nullable(),
+    body: z.string().trim().min(1),
+    clarificationId: TicketClarificationSchema.shape.id.optional(),
+  })
+  .refine((input) => !input.clarificationId || input.ticketKey !== null);
 export type PendingTicket = z.infer<typeof pendingSchema>;
 
 export async function listTickets(boardId?: string) {
@@ -76,7 +81,7 @@ export function readTicket(key: string) {
 }
 
 function submitTicket(input: PendingTicket) {
-  const { ticketKey, operationId, body } = input;
+  const { ticketKey, operationId, body, clarificationId } = input;
   const result = detail
     .safeExtend({ outcome: z.enum(['committed', 'replayed']), messageId: z.string() })
     .refine(
@@ -89,6 +94,21 @@ function submitTicket(input: PendingTicket) {
             m.body === body &&
             m.actor.kind === 'owner',
         ),
+    );
+  if (ticketKey && clarificationId)
+    return request(
+      '/api/tickets/' + ticketKey + '/clarification_answer',
+      result
+        .safeExtend({ clarificationId: z.literal(clarificationId) })
+        .refine((value) =>
+          value.clarifications.some(
+            (c) =>
+              c.id === clarificationId &&
+              c.status === 'resolved' &&
+              c.resolution?.sourceMessageId === value.messageId,
+          ),
+        ),
+      { operationId, clarificationId, body },
     );
   return request(ticketKey ? '/api/tickets/' + ticketKey + '/messages' : '/api/tickets', result, {
     operationId,
@@ -186,7 +206,9 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
         setSendError(
           error.code === 'operation-id-conflict'
             ? 'The operation was already used. Check the conversation before sending again.'
-            : 'Hive rejected this message. Check your access and message size.',
+            : input.clarificationId
+              ? 'Hive could not accept that answer. Refresh and check whether the question is still open.'
+              : 'Hive rejected this message. Check your access and message size.',
         );
       }
     } finally {

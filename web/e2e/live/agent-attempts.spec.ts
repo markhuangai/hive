@@ -47,7 +47,7 @@ runtimeTest(
   'cancel, reconcile a lost receipt and retry through Rowan’s real conversation and submission',
   async ({ page, live, runner }) => {
     runtimeTest.setTimeout(75_000);
-    await company(page, live);
+    const c = await company(page, live);
     await page.goto(live.url);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const history = page.getByRole('region', { name: 'Run history' });
@@ -87,9 +87,9 @@ runtimeTest(
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
     await priceClaude(page);
-    await enrollNative(page, live, runner, 'claude');
+    const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
-    await approveNative(page);
+    await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
@@ -156,9 +156,9 @@ runtimeTest(
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
     await priceClaude(page);
-    await enrollNative(page, live, runner, 'claude');
+    const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
-    await approveNative(page);
+    await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
@@ -166,7 +166,7 @@ runtimeTest(
     await button('Save provider settings').click();
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
     runner.stopWorker();
-    await enrollNative(page, live, runner, 'claude', 'Replacement');
+    const replacement = await enrollNative(page, live, runner, 'claude', 'Replacement');
     const latest = async () => {
       const response = await page.request.get(live.url + '/api/runtime');
       const data = z
@@ -187,6 +187,8 @@ runtimeTest(
       agentId: c.ids.Ben,
       expectedRevision: (await settings(page, live)).revision,
     });
+    expect(await runner.calls()).toHaveLength(1);
+    await approveNative(page, live, replacement, c.ids.Rowan, 'claude');
     await button('Retry work').click();
     await expect.poll(latest, { timeout: 20_000 }).toBe('failed');
     await button('Refresh runs').click();

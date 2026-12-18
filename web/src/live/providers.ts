@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import { CompanyIdSchema } from '../features/organization/company';
 import { AccessFailure, request } from './api';
+import type { OptionalStartModeEdit } from './start';
 
 const Revision = z.int().nonnegative();
 const Id = z.uuid();
@@ -99,6 +100,7 @@ export const CatalogSchema = z
           auth: z.enum(['bearer', 'x-api-key']),
           allowedModels: z.array(z.string()),
           models: z.array(z.string()).nullable(),
+          eligibleModels: z.array(Name).max(4096).optional(),
         }),
       )
       .optional(),
@@ -117,7 +119,13 @@ export const CatalogSchema = z
         }),
       )
       .optional(),
-    capabilities: z.array(Match.extend({ levels: z.array(Effort), verified: z.boolean() })),
+    capabilities: z.array(
+      Match.extend({
+        levels: z.array(Effort),
+        verified: z.boolean(),
+        source: z.enum(['provider', 'known-model', 'unknown-model', 'needs-refresh']).optional(),
+      }),
+    ),
     prices: z.array(
       Match.extend({
         catalog: Quote.nullable(),
@@ -162,7 +170,7 @@ export type Effort = z.infer<typeof Effort>;
 type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { value: string };
 export type ProviderChange =
   | { kind: 'file'; removeId: string }
-  | {
+  | ({
       kind: 'file';
       id: string | null;
       name: string;
@@ -171,11 +179,11 @@ export type ProviderChange =
       apiKey?: string;
       auth: PortableAuth;
       allowedModels: string[];
-    }
-  | ({ kind: 'direct' } & Pick<
-      Binding,
-      'agentId' | 'connectionId' | 'model' | 'effort' | 'enabled' | 'maxTurns' | 'seconds'
-    >)
+    } & (
+      { previewReceipt: string; draftId?: string } | { previewReceipt?: never; draftId?: never }
+    ))
+  | ({ kind: 'direct'; enabled?: boolean } & OptionalStartModeEdit &
+      Pick<Binding, 'agentId' | 'connectionId' | 'model' | 'effort' | 'maxTurns' | 'seconds'>)
   | ({ kind: 'connection'; key?: NewKey } & Omit<Connection, 'revision' | 'destinationRevision'>)
   | { kind: 'remove' | 'revoke'; id: string }
   | { kind: 'key' | 'environment'; key: NewKey }
@@ -190,13 +198,13 @@ export type ProviderChange =
     }
   | { kind: 'grant'; id: string; agentId: AgentId; grant: boolean }
   | { kind: 'approve'; id: string; connectionId: string; destinationRevision: number }
-  | ({ kind: 'binding' } & Omit<Binding, 'reason' | 'destinationRevision'>)
+  | ({ kind: 'binding' } & OptionalStartModeEdit & Omit<Binding, 'reason' | 'destinationRevision'>)
   | { kind: 'support'; connectionId: string; model: string; levels: Effort[] }
   | ({ kind: 'price'; connectionId: string; model: string } & (
       { quoteId: string } | { rates: z.infer<typeof TextRates> } | { reset: true }
     ))
   | { kind: 'off'; agentId: AgentId };
-export type SaveProvider = (change: ProviderChange) => Promise<boolean>;
+export type SaveProvider = (change: ProviderChange, expectedRevision?: number) => Promise<boolean>;
 
 export function approved(key: ProviderKey, connection: Connection) {
   return key.approved.some(
@@ -290,15 +298,24 @@ const PortableIDs = z
   .max(4096)
   .refine((ids) => new Set(ids).size === ids.length);
 
-export function discoverPortable(input: Discovery) {
+export type PreviewHandle = { previewReceipt: string; draftId?: string };
+export type PortableListing = { models: string[]; revision: number } & (
+  PreviewHandle | { previewReceipt?: never; draftId?: never }
+);
+
+export function discoverPortable(input: Discovery): Promise<PortableListing> {
   const preview = 'draft' in input;
-  const revision = input.expectedRevision + (preview ? 0 : 1);
+  const result = {
+    models: PortableIDs,
+    revision: z.literal(input.expectedRevision + (preview ? 0 : 1)),
+  };
+  if (!preview) return request('/api/providers/discover', z.strictObject(result), input);
+  const withHandle = { ...result, previewReceipt: z.uuid() };
   return request(
     '/api/providers/discover',
-    z.strictObject({
-      models: PortableIDs,
-      revision: z.literal(revision),
-    }),
+    input.draft.id
+      ? z.strictObject(withHandle)
+      : z.strictObject({ ...withHandle, draftId: z.uuid() }),
     input,
   );
 }

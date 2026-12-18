@@ -1,0 +1,675 @@
+// All credentials/configuration are synthetic. No socket or provider is used by these cases.
+// The browser tests exercise real listing GETs; here the same Post-GET cache boundary is
+// populated directly so we can deterministically exercise both crash/settlement windows.
+use super::*;
+use crate::{api::Principal, organization};
+use std::os::unix::fs::PermissionsExt;
+
+mod readiness;
+
+const MODEL: &str = "claude-opus-4-7";
+const EXTRA: &str = "other-fixture-model";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    pool: SqlitePool,
+    host: Host,
+    owner: String,
+    op: Operation,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, format!("portal:\n  secret: {}\n", Uuid::new_v4())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let pool = db::open(&dir.path().join("db")).await.unwrap();
+        let op = Operation::new("fixture".into(), None, "fixture", "capability-publication");
+        let host = Host::new(Settings::load(&path).unwrap(), None).unwrap();
+        initialize(&pool, Some(&host), true, &op).await.unwrap();
+        let owner: String = sqlx::query_scalar("SELECT owner_id FROM owners")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        organization::setup(
+            &pool,
+            &Principal::Owner {
+                owner_id: owner.clone(),
+            },
+            organization::SetupInput {
+                operation_id: Uuid::new_v4(),
+                company_name: "Fixture".into(),
+                root_manager_name: "Root".into(),
+            },
+            &op,
+        )
+        .await
+        .unwrap();
+        Self {
+            dir,
+            path,
+            pool,
+            host,
+            owner,
+            op,
+        }
+    }
+    fn provider(&self) -> Upstream {
+        Upstream {
+            name: "Fixture".into(),
+            protocol: Protocol::Messages,
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: "fixture-capability-key".into(),
+            auth: Some(Auth::XApiKey),
+            allowed_models: vec![MODEL.into()],
+        }
+    }
+    async fn revision(&self) -> i64 {
+        sqlx::query_scalar("SELECT revision FROM hive_runtime")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+    async fn request(&self, id: Option<Uuid>, evidence: Option<Vec<Observation>>) -> Value {
+        let p = self.provider();
+        let revision = self.revision().await;
+        let mut value = json!({"id":id,"operationId":Uuid::new_v4(),"expectedRevision":revision,"name":p.name,
+            "protocol":p.protocol,"baseUrl":p.base_url,"auth":p.auth,"apiKey":p.api_key,"allowedModels":p.allowed_models});
+        if let Some(rows) = evidence {
+            let draft = id.is_none().then(Uuid::new_v4);
+            let scope = PreviewScope {
+                owner: self.owner.clone(),
+                id: id.map(|v| v.to_string()),
+                draft,
+                revision,
+                verifier: p.verifier_for(""),
+            };
+            let handle = self
+                .host
+                .previews
+                .lock()
+                .unwrap()
+                .record(scope, rows, Instant::now())
+                .unwrap();
+            value["previewReceipt"] = json!(handle);
+            if let Some(draft) = draft {
+                value["draftId"] = json!(draft);
+            }
+        }
+        value
+    }
+    async fn save(&self, value: &Value) -> Result<Value> {
+        self.host
+            .save(
+                &self.pool,
+                serde_json::from_value(value.clone()).unwrap(),
+                &self.op,
+                &self.owner,
+            )
+            .await
+    }
+    async fn id(&self) -> Uuid {
+        let id: String = sqlx::query_scalar("SELECT connection_id FROM portable_providers")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        Uuid::parse_str(&id).unwrap()
+    }
+    async fn stored(&self) -> Vec<(String, String, bool)> {
+        sqlx::query_as("SELECT model,levels,verified FROM model_capabilities ORDER BY model")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+    async fn restart(&mut self) {
+        self.host = Host::new(Settings::load(&self.path).unwrap(), None).unwrap();
+        initialize(&self.pool, Some(&self.host), false, &self.op)
+            .await
+            .unwrap();
+    }
+}
+
+fn high(id: &str) -> Observation {
+    Observation::from_provider(
+        id.into(),
+        Some(json!({"effort":{"supported":true,"high":{"supported":true}}})),
+    )
+}
+fn refused() -> Observation {
+    Observation::from_provider(MODEL.into(), Some(json!({"effort":{"supported":false}})))
+}
+
+// Pure policy check: synthetic labels and markers only. Neither the provider nor
+// a transport is contacted. A legacy DB's claim of eligibility is not sufficient.
+#[test]
+fn offline_models_and_binding_diagnostics_require_a_safe_published_identity() {
+    const STORED: &str = "fixture-stored-marker";
+    const OTHER: &str = "fixture-other-marker";
+    const PORTAL: &str = "fixture-portal-marker";
+    const DRAFT: &str = "fixture-draft-marker";
+    let source = |name: &str, key: &str, models: Vec<String>| Upstream {
+        name: name.into(),
+        protocol: Protocol::Messages,
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: key.into(),
+        auth: None,
+        allowed_models: models,
+    };
+    let mut doc = Document {
+        portal: Portal {
+            secret: PORTAL.into(),
+        },
+        logging: Logging::default(),
+        providers: vec![
+            source("fixture", STORED, vec![MODEL.into()]),
+            source("other", OTHER, vec![EXTRA.into()]),
+        ],
+    };
+    let proof = doc.providers[0].verifier();
+    let yaml = serde_saphyr::to_string(&doc).unwrap();
+    let safe = Document::parse(&yaml).unwrap();
+    assert!(safe.permits_model_log("fixture", &proof, MODEL));
+    assert!(!safe.permits_model_log("fixture", &[0; 32], MODEL));
+    assert!(!safe.permits_model_log("different-destination", &proof, MODEL));
+    assert!(!safe.permits_model_log("fixture", &proof, EXTRA));
+
+    for marker in [STORED, OTHER, PORTAL] {
+        let withheld = format!("fixture.{marker}");
+        doc.providers[0].allowed_models.push(withheld.clone());
+        let yaml = serde_saphyr::to_string(&doc).unwrap();
+        assert_eq!(
+            Document::parse(&yaml).err().as_deref(),
+            Some("model-credential-echo")
+        );
+        // Independently refuse a persisted label even if it matches the exact
+        // prior verifier and the document used to admit it.
+        assert!(!doc.permits_model_log("fixture", &proof, &withheld));
+        doc.providers[0].allowed_models.pop();
+    }
+    let privacy = safe.known_secrets(Some(DRAFT));
+    let report =
+        |label: String| ModelReport(label, vec![], Declaration::Omitted, "unknown-model", vec![]);
+    let mut rows = ModelCapture::new(
+        [STORED, OTHER, PORTAL, DRAFT]
+            .into_iter()
+            .map(|marker| report(format!("fixture.{marker}")))
+            .chain([report(MODEL.into())]),
+        |label| privacy.permits_model(label),
+    );
+    assert!(!privacy.permits_host(&format!("prefix.{}.test", OTHER.to_uppercase())));
+    assert!(privacy.permits_host("provider.fixture.test"));
+    assert_eq!((rows.visible, rows.omitted, rows.parts.len()), (1, 4, 1));
+    let payload = &rows.parts[0];
+    assert_eq!(
+        serde_json::from_str::<Value>(payload).unwrap(),
+        json!([[MODEL, [], "omitted", "unknown-model", []]])
+    );
+    assert!(
+        [STORED, OTHER, PORTAL, DRAFT]
+            .iter()
+            .all(|marker| !payload.contains(*marker))
+    );
+    rows.withhold_all();
+    assert_eq!((rows.visible, rows.omitted, rows.parts.len()), (0, 5, 0));
+}
+
+#[tokio::test]
+async fn optional_diagnostics_omit_when_the_file_or_settings_lock_is_unverified() {
+    let f = Fixture::new().await;
+    let p = f.provider();
+    assert_eq!(
+        f.host.diagnostic_fields([Some(MODEL), Some(EXTRA)]),
+        [Some(MODEL), Some(EXTRA)]
+    );
+    let target = f.host.diagnostic_target(&p, true).unwrap();
+    assert_eq!(target.host.as_deref(), Some("127.0.0.1"));
+    {
+        let _writer = f.host.settings.write().await;
+        assert_eq!(f.host.diagnostic_fields([Some(MODEL)]), [None]);
+        let target = f.host.diagnostic_target(&p, true).unwrap();
+        assert!(target.host.is_none());
+        assert_eq!(target.omitted, Some("configuration-unverified"));
+    }
+    let contents = std::fs::read_to_string(&f.path).unwrap();
+    std::fs::write(
+        &f.path,
+        format!("{contents}\n# changed outside this process\n"),
+    )
+    .unwrap();
+    assert_eq!(f.host.diagnostic_fields([Some(MODEL)]), [None]);
+    assert!(f.host.diagnostic_target(&p, true).unwrap().host.is_none());
+}
+
+#[tokio::test]
+async fn selected_receipt_only_same_file_replay_and_rotation() {
+    let mut f = Fixture::new().await;
+    let disk = std::fs::read(&f.path).unwrap();
+    let add = f.request(None, Some(vec![high(MODEL), high(EXTRA)])).await;
+    assert_eq!(std::fs::read(&f.path).unwrap(), disk);
+    assert!(f.stored().await.is_empty());
+    let mut stale = add.clone();
+    stale["draftId"] = json!(Uuid::new_v4());
+    assert_eq!(f.save(&stale).await.unwrap_err().0, "preview-expired");
+    assert!(f.stored().await.is_empty());
+    let saved = f.save(&add).await.unwrap();
+    assert_eq!(
+        f.stored().await,
+        [(MODEL.into(), r#"["high"]"#.into(), true)]
+    );
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>("SELECT discovered FROM portable_providers")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.restart().await;
+    assert_eq!(f.save(&add).await.unwrap(), saved);
+    let id = f.id().await;
+    let same_file = f.request(Some(id), Some(vec![refused()])).await;
+    let original_file = std::fs::read(&f.path).unwrap();
+    let mut changed_key = same_file.clone();
+    changed_key["apiKey"] = json!("rotated-fixture-key");
+    assert_eq!(f.save(&changed_key).await.unwrap_err().0, "preview-expired");
+    let saved = f.save(&same_file).await.unwrap();
+    assert_eq!(std::fs::read(&f.path).unwrap(), original_file);
+    assert_eq!(f.stored().await, [(MODEL.into(), "[]".into(), true)]);
+    let omitted = f
+        .request(
+            Some(id),
+            Some(vec![Observation::from_provider(MODEL.into(), None)]),
+        )
+        .await;
+    f.save(&omitted).await.unwrap();
+    assert_eq!(f.stored().await, [(MODEL.into(), "[]".into(), true)]);
+    f.restart().await;
+    assert_eq!(f.save(&same_file).await.unwrap(), saved);
+    let before = f.request(Some(id), Some(vec![high(MODEL)])).await;
+    let no_evidence = f.request(Some(id), None).await;
+    f.save(&no_evidence).await.unwrap();
+    let mut rebased = before.clone();
+    rebased["expectedRevision"] = json!(f.revision().await);
+    assert_eq!(f.save(&before).await.unwrap_err().0, "stale-revision");
+    assert_eq!(f.save(&rebased).await.unwrap_err().0, "preview-expired");
+    let mut rotated = f.request(Some(id), None).await;
+    rotated["apiKey"] = json!("another-fixture-key");
+    f.save(&rotated).await.unwrap();
+    let current:i64=sqlx::query_scalar("SELECT count(*) FROM model_capabilities m JOIN provider_connections c ON c.id=m.connection_id AND c.destination_revision=m.destination_revision")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(
+        current, 0,
+        "a key rotation without new evidence must not copy an old result"
+    );
+}
+
+#[tokio::test]
+async fn explicit_save_confirms_only_the_observed_pick_without_growing_a_full_listing() {
+    const NOT_SEEN: &str = "allowed-but-not-observed";
+    const NOT_SELECTED: &str = "observed-but-not-allowed";
+    let discovered = std::iter::once(MODEL.to_owned())
+        .chain((1..capabilities::MAX_MODELS).map(|i| format!("prior-fixture-model-{i}")))
+        .collect::<Vec<_>>();
+    let raw = discovered.iter().map(String::as_str).collect::<Vec<_>>();
+    for same_file in [true, false] {
+        let f = Fixture::new().await;
+        let before = if same_file {
+            json!([MODEL, EXTRA, NOT_SEEN])
+        } else {
+            json!([MODEL, NOT_SEEN])
+        };
+        let mut initial = f.request(None, None).await;
+        initial["allowedModels"] = before.clone();
+        f.save(&initial).await.unwrap();
+        let connection = f.id().await;
+        let id = connection.to_string();
+        let mut db = f.pool.acquire().await.unwrap();
+        replace_discovered(&mut db, &id, &raw).await.unwrap();
+        drop(db);
+        let eligible = async |model: &str| {
+            let mut db = f.pool.acquire().await.unwrap();
+            allowed(&mut db, &id, model).await.unwrap()
+        };
+        assert!(eligible(MODEL).await);
+        assert!(!eligible(EXTRA).await);
+
+        let evidence = || Some(vec![high(EXTRA), high(NOT_SELECTED)]);
+        let mut stale = f.request(Some(connection), evidence()).await;
+        stale["allowedModels"] = json!([MODEL, EXTRA, NOT_SEEN]);
+        let mut manual = f.request(Some(connection), None).await;
+        manual["allowedModels"] = before.clone();
+        f.save(&manual).await.unwrap();
+        assert!(
+            !eligible(EXTRA).await,
+            "manual save must not infer presence"
+        );
+        assert_eq!(f.save(&stale).await.unwrap_err().0, "stale-revision");
+        stale["expectedRevision"] = json!(f.revision().await);
+        assert_eq!(f.save(&stale).await.unwrap_err().0, "preview-expired");
+        assert!(f.stored().await.is_empty());
+
+        let previous_file = std::fs::read(&f.path).unwrap();
+        let revision = f.revision().await;
+        let mut selection = f.request(Some(connection), evidence()).await;
+        selection["allowedModels"] = json!([MODEL, EXTRA, NOT_SEEN]);
+        assert_eq!(f.revision().await, revision);
+        assert_eq!(std::fs::read(&f.path).unwrap(), previous_file);
+        assert!(
+            !eligible(EXTRA).await,
+            "preview must not change eligibility"
+        );
+        f.save(&selection).await.unwrap();
+        assert_eq!(std::fs::read(&f.path).unwrap() == previous_file, same_file);
+        assert!(eligible(MODEL).await);
+        assert!(eligible(EXTRA).await);
+        assert!(!eligible(NOT_SELECTED).await);
+        assert!(!eligible(NOT_SEEN).await);
+        assert_eq!(
+            f.stored().await,
+            [(EXTRA.into(), r#"["high"]"#.into(), true)]
+        );
+        let principal = Principal::Owner {
+            owner_id: f.owner.clone(),
+        };
+        let catalog = providers::read(&f.pool, &principal).await.unwrap();
+        assert_eq!(catalog["configured"][0]["models"], json!(&discovered));
+        assert_eq!(
+            catalog["configured"][0]["eligibleModels"],
+            json!([MODEL, EXTRA])
+        );
+
+        let agent: String = sqlx::query_scalar("SELECT root_agent_id FROM companies")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        let binding = serde_json::from_value(json!({
+            "operationId":Uuid::new_v4(),"expectedRevision":f.revision().await,"kind":"direct",
+            "agentId":agent,"connectionId":connection,"model":EXTRA,"effort":"high","seconds":30,"maxTurns":2,
+        })).unwrap();
+        providers::write(&f.pool, Some(&f.host), &principal, &f.op, binding)
+            .await
+            .unwrap();
+
+        if same_file {
+            let mut remove = f.request(Some(connection), None).await;
+            remove["allowedModels"] = json!([MODEL, NOT_SEEN]);
+            f.save(&remove).await.unwrap();
+            let mut readd = f.request(Some(connection), None).await;
+            readd["allowedModels"] = json!([MODEL, EXTRA, NOT_SEEN]);
+            f.save(&readd).await.unwrap();
+        } else {
+            let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            replace_discovered(&mut tx, &id, &raw).await.unwrap();
+            let dest: i64 = sqlx::query_scalar(
+                "SELECT destination_revision FROM provider_connections WHERE id=?",
+            )
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            stop_invalid(&mut tx, &id, dest, Protocol::Messages)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert!(
+            !eligible(EXTRA).await,
+            "a newer withdrawal supersedes selected confirmation"
+        );
+        assert!(eligible(MODEL).await);
+        let catalog = providers::read(&f.pool, &principal).await.unwrap();
+        assert_eq!(catalog["bindings"][0]["enabled"], false);
+        assert_eq!(catalog["configured"][0]["models"], json!(&discovered));
+        assert_eq!(catalog["configured"][0]["eligibleModels"], json!([MODEL]));
+        for query in [
+            "SELECT count(*) FROM runtime_authorizations",
+            "SELECT count(*) FROM runtime_attempts",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(query)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_only_publishes_the_receipt_evidence_if_its_exact_file_was_installed() {
+    let mut f = Fixture::new().await;
+    let add = f.request(None, Some(vec![high(MODEL)])).await;
+    f.save(&add).await.unwrap();
+    let id = f.id().await;
+    {
+        let mut db = f.pool.acquire().await.unwrap();
+        replace_discovered(&mut db, &id.to_string(), &[MODEL])
+            .await
+            .unwrap();
+    }
+    for published in [false, true] {
+        let live = Settings::load(&f.path).unwrap();
+        let mut next = live.document.clone();
+        next.providers[0].name = "Renamed fixture".into();
+        next.providers[0].allowed_models.push(EXTRA.into());
+        let p = &next.providers[0];
+        let mut staged = tempfile::NamedTempFile::new_in(f.dir.path()).unwrap();
+        staged
+            .write_all(serde_saphyr::to_string(&next).unwrap().as_bytes())
+            .unwrap();
+        staged.as_file().sync_all().unwrap();
+        let ino = staged.as_file().metadata().unwrap().ino() as i64;
+        let (_, stage) = staged.keep().unwrap();
+        let op = Uuid::new_v4().to_string();
+        let revision = f.revision().await + 1;
+        let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
+            .bind(&op)
+            .bind(revision)
+            .bind(vec![9u8; 32])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portable_pending VALUES(1,?,?,?,?)")
+            .bind(&op)
+            .bind(next.proof())
+            .bind(stage.file_name().unwrap().to_str().unwrap())
+            .bind(ino)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portable_pending_evidence(operation_id,provider_name,verifier,evidence,prior_connection_id) VALUES(?,?,?,?,?)")
+            .bind(&op).bind(&p.name).bind(p.verifier()).bind(sqlx::types::Json(vec![refused(), high(EXTRA)]))
+            .bind(id.to_string()).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            f.stored().await,
+            [(MODEL.into(), r#"["high"]"#.into(), true)],
+            "pending intent is not a publication"
+        );
+        if published {
+            std::fs::rename(&stage, &f.path).unwrap();
+        }
+        f.restart().await;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM provider_writes WHERE operation_id=?")
+                .bind(&op)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, if published { "committed" } else { "cancelled" });
+        assert_eq!(f.id().await, id);
+        assert_eq!(
+            f.stored().await[0].1,
+            if published { "[]" } else { r#"["high"]"# }
+        );
+        let mut db = f.pool.acquire().await.unwrap();
+        assert_eq!(
+            allowed(&mut db, &id.to_string(), EXTRA).await.unwrap(),
+            published
+        );
+        let raw: sqlx::types::Json<Vec<String>> =
+            sqlx::query_scalar("SELECT discovered FROM portable_providers")
+                .fetch_one(&mut *db)
+                .await
+                .unwrap();
+        assert_eq!(raw.0, [MODEL]);
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM portable_pending_evidence")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+        assert!(!stage.exists());
+    }
+}
+
+#[tokio::test]
+async fn binding_save_enables_by_default_and_keeps_off_and_mode_independent() {
+    let f = Fixture::new().await;
+    let mut add = f.request(None, Some(vec![high(MODEL), high(EXTRA)])).await;
+    add["allowedModels"] = json!([MODEL, EXTRA]);
+    f.save(&add).await.unwrap();
+    let id = f.id().await;
+    let agent: String = sqlx::query_scalar("SELECT root_agent_id FROM companies")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let principal = Principal::Owner {
+        owner_id: f.owner.clone(),
+    };
+    let submit = async |mut body: Value| {
+        body["operationId"] = json!(Uuid::new_v4());
+        body["expectedRevision"] = json!(f.revision().await);
+        providers::write(
+            &f.pool,
+            Some(&f.host),
+            &principal,
+            &f.op,
+            serde_json::from_value(body).unwrap(),
+        )
+        .await
+    };
+    let mut direct = json!({"kind":"direct","agentId":agent,"connectionId":id,"model":MODEL,"effort":"high","maxTurns":3,"seconds":30});
+    let mut first = direct.clone();
+    first["startMode"] = json!("manual");
+    first["expectedStartModeRevision"] = json!(0);
+    submit(first).await.unwrap();
+    let state = async || {
+        sqlx::query_as::<_,(String,Option<String>,bool,String,i64)>(
+            "SELECT b.model,b.effort,b.enabled,m.mode,m.revision FROM portable_bindings b JOIN agent_start_modes m USING(agent_id) WHERE b.agent_id=?"
+        ).bind(&agent).fetch_one(&f.pool).await.unwrap()
+    };
+    assert_eq!(
+        state().await,
+        (MODEL.into(), Some("high".into()), true, "manual".into(), 1)
+    );
+    direct["model"] = json!(EXTRA);
+    direct["enabled"] = json!(false);
+    submit(direct.clone()).await.unwrap();
+    assert!(!state().await.2);
+    // Provider settings alone never activate a binding that the owner stopped.
+    let mut unchanged = f.request(Some(id), None).await;
+    unchanged["allowedModels"] = json!([MODEL, EXTRA]);
+    f.save(&unchanged).await.unwrap();
+    assert!(!state().await.2);
+    let mut bad = direct.clone();
+    bad["model"] = json!(MODEL);
+    bad["startMode"] = json!("automatic");
+    bad["expectedStartModeRevision"] = json!(0);
+    assert_eq!(submit(bad).await.unwrap_err().0, "stale-revision");
+    assert_eq!(
+        state().await,
+        (EXTRA.into(), Some("high".into()), false, "manual".into(), 1)
+    );
+    direct.as_object_mut().unwrap().remove("enabled");
+    direct["model"] = json!(MODEL);
+    submit(direct.clone()).await.unwrap();
+    assert_eq!(
+        state().await,
+        (MODEL.into(), Some("high".into()), true, "manual".into(), 1)
+    );
+    let denied = f.request(Some(id), Some(vec![refused()])).await;
+    f.save(&denied).await.unwrap();
+    assert_eq!(
+        state().await,
+        (MODEL.into(), Some("high".into()), false, "manual".into(), 1)
+    );
+    assert_eq!(
+        submit(direct.clone()).await.unwrap_err().0,
+        "unsupported-effort"
+    );
+    direct["effort"] = Value::Null;
+    submit(direct).await.unwrap();
+    assert_eq!(
+        state().await,
+        (MODEL.into(), None, true, "manual".into(), 1)
+    );
+    submit(json!({"kind":"off","agentId":agent})).await.unwrap();
+    assert!(!state().await.2);
+}
+
+#[tokio::test]
+async fn effort_withdrawal_stays_distinct_from_intentional_off_until_a_valid_save() {
+    let f = Fixture::new().await;
+    let config = f.request(None, Some(vec![high(MODEL)])).await;
+    f.save(&config).await.unwrap();
+    let id = f.id().await;
+    let principal = Principal::Owner {
+        owner_id: f.owner.clone(),
+    };
+    let agent: String = sqlx::query_scalar("SELECT root_agent_id FROM companies")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let revision = f.revision().await;
+    let initial: providers::Edit = serde_json::from_value(json!({
+        "operationId":Uuid::new_v4(),"expectedRevision":revision,"kind":"direct","agentId":agent,
+        "connectionId":id,"model":MODEL,"effort":"high","seconds":30,"maxTurns":2,
+    }))
+    .unwrap();
+    providers::write(&f.pool, Some(&f.host), &principal, &f.op, initial)
+        .await
+        .unwrap();
+    {
+        let live = f.host.settings.read().await;
+        let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        install_selected(&mut tx, &live.document, &f.provider(), &[refused()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let catalog = providers::read(&f.pool, &principal).await.unwrap();
+    assert_eq!(catalog["bindings"][0]["enabled"], false);
+    assert_eq!(catalog["bindings"][0]["effort"], "high");
+    assert_eq!(
+        catalog["bindings"][0]["reason"],
+        "provider-effort-withdrawn"
+    );
+    let mut db = f.pool.acquire().await.unwrap();
+    let display = crate::tickets::start::readiness_for(&mut db, Some(&agent), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(display["status"], "invalid-binding");
+    assert_eq!(display["nextAction"], "review-binding");
+    assert_eq!(display["reason"], "provider-effort-withdrawn");
+    drop(db);
+    let off: providers::Edit = serde_json::from_value(json!({"operationId":Uuid::new_v4(),
+        "expectedRevision":f.revision().await,"kind":"off","agentId":agent}))
+    .unwrap();
+    providers::write(&f.pool, Some(&f.host), &principal, &f.op, off)
+        .await
+        .unwrap();
+    assert_eq!(
+        providers::read(&f.pool, &principal).await.unwrap()["bindings"][0]["reason"],
+        "automation-off"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_attempts")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}

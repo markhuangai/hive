@@ -755,3 +755,73 @@ for (const width of [1440, 768, 390]) {
     );
   });
 }
+
+test('Hive #79 system theme follows the OS from the first theme assignment until a saved choice', async ({
+  page,
+  live,
+}) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.addInitScript(() => {
+    const root = document;
+    const observer = new MutationObserver((records) => {
+      const changes = records.filter((item) => item.target === root.documentElement);
+      if (!changes.length) return;
+      const first = changes.at(1)?.oldValue ?? root.documentElement.dataset.theme;
+      if (!first) return;
+      root.documentElement.dataset.testFirstTheme = first;
+      observer.disconnect();
+    });
+    observer.observe(root, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-theme'],
+      attributeOldValue: true,
+    });
+  });
+  await page.goto(live.url);
+  const html = page.locator('html');
+  await expect(html).toHaveAttribute('data-test-first-theme', 'dark');
+  await expect(page.getByRole('button', { name: 'Light theme', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('hive:theme'))).toBeNull();
+
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  expect(await page.evaluate(() => localStorage.getItem('hive:theme'))).toBeNull();
+  await page.getByRole('button', { name: 'Dark theme', exact: true }).click();
+  await expect(html).toHaveAttribute('data-theme', 'dark');
+  expect(await page.evaluate(() => localStorage.getItem('hive:theme'))).toBe('dark');
+
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(html).toHaveAttribute('data-theme', 'dark');
+  await expect(page.getByRole('button', { name: 'Light theme', exact: true })).toBeVisible();
+  await page.reload();
+  await expect(html).toHaveAttribute('data-test-first-theme', 'dark');
+  await expect(page.getByRole('button', { name: 'Light theme', exact: true })).toBeVisible();
+});
+
+test('Hive #79 keeps a manual theme for the session when storage writes fail', async ({
+  page,
+  live,
+}) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.addInitScript(() => {
+    const write: unknown = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem')?.value;
+    if (typeof write !== 'function') throw new Error('Storage.setItem is unavailable');
+    Storage.prototype.setItem = function (this: Storage, key, value) {
+      if (key === 'hive:theme') throw new DOMException('Blocked for test', 'SecurityError');
+      Reflect.apply(write, this, [key, value]);
+    };
+  });
+  await page.goto(live.url);
+  const html = page.locator('html');
+  await expect(html).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('button', { name: 'Light theme', exact: true }).click();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  await expect(page.getByRole('button', { name: 'Dark theme', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('hive:theme'))).toBeNull();
+  await page.reload();
+  await expect(html).toHaveAttribute('data-theme', 'dark');
+});

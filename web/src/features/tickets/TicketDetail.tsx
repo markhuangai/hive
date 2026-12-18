@@ -10,7 +10,8 @@ import {
 import type { Organization } from '../organization/reporting';
 import type { BoardContext } from './board';
 import { formatRoute } from '../../routing';
-import type { WorkspaceKind } from '../../routing';
+import type { AttemptTarget, WorkspaceKind } from '../../routing';
+import { LinkedHandoff } from './LinkedHandoff';
 import type { Workspace } from '../../workspace/store';
 import {
   formatActorName,
@@ -23,6 +24,7 @@ import {
 } from './ticket';
 import { TicketPermission } from '../agents/ToolPermissions';
 import { RunHistory } from './RunHistory';
+import { WorkReadiness } from '../../live/WorkReadiness';
 import { HandoffFiles } from './HandoffFiles';
 import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
 
@@ -39,7 +41,7 @@ interface TicketDetailBaseProps {
   workspace: Workspace;
   selection: BoardContext;
   organization: Organization;
-  onOpenLinkedTicket: (ticketKey: TicketKey, sourceKey: TicketKey) => void;
+  onOpenLinkedTicket: (ticketKey: TicketKey, attempt?: AttemptTarget) => void;
   detail: TicketDetailRecord;
   activeActor: Actor;
   actionError: string | null;
@@ -238,6 +240,9 @@ export function TicketDetail(props: TicketDetailProps) {
           <div className="overview-main">
             <h2>Original request</h2>
             <p className="overview-body">{ticket.openingMessage}</p>
+            {activeActor.kind === 'owner' && detail.readiness && (
+              <WorkReadiness readiness={detail.readiness} />
+            )}
             <dl className="overview-facts">
               <div>
                 <dt>Opened</dt>
@@ -280,6 +285,14 @@ export function TicketDetail(props: TicketDetailProps) {
               ticketKey={ticket.key}
             />
             {ticket.kind === 'work' && <HandoffFiles key={ticket.key} ticketKey={ticket.key} />}
+            {ticket.escalationLink && activeActor.kind === 'owner' && (
+              <LinkedHandoff
+                link={ticket.escalationLink}
+                open={(key, attempt) => {
+                  props.onOpenLinkedTicket(key, attempt);
+                }}
+              />
+            )}
             <RunHistory ticketKey={ticket.key} organization={organization} />
             {ticket.brief && (
               <dl className="overview-facts">
@@ -320,7 +333,7 @@ export function TicketDetail(props: TicketDetailProps) {
                       onClick={(event) => {
                         if (detail.parent && isPlainLeftClick(event)) {
                           event.preventDefault();
-                          props.onOpenLinkedTicket(detail.parent.key, ticket.key);
+                          props.onOpenLinkedTicket(detail.parent.key);
                         }
                       }}
                     >
@@ -344,7 +357,7 @@ export function TicketDetail(props: TicketDetailProps) {
                             onClick={(event) => {
                               if (isPlainLeftClick(event)) {
                                 event.preventDefault();
-                                props.onOpenLinkedTicket(child.key, ticket.key);
+                                props.onOpenLinkedTicket(child.key);
                               }
                             }}
                           >
@@ -395,7 +408,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 className="btn"
                 onClick={() => {
                   if (ticket.escalationLink)
-                    props.onOpenLinkedTicket(ticket.escalationLink.ticketKey, ticket.key);
+                    props.onOpenLinkedTicket(ticket.escalationLink.ticketKey);
                 }}
               >
                 Return to {ticket.escalationLink.ticketKey}
@@ -417,8 +430,7 @@ export function TicketDetail(props: TicketDetailProps) {
                   <button
                     className="btn"
                     onClick={() => {
-                      if (c.ownerThreadTicketKey)
-                        props.onOpenLinkedTicket(c.ownerThreadTicketKey, ticket.key);
+                      if (c.ownerThreadTicketKey) props.onOpenLinkedTicket(c.ownerThreadTicketKey);
                     }}
                   >
                     Owner thread {c.ownerThreadTicketKey}
@@ -458,10 +470,7 @@ export function TicketDetail(props: TicketDetailProps) {
                                   onClick={(event) => {
                                     if (blocker.questionTicketKey && isPlainLeftClick(event)) {
                                       event.preventDefault();
-                                      props.onOpenLinkedTicket(
-                                        blocker.questionTicketKey,
-                                        ticket.key,
-                                      );
+                                      props.onOpenLinkedTicket(blocker.questionTicketKey);
                                     }
                                   }}
                                 >
@@ -513,10 +522,7 @@ export function TicketDetail(props: TicketDetailProps) {
                                   onClick={(event) => {
                                     if (clar.ownerThreadTicketKey && isPlainLeftClick(event)) {
                                       event.preventDefault();
-                                      props.onOpenLinkedTicket(
-                                        clar.ownerThreadTicketKey,
-                                        ticket.key,
-                                      );
+                                      props.onOpenLinkedTicket(clar.ownerThreadTicketKey);
                                     }
                                   }}
                                 >
@@ -571,7 +577,7 @@ export function TicketDetail(props: TicketDetailProps) {
                           onClick={(event) => {
                             if (isPlainLeftClick(event)) {
                               event.preventDefault();
-                              props.onOpenLinkedTicket(delivery.questionTicketKey, ticket.key);
+                              props.onOpenLinkedTicket(delivery.questionTicketKey);
                             }
                           }}
                         >

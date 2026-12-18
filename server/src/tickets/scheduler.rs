@@ -3,6 +3,7 @@ use crate::{
     db,
     providers::{self, Binding},
     runtime::Scope,
+    workers,
 };
 use sqlx::{Acquire, types::Json};
 
@@ -12,50 +13,70 @@ struct Candidate {
     id: String,
     ticket_key: String,
     age_order: i64,
+    occurrence: String,
+    mode: start::Mode,
+    mode_revision: i64,
+    selection_operation: Option<String>,
+    source_message: Option<String>,
 }
 
-async fn ready(db: &mut SqliteConnection) -> sqlx::Result<Vec<Candidate>> {
+async fn ready(db: &mut SqliteConnection, worker_id: &str) -> sqlx::Result<Vec<Candidate>> {
     sqlx::query_as(
         "WITH ranked AS (
-         SELECT a.actor,a.id,t.ticket_key,a.slot,
+         SELECT a.actor,a.id,t.ticket_key,a.slot,a.start_occurrence AS occurrence,
+           coalesce(m.mode,'automatic') AS mode,coalesce(m.revision,0) AS mode_revision,
+           (SELECT s.operation_id FROM manual_starts s WHERE s.action_id=a.id
+             AND s.agent_id=a.actor AND s.occurrence=a.start_occurrence AND s.mode_revision=m.revision) AS selection_operation,
+           a.followup_message_id AS source_message,
            row_number() OVER (ORDER BY a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS age_order,
            row_number() OVER (PARTITION BY a.actor,a.slot ORDER BY
                a.ready_ms,t.number,t.ticket_key,a.kind,a.id) AS priority
-         FROM ticket_actions a
+         FROM start_action_state a
          JOIN tickets t ON t.id=a.ticket_id
          JOIN effective_bindings b ON b.agent_id=a.actor AND b.enabled
          JOIN hive_runtime h ON NOT h.paused
          JOIN provider_connections c ON c.id=b.connection_id AND c.enabled
-         AND b.destination_revision=c.destination_revision
-         WHERE NOT EXISTS(SELECT 1 FROM portable_pending) AND (
-           EXISTS(SELECT 1 FROM eligible_models m WHERE m.connection_id=c.id AND m.model=b.model)
+           AND b.destination_revision=c.destination_revision
+         JOIN authorized_runtime_workers w ON w.agent_id=a.actor AND w.runner_id=? AND w.harness=b.harness
+         LEFT JOIN agent_start_modes m ON m.agent_id=a.actor
+         WHERE a.startable AND NOT EXISTS(SELECT 1 FROM portable_pending)
+           AND NOT EXISTS(SELECT 1 FROM runtime_ticket_blocks p WHERE p.ticket_key=t.ticket_key)
+           AND NOT EXISTS(SELECT 1 FROM runtime_attempts active
+              WHERE active.status IN ('starting','running','cancelling','uncertain')
+                AND ((a.slot IS NULL AND active.ticket_key=t.ticket_key)
+                  OR (a.slot IS NOT NULL AND active.agent_id=a.actor AND active.slot=a.slot)))
+           AND (a.slot IS NOT NULL OR (SELECT count(*) FROM ticket_actions held
+             WHERE held.actor=a.actor AND held.slot IS NOT NULL) < (SELECT coalesce(scale,1) FROM agents WHERE id=a.actor))
+           AND (m.mode IS NOT 'manual' OR EXISTS(SELECT 1 FROM manual_starts s
+              WHERE s.action_id=a.id AND s.agent_id=a.actor AND s.occurrence=a.start_occurrence AND s.mode_revision=m.revision))
+           AND (EXISTS(SELECT 1 FROM eligible_models m WHERE m.connection_id=c.id AND m.model=b.model)
            OR EXISTS(SELECT 1 FROM provider_keys k JOIN provider_approvals p ON p.key_id=k.id
              JOIN model_prices m ON m.connection_id=c.id AND m.destination_revision=c.destination_revision AND m.model=b.model
              WHERE k.id=b.key_id AND NOT k.revoked AND k.recovery_key_id=h.recovery_key_id
-             AND p.connection_id=c.id AND p.destination_revision=c.destination_revision
-             AND (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
-               SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=a.actor)))))
-         AND a.paused=0 AND (a.slot IS NULL OR (
-           SELECT r.status='retry' OR (r.status='completed' AND r.tool='ticket_message_append'
-             AND EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=a.ticket_id
-               AND m.owner_id IS NOT NULL AND m.position>(SELECT max(position) FROM ticket_messages
-                 WHERE ticket_id=a.ticket_id AND agent_id=a.actor)))
-           FROM runtime_attempts r WHERE r.claim_id=a.attempt_id ORDER BY r.generation DESC LIMIT 1))
+               AND p.connection_id=c.id AND p.destination_revision=c.destination_revision
+               AND (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
+                 SELECT 1 FROM provider_grants g WHERE g.key_id=k.id AND g.agent_id=a.actor)))))
          )
-         SELECT actor,id,ticket_key,age_order FROM ranked WHERE priority=1
+         SELECT actor,id,ticket_key,age_order,occurrence,mode,mode_revision,selection_operation,source_message
+         FROM ranked WHERE priority=1
          ORDER BY slot IS NULL,age_order",
     )
+    .bind(worker_id)
     .fetch_all(db)
     .await
 }
 
 pub async fn reserve(
     pool: &SqlitePool,
+    portable: Option<&crate::portable::Host>,
     worker: &crate::workers::Worker,
     op: &Operation,
 ) -> std::result::Result<Option<Value>, providers::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let candidates = ready(&mut tx).await?;
+    if !worker.live(&mut tx).await? {
+        return Ok(None);
+    }
+    let candidates = ready(&mut tx, &worker.id).await?;
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -70,64 +91,69 @@ pub async fn reserve(
     // Prefer a compatible claimed action per agent, then compare those choices by queue age.
     let mut eligible = Vec::new();
     let mut assigned = std::collections::HashSet::new();
-    for Candidate {
-        actor: agent_id,
-        id,
-        ticket_key: key,
-        age_order,
-    } in candidates
-    {
-        if assigned.contains(&agent_id) {
+    for candidate in candidates {
+        let agent_id = candidate.actor.as_str();
+        let key = candidate.ticket_key.as_str();
+        if assigned.contains(agent_id) {
             continue;
         }
-        let binding = providers::binding(&mut tx, &agent_id).await?;
-        let access = match providers::authorize(&mut tx, &binding).await {
-            Ok(access) => access,
+        let binding = providers::binding(&mut tx, agent_id).await?;
+        let Some(harness) = binding.harness else {
+            continue;
+        };
+        let policy = crate::tool_policy::snapshot(&mut tx, agent_id, key).await?;
+        let (available, observation) = workers::capability_report(
+            &mut tx,
+            Some(agent_id),
+            harness,
+            policy.workspace(),
+            policy.shell(),
+        )
+        .await?;
+        if !matches!(available,crate::workers::Availability::Available(ref winner) if winner==&worker.id)
+        {
+            continue;
+        }
+        // Native authorization is independent of the selected provider and workflow mode.
+        // Obtain the exact live worker/agent/ticket pin before even materializing access data.
+        let authority = match crate::tool_policy::authorize_runtime(
+            &mut tx, agent_id, key, worker, harness,
+        )
+        .await
+        {
+            Ok(pin) => pin,
+            Err(providers::Error("storage-failed" | "corrupt-settings")) => {
+                return Err(providers::Error("storage-failed"));
+            }
             Err(error) => {
-                let connection = providers::connection(&mut tx, &binding.connection_id).await?;
-                let version: i64 =
-                    sqlx::query_scalar("SELECT version FROM provider_keys WHERE id=?1 UNION ALL SELECT destination_revision FROM provider_connections WHERE id=?1")
-                        .bind(&binding.key_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,
-                    runnerId=%worker.id,protocol=?connection.protocol,keyId=%binding.key_id,keyVersion=version,
-                    model=%binding.model,effort=binding.effort.as_deref().unwrap_or("default"),compatible=error.0!="incompatible-protocol",
-                    expectedRevision=binding.destination_revision,observedRevision=connection.destination_revision,admitted=false,reason=error.0);
+                crate::diagnostics::runtime_event!(op,tracing::Level::DEBUG,event="runtime.claim",
+                        operationId=%op.id,agentId=agent_id,runnerId=%worker.id,ticketKey=key,
+                        admitted=false,reason=error.0,outcome="not-admitted");
                 continue;
             }
         };
-        if !crate::tool_policy::native_allowed(&mut tx, &agent_id, &key).await? {
-            crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,reason="native-review-required");
-            continue;
-        }
-        let policy = crate::tool_policy::snapshot(&mut tx, &agent_id, &key).await?;
-        if !worker
-            .available(
-                &mut tx,
-                &agent_id,
-                &access.provider,
-                policy.workspace(),
-                policy.shell(),
-            )
-            .await?
-        {
-            let compatible:bool=sqlx::query_scalar("SELECT compatible AND CASE ? WHEN 'claude' THEN claude ELSE openai END FROM remote_runners WHERE id=?").bind(&access.provider).bind(&worker.id).fetch_one(&mut *tx).await?;
-            if !compatible {
-                crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,runnerId=%worker.id,protocol=match access.provider { providers::Provider::Claude=>"messages",providers::Provider::Openai=>"responses" },
-        keyId=%binding.key_id,keyVersion=access.version,model=%binding.model,effort=binding.effort.as_deref().unwrap_or("default"),
-        expectedRevision=binding.destination_revision,observedRevision=access.destination_revision,connectionRevision=access.revision,compatible=false,admitted=false,reason="incompatible-worker");
+        let access = match providers::authorize(&mut tx, &binding).await {
+            Ok(access) => access,
+            Err(providers::Error("storage-failed" | "corrupt-settings")) => {
+                return Err(providers::Error("storage-failed"));
             }
-            continue;
-        }
-        assigned.insert(agent_id.clone());
-        eligible.push((age_order, agent_id, id, binding, access, policy));
+            Err(error) => {
+                crate::diagnostics::runtime_event!(op,tracing::Level::DEBUG,event="runtime.claim",
+                    operationId=%op.id,agentId=%agent_id,runnerId=%worker.id,ticketKey=%key,
+                    admitted=false,reason=error.0);
+                continue;
+            }
+        };
+        assigned.insert(agent_id.to_owned());
+        eligible.push((candidate, binding, access, policy, authority, observation));
     }
-    eligible.sort_unstable_by_key(|item| item.0);
-    for (_, agent_id, id, binding, access, policy) in eligible {
+    eligible.sort_unstable_by_key(|item| item.0.age_order);
+    for (choice, binding, access, policy, authority, observation) in eligible {
+        let agent_id = choice.actor.as_str();
+        let id = choice.id.as_str();
         let actor = Principal::Agent {
             owner_id: owner_id.clone(),
-            agent_id: agent_id.clone(),
+            agent_id: agent_id.to_owned(),
         };
         // A rejected pickup must leave no partial claim when we try the next agent.
         let mut pickup = tx.begin().await?;
@@ -139,12 +165,27 @@ pub async fn reserve(
             op,
             f: &mut fields,
             scope: None,
+            reserved_action: Some(id),
         };
-        let (action, mut detail) = match ctx.pick(&agent_id, &id).await {
-            Ok(Some(chosen)) => chosen,
-            Ok(None) => continue,
+        let (action, mut detail) = match ctx.pick(agent_id, id).await {
+            Ok(chosen) => chosen,
             Err(error) => {
-                crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,reason=error.code());
+                let kind = error.code();
+                if matches!(
+                    error,
+                    Error::Conflict(
+                        "active-slot-occupied" | "ticket-execution-occupied" | "stale-start"
+                    )
+                ) {
+                    crate::diagnostics::runtime_event!(op,tracing::Level::DEBUG,event="runtime.claim",operationId=%op.id,
+                        agentId=agent_id,runnerId=%worker.id,ticketKey=%choice.ticket_key,actionId=id,
+                        actionOccurrence=%choice.occurrence,admitted=false,outcome="not-admitted",reason=kind);
+                } else {
+                    crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,
+                        agentId=agent_id,runnerId=%worker.id,ticketKey=%choice.ticket_key,actionId=id,
+                        actionOccurrence=%choice.occurrence,admitted=false,outcome="rejected",reason=kind);
+                }
+
                 continue;
             }
         };
@@ -163,7 +204,7 @@ pub async fn reserve(
             "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE agent_id=? AND slot=? AND
              status IN ('starting','running','cancelling','uncertain'))",
         )
-        .bind(&agent_id)
+        .bind(agent_id)
         .bind(slot)
         .fetch_one(&mut *pickup)
         .await?
@@ -176,11 +217,19 @@ pub async fn reserve(
         let attempt = Uuid::new_v4().to_string();
         let token = db::secret().map_err(|_| providers::Error("entropy-failed"))?;
         let now = db::now();
-        let generation: i64 =
-            sqlx::query_scalar("SELECT count(*)+1 FROM runtime_attempts WHERE action_id=?")
-                .bind(&action.id)
-                .fetch_one(&mut *pickup)
-                .await?;
+        let prior: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(max(generation),0) FROM runtime_attempts WHERE action_id=?",
+        )
+        .bind(&action.id)
+        .fetch_one(&mut *pickup)
+        .await?;
+        let generation = prior
+            .checked_add(1)
+            .ok_or(providers::Error("generation-exhausted"))?;
+        if action.startable && action.last_generation > 0 && action.last_generation != prior {
+            // A retained turn must not inherit a selection from a different generation.
+            continue;
+        }
         let mut tools = Scope::tools(
             &action.kind,
             snapshot.organization.root_agent_id.0 == agent_id,
@@ -195,6 +244,7 @@ pub async fn reserve(
         config["environment"] =
             json!(providers::environment_refs(&mut pickup, agent_id, &worker.id).await?);
         config["toolPolicy"] = json!(policy);
+        config["runtimeAuthority"] = json!(authority);
         config["provider"] = json!(access.provider);
         config["price"] = json!(access.price);
         config["keyVersion"] = json!(access.version);
@@ -234,6 +284,17 @@ pub async fn reserve(
             .ok_or(providers::Error("invalid-agent"))?;
         let colleagues = organization::colleagues(&snapshot, &actor)
             .map_err(|_| providers::Error("invalid-directory"))?;
+        let linked = linked_attempt::reply_instruction(
+            &mut pickup,
+            &snapshot.organization.root_agent_id.0,
+            &owner_id,
+            &action.ticket_key,
+            &action.kind,
+            &action.id,
+            &claim,
+        )
+        .await
+        .map_err(|e| providers::Error(e.code()))?;
         let approved = detail["deliveries"].clone();
         projection::history(&mut detail, 0);
         detail["deliveries"] = approved;
@@ -243,7 +304,7 @@ pub async fn reserve(
                     .await?["attachments"]
                     .take();
         }
-        let prompt = json!({
+        let mut prompt = json!({
             "ticketKey":action.ticket_key,
             "claimId":claim,
             "agentId":agent_id,
@@ -256,16 +317,43 @@ pub async fn reserve(
             "responsibilities":agent.responsibilities,
             "ticket":detail,
         });
+        if let Some(instruction) = linked {
+            prompt["linkedOwnerReply"] = instruction;
+            prompt["instructions"] = json!(format!(
+                "{} Import the latest saved owner reply using the trusted linkedOwnerReply ticket_direction arguments on this existing claim. Supply a fresh UUID operationId. No linked-ticket read or invented decision is needed.",
+                prompt["instructions"].as_str().unwrap_or_default(),
+            ));
+        }
         let prompt = prompt.to_string();
         if prompt.len() > 12 * 1024 * 1024 {
             crate::diagnostics::runtime_event!(op,tracing::Level::WARN,event="runtime.claim",operationId=%op.id,agentId=%agent_id,ticketKey=%action.ticket_key,reason="context-limit",admitted=false);
             continue;
         }
+        let reserved = workers::reserved_slots(&mut pickup, &worker.id, worker.epoch).await?;
+        let model = if tracing::enabled!(target:"hive",tracing::Level::INFO) {
+            crate::portable::published_model_log(
+                portable,
+                &mut pickup,
+                &binding.connection_id,
+                binding.destination_revision,
+                &binding.model,
+            )
+            .await
+        } else {
+            None
+        };
         pickup.commit().await?;
         tx.commit().await?;
+        let expected_build = workers::required_build_revision();
         crate::diagnostics::runtime_event!(op,tracing::Level::INFO,event="runtime.claim",adapter=match access.provider {providers::Provider::Claude=>"claude",providers::Provider::Openai=>"openai"},runnerId=%worker.id,runnerEpoch=worker.epoch,
         protocol=match access.provider { providers::Provider::Claude=>"messages",providers::Provider::Openai=>"responses" },
-        keyId=%binding.key_id,keyVersion=access.version,model=%binding.model,effort=binding.effort.as_deref().unwrap_or("default"),
+        keyId=%binding.key_id,keyVersion=access.version,model,omittedModelCount=u8::from(model.is_none()),effort=binding.effort.as_deref().unwrap_or("default"),
+        requiredRunner=binding.harness.map(workers::Harness::label),observedRunner=observation.as_ref().and_then(|w|w.harness).map(workers::Harness::label),
+        buildRevision=observation.as_ref().and_then(|w|w.build_revision.as_deref()),expectedBuildRevision=expected_build.as_deref(),runnerCapacity=observation.as_ref().map(|w|w.capacity),
+        occupiedSlots=observation.as_ref().map(|w|w.occupied),reservedSlots=reserved,quarantinedSlots=observation.as_ref().map(|w|w.quarantined),
+        actionOccurrence=%choice.occurrence,startMode=choice.mode.label(),modeRevision=choice.mode_revision,
+        parentSelectionId=choice.selection_operation.as_deref(),sourceMessageId=choice.source_message.as_deref(),expectedAttemptId=%claim,
+        outcome="admitted",reason=if choice.selection_operation.is_some() {"owner-selected"} else {"automatic"},
         expectedRevision=binding.destination_revision,observedRevision=access.destination_revision,connectionRevision=access.revision,compatible=true,admitted=true,runnerInstance=instance,leaseUntil=now+binding.seconds,installationId=%state.installation_id,companyId=%state.company_id,actionKind=%action.kind,maxTurns=binding.max_turns,seconds=binding.seconds,budget=binding.budget,executionAttemptId=%attempt,operationId=%op.id,agentId=agent_id,ticketKey=%action.ticket_key,actionId=%action.id,slot,generation,committed=true);
         let mut job = start(
             &binding,
@@ -320,12 +408,12 @@ fn start(binding: &Binding, mut payload: Value) -> Value {
     payload
 }
 impl Context<'_> {
-    async fn pick(&mut self, agent: &str, id: &str) -> Result<Option<(board::Action, Value)>> {
+    async fn pick(&mut self, agent: &str, id: &str) -> Result<(board::Action, Value)> {
         let queue = self.queue(agent).await?;
         let a = queue.iter().find(|a| a.id == id).ok_or(Error::Corrupt)?;
         if a.slot.is_none() {
             if queue.iter().filter(|a| a.slot.is_some()).count() as i64 >= self.capacity(agent)? {
-                return Ok(None);
+                return Err(Error::Conflict("active-slot-occupied"));
             }
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE ticket_key=? AND status IN
@@ -335,7 +423,7 @@ impl Context<'_> {
             .fetch_one(&mut *self.db)
             .await?;
             if blocked {
-                return Ok(None);
+                return Err(Error::Conflict("ticket-execution-occupied"));
             }
             let ms = now_ms();
             let operation_id = Uuid::parse_str(&self.op.id).map_err(|_| Error::Corrupt)?;
@@ -377,6 +465,14 @@ impl Context<'_> {
                 }
                 _ => return Err(Error::Corrupt),
             }
+        } else {
+            if !a.startable {
+                return Err(Error::Conflict("stale-start"));
+            }
+            let mode = start::get_mode(self.db, agent)
+                .await
+                .map_err(start::ticket_error)?;
+            start::consume(self.db, agent, a, &mode).await?;
         }
         let row = self.find(&a.ticket_key).await?;
         let detail = self.detail(&row).await?;
@@ -386,6 +482,6 @@ impl Context<'_> {
             .into_iter()
             .find(|v| v.id == a.id)
             .ok_or(Error::Corrupt)?;
-        Ok(Some((action, detail)))
+        Ok((action, detail))
     }
 }

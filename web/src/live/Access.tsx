@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type SubmitEvent,
+} from 'react';
 import sansLicense from '@fontsource/ibm-plex-sans/LICENSE?url';
 import monoLicense from '@fontsource/ibm-plex-mono/LICENSE?url';
-import { loadTheme, saveTheme } from '../theme';
+import { createThemeSession } from '../theme';
 import { clearPendingTicket } from './tickets';
 import { LiveWorkspace } from './Workspace';
 import {
@@ -40,7 +48,7 @@ const messages: Readonly<Record<string, string>> = {
   'reconciliation-sign-in-required': 'Sign in before reconnecting to settle credential creation.',
 };
 
-export function Access() {
+export function Access({ themeSession }: { themeSession?: ReturnType<typeof createThemeSession> }) {
   const [session, setSession] = useState<LiveSession | null>(null);
   const [credential, setCredential] = useState<Credential | undefined>(undefined);
   const [issued, setIssued] = useState<MintedCredential | null>(null);
@@ -49,7 +57,12 @@ export function Access() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
-  const [theme, setTheme] = useState(() => loadTheme());
+  const [themeSource] = useState(() => themeSession ?? createThemeSession());
+  const theme = useSyncExternalStore(themeSource.subscribe, themeSource.getSnapshot);
+  useLayoutEffect(() => {
+    if (document.documentElement.dataset.theme !== theme)
+      document.documentElement.dataset.theme = theme;
+  }, [theme]);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const menu = useRef<HTMLDialogElement>(null);
   const account = useRef<HTMLDetailsElement>(null);
@@ -258,10 +271,7 @@ export function Access() {
             aria-label={themeLabel}
             title={themeLabel}
             onClick={() => {
-              const next = theme === 'light' ? 'dark' : 'light';
-              document.documentElement.dataset.theme = next;
-              saveTheme(next);
-              setTheme(next);
+              themeSource.choose(theme === 'light' ? 'dark' : 'light');
             }}
           >
             <svg

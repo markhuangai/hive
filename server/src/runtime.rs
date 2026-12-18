@@ -10,6 +10,50 @@ use sqlx::{SqlitePool, types::Json};
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
 
+// Keep the History affordance and the actual Retry write bound to precisely the
+// same retained claim. Selection does not authorize a native worker or provider.
+macro_rules! retry_denial_sql {
+    () => {
+        "CASE
+        WHEN r.status NOT IN ('failed','cancelled','resolved') THEN 'invalid-transition'
+        WHEN EXISTS(SELECT 1 FROM portable_pending) THEN 'pending-write'
+        WHEN EXISTS(SELECT 1 FROM hive_runtime WHERE paused) THEN 'paused'
+        WHEN EXISTS(SELECT 1 FROM runtime_ticket_blocks b WHERE b.ticket_key=r.ticket_key) THEN 'ticket-restricted'
+        WHEN NOT (r.tool IS NULL
+            AND EXISTS(SELECT 1 FROM ticket_actions a WHERE a.id=r.action_id AND a.attempt_id=r.claim_id
+                AND a.actor=r.agent_id AND a.kind=r.action_kind AND a.slot=r.slot AND NOT a.paused)
+            AND NOT EXISTS(SELECT 1 FROM runtime_attempts later
+                WHERE later.action_id=r.action_id AND later.generation>r.generation)) THEN 'stale-attempt'
+        ELSE NULL END"
+    };
+}
+
+pub(super) async fn retry_denial(
+    db: &mut SqliteConnection,
+    attempt_id: &str,
+) -> Result<Option<&'static str>> {
+    let query = concat!(
+        "SELECT ",
+        retry_denial_sql!(),
+        " FROM runtime_attempts r WHERE r.id=?"
+    );
+    let denied: Option<String> = sqlx::query_scalar(query)
+        .bind(attempt_id)
+        .fetch_one(db)
+        .await?;
+    denied
+        .as_deref()
+        .map(|reason| match reason {
+            "paused" => Ok("paused"),
+            "pending-write" => Ok("pending-write"),
+            "ticket-restricted" => Ok("ticket-restricted"),
+            "stale-attempt" => Ok("stale-attempt"),
+            "invalid-transition" => Ok("invalid-transition"),
+            _ => Err(Error("corrupt-settings")),
+        })
+        .transpose()
+}
+
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 struct Summary {
@@ -22,6 +66,9 @@ struct Summary {
     model: String,
     effort: Option<String>,
     slot: i64,
+    generation: i64,
+    can_retry: bool,
+    retry_blocked_reason: Option<String>,
     started_at: i64,
     tool: Option<String>,
     connection_id: String,
@@ -69,12 +116,18 @@ pub async fn read(
     let owner = providers::owner(p)?;
     let rule = filter.rule()?;
     let mut tx = pool.begin().await?;
-    let (paused, company): (bool, Option<String>) =
-        sqlx::query_as("SELECT paused, (SELECT id FROM companies) FROM hive_runtime")
-            .fetch_one(&mut *tx)
-            .await?;
-    let attempts = sqlx::query_as::<_, Summary>(
-        "SELECT *, config->>'$.model' model, config->>'$.effort' effort,
+    let (paused, pinned, company): (bool, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT paused,recovery_key_id,(SELECT id FROM companies) FROM hive_runtime",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let history_query = concat!(
+        "WITH focused AS (
+           SELECT r.*,r.rowid source_rowid,",
+        retry_denial_sql!(),
+        " AS retry_denial FROM runtime_attempts r
+           WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
+         ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
          (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
@@ -82,25 +135,45 @@ pub async fn read(
          CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
             (SELECT SUM(e.detail->>'$.usage.costUsd') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage')
          ELSE (SELECT CAST(e.detail->>'$.usage.costUsd' AS REAL) FROM runtime_events e WHERE e.attempt_id=r.id
-            AND e.kind IN ('result','failure') ORDER BY e.id DESC LIMIT 1) END cost_usd
-         FROM runtime_attempts r
-         WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
-         ORDER BY started_at DESC, rowid DESC",
-    )
-    .bind(&filter.agent_id)
-    .bind(&filter.ticket_key)
-    .fetch_all(&mut *tx)
-    .await?;
+            AND e.kind IN ('result','failure') ORDER BY e.id DESC LIMIT 1) END cost_usd,
+         (r.retry_denial IS NULL) can_retry,NULLIF(r.retry_denial,'invalid-transition') AS retry_blocked_reason
+         FROM focused r ORDER BY started_at DESC,source_rowid DESC",
+    );
+    let attempts = sqlx::query_as::<_, Summary>(history_query)
+        .bind(&filter.agent_id)
+        .bind(&filter.ticket_key)
+        .fetch_all(&mut *tx)
+        .await?;
     let ids = rule.map(|_| attempts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
     let calls = crate::tool_policy::history(&mut tx, ids.as_deref()).await?;
     let portable = crate::portable::active(&mut tx).await?;
     let online = portable && crate::portable::online(&mut tx).await?;
+    let mut readiness = crate::tickets::start::readiness_for(
+        &mut tx,
+        filter.agent_id.as_deref(),
+        filter.ticket_key.as_deref(),
+    )
+    .await?;
     tx.commit().await?;
-    let available = online
-        || match Adapter::configured() {
-            Some(a) => a.status().await.is_ok(),
+    let available = if portable {
+        online
+    } else {
+        match Adapter::configured() {
+            Some(a) => a
+                .status()
+                .await
+                .is_ok_and(|status| status.matches_recovery_key(pinned.as_deref())),
             None => false,
-        };
+        }
+    };
+    if let Some(readiness) = &mut readiness {
+        crate::tickets::start::finish_readiness(
+            readiness,
+            portable || available,
+            Some((p, op, company.as_deref())),
+            &mut std::collections::HashSet::new(),
+        );
+    }
     if let Some(rule) = rule {
         const SAMPLE: usize = 16;
         let attempt_ids: Vec<_> = attempts
@@ -125,7 +198,7 @@ pub async fn read(
             stage="selection",outcome="selected");
     }
     Ok(
-        json!({"portable":portable,"paused":paused,"attempts":attempts,"runnerAvailable":available,"toolCalls":calls}),
+        json!({"portable":portable,"paused":paused,"attempts":attempts,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
     )
 }
 #[derive(Deserialize, Serialize)]
@@ -134,6 +207,8 @@ pub struct Control {
     operation_id: Uuid,
     attempt_id: Uuid,
     action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_generation: Option<i64>,
     #[serde(default)]
     note: String,
 }
@@ -167,25 +242,35 @@ pub async fn control(
         return Err(Error("pending-write"));
     }
     let s = providers::state(&mut tx).await?;
-    let (status, remote): (String, bool) =
-        sqlx::query_as("SELECT status,runner_id IS NOT NULL FROM runtime_attempts WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error("not-found"))?;
-    if input.action == "retry" {
-        let eligible: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM runtime_attempts r JOIN ticket_actions a ON
-             a.id=r.action_id AND a.attempt_id=r.claim_id AND a.actor=r.agent_id WHERE
-             r.id=? AND r.tool IS NULL AND NOT EXISTS( SELECT 1 FROM runtime_attempts
-             later WHERE later.action_id=r.action_id AND later.generation>r.generation))",
-        )
-        .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !eligible {
-            return Err(Error("stale-attempt"));
-        }
+    let (status, remote, agent, action, claim, generation, ticket): (
+        String,
+        bool,
+        String,
+        String,
+        String,
+        i64,
+        String,
+    ) = sqlx::query_as(
+        "SELECT status,runner_id IS NOT NULL,agent_id,action_id,claim_id,generation,ticket_key
+             FROM runtime_attempts WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error("not-found"))?;
+    if input
+        .expected_generation
+        .is_some_and(|expected| expected != generation)
+    {
+        return Err(Error("stale-attempt"));
+    }
+    if input.action == "retry"
+        && let Some(code) = retry_denial(&mut tx, &id).await?
+    {
+        runtime_event!(operation,tracing::Level::WARN,event="runtime.control",stage="retry",executionAttemptId=%id,
+            operationId=%op,ticketKey=%ticket,agentId=%agent,actionId=%action,expectedAttemptId=%claim,
+            generation,reason=code,outcome="rejected",committed=false);
+        return Err(Error(code));
     }
     let next = match (input.action.as_str(), status.as_str()) {
         ("cancel", "starting" | "running") => "cancelling",
@@ -206,6 +291,17 @@ pub async fn control(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
+    if next == "retry" {
+        crate::tickets::start::select_retry(
+            &mut tx,
+            &agent,
+            &action,
+            &claim,
+            generation,
+            input.operation_id,
+        )
+        .await?;
+    }
     sqlx::query("INSERT INTO runtime_events(attempt_id,kind,at,detail) VALUES(?,?,?,?)")
         .bind(&id)
         .bind(next)
@@ -229,7 +325,10 @@ pub async fn control(
     if remote && next == "cancelling" {
         workers::release_relays(vec![id.clone()]);
     }
-    runtime_event!(operation,tracing::Level::INFO,event="runtime.control",stage=%input.action,executionAttemptId=%id,operationId=%op,outcome=next,committed=true);
+    runtime_event!(operation,tracing::Level::INFO,event="runtime.control",stage=%input.action,executionAttemptId=%id,
+        operationId=%op,ticketKey=%ticket,agentId=%agent,actionId=%action,expectedAttemptId=%claim,generation,
+        expectedGeneration=input.expected_generation,observedGeneration=generation,beforeState=%status,afterState=next,
+        outcome=next,committed=true);
     Ok(json!({"operationId":op,"revision":revision}))
 }
 
@@ -260,6 +359,9 @@ struct AttemptConfig {
     tools: Vec<String>,
     #[serde(default)]
     tool_policy: crate::tool_policy::Policy,
+    // Historical records remain readable. No active attempt may lack this pin.
+    #[serde(default)]
+    runtime_authority: Option<crate::tool_policy::RuntimeAuthority>,
     #[serde(default)]
     environment: Vec<providers::EnvironmentRef>,
 }
@@ -318,15 +420,21 @@ impl Scope {
             Some(providers::Provider::Claude) | None => "claude",
         }
     }
-    fn matches(&self, worker: Option<&workers::Worker>) -> bool {
-        match worker {
-            Some(w) => {
-                self.runner_id.as_ref() == Some(&w.id)
-                    && self.runner_epoch == Some(w.epoch)
-                    && self.config.instance == w.instance
-            }
-            None => self.runner_id.is_none(),
+    async fn matches_live(
+        &self,
+        db: &mut SqliteConnection,
+        worker: Option<&workers::Worker>,
+    ) -> Result<bool> {
+        let Some(worker) = worker else {
+            return Ok(false);
+        };
+        if self.runner_id.as_ref() != Some(&worker.id)
+            || self.runner_epoch != Some(worker.epoch)
+            || self.config.instance != worker.instance
+        {
+            return Ok(false);
         }
+        worker.live(db).await
     }
     pub async fn authenticate(db: &mut SqliteConnection, h: &HeaderMap) -> Result<Self> {
         let token = h
@@ -349,9 +457,9 @@ impl Scope {
              WHERE r.id=? AND r.generation=? AND r.status=? AND r.status IN ('starting','running')
              AND r.cancel_generation=0 AND r.lease_until>? AND r.token_digest IS NOT NULL AND r.tool
              IS NULL AND h.paused=0 AND a.paused=0
-             AND (r.runner_id IS NULL OR EXISTS(SELECT 1 FROM remote_runners w WHERE w.id=r.runner_id
+             AND EXISTS(SELECT 1 FROM remote_runners w WHERE w.id=r.runner_id
                 AND w.epoch=r.runner_epoch AND w.instance=(r.config->>'$.instance')
-                AND w.token_digest IS NOT NULL AND w.lease_until>unixepoch())))",
+                AND w.compatible AND w.token_digest IS NOT NULL AND w.lease_until>unixepoch()))",
         )
         .bind(&self.id)
         .bind(self.generation)
@@ -362,13 +470,26 @@ impl Scope {
         if !valid {
             return Err(Error("attempt-fenced"));
         }
-        if self.runner_id.is_some()
-            && !crate::tool_policy::native_allowed(db, &self.agent_id, &self.ticket_key).await?
-        {
-            return Err(Error("native-review-required"));
-        }
         if self.config.binding.agent_id != self.agent_id {
             return Err(Error("invalid-agent"));
+        }
+        let (Some(runner), Some(harness), Some(pinned)) = (
+            self.runner_id.as_deref(),
+            self.config.binding.harness,
+            self.config.runtime_authority.as_ref(),
+        ) else {
+            return Err(Error("runtime-approval-required"));
+        };
+        let live = crate::tool_policy::runtime_authority(
+            db,
+            &self.agent_id,
+            &self.ticket_key,
+            runner,
+            harness,
+        )
+        .await?;
+        if &live != pinned {
+            return Err(Error("runtime-approval-changed"));
         }
         Ok(())
     }
@@ -500,7 +621,11 @@ async fn admit(
     } else {
         "provider.use"
     };
-    if (launch && !s.matches(worker.as_deref()))
+    if (launch
+        && !s
+            .matches_live(&mut tx, worker.as_deref())
+            .await
+            .map_err(|e| e.status())?)
         || (!launch && worker.is_some())
         || s.id != input.attempt_id
         || s.config.instance != input.instance_id
@@ -531,14 +656,18 @@ async fn admit(
             let sealed = providers::environment_payload(&mut tx, expected)
                 .await
                 .map_err(|e| e.status())?;
-            tx.commit()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            // This bounded private Unix-socket call decrypts locally, without a
+            // Hive callback or any provider request. Serialize its admission with
+            // revocation; after it completes, revalidate in a fresh transaction
+            // before admitting launch or returning any plaintext to the worker.
             bindings = Adapter::configured()
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
                 .call("environment", Some(&sealed))
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            tx.commit()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             tx = app
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -551,7 +680,11 @@ async fn admit(
             if active.id != s.id
                 || active.status != "starting"
                 || active.runner_instance.is_some()
-                || !active.matches(worker.as_deref())
+                || !active
+                    .matches_live(&mut tx, worker.as_deref())
+                    .await
+                    .map_err(|e| e.status())?
+                || active.config.runtime_authority != s.config.runtime_authority
                 || active.config.environment != *expected
                 || providers::environment_refs(&mut tx, &s.agent_id, runner)
                     .await
@@ -587,6 +720,19 @@ async fn admit(
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let model = if tracing::enabled!(target:"hive",tracing::Level::INFO) {
+        let binding = &s.config.binding;
+        crate::portable::published_model_log(
+            app.portable.as_deref(),
+            &mut tx,
+            &binding.connection_id,
+            binding.destination_revision,
+            &binding.model,
+        )
+        .await
+    } else {
+        None
+    };
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -596,7 +742,7 @@ async fn admit(
     let effort = s.config.binding.effort.as_deref().unwrap_or("default");
     runtime_event!(op,tracing::Level::INFO,event=kind,adapter=s.adapter(),runnerId=s.runner_id.as_deref(),leaseUntil=s.lease_until,runnerEpoch=s.runner_epoch,operationId=%s.operation_id,executionAttemptId=%s.id,
         agentId=%s.agent_id,ticketKey=%s.ticket_key,actionId=%s.action_id,generation=s.generation,
-        model=s.config.binding.model.as_str(),effort,effectiveEffort=effort,keyId=s.config.binding.key_id.as_str(),
+        model,omittedModelCount=u8::from(model.is_none()),effort,effectiveEffort=effort,keyId=s.config.binding.key_id.as_str(),
         keyVersion=s.config.key_version,connectionId=s.config.binding.connection_id.as_str(),
         destinationRevision=s.config.binding.destination_revision,attempt=number,admitted=true,
         scope=if payload["context"]["privateOwner"].is_null(){"organization"}else{"private"},
@@ -620,7 +766,12 @@ pub(crate) async fn authenticate(
     let scope = Scope::authenticate(&mut tx, req.headers())
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if scope.status != "running" || !scope.matches(req.extensions().get::<workers::Worker>()) {
+    if scope.status != "running"
+        || !scope
+            .matches_live(&mut tx, req.extensions().get::<workers::Worker>())
+            .await
+            .map_err(|e| e.status())?
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     // The audit handler separately checks live authorization for starts inside its write transaction.
@@ -712,7 +863,12 @@ pub fn callbacks(
     let pool = app.pool.clone();
     let remote = config.is_some();
     let mcp = StreamableHttpService::new(
-        move || Ok(mcp::Identity { pool: pool.clone() }),
+        move || {
+            Ok(mcp::Identity {
+                pool: pool.clone(),
+                portable: None,
+            })
+        },
         Arc::new(LocalSessionManager::default()),
         if let Some(config) = config {
             let hosts = app

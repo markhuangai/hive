@@ -11,7 +11,7 @@ import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment } from '../src/contract.ts';
 import { nativeStream } from '../src/native-stream.ts';
 import { send } from '../src/provider.ts';
-import { estimate, priceSchema } from '../src/pricing.ts';
+import { estimate, priceSchema, pricingLookupEvidence } from '../src/pricing.ts';
 
 const price = priceSchema.parse({
   source: 'manual',
@@ -27,6 +27,33 @@ const price = priceSchema.parse({
       { size: 300_000, input: 6, output: 15 },
     ],
   },
+});
+
+test('relay pricing diagnostics retain no unverified catalog labels on success or failure', () => {
+  const labels = {
+    operationId: randomUUID(),
+    catalogProvider: 'private-fixture-provider-marker',
+    catalogModel: 'private-fixture-model-marker',
+  };
+  const result = { providerStatus: 200, durationMs: 9 };
+  const found = pricingLookupEvidence(labels, { ...result, outcome: 'found', rates: price.rates });
+  const failed = pricingLookupEvidence(labels, {
+    ...result,
+    outcome: 'failed',
+    reason: 'no-catalog-price',
+  });
+  for (const event of [found, failed]) {
+    assert.equal(event.operationId, labels.operationId);
+    assert.equal(event.adapter, 'openai');
+    assert.equal(event.providerStatus, result.providerStatus);
+    assert.equal(event.durationMs, result.durationMs);
+    assert.equal(event.omittedModelCount, 1);
+    assert.equal('catalogProvider' in event, false);
+    assert.equal('catalogModel' in event, false);
+    assert.equal(JSON.stringify(event).includes('private-fixture-'), false);
+  }
+  assert.deepEqual(found.outcome === 'found' && found.rates, price.rates);
+  assert.equal(failed.outcome === 'failed' && failed.reason, 'no-catalog-price');
 });
 
 test('estimates charge reported subsets once, use inclusive context tiers and reject inconsistent counts', () => {

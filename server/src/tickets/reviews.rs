@@ -425,17 +425,18 @@ impl Context<'_> {
                 item["reviewAttemptId"] = json!(r.attempt_id);
             } else if r.paused == Some(false) {
                 let position = if let Some(position) = queue_position {
-                    position
+                    Some(position)
                 } else {
-                    self.queue(&r.reviewer)
+                    let queue = self.queue(&r.reviewer).await?;
+                    self.ready_unclaimed(&r.reviewer, &queue)
                         .await?
                         .iter()
-                        .filter(|a| !a.paused && a.slot.is_none())
                         .position(|a| a.id == r.id)
-                        .ok_or(Error::Corrupt)?
-                        + 1
+                        .map(|i| i + 1)
                 };
-                summary["queuePosition"] = json!(position);
+                if let Some(position) = position {
+                    summary["queuePosition"] = json!(position);
+                }
             }
             item["reviewStatus"] = summary["reviewStatus"].clone();
             data["publicReview"] = summary;

@@ -5,6 +5,8 @@ mod provider;
 use provider::{Runner, edit, state};
 use std::collections::HashMap;
 use uuid::Uuid;
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
@@ -115,8 +117,23 @@ async fn online_backup_preserves_an_approved_answer_and_rejects_old_access() {
     review["expectedReviewAttemptId"] = start["executionAttemptId"].clone();
     review["decision"] = json!("approve");
     c.act("Maya", "FIN-1", "review_decide", review).await;
-    let before = c.get("Owner", &key).await;
+    let mut before = c.get("Owner", &key).await;
     assert_eq!(before["deliveries"].as_array().unwrap().len(), 1);
+    let mut online_readiness = before
+        .as_object_mut()
+        .unwrap()
+        .remove("readiness")
+        .expect("the original ticket has live readiness");
+    assert_eq!(online_readiness["ticketKey"], key);
+    assert_eq!(
+        online_readiness["actionId"],
+        before["ticket"]["id"]
+            .as_str()
+            .expect("the original assignment's persisted ticket id"),
+    );
+    assert_eq!(online_readiness["actionKind"], "assignment");
+    assert_eq!(online_readiness["status"], "unconfigured");
+    assert_eq!(online_readiness["nextAction"], "save-provider");
     let tmp = tempfile::tempdir().unwrap();
     let snapshot = tmp.path().join("company");
     let digest = backup(c.service.directory.path(), &snapshot);
@@ -162,7 +179,47 @@ async fn online_backup_preserves_an_approved_answer_and_rejects_old_access() {
             .status(),
         200
     );
-    assert_eq!(c.get("Owner", &key).await, before);
+    let mut after = c.get("Owner", &key).await;
+    let mut restored_readiness = after
+        .as_object_mut()
+        .unwrap()
+        .remove("readiness")
+        .expect("the restored ticket has live readiness");
+    assert_eq!(restored_readiness["ticketKey"], key);
+    assert_eq!(restored_readiness["status"], "paused");
+    assert_eq!(restored_readiness["nextAction"], "finish-recovery");
+    for view in [&online_readiness, &restored_readiness] {
+        assert!(
+            view["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+    }
+    assert_ne!(online_readiness["message"], restored_readiness["message"]);
+    for field in ["status", "nextAction", "message"] {
+        assert!(
+            online_readiness
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .is_some()
+        );
+        assert!(
+            restored_readiness
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        restored_readiness, online_readiness,
+        "recovery changes the live state, not its exact target action",
+    );
+    assert_eq!(
+        after, before,
+        "all persisted ticket contents survive recovery"
+    );
     assert!(
         c.send("Owner", "/NS-2", Value::Null)
             .await
@@ -275,6 +332,23 @@ async fn database(dir: &Path) -> sqlx::SqlitePool {
     .unwrap()
 }
 
+// A deliberately inert enrollment row for snapshot/owner protocol tests that
+// must not start a CLI or submit any provider request.
+async fn snapshot_worker(pool: &sqlx::SqlitePool) -> Uuid {
+    let runner = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remote_runners(id,name,token_digest,instance,epoch,lease_until,
+                                 compatible,harness,claude,workspace,shell)
+         VALUES(?, 'Snapshot fixture',randomblob(32),?,1,unixepoch()+60,1,'claude',1,1,1)",
+    )
+    .bind(runner.to_string())
+    .bind(Uuid::new_v4().to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    runner
+}
+
 #[tokio::test]
 async fn pausing_and_restoring_invalidate_remote_workers() {
     let mut c = Company::new().await;
@@ -285,7 +359,6 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
         .await;
     let secret = Uuid::new_v4();
     edit(&c, r.environment(&state(&c).await, secret, 1), 200).await;
-    let runner = Uuid::new_v4();
     let dir = c.service.directory.path().to_owned();
     let pool = database(&dir).await;
     let invalid = tempfile::tempdir().unwrap();
@@ -308,9 +381,29 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO remote_runners(id,name,token_digest,instance,epoch,lease_until) VALUES(?, 'Worker',randomblob(32),?,1,unixepoch()+60)")
-        .bind(runner.to_string()).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+    let runner = snapshot_worker(&pool).await;
+    runtime_authority::approve(&c, &runner.to_string(), &c.ids["Ben"], "claude").await;
     edit(&c,json!({"kind":"environmentGrant","agentId":c.ids["Ben"],"runnerId":runner,"id":secret,"variable":"PROJECT_TOKEN","grant":true}),200).await;
+    sqlx::query("UPDATE runtime_authorizations SET installation_id='mismatched-installation'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    rejected(
+        cli(
+            "backup",
+            &dir,
+            &[
+                "--output",
+                invalid.path().join("wrong-runtime").to_str().unwrap(),
+            ],
+            "",
+        ),
+        "invalid-order-or-relationship",
+    );
+    sqlx::query("UPDATE runtime_authorizations SET installation_id=(SELECT installation_id FROM hive_runtime)")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool.close().await;
     let tmp = tempfile::tempdir().unwrap();
     let snapshot = tmp.path().join("before");
@@ -334,6 +427,22 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
             0
         );
         assert!(sqlx::query_scalar::<_,bool>("SELECT token_digest IS NULL AND instance IS NULL AND epoch=2 AND lease_until=0 FROM remote_runners").fetch_one(&db).await.unwrap());
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT approved AND version=2 FROM runtime_authorizations"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS(SELECT 1 FROM authorized_runtime_workers)"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        );
         db.close().await;
     }
     let target = restored.path();
@@ -362,6 +471,308 @@ async fn pausing_and_restoring_invalidate_remote_workers() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn authenticated_observations_do_not_poison_revoked_runner_snapshots() {
+    let mut c = Company::new().await;
+    let reg: Value = c
+        .service
+        .post(
+            "/api/runners",
+            json!({
+                "action":"enroll","operationId":Uuid::new_v4(),"name":"Snapshot fixture"
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = reg["id"].as_str().unwrap();
+    let token = reg["token"].as_str().unwrap();
+    let revision = option_env!("HIVE_BUILD_REVISION").unwrap_or("abc123");
+    let origin = "https://worker.test";
+    c.service
+        .restart_with_origin(
+            &HashMap::from([("HIVE_BUILD_REVISION".into(), revision.into())]),
+            Some(origin),
+        )
+        .await;
+
+    // Exercise the real authenticated worker middleware on a private loopback
+    // listener. No TLS endpoint, worker process, assignment or provider is used.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let instance = Uuid::new_v4().to_string();
+    let observed = Uuid::new_v4().to_string();
+    let poll_url = c.service.url("/runner/v1/poll");
+    let poll = || {
+        client
+            .post(&poll_url)
+            .header("Host", "worker.test")
+            .header("Origin", origin)
+            .header("X-Hive-Runner", token)
+            .header("X-Hive-Instance", &instance)
+            .header("X-Hive-Epoch", "0")
+            .json(
+                &json!({"capacity":1,"occupied":1,"quarantined":0,"harness":"codex",
+                "cliVersion":"0.177.4","buildRevision":revision,"protocolVersion":1,
+                "active":[observed],"reports":[]}),
+            )
+    };
+    let reply: Value = poll()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["runnerId"], id);
+    assert!(reply["job"].is_null());
+    let source = c.service.directory.path().to_path_buf();
+    let db = database(&source).await;
+    let (deadline, active, epoch): (i64, String, i64) = sqlx::query_as(
+        "SELECT observed_until,observed_active,epoch FROM remote_runners WHERE id=?",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(deadline > 0);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&active).unwrap(),
+        vec![observed.clone()]
+    );
+    let revoke = json!({"action":"revoke","operationId":Uuid::new_v4(),"id":id});
+    assert_eq!(c.service.post("/api/runners", revoke).await.status(), 200);
+    assert_eq!(poll().send().await.unwrap().status(), 401);
+    let cleared = "SELECT token_digest IS NULL AND instance IS NULL AND lease_until=0
+         AND epoch=?2 AND observed_until=0 AND observed_active='[]'
+         AND NOT EXISTS(SELECT 1 FROM authorized_runtime_workers WHERE runner_id=?1)
+         FROM remote_runners WHERE id=?1";
+    assert!(
+        sqlx::query_scalar::<_, bool>(cleared)
+            .bind(id)
+            .bind(epoch + 1)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    );
+
+    let snapshots = tempfile::tempdir().unwrap();
+    for legacy in [false, true] {
+        if legacy {
+            // Exactly the last authenticated observation retained by the old
+            // schema-11 revoke. It is historical evidence, not a live lease.
+            sqlx::query("UPDATE remote_runners SET observed_until=?,observed_active=? WHERE id=?")
+                .bind(deadline)
+                .bind(&active)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let path = snapshots
+            .path()
+            .join(if legacy { "historical" } else { "current" });
+        let proof = backup(&source, &path);
+        let dst = tempfile::tempdir().unwrap();
+        checked(restore(dst.path(), &path, &proof));
+        let restored = database(dst.path()).await;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+                .fetch_one(&restored)
+                .await
+                .unwrap()
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(cleared)
+                .bind(id)
+                .bind(epoch + 1)
+                .fetch_one(&restored)
+                .await
+                .unwrap()
+        );
+        restored.close().await;
+    }
+    // Accept the exact retired observation, not malformed data or a live lease
+    // attached to a revoked identity. Never publish any failed backup.
+    let invalid = snapshots.path().join("invalid");
+    for (lease, occupied, ids) in [
+        (0, 1, json!(["bad"])),
+        (0, 2, json!([observed, observed])),
+        (1, 1, json!([observed])),
+    ] {
+        sqlx::query(
+            "UPDATE remote_runners SET lease_until=?,occupied=?,observed_active=? WHERE id=?",
+        )
+        .bind(lease)
+        .bind(occupied)
+        .bind(ids.to_string())
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        rejected(
+            cli(
+                "backup",
+                &source,
+                &["--output", invalid.to_str().unwrap()],
+                "",
+            ),
+            "invalid-order-or-relationship",
+        );
+        assert!(!invalid.exists());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn hive_84_recovery_archives_pending_retry_and_drops_worker_observations() {
+    let mut company = Company::new().await;
+    company.create().await;
+    let claim = company.claim("Rowan", "NS-1").await;
+    let claim_id = claim["executionAttemptId"].as_str().unwrap();
+    let dir = company.service.directory.path().to_owned();
+    let db = database(&dir).await;
+    let worker = snapshot_worker(&db).await;
+    let attempt = Uuid::new_v4().to_string();
+    // Represent a historical legacy configuration revision without making a real
+    // binding, allowing execution, or contacting a provider.
+    sqlx::query("UPDATE hive_runtime SET revision=max(revision,1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,
+            claim_id,slot,status,reason,operation_id,started_at,lease_until,config,generation,
+            runner_id,runner_epoch,runner_instance)
+         SELECT ?1,h.installation_id,a.actor,t.ticket_key,a.id,a.kind,a.attempt_id,a.slot,
+            'retry','owner-decision',?2,unixepoch(),unixepoch(),
+            json_object('agentId',a.actor,'instance',w.instance,'harness',w.harness,
+                        'model','fixture','connectionId','fixture-connection','revision',h.revision),
+            1,w.id,w.epoch,w.instance
+         FROM ticket_actions a JOIN tickets t ON t.id=a.ticket_id, hive_runtime h, remote_runners w
+         WHERE a.attempt_id=?3 AND w.id=?4",
+    )
+    .bind(&attempt)
+    .bind(Uuid::new_v4().to_string())
+    .bind(claim_id)
+    .bind(worker.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let original = sqlx::query_as::<_, (bool, i64)>(
+        "SELECT startable,last_generation FROM start_action_state WHERE attempt_id=?",
+    )
+    .bind(claim_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        original,
+        (true, 1),
+        "the old owner Retry was eligible before pause"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let missing_price = temp.path().join("invalid-historical-pricing");
+    rejected(
+        cli(
+            "backup",
+            &dir,
+            &["--output", missing_price.to_str().unwrap()],
+            "",
+        ),
+        "invalid-model-pricing",
+    );
+    assert!(!missing_price.exists());
+    // The released legacy writer captures the price/rate revision in the attempt,
+    // even when its historical provider is no longer configured.
+    sqlx::query(
+        "UPDATE runtime_attempts SET config=json_set(config,'$.price',
+         json_object('source','manual','revision',config->>'$.revision',
+                     'rates',json_object('input',1,'output',2,'tiers',json_array()))) WHERE id=?",
+    )
+    .bind(&attempt)
+    .execute(&db)
+    .await
+    .unwrap();
+    let rejected_output = temp.path().join("invalid-observation");
+    sqlx::query("UPDATE remote_runners SET occupied=1,observed_until=unixepoch()+60,observed_active='[\"not-an-attempt-id\"]'")
+        .execute(&db).await.unwrap();
+    rejected(
+        cli(
+            "backup",
+            &dir,
+            &["--output", rejected_output.to_str().unwrap()],
+            "",
+        ),
+        "invalid-order-or-relationship",
+    );
+    assert!(!rejected_output.exists());
+    sqlx::query("UPDATE remote_runners SET observed_active=?")
+        .bind(sqlx::types::Json(vec![&attempt]))
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let snapshot = temp.path().join("snapshot");
+    let digest = backup(&dir, &snapshot);
+    company.service.stop();
+    checked(source_report(
+        &dir,
+        &snapshot,
+        &digest,
+        &temp.path().join("report.json"),
+    ));
+    let target = tempfile::tempdir().unwrap();
+    checked(restore(target.path(), &snapshot, &digest));
+
+    for path in [dir.as_path(), target.path()] {
+        let db = database(path).await;
+        let archived = sqlx::query_as::<_, (String, String, String, i64, bool)>(
+            "SELECT id,status,reason,generation,token_digest IS NULL FROM runtime_attempts WHERE claim_id=?",
+        )
+        .bind(claim_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            archived,
+            (
+                attempt.clone(),
+                "resolved".into(),
+                "recovery-retry-held".into(),
+                1,
+                true
+            )
+        );
+        assert_eq!(
+            sqlx::query_as::<_, (bool, i64)>(
+                "SELECT startable,last_generation FROM start_action_state WHERE attempt_id=?",
+            )
+            .bind(claim_id)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            (false, 1),
+            "same current claim remains available for a new explicit decision, not an automatic retry",
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT token_digest IS NULL AND observed_until=0 AND observed_active='[]'
+                 FROM remote_runners WHERE id=?",
+            )
+            .bind(worker.to_string())
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        );
+    }
 }
 
 #[tokio::test]
@@ -498,27 +909,15 @@ async fn reconciliation_does_not_copy_a_later_native_approval() {
     let snapshot = tmp.path().join("before");
     let target = tempfile::tempdir().unwrap();
     let report = tmp.path().join("cutover.json");
+    let db = database(c.service.directory.path()).await;
+    let runner = snapshot_worker(&db).await;
+    db.close().await;
     let digest = backup(c.service.directory.path(), &snapshot);
-    let saved = c
-        .service
-        .post(
-            "/api/tool-policy",
-            json!({"operationId":Uuid::new_v4(),"expectedRevision":0,
-        "instance":true,"nativeAllowed":true}),
-        )
-        .await;
-    assert_eq!(saved.status(), 200);
-    let state = c
-        .service
-        .client
-        .get(c.service.url("/api/tool-policy"))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(state["revision"], 1);
+    let saved =
+        runtime_authority::approve(&c, &runner.to_string(), &c.ids["Rowan"], "claude").await;
+    assert_eq!(saved["revision"], 1);
+    let state = runtime_authority::permissions(&c).await;
+    assert_eq!(state["authorizations"][0]["approved"], true);
     c.service.stop();
     checked(source_report(
         c.service.directory.path(),
@@ -536,15 +935,16 @@ async fn reconciliation_does_not_copy_a_later_native_approval() {
         &password,
     ));
     let pool = database(target.path()).await;
-    let policy: Value = sqlx::query_scalar("SELECT policy FROM tool_policies WHERE id='instance'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(state["instance"]["nativeAllowed"], true);
-    assert_eq!(policy["shell"], "off");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_authorizations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(
-        !sqlx::query_scalar::<_, bool>(
-            "SELECT native_allowed FROM tool_policies WHERE id='instance'"
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT 1 FROM authorized_runtime_workers)"
         )
         .fetch_one(&pool)
         .await
@@ -1076,10 +1476,10 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
             "evidence":[{"kind":"note","body":"Reviewed prices"}]}),
     )
     .await;
-    let tools = "/api/tool-policy";
-    let granted = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Rowan"],
-        "nativeAllowed":true});
-    assert_eq!(c.service.post(tools, granted).await.status(), 200);
+    let db = database(c.service.directory.path()).await;
+    let worker = snapshot_worker(&db).await;
+    db.close().await;
+    runtime_authority::approve(&c, &worker.to_string(), &c.ids["Rowan"], "claude").await;
     let start = state(&c).await;
     let active = Uuid::new_v4();
     let rotated = Uuid::new_v4();
@@ -1195,17 +1595,42 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     edit(&c, connection(changed, url), 200).await;
     edit(&c, bind("Bea", active, normal, "model-b"), 200).await;
     edit(&c, price(4), 200).await;
-    let off = json!({"nativeAllowed":false,"files":"off","web":"off","hosts":[],"shell":"off","commands":[]});
-    for (revision, field, value) in [
-        (1, "instance", json!(true)),
-        (2, "agentId", json!(c.ids["Rowan"])),
-        (3, "ticketKey", json!("NS-1")),
-    ] {
-        let mut restriction = off.clone();
-        restriction[field] = value;
-        restriction["expectedRevision"] = json!(revision);
-        restriction["operationId"] = json!(Uuid::new_v4());
-        assert_eq!(c.service.post(tools, restriction).await.status(), 200);
+    let tools = runtime_authority::PATH;
+    assert_eq!(
+        c.service
+            .post(
+                tools,
+                json!({"kind":"revokeRuntime","operationId":Uuid::new_v4(),
+            "expectedRevision":1,"runnerId":worker,"agentId":c.ids["Rowan"]})
+            )
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.service
+            .post(
+                tools,
+                json!({"kind":"setTicketBlock","operationId":Uuid::new_v4(),
+            "expectedRevision":2,"ticketKey":"NS-1","blocked":true})
+            )
+            .await
+            .status(),
+        200
+    );
+    let start_mode = format!("/api/agents/{}/start-mode", c.ids["Rowan"]);
+    for (revision, mode) in [(0, "manual"), (1, "automatic")] {
+        assert_eq!(
+            c.service
+                .post(
+                    &start_mode,
+                    json!({"operationId":Uuid::new_v4(),
+                "expectedRevision":revision,"mode":mode})
+                )
+                .await
+                .status(),
+            200
+        );
     }
     c.service.stop();
     checked(source_report(
@@ -1269,10 +1694,14 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     );
     let saved = state(&c).await;
     assert_eq!(saved["prices"], before["prices"]);
-    let policy = c
+    let policy = runtime_authority::permissions(&c).await;
+    assert_eq!(policy["blockedTickets"], json!(["NS-1"]));
+    assert_eq!(policy["authorizations"][0]["approved"], false);
+    assert_eq!(policy["authorizations"][0]["runnerId"], worker.to_string());
+    let restored_mode = c
         .service
         .client
-        .get(c.service.url(tools))
+        .get(c.service.url(&start_mode))
         .send()
         .await
         .unwrap()
@@ -1281,12 +1710,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(policy["instance"], off);
-    let mut agent = off.clone();
-    agent["agentId"] = json!(c.ids["Rowan"]);
-    let mut ticket = off;
-    ticket["ticketKey"] = json!("NS-1");
-    assert_eq!(policy["policies"], json!([agent, ticket]));
+    assert_eq!(restored_mode["mode"], "manual");
     for name in ["Rowan", "Ada", "Ben", "Maya", "Avery", "Dana", "Bea", "Kai"] {
         let binding = saved["bindings"]
             .as_array()
@@ -1370,15 +1794,6 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         "enabled":true,"maxTurns":3,"seconds":60,"budget":1,"model":"gpt-5.4","levels":["high"],"effort":"high"}),200).await;
     let second = Uuid::new_v4();
     edit(&c, runner.envelope(&initial, second, None, 1), 200).await;
-    for (revision, mut scope) in [(0, json!({"instance":true})), (1, json!({"agentId":rowan}))] {
-        scope["expectedRevision"] = json!(revision);
-        scope["nativeAllowed"] = json!(true);
-        scope["operationId"] = json!(Uuid::new_v4());
-        assert_eq!(
-            c.service.post("/api/tool-policy", scope).await.status(),
-            200
-        );
-    }
     let registration = c
         .service
         .post(
@@ -1396,6 +1811,7 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         "codex",
         &codex,
     );
+    runtime_authority::approve(&c, registration["id"].as_str().unwrap(), rowan, "codex").await;
     c.create().await;
     let sends = || {
         fs::read_to_string(dir.join("requests.jsonl"))

@@ -3,6 +3,7 @@ import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-react';
 import { PortableSettings } from './PortableSettings';
 import { AgentSchema } from '../agents/agent';
+import { ProviderForm } from '../agents/ProviderForm';
 import { CatalogSchema, type ProviderChange } from '../../live/providers';
 
 const id = crypto.randomUUID(),
@@ -53,6 +54,7 @@ const catalog = CatalogSchema.parse({
       model: 'Model.A',
       levels: ['high'],
       verified: true,
+      source: 'provider',
     },
   ],
 });
@@ -85,7 +87,7 @@ async function openEditor() {
   return observed;
 }
 
-test('agent selection uses exact allowed models, resets stale choices and requires paid opt-in', async () => {
+test('agent selection uses exact allowed models, resets stale choices and enables only on Save', async () => {
   const changes: ProviderChange[] = [];
   await render(
     <PortableSettings
@@ -104,7 +106,8 @@ test('agent selection uses exact allowed models, resets stale choices and requir
   await page.getByRole('combobox', { name: 'Model', exact: true }).selectOptions('Model.A');
   await page.getByRole('combobox', { name: 'Thinking level', exact: true }).selectOptions('high');
   await expect.element(page.getByText(/Set spending limits/u)).toBeVisible();
-  await field('Enable paid automation').click();
+  await expect.element(field('Enable paid automation')).not.toBeInTheDocument();
+  expect(changes).toHaveLength(0);
   await page.getByRole('button', { name: 'Save automation' }).click();
   expect(changes).toEqual([
     {
@@ -115,11 +118,10 @@ test('agent selection uses exact allowed models, resets stale choices and requir
       effort: 'high',
       maxTurns: 10,
       seconds: 300,
-      enabled: true,
     },
   ]);
   await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOptions('Other');
-  await expect.element(field('Enable paid automation')).not.toBeChecked();
+  await expect.element(field('Enable paid automation')).not.toBeInTheDocument();
   await expect.element(page.getByRole('combobox', { name: 'Model', exact: true })).toHaveValue('');
   await expect
     .element(page.getByRole('combobox', { name: 'Thinking level', exact: true }))
@@ -333,4 +335,432 @@ test('an unsettled operation leaves a draft editable but locks an unconfirmed sa
   } finally {
     sessionStorage.removeItem(pending);
   }
+});
+
+test('worker status preserves the draft and a changed settings revision requires owner review', async () => {
+  const changes: { change: ProviderChange; expectedRevision: number | undefined }[] = [];
+  const editor = (updated: typeof catalog) => (
+    <PortableSettings
+      catalog={updated}
+      agent={undefined}
+      save={(change, expectedRevision) => {
+        changes.push({ change, expectedRevision });
+        return Promise.resolve(false);
+      }}
+      refresh={() => {}}
+    />
+  );
+  const view = await render(editor(catalog));
+  await combo('Provider').selectOptions('Studio');
+  await field('Provider name').fill('My still-open draft');
+  await field('Model.B').click();
+  const liveStatus = { ...catalog, runnerAvailable: true };
+  await view.rerender(editor(liveStatus));
+  await expect.element(field('Provider name')).toHaveValue('My still-open draft');
+  await expect.element(field('Model.B')).toBeChecked();
+  await expect.element(button('Save provider')).toBeEnabled();
+
+  await view.rerender(editor({ ...liveStatus, revision: catalog.revision + 1 }));
+  await expect.element(field('Provider name')).toHaveValue('My still-open draft');
+  await expect.element(button('Save provider')).toBeDisabled();
+  await expect.element(button('Load models')).toBeDisabled();
+  expect(changes).toEqual([]);
+
+  await button('Review latest settings').click();
+  await expect.element(field('Provider name')).toHaveValue('My still-open draft');
+  await button('Save provider').click();
+  expect(changes).toEqual([
+    {
+      expectedRevision: catalog.revision + 1,
+      change: {
+        kind: 'file',
+        id,
+        name: 'My still-open draft',
+        protocol: 'messages',
+        baseUrl: 'https://example.org',
+        auth: 'x-api-key',
+        allowedModels: ['Model.A', 'Old', 'Model.B'],
+      },
+    },
+  ]);
+});
+
+test('a pristine selected provider picks up changed fields and selections before the first edit', async () => {
+  const sent: { change: ProviderChange; revision: number | undefined }[] = [];
+  const editor = (value: typeof catalog) => (
+    <PortableSettings
+      catalog={value}
+      agent={undefined}
+      refresh={() => {}}
+      save={(change, revision) => {
+        sent.push({ change, revision });
+        return Promise.resolve(false);
+      }}
+    />
+  );
+  const view = await render(editor(catalog));
+  await combo('Provider').selectOptions('Studio');
+  await expect.element(field('Provider name')).toHaveValue('Studio');
+  const updated = {
+    ...catalog,
+    revision: catalog.revision + 1,
+    connections: catalog.connections.map((entry) =>
+      entry.id === id ? { ...entry, name: 'Renamed' } : entry,
+    ),
+    configured: catalog.configured?.map((entry) =>
+      entry.id === id ? { ...entry, allowedModels: ['Model.B'] } : entry,
+    ),
+  };
+  await view.rerender(editor(updated));
+  await expect.element(field('Provider name')).toHaveValue('Renamed');
+  await expect.element(field('Model.B')).toBeChecked();
+  await expect.element(field('Old')).not.toBeInTheDocument();
+  await field('Provider name').fill('Reviewed');
+  await button('Save provider').click();
+  expect(sent).toEqual([
+    {
+      change: {
+        id,
+        kind: 'file',
+        name: 'Reviewed',
+        protocol: 'messages',
+        baseUrl: 'https://example.org',
+        auth: 'x-api-key',
+        allowedModels: ['Model.B'],
+      },
+      revision: updated.revision,
+    },
+  ]);
+});
+
+function withBinding(portable: boolean) {
+  const keyId = crypto.randomUUID();
+  return CatalogSchema.parse({
+    ...catalog,
+    portable,
+    bindings: [
+      {
+        harness: 'claude',
+        agentId: agent.id,
+        connectionId: id,
+        keyId,
+        model: 'Model.A',
+        effort: null,
+        maxTurns: 10,
+        seconds: 300,
+        budget: portable ? null : 1,
+        enabled: true,
+        destinationRevision: 1,
+        levels: [],
+        reason: null,
+      },
+    ],
+  });
+}
+
+test('agent limits use the pristine current snapshot but preserve a revision-pinned edit', async () => {
+  const initial = withBinding(true);
+  const sent: { change: ProviderChange; revision: number | undefined }[] = [];
+  const editor = (value: typeof catalog) => (
+    <PortableSettings
+      catalog={value}
+      agent={agent}
+      refresh={() => {}}
+      save={(change, revision) => {
+        sent.push({ change, revision });
+        return Promise.resolve(false);
+      }}
+    />
+  );
+  const view = await render(editor(initial));
+  await expect.element(field('Maximum turns')).toHaveValue(10);
+  const revised = {
+    ...initial,
+    revision: initial.revision + 1,
+    bindings: initial.bindings.map((binding) => ({ ...binding, maxTurns: 12, seconds: 240 })),
+  };
+  await view.rerender(editor(revised));
+  await expect.element(field('Maximum turns')).toHaveValue(12);
+  await expect.element(field('Time limit in seconds')).toHaveValue(240);
+  await field('Maximum turns').fill('15');
+  await view.rerender(
+    editor({
+      ...revised,
+      revision: revised.revision + 1,
+      bindings: revised.bindings.map((binding) => ({ ...binding, maxTurns: 18 })),
+    }),
+  );
+  await expect.element(field('Maximum turns')).toHaveValue(15);
+  await expect.element(button('Save automation')).toBeDisabled();
+  expect(sent).toHaveLength(0);
+  await button('Use latest settings revision').click();
+  await button('Save automation').click();
+  expect(sent).toEqual([
+    {
+      revision: revised.revision + 1,
+      change: {
+        kind: 'direct',
+        agentId: agent.id,
+        connectionId: id,
+        model: 'Model.A',
+        effort: null,
+        maxTurns: 15,
+        seconds: 240,
+      },
+    },
+  ]);
+});
+
+test('legacy agent provider reports the draft harness and does not infer capacity from saved Claude', async () => {
+  await render(
+    <ProviderForm
+      agent={agent}
+      catalog={withBinding(false)}
+      protocolAvailability={{ messages: 'available', responses: 'busy' }}
+      save={() => Promise.resolve(false)}
+    />,
+  );
+  await expect.element(page.getByText(/Required runner: Claude Code.*has room/u)).toBeVisible();
+  await combo('CLI harness').selectOptions('codex');
+  await expect.element(page.getByText(/Required runner: Codex.*busy/u)).toBeVisible();
+  await expect.element(page.getByText(/Required runner: Claude Code/u)).not.toBeInTheDocument();
+});
+
+test('portable binding distinguishes model withdrawal, effort withdrawal, destination change and intentional Off', async () => {
+  const initial = withBinding(true);
+  const editor = (reason: string) => (
+    <PortableSettings
+      catalog={{
+        ...initial,
+        bindings: initial.bindings.map((b) => ({ ...b, enabled: false, reason })),
+      }}
+      agent={agent}
+      refresh={() => {}}
+      save={() => Promise.resolve(false)}
+    />
+  );
+  const view = await render(editor('provider-model-withdrawn'));
+  const notice = page
+    .getByRole('status')
+    .filter({ hasText: 'The saved model is no longer available.' });
+  await expect.element(notice).toBeVisible();
+  await view.rerender(editor('provider-effort-withdrawn'));
+  await expect
+    .element(page.getByText(/saved thinking level is no longer supported/u))
+    .toBeVisible();
+  await view.rerender(editor('provider-destination-changed'));
+  await expect.element(page.getByText(/saved provider destination changed/u)).toBeVisible();
+  await view.rerender(editor('automation-off'));
+  await expect.element(page.getByText('Automation off.', { exact: true })).toBeVisible();
+  await expect
+    .element(page.getByText(/saved provider destination changed/u))
+    .not.toBeInTheDocument();
+  await view.unmount();
+});
+
+test('portable removal must be confirmed again for a changed provider without losing the editor draft', async () => {
+  const changes: { change: ProviderChange; expectedRevision: number | undefined }[] = [];
+  let refreshes = 0;
+  const editor = (data: typeof catalog) => (
+    <PortableSettings
+      catalog={data}
+      agent={undefined}
+      save={(change, expectedRevision) => {
+        changes.push({ change, expectedRevision });
+        return Promise.resolve(false);
+      }}
+      refresh={() => {
+        refreshes++;
+      }}
+    />
+  );
+  const view = await render(editor(catalog));
+  await combo('Provider').selectOptions('Studio');
+  await field('Provider name').fill('Unrelated unsaved name');
+  await field('Model.B').click();
+  await button('Remove provider').click();
+  await expect.element(page.getByText(/Remove Studio and its key/u)).toBeVisible();
+  await view.rerender(editor({ ...catalog, runnerAvailable: true }));
+  await expect.element(button('Confirm removal')).toBeEnabled();
+
+  const revised = {
+    ...catalog,
+    revision: 2,
+    connections: catalog.connections.map((connection) =>
+      connection.id === id
+        ? { ...connection, revision: 2, destinationRevision: 2, name: 'Revised studio' }
+        : connection,
+    ),
+  };
+  await view.rerender(editor(revised));
+  // The existing prompt never changes which exact version it is asking about.
+  await expect.element(page.getByText(/Remove Studio and its key/u)).toBeVisible();
+  await expect.element(button('Confirm removal')).toBeDisabled();
+  await expect.element(page.getByText(/This removal is no longer current/u)).toBeVisible();
+  await expect.element(field('Provider name')).toHaveValue('Unrelated unsaved name');
+  await expect.element(field('Model.B')).toBeChecked();
+  expect(changes).toEqual([]);
+
+  await button('Cancel').click();
+  await button('Remove provider').click();
+  await expect.element(page.getByText(/Remove Revised studio and its key/u)).toBeVisible();
+  await button('Confirm removal').click();
+  await expect.element(button('Confirm removal')).toBeDisabled();
+  expect(changes).toEqual([{ change: { kind: 'file', removeId: id }, expectedRevision: 2 }]);
+  expect(refreshes).toBe(1);
+  // An unconfirmed removal also leaves the editor intact.
+  await button('Cancel').click();
+  await expect.element(field('Provider name')).toHaveValue('Unrelated unsaved name');
+  await expect.element(field('Model.B')).toBeChecked();
+});
+
+test('fresh removal review shows the changed saved protocol and origin for the same provider name, not the draft or private path', async () => {
+  const changes: { change: ProviderChange; expectedRevision: number | undefined }[] = [];
+  const editor = (data: typeof catalog) => (
+    <PortableSettings
+      catalog={data}
+      agent={undefined}
+      save={(change, expectedRevision) => {
+        changes.push({ change, expectedRevision });
+        return Promise.resolve(false);
+      }}
+      refresh={() => {}}
+    />
+  );
+  const view = await render(editor(catalog));
+  await combo('Provider').selectOptions('Studio');
+  const draftUrl = 'https://draft.example.org/unsaved-route';
+  const savedPath = 'synthetic-private-proxy-path';
+  await field('Base URL').fill(draftUrl);
+  await button('Remove provider').click();
+  const review = page.getByRole('region', { name: 'Provider removal review' });
+  await expect
+    .element(
+      review.getByText('Saved protocol: Messages. Saved destination origin: https://example.org.', {
+        exact: false,
+      }),
+    )
+    .toBeVisible();
+  await expect
+    .element(review.getByText('draft.example.org', { exact: false }))
+    .not.toBeInTheDocument();
+  const revised = {
+    ...catalog,
+    revision: 3,
+    connections: catalog.connections.map((connection) =>
+      connection.id === id
+        ? {
+            ...connection,
+            provider: 'openai' as const,
+            protocol: 'responses' as const,
+            baseUrl: 'https://revised.example.org:8443/' + savedPath,
+            revision: 3,
+            destinationRevision: 3,
+          }
+        : connection,
+    ),
+  };
+  await view.rerender(editor(revised));
+  await expect.element(button('Confirm removal')).toBeDisabled();
+  await expect
+    .element(review.getByText('Saved protocol: Messages', { exact: false }))
+    .toBeVisible();
+  expect(changes).toEqual([]);
+  await button('Cancel').click();
+  await button('Remove provider').click();
+  await expect
+    .element(review.getByText('Remove Studio and its key', { exact: false }))
+    .toBeVisible();
+  await expect
+    .element(
+      review.getByText(
+        'Saved protocol: Responses. Saved destination origin: https://revised.example.org:8443. Destination revision: 3.',
+        { exact: false },
+      ),
+    )
+    .toBeVisible();
+  await expect
+    .element(review.getByText('The custom path is hidden', { exact: false }))
+    .toBeVisible();
+  await expect
+    .element(
+      review.getByText('The current saved destination differs from the open draft.', {
+        exact: false,
+      }),
+    )
+    .toBeVisible();
+  await expect.element(review.getByText(savedPath, { exact: false })).not.toBeInTheDocument();
+  await expect
+    .element(review.getByText('draft.example.org', { exact: false }))
+    .not.toBeInTheDocument();
+  await expect.element(field('Base URL')).toHaveValue(draftUrl);
+  await button('Confirm removal').click();
+  expect(changes).toEqual([{ change: { kind: 'file', removeId: id }, expectedRevision: 3 }]);
+});
+
+test('path-only saved destination changes are distinct from a preserved same-origin draft', async () => {
+  const changes: { change: ProviderChange; expectedRevision: number | undefined }[] = [];
+  const priorPath = 'synthetic-previous-hidden-route';
+  const rotatedPath = 'synthetic-current-hidden-route';
+  const draft = 'https://example.org/synthetic-unsaved-hidden-route';
+  const saved = (path: string, revision: number) => ({
+    ...catalog,
+    revision,
+    connections: catalog.connections.map((entry) =>
+      entry.id === id
+        ? {
+            ...entry,
+            revision,
+            destinationRevision: revision,
+            baseUrl: 'https://example.org/' + path,
+          }
+        : entry,
+    ),
+  });
+  const editor = (data: typeof catalog) => (
+    <PortableSettings
+      catalog={data}
+      agent={undefined}
+      save={(change, expectedRevision) => {
+        changes.push({ change, expectedRevision });
+        return Promise.resolve(false);
+      }}
+      refresh={() => {}}
+    />
+  );
+  const view = await render(editor(saved(priorPath, 1)));
+  await combo('Provider').selectOptions('Studio');
+  await field('Base URL').fill(draft);
+  await button('Remove provider').click();
+  const review = page.getByRole('region', { name: 'Provider removal review' });
+  await expect
+    .element(review.getByText('Destination revision: 1.', { exact: false }))
+    .toBeVisible();
+  await view.rerender(editor(saved(rotatedPath, 2)));
+  await expect.element(button('Confirm removal')).toBeDisabled();
+  await button('Cancel').click();
+  await button('Remove provider').click();
+  await expect
+    .element(
+      review.getByText('Saved destination origin: https://example.org. Destination revision: 2.', {
+        exact: false,
+      }),
+    )
+    .toBeVisible();
+  await expect
+    .element(
+      review.getByText('The current saved destination differs from the open draft.', {
+        exact: false,
+      }),
+    )
+    .toBeVisible();
+  await expect
+    .element(review.getByText('cancel and review the saved connection first', { exact: false }))
+    .toBeVisible();
+  for (const value of [priorPath, rotatedPath, 'synthetic-unsaved-hidden-route']) {
+    await expect.element(review.getByText(value, { exact: false })).not.toBeInTheDocument();
+  }
+  await expect.element(field('Base URL')).toHaveValue(draft);
+  await button('Confirm removal').click();
+  expect(changes).toEqual([{ change: { kind: 'file', removeId: id }, expectedRevision: 2 }]);
 });

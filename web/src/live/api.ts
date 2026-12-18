@@ -91,7 +91,8 @@ export async function request<T>(
     path !== '/api/runners' &&
     path !== '/api/providers' &&
     path !== '/api/runtime' &&
-    !path.startsWith('/api/providers/');
+    !path.startsWith('/api/providers/') &&
+    !/^\/api\/agents\/[^/]+\/start-mode$/u.test(path);
   if (body && recoveryUnavailable() && path.includes('credential'))
     throw new AccessFailure('recovery-storage', true);
   const pending = unconfirmedWrite();

@@ -14,6 +14,10 @@ mod clarifications;
 pub use clarifications::ClarificationClaim;
 pub use clarifications::Clarify;
 pub use clarifications::Direction;
+pub use clarifications::OwnerClarificationAnswer;
+mod linked_attempt;
+pub(crate) mod start;
+pub use start::Select as TicketStart;
 pub(crate) mod reviews;
 pub use reviews::ReviewDecide;
 pub use reviews::ReviewStart;
@@ -49,6 +53,10 @@ pub enum Command {
     Submit(Submit),
     #[serde(rename = "ticket_direction")]
     Direction(Direction),
+    #[serde(rename = "ticket_clarification_answer")]
+    OwnerClarificationAnswer(OwnerClarificationAnswer),
+    #[serde(rename = "ticket_start")]
+    Start(TicketStart),
     #[serde(rename = "ticket_clarification_claim")]
     ClarificationClaim(ClarificationClaim),
     #[serde(rename = "ticket_clarify")]
@@ -130,6 +138,8 @@ impl Command {
             Self::Clarify(_) => "ticket.clarify",
             Self::ClarificationClaim(_) => "ticket.clarification_claim",
             Self::Direction(_) => "ticket.direction",
+            Self::OwnerClarificationAnswer(_) => "ticket.clarification_answer",
+            Self::Start(_) => "ticket.start",
             Self::Progress(_) => "ticket.progress",
             Self::Submit(_) => "ticket.submit",
             Self::ReviewStart(_) => "ticket.review_start",
@@ -148,6 +158,8 @@ impl Command {
             Self::Clarify(i) => Some(i.operation_id),
             Self::ClarificationClaim(i) => Some(i.operation_id),
             Self::Direction(i) => Some(i.operation_id),
+            Self::OwnerClarificationAnswer(i) => Some(i.operation_id),
+            Self::Start(i) => Some(i.operation_id),
             Self::Progress(i) => Some(i.operation_id),
             Self::Submit(i) => Some(i.operation_id),
             Self::ReviewStart(i) => Some(i.operation_id),
@@ -166,6 +178,8 @@ impl Command {
             Self::Clarify(i) => Some(&i.ticket_key),
             Self::ClarificationClaim(i) => Some(&i.ticket_key),
             Self::Direction(i) => Some(&i.ticket_key),
+            Self::OwnerClarificationAnswer(i) => Some(&i.ticket_key),
+            Self::Start(i) => Some(&i.ticket_key),
             Self::Progress(i) => Some(&i.ticket_key),
             Self::Submit(i) => Some(&i.ticket_key),
             Self::ReviewStart(i) => Some(&i.ticket_key),
@@ -302,6 +316,13 @@ pub async fn execute_scoped(
                 _ => Error::Corrupt,
             })?
             .ok_or(Error::Conflict("workspace-not-set-up"))?;
+        f.company.clone_from(&snapshot.organization.company_id.0);
+        if let Some(key) = cmd
+            .key()
+            .filter(|key| canonical_key(&snapshot.organization, key))
+        {
+            f.requested = key.to_owned();
+        }
         if let Some(scope) = scope {
             if cmd.key() != Some(scope.ticket_key.as_str()) || !scope.permits(&op.route) {
                 return Err(Error::Forbidden);
@@ -310,6 +331,7 @@ pub async fn execute_scoped(
         }
         let mut ctx = Context {
             scope,
+            reserved_action: None,
             db: &mut tx,
             org: &snapshot.organization,
             principal,
@@ -329,8 +351,25 @@ pub async fn execute_scoped(
             }
             response.data["attemptFinished"] = json!(scope.record(&mut tx, op).await?);
         }
+        let portable = crate::portable::active(&mut tx).await?;
+        let pinned: Option<String> = if portable {
+            None
+        } else {
+            sqlx::query_scalar("SELECT recovery_key_id FROM hive_runtime")
+                .fetch_one(&mut *tx)
+                .await?
+        };
         f.stage = "commit";
         tx.commit().await?;
+        start::finalize_ticket(
+            &mut response.data,
+            portable,
+            pinned.as_deref(),
+            principal,
+            op,
+            &f.company,
+        )
+        .await;
         if let Some(scope) = scope
             && cmd.operation().is_some()
         {
@@ -356,6 +395,15 @@ pub async fn execute_scoped(
     result
 }
 
+fn canonical_key(org: &Organization, key: &str) -> bool {
+    key.split_once('-').is_some_and(|(prefix, num)| {
+        org.boards.iter().any(|b| b.prefix == prefix)
+            && num
+                .parse::<i64>()
+                .is_ok_and(|number| number > 0 && number.to_string() == num)
+    })
+}
+
 fn id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4())
 }
@@ -375,6 +423,7 @@ fn text(value: &str, empty: &'static str) -> Result<String> {
 
 struct Context<'a> {
     scope: Option<&'a crate::runtime::Scope>,
+    reserved_action: Option<&'a str>,
     db: &'a mut SqliteConnection,
     org: &'a Organization,
     principal: &'a Principal,
@@ -445,6 +494,10 @@ impl Context<'_> {
         if self.owner() && matches!(cmd, Command::Claim { .. })
             || !self.owner()
                 && (matches!(cmd, Command::Create { .. })
+                    || matches!(
+                        cmd,
+                        Command::Start(_) | Command::OwnerClarificationAnswer(_)
+                    )
                     || (!self.root()
                         && matches!(cmd, Command::List {} | Command::MessageAppend { .. })))
         {
@@ -452,12 +505,7 @@ impl Context<'_> {
         }
         self.f.stage = "validate";
         if let Some(key) = cmd.key() {
-            let (prefix, num) = key.split_once('-').ok_or(Error::Missing)?;
-            if !self.org.boards.iter().any(|b| b.prefix == prefix)
-                || !num
-                    .parse::<i64>()
-                    .is_ok_and(|n| n > 0 && n.to_string() == num)
-            {
+            if !canonical_key(self.org, key) {
                 return Err(Error::Missing);
             }
             self.f.requested = key.into();
@@ -510,6 +558,7 @@ impl Context<'_> {
                 return Err(Error::Conflict("active-assignment-required"));
             }
         }
+        self.validate_clarification_command(cmd).await?;
         self.f.stage = "receipt-read";
         let previous = sqlx::query_as::<_, Receipt>(
             "SELECT r.action,r.requested_key,t.ticket_key,r.intent,r.result,m.body FROM
@@ -554,6 +603,21 @@ impl Context<'_> {
             self.f.before = row.status.label();
             (row, parse(&prev.result)?, "replayed")
         } else {
+            // Preserve exact, already-authorized replays. All new state-advancing
+            // writes on a retained ordinary Root turn share the same Manual gate.
+            if matches!(
+                cmd,
+                Command::MessageAppend { .. }
+                    | Command::Progress(_)
+                    | Command::Submit(_)
+                    | Command::Delegate(_)
+                    | Command::Child(_)
+                    | Command::Clarify(_)
+                    | Command::Question(_)
+            ) && let Some(key) = cmd.key()
+            {
+                self.admit_external_root_turn(key).await?;
+            }
             let (key, extra) = self.mutate(cmd).await?;
             let action_attempt = std::mem::take(&mut self.f.attempt);
             let row = self.find(&key).await?;
@@ -660,7 +724,7 @@ impl Context<'_> {
                     .message(&row.id, self.actor().to_owned(), message_text(body), ms)
                     .await?;
                 if self.owner() {
-                    self.owner_answer(&row, ms).await?
+                    self.owner_answer(&row, &message, ms).await?
                 }
                 Ok((row.ticket_key, json!({"messageId":message})))
             }
@@ -668,6 +732,8 @@ impl Context<'_> {
             Command::Clarify(i) => self.clarify(i, ms).await,
             Command::ClarificationClaim(i) => self.clarification_claim(i, ms).await,
             Command::Direction(i) => self.direction(i, ms).await,
+            Command::OwnerClarificationAnswer(i) => self.owner_clarification_answer(i, ms).await,
+            Command::Start(i) => self.select_start(i).await,
             Command::Progress(i) => self.progress(i, ms).await,
             Command::Submit(i) => self.submit(i, ms).await,
             Command::ReviewStart(i) => self.review_start(i, ms).await,
@@ -753,6 +819,7 @@ pub(crate) async fn reporting_changed(
     };
     let mut ctx = Context {
         scope: None,
+        reserved_action: None,
         db,
         org,
         principal,

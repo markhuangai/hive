@@ -11,6 +11,13 @@ const messages: Readonly<Record<string, string>> = {
   'runner-rejected': 'The relay rejected the request.',
   'refresh-interrupted': 'Refresh did not finish.',
   'runner-offline': 'The host relay is offline. Check the relay and its recovery key.',
+  'preview-expired':
+    'The preview expired or no longer matches this draft. Load models again and review your selections.',
+  'authorization-required':
+    'Approve the matching enrolled runner for this agent in Tool permissions.',
+  'runner-incompatible': 'The required runner is incompatible. Check its build and harness.',
+  'stale-generation': 'The attempt changed. Open the current run before retrying.',
+  timeout: 'The run timed out.',
   'unsupported-effort': 'Choose a supported thinking level for this model.',
   'invalid-url': 'Enter an HTTPS base URL without credentials, a query or a fragment.',
   paused: 'Execution is paused for recovery. Review access before resuming on the host.',
@@ -30,6 +37,12 @@ const messages: Readonly<Record<string, string>> = {
   'invalid-provider-response':
     'The provider returned an unsupported response. Check the selected streaming protocol.',
   'provider-unavailable': 'The provider is unavailable. Check the selected service.',
+  'provider-model-withdrawn':
+    'The saved model is no longer available. Review the binding and save an available model.',
+  'provider-effort-withdrawn':
+    'The saved thinking level is no longer supported. Review the binding and choose a supported level.',
+  'provider-destination-changed':
+    'The saved provider destination changed. Review the binding before enabling automation.',
   'unsupported-model': 'The provider does not support the selected model.',
   'unsupported-parameter': 'The provider rejected a request parameter.',
   'missing-tool-support': 'The provider must support function calls.',
@@ -84,10 +97,13 @@ export function explainPortable(code: string) {
   );
 }
 
+const readFailure = 'Hive could not load these settings. Refresh to try again.';
 const Receipt = z.object({ operationId: z.uuid(), revision: z.int().positive() });
+const RuntimeTarget = z.object({ id: z.uuid(), generation: z.int().positive() });
 const Pending = z.object({
   operationId: z.uuid(),
   expectedRevision: z.int().nonnegative().nullable(),
+  runtimeTarget: RuntimeTarget.optional(),
 });
 type Pending = z.infer<typeof Pending>;
 
@@ -105,6 +121,7 @@ export function useControls<T>(
   path: '/api/providers' | '/api/tool-policy' | '/api/runtime',
   schema: z.ZodType<T>,
   readQuery = '',
+  { keepData = false, observe = false } = {},
 ) {
   const key = 'hive.operation.' + companyId + path;
   const [pending, setPending] = useState(() => readPending(key));
@@ -112,26 +129,52 @@ export function useControls<T>(
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [generation, setGeneration] = useState(0);
-  const [data, setData] = useState<T>();
+  const readKey = path + '?' + readQuery;
+  const [snapshot, setSnapshot] = useState<{ key: string; value: T }>();
+  const [confirming, setConfirming] = useState(false);
+  const data = snapshot?.key === readKey ? snapshot.value : undefined;
   function refresh() {
     setError('');
     setGeneration((n) => n + 1);
   }
   useEffect(() => {
     let active = true;
+    let timer = 0;
     window.addEventListener('hive:reconnected', refresh);
-    void request(path, schema, undefined, readQuery)
-      .then((value) => {
-        if (active) setData(value);
-      })
-      .catch(() => {
-        if (active) setError('Hive could not load these settings. Refresh to try again.');
-      });
+    window.addEventListener('hive:owner-controls-changed', refresh);
+    function visibilityChanged() {
+      if (document.hidden) window.clearTimeout(timer);
+      else refresh();
+    }
+    if (observe) document.addEventListener('visibilitychange', visibilityChanged);
+    async function load() {
+      if (observe && document.hidden) return;
+      try {
+        const value = await request(path, schema, undefined, readQuery);
+        if (active) {
+          setSnapshot({ key: readKey, value });
+          setError((previous) => (previous === readFailure ? '' : previous));
+          setConfirming(false);
+        }
+      } catch {
+        if (active) {
+          if (observe) setSnapshot(undefined);
+          setError((previous) => previous || readFailure);
+        }
+      } finally {
+        if (active && observe && !document.hidden)
+          timer = window.setTimeout(() => void load(), 4_000);
+      }
+    }
+    void load();
     return () => {
       active = false;
+      window.clearTimeout(timer);
+      if (observe) document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('hive:reconnected', refresh);
+      window.removeEventListener('hive:owner-controls-changed', refresh);
     };
-  }, [path, schema, generation, readQuery]);
+  }, [path, schema, generation, readQuery, readKey, observe]);
 
   async function run(operation: Pending, payload?: Record<string, unknown>, cancel = false) {
     const { operationId, expectedRevision } = operation;
@@ -156,7 +199,8 @@ export function useControls<T>(
           );
       sessionStorage.removeItem(key);
       setPending(null);
-      setData(undefined);
+      if (!keepData) setSnapshot(undefined);
+      setConfirming(true);
       setNotice('Confirmed revision ' + String(receipt.revision) + '.');
       if (path === '/api/runtime') {
         window.dispatchEvent(
@@ -165,7 +209,7 @@ export function useControls<T>(
           }),
         );
       }
-      refresh();
+      window.dispatchEvent(new Event('hive:owner-controls-changed'));
       return true;
     } catch (error) {
       if (
@@ -194,14 +238,26 @@ export function useControls<T>(
     build: (operationId: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
     expectedRevision: number | null = null,
   ) {
-    if (busy || pending) return false;
+    if (busy || pending || confirming) return false;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', false);
-      const operation = { operationId: crypto.randomUUID(), expectedRevision };
-      const payload = await build(operation.operationId);
+      const operationId = crypto.randomUUID();
+      const payload = await build(operationId);
+      const runtimeTarget =
+        path === '/api/runtime'
+          ? RuntimeTarget.safeParse({
+              id: payload.attemptId,
+              generation: payload.expectedGeneration,
+            })
+          : null;
+      const operation = {
+        operationId,
+        expectedRevision,
+        ...(runtimeTarget?.success ? { runtimeTarget: runtimeTarget.data } : {}),
+      };
       if (readPending(key) !== null) throw new AccessFailure('recovery-storage', false);
       sessionStorage.setItem(key, JSON.stringify(operation));
       return await run(operation, payload);
@@ -232,10 +288,11 @@ export function useControls<T>(
     save,
     refresh,
     busy,
-    locked: busy || !!pending,
+    locked: busy || !!pending || confirming,
     error: pending === 'unavailable' ? explain('recovery-storage') : error,
     notice,
     pending: pending && pending !== 'unavailable' ? pending.operationId : null,
+    pendingRuntimeTarget: pending && pending !== 'unavailable' ? pending.runtimeTarget : undefined,
     check,
   };
 }

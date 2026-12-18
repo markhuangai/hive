@@ -1,10 +1,15 @@
+import { useEffect, useRef } from 'react';
 import { z } from 'zod';
+import type { AttemptTarget } from '../../routing';
+import { Readiness } from '../../live/start';
+import { WorkReadiness } from '../../live/WorkReadiness';
 import { AgentIdSchema, type AgentId } from '../agents/agent';
 import { TicketKeySchema, type TicketKey } from './ticket';
 import type { Organization } from '../organization/reporting';
 import { ControlFeedback } from '../../live/ControlFeedback';
 import { explain, useControls } from '../../live/controls';
 import { ToolHistory } from './ToolHistory';
+import { RetryBlockedReason, retryHelp } from './retry';
 
 const ToolCall = z.object({
   callId: z.uuid(),
@@ -24,6 +29,7 @@ const Runtime = z.object({
   portable: z.boolean().optional(),
   paused: z.boolean(),
   runnerAvailable: z.boolean(),
+  readiness: Readiness.nullish(),
   toolCalls: z.array(ToolCall).transform((toolCalls) => {
     const callsByAttempt = new Map<string, ToolCall[]>();
     for (const call of toolCalls) {
@@ -36,6 +42,9 @@ const Runtime = z.object({
   attempts: z.array(
     z.object({
       id: z.uuid(),
+      generation: z.int().positive().optional(),
+      canRetry: z.boolean().optional(),
+      retryBlockedReason: RetryBlockedReason.nullish(),
       agentId: AgentIdSchema,
       ticketKey: TicketKeySchema,
       actionKind: z.string(),
@@ -71,7 +80,9 @@ const Runtime = z.object({
     }),
   ),
 });
-type Props = { organization: Organization } & ({ agentId: AgentId } | { ticketKey: TicketKey });
+type Props = { organization: Organization } & (
+  { agentId: AgentId } | { ticketKey: TicketKey; attempt?: AttemptTarget | null | undefined }
+);
 
 const unknownSpend = new Set(['missing-usage', 'usage-unconfirmed', 'invalid-usage']);
 
@@ -80,13 +91,57 @@ export function RunHistory(props: Props) {
   const query = new URLSearchParams(
     'agentId' in props ? { agentId: props.agentId } : { ticketKey: props.ticketKey },
   );
-  const controls = useControls(organization.companyId, '/api/runtime', Runtime, query.toString());
-  const runtime = controls.data;
-  const attempts = runtime?.attempts;
-  function act(attemptId: string, action: 'cancel' | 'resolve' | 'retry', note = '') {
-    void controls.save(() => ({ attemptId, action, note }));
-  }
   const inTicket = 'ticketKey' in props;
+  const selection = inTicket ? props.attempt : undefined;
+  const controls = useControls(organization.companyId, '/api/runtime', Runtime, query.toString(), {
+    observe: true,
+    keepData: true,
+  });
+  const runtime = controls.data;
+  const attempts = runtime?.attempts.filter(
+    (attempt) =>
+      (inTicket ? attempt.ticketKey === props.ticketKey : attempt.agentId === props.agentId) &&
+      (selection === undefined ||
+        (selection !== null &&
+          attempt.id === selection.id &&
+          attempt.generation === selection.generation)),
+  );
+  const matched = selection && attempts?.length === 1 ? attempts[0] : undefined;
+  const pendingTarget = controls.pendingRuntimeTarget;
+  const scopedControls =
+    selection === undefined ||
+    (matched &&
+      pendingTarget &&
+      pendingTarget.id === matched.id &&
+      pendingTarget.generation === matched.generation)
+      ? controls
+      : { ...controls, pending: null };
+  const exact = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (matched?.id) exact.current?.focus();
+  }, [matched?.id, matched?.generation]);
+  function act(
+    run: z.infer<typeof Runtime>['attempts'][number],
+    action: 'cancel' | 'resolve' | 'retry',
+    note = '',
+  ) {
+    if (
+      selection !== undefined &&
+      (!matched || run.id !== matched.id || run.generation !== matched.generation)
+    )
+      return;
+    if (
+      action === 'retry' &&
+      (run.canRetry !== true || run.retryBlockedReason || !run.generation || runtime?.paused)
+    )
+      return;
+    void controls.save(() => ({
+      attemptId: run.id,
+      ...(run.generation !== undefined ? { expectedGeneration: run.generation } : {}),
+      action,
+      note,
+    }));
+  }
   return (
     <section
       className={inTicket ? 'detail-subsection' : 'provider-area settings-section'}
@@ -95,18 +150,29 @@ export function RunHistory(props: Props) {
       {inTicket ? (
         <div className="section-head">
           <h2>Run history</h2>
-          <ControlFeedback controls={controls} label="runs" />
+          <ControlFeedback controls={scopedControls} label="runs" />
         </div>
       ) : (
         <div className="settings-aside">
           <h2>Run history</h2>
           <p className="muted-note">Automated execution attempts, spend, and reconciliation.</p>
-          <ControlFeedback controls={controls} label="runs" />
+          <ControlFeedback controls={scopedControls} label="runs" />
         </div>
       )}
       <div className={inTicket ? 'run-history-list' : 'settings-panel'}>
+        {runtime?.readiness && selection === undefined && (
+          <div>
+            {!inTicket && runtime.readiness.ticketKey && (
+              <strong>
+                {runtime.readiness.ticketKey}
+                {runtime.readiness.actionKind && ' · ' + runtime.readiness.actionKind}
+              </strong>
+            )}
+            <WorkReadiness readiness={runtime.readiness} />
+          </div>
+        )}
         {runtime?.paused && <p className="notice">{explain('paused')}</p>}
-        {runtime && !runtime.runnerAvailable && (
+        {runtime && !runtime.readiness && !runtime.runnerAvailable && selection === undefined && (
           <p className="notice">
             {runtime.portable ? 'No compatible runner online' : 'Host relay offline'}
           </p>
@@ -114,9 +180,21 @@ export function RunHistory(props: Props) {
         {attempts === undefined && !controls.error && (
           <p className="muted-note">Loading run history…</p>
         )}
-        {attempts?.length === 0 && <p className="muted-note">No automated attempts yet.</p>}
-        {attempts?.map((run) => (
-          <article className="agent-work-panel" key={run.id}>
+        {selection === null || (selection && attempts !== undefined && !matched) ? (
+          <p role="status" className="notice">
+            This exact run is no longer available in this ticket’s history.
+          </p>
+        ) : null}
+        {selection === undefined && attempts?.length === 0 && (
+          <p className="muted-note">No automated attempts yet.</p>
+        )}
+        {(selection === undefined ? attempts : matched ? [matched] : [])?.map((run) => (
+          <article
+            className="agent-work-panel"
+            key={run.id}
+            ref={matched ? exact : undefined}
+            tabIndex={matched ? -1 : undefined}
+          >
             <div className="agent-work-heading">
               <h3>
                 {run.ticketKey} ·{' '}
@@ -133,7 +211,9 @@ export function RunHistory(props: Props) {
             </div>
             {run.reason && <p className="muted-note">{explain(run.reason)}</p>}
             <small className="detail-meta-note">
-              Attempt {run.id} · Slot {run.slot} · {new Date(run.startedAt * 1000).toLocaleString()}
+              Attempt {run.id}
+              {run.generation !== undefined && ' · Generation ' + String(run.generation)} · Slot{' '}
+              {run.slot} · {new Date(run.startedAt * 1000).toLocaleString()}
             </small>
             <p>
               {run.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} · {run.model} ·{' '}
@@ -176,7 +256,7 @@ export function RunHistory(props: Props) {
                   className="btn btn-sm"
                   disabled={controls.locked}
                   onClick={() => {
-                    act(run.id, 'cancel');
+                    act(run, 'cancel');
                   }}
                 >
                   Cancel attempt
@@ -192,7 +272,7 @@ export function RunHistory(props: Props) {
                     .string()
                     .trim()
                     .parse(new FormData(event.currentTarget).get('note'));
-                  if (note) act(run.id, 'resolve', note);
+                  if (note) act(run, 'resolve', note);
                 }}
               >
                 <p className="muted-note">
@@ -214,13 +294,22 @@ export function RunHistory(props: Props) {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={controls.locked || runtime?.paused}
+                  disabled={
+                    controls.locked ||
+                    runtime?.paused ||
+                    run.canRetry !== true ||
+                    !!run.retryBlockedReason ||
+                    !run.generation
+                  }
                   onClick={() => {
-                    act(run.id, 'retry');
+                    act(run, 'retry');
                   }}
                 >
                   Retry work
                 </button>
+                {run.retryBlockedReason && (
+                  <span className="muted-note">{retryHelp[run.retryBlockedReason]}</span>
+                )}
               </div>
             )}
           </article>

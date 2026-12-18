@@ -122,6 +122,9 @@ pub async fn metadata(
     scope: Option<&Scope>,
     op: &Operation,
 ) -> Result<Value> {
+    if scope.is_some_and(|s| !s.permits("attachment_list")) {
+        return Err(Error("attachment-denied"));
+    }
     access(tx, key, p, scope, op).await?;
     let files=sqlx::query_as::<_,File>("SELECT id,name,size,digest,uploader,claim_id FROM ticket_attachments WHERE ticket_key=? ORDER BY rowid")
         .bind(key).fetch_all(tx).await?;
@@ -153,6 +156,9 @@ pub async fn download(
     op: &Operation,
 ) -> Result<Download> {
     let mut tx = pool.begin().await?;
+    if scope.is_some_and(|s| !s.permits("attachment_read")) {
+        return Err(Error("attachment-denied"));
+    }
     access(&mut tx, key, p, scope, op).await?;
     let file = contents(&mut tx, key, id).await?;
     runtime_event!(op,tracing::Level::INFO,event="ticket.attachment",operationId=%op.id,ticketKey=key,
@@ -219,16 +225,14 @@ enum Request {
 async fn transfer(
     db: &mut SqliteConnection,
     scope: &Scope,
+    p: &Principal,
     op: &Operation,
     request: Request,
 ) -> Result<Value> {
-    scope.check(db).await?;
-    if scope.runner_id.is_none()
-        || !crate::tool_policy::native_allowed(db, &scope.agent_id, &scope.ticket_key).await?
-    {
-        return Err(Error("attachment-denied"));
-    }
     let key = &scope.ticket_key;
+    // The scoped authority and the current Work handler are checked together
+    // in the transaction that reads or publishes the exact ticket's bytes.
+    access(db, key, p, Some(scope), op).await?;
     let Request::Publish {
         operation_id,
         name,
@@ -299,6 +303,7 @@ pub fn attempt_routes() -> Router<AppState> {
 async fn handle(
     State(app): State<AppState>,
     Extension(scope): Extension<Scope>,
+    Extension(p): Extension<Principal>,
     Extension(op): Extension<Operation>,
     Json(request): Json<Request>,
 ) -> std::result::Result<Json<Value>, StatusCode> {
@@ -311,7 +316,7 @@ async fn handle(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match transfer(&mut tx, &scope, &op, request).await {
+    match transfer(&mut tx, &scope, &p, &op, request).await {
         Ok(result) => {
             tx.commit()
                 .await

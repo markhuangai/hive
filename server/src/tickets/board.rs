@@ -35,7 +35,7 @@ pub(super) struct NewTicket<'a> {
     pub question: Option<(&'a str, &'a str)>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct Action {
     pub id: String,
     pub ticket_id: TicketId,
@@ -45,6 +45,22 @@ pub(super) struct Action {
     pub slot: Option<i64>,
     pub attempt_id: Option<String>,
     pub paused: bool,
+    pub start_occurrence: String,
+    pub last_generation: i64,
+    pub runtime_attempt_id: Option<String>,
+    pub runtime_status: Option<String>,
+    pub runtime_reason: Option<String>,
+    pub followup_message_id: Option<String>,
+    pub root_reply_message_id: Option<String>,
+    pub root_followup: bool,
+    pub external_in_progress: bool,
+    pub external_pickup: bool,
+    pub startable: bool,
+}
+impl Action {
+    pub(super) fn externally_handled(&self) -> bool {
+        self.external_pickup || self.external_in_progress
+    }
 }
 impl Context<'_> {
     pub(super) async fn open(&mut self, new: NewTicket<'_>, ms: i64) -> Result<(String, String)> {
@@ -130,7 +146,7 @@ impl Context<'_> {
     }
     pub(super) async fn queue(&mut self, actor: &str) -> Result<Vec<Action>> {
         Ok(sqlx::query_as(
-            "SELECT a.*,t.ticket_key FROM ticket_actions a JOIN tickets t ON
+            "SELECT a.*,t.ticket_key FROM start_action_state a JOIN tickets t ON
              t.id=a.ticket_id WHERE a.actor=? AND t.company_id=? ORDER BY a.ready_ms,
              t.number,t.ticket_key,a.kind,a.id",
         )
@@ -144,6 +160,28 @@ impl Context<'_> {
             return Ok(1);
         }
         Ok(self.agent(actor)?.scale.unwrap_or(1))
+    }
+    pub(super) async fn ready_unclaimed<'b>(
+        &mut self,
+        actor: &str,
+        queue: &'b [Action],
+    ) -> Result<Vec<&'b Action>> {
+        let mode = start::get_mode(self.db, actor)
+            .await
+            .map_err(start::ticket_error)?;
+        let mut eligible = Vec::new();
+        for a in queue.iter().filter(|a| a.slot.is_none() && a.startable) {
+            if mode.mode == start::Mode::Manual
+                && (!start::selected(self.db, actor, a, &mode).await?
+                    || crate::tool_policy::ticket_blocked(self.db, &a.ticket_key)
+                        .await
+                        .map_err(start::ticket_error)?)
+            {
+                continue;
+            }
+            eligible.push(a);
+        }
+        Ok(eligible)
     }
     pub(super) async fn take(
         &mut self,
@@ -202,10 +240,15 @@ impl Context<'_> {
         let slot = (1..=self.f.occupied + 1)
             .find(|n| !queue.iter().any(|a| a.slot == Some(*n)))
             .ok_or(Error::Corrupt)?;
-        let a = queue
-            .into_iter()
-            .find(|a| a.slot.is_none() && !a.paused)
-            .ok_or(Error::Conflict("no-eligible-ticket"))?;
+        let choices = self.ready_unclaimed(&who, &queue).await?;
+        let a = if let Some(reserved) = self.reserved_action {
+            // The internal worker path already ranked actual startable/compatible actions
+            // in the same writer transaction; a blocked old action cannot shadow it here.
+            choices.into_iter().find(|a| a.id == reserved)
+        } else {
+            choices.into_iter().next()
+        }
+        .ok_or(Error::Conflict("no-eligible-ticket"))?;
         self.f.eligible = a.ticket_id.0.clone();
         self.f.action = a.id.clone();
         self.f.ready_ms = a.ready_ms;
@@ -217,8 +260,12 @@ impl Context<'_> {
             return Err(Error::Conflict("not-oldest-eligible-ticket"));
         }
         self.f.stage = "claim";
+        let mode = start::get_mode(self.db, &who)
+            .await
+            .map_err(start::ticket_error)?;
+        start::consume(self.db, &who, a, &mode).await?;
         self.f.attempt = id("activity");
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE ticket_actions SET attempt_id=?,slot=?,claimed_ms=? WHERE id=? AND
              slot IS NULL AND paused=0",
         )
@@ -227,9 +274,13 @@ impl Context<'_> {
         .bind(ms)
         .bind(&a.id)
         .execute(&mut *self.db)
-        .await?;
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(Error::Conflict("stale-start"));
+        }
         self.f.occupied += 1;
-        Ok(a)
+        Ok(a.clone())
     }
     pub(super) async fn claim(&mut self, target: Option<&str>, ms: i64) -> Result<(String, Value)> {
         if let Some(key) = target {

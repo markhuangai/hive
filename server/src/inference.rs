@@ -83,7 +83,12 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
     if !data.stream || data.model != b.model {
         return Err(Error("unexpected-model"));
     }
-    if b.effort.is_some() && thinking.and_then(|v| v.effort) != b.effort {
+    // A selected override must survive the real CLI's wire encoding unchanged. With
+    // Provider default, Hive requests no override; the CLI can still choose its native default.
+    let wire = thinking.and_then(|v| v.effort);
+    if (protocol == Protocol::Responses && wire.as_deref() == Some("max"))
+        || (b.effort.is_some() && wire != b.effort)
+    {
         return Err(Error("unexpected-effort"));
     }
     let bad = Error("unexpected-tools");
@@ -168,7 +173,12 @@ impl Exchange {
         tx.commit().await?;
         let p = host.upstream(&name, &proof).await?;
         self.live().await?;
-        runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,parentOperationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,runnerId=s.runner_id.as_deref(),runnerEpoch=s.runner_epoch,connectionId=%b.connection_id,destinationRevision=b.destination_revision,model=(!p.echoes_key(&b.model)).then_some(b.model.as_str()),retryCount=u8::from(retry),outcome="admitted");
+        if tracing::enabled!(target:"hive",tracing::Level::INFO) {
+            let model = host
+                .permits_model_log(&name, &proof, &b.model)
+                .then_some(b.model.as_str());
+            runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,parentOperationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,runnerId=s.runner_id.as_deref(),runnerEpoch=s.runner_epoch,connectionId=%b.connection_id,destinationRevision=b.destination_revision,model,omittedModelCount=u8::from(model.is_none()),retryCount=u8::from(retry),outcome="admitted");
+        }
         Ok(p)
     }
     async fn live(&self) -> Result<()> {
@@ -220,7 +230,7 @@ impl Exchange {
             if upstream.protocol != protocol {
                 return Err(Error("incompatible-protocol"));
             }
-            let target = upstream.target(false)?;
+            let target = host.diagnostic_target(&upstream, false)?;
             let mut request = upstream
                 .request(&host.client, false)
                 .header("content-type", "application/json")
@@ -244,11 +254,11 @@ impl Exchange {
                 .or_else(|| response.headers().get("x-request-id"))
                 .and_then(|v| v.to_str().ok())
                 .filter(|s| {
-                    !upstream.echoes_key(s)
-                        && s.len() <= 100
+                    s.len() <= 100
                         && s.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                });
+                })
+                .and_then(|id| host.diagnostic_text(id, Some(&upstream)));
             runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),upstreamRequestId=upstream_id,stage="headers",outcome="received");
             if !retry && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
                 runtime_event!(self.op,tracing::Level::WARN,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),outcome="retryable");

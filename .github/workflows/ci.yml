@@ -130,7 +130,10 @@ jobs:
         run: |
           cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
           cargo test --locked --test agent_tool_permissions --test ticket_attachments --test remote_runners
-          HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" cargo test --locked --test remote_runners -- concurrent_slots enrolled_native
+          HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" cargo test --locked --test remote_runners -- \
+            concurrent_slots enrolled_native \
+            one_runner_slot_goes_to_the_oldest_ready_action_across_agents \
+            occupied_scratch_quarantines_the_slot_without_reuse
           cargo test --locked --test owner_access
           cargo test --locked
 

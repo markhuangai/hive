@@ -15,3 +15,5 @@ The [Playwright suite](../web/e2e/live/) exercises the packaged service with tem
 | #67 · remote capacity and revocation | [Runner settings](../web/e2e/live/remote-runners.spec.ts) and [two-worker drill](../runners/claude/test/remote.test.ts) exercise assignment, loss and recovery. |
 
 The sample workspace, actor switcher, simulated browser writes and local export belonged to the prototype. Owner access tests seed inert legacy records and verify isolation. Use independent clients for agent actions and [service logs](../server/README.md#diagnose-an-operation) for diagnostics. The [build guard](../scripts/unified-ui.test.mjs) checks the entry, dependencies and emitted modules.
+
+The Hive #79–87 verification uses synthetic fixtures for [provider levels](../web/e2e/live/hive-80-provider.spec.ts), [start and readiness](../web/e2e/live/hive-81-84-starts.spec.ts), and [owner replies](../web/e2e/live/hive-85-87-owner.spec.ts) alongside [runtime](../server/tests/runtime_attempts.rs) and [clarification](../server/tests/manager_clarifications.rs) integration coverage.

@@ -110,17 +110,75 @@ export async function enrollNative(
     data: { operationId: crypto.randomUUID(), action: 'enroll', name },
   });
   expect(response.status()).toBe(200);
-  const { token } = z.object({ token: z.string() }).parse(await response.json());
+  const { id, token } = z.object({ id: z.uuid(), token: z.string() }).parse(await response.json());
   await runner.launch(token, harness);
+  return id;
 }
-export async function approveNative(page: Page) {
-  const policy = page.getByRole('region', { name: 'Tool permissions' });
-  await policy
-    .getByRole('button', { name: 'Allow native execution for this installation' })
-    .click();
-  await policy.getByRole('button', { name: 'Allow native execution for this agent' }).click();
-  await expect(policy.getByText('Confirmed revision 2.')).toBeVisible();
+
+export async function approveNative(
+  page: Page,
+  live: LiveService,
+  runnerId: string,
+  agentId: string,
+  harness: 'claude' | 'codex',
+) {
+  await expect
+    .poll(
+      async () => {
+        const response = await page.request.get(live.url + '/api/runners');
+        const state = z
+          .object({
+            runners: z.array(
+              z.object({
+                id: z.uuid(),
+                available: z.boolean(),
+                compatible: z.boolean(),
+                harness: z.string().nullable(),
+              }),
+            ),
+          })
+          .parse(await response.json());
+        const worker = state.runners.find((r) => r.id === runnerId);
+        return worker?.available && worker.compatible && worker.harness === harness;
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+  const url = live.url + '/api/tool-policy';
+  const profile = await page.request.get(url);
+  expect(profile.status()).toBe(200);
+  const revision = z
+    .object({ revision: z.int().nonnegative() })
+    .parse(await profile.json()).revision;
+  const operationId = crypto.randomUUID();
+  const response = await page.request.post(url, {
+    headers: { Origin: live.url, 'x-operation-id': operationId },
+    data: {
+      kind: 'approveRuntime',
+      operationId,
+      expectedRevision: revision,
+      runnerId,
+      agentId,
+      harness,
+      mode: 'native_networked',
+    },
+  });
+  expect(response.status()).toBe(200);
+  const stored = z
+    .object({
+      authorizations: z.array(
+        z.object({
+          runnerId: z.uuid(),
+          agentId: z.string(),
+          harness: z.enum(['claude', 'codex']),
+          approved: z.boolean(),
+        }),
+      ),
+    })
+    .parse(await (await page.request.get(url)).json());
+  expect(stored.authorizations).toContainEqual({ runnerId, agentId, harness, approved: true });
 }
+
 export async function priceClaude(page: Page) {
   await page.getByRole('button', { name: 'Model pricing for Company Claude' }).click();
   await page.getByLabel('Model ID or alias').fill('claude-sonnet-4-6');

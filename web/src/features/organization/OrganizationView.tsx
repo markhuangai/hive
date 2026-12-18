@@ -66,7 +66,6 @@ interface OrganizationViewProps {
 
 export function OrganizationView(props: OrganizationViewProps) {
   const { store, organization, route, actor, navigate, onSaved } = props;
-  const statusStore = teams;
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
   const [showList, setShowList] = useState(returned?.showList ?? false);
@@ -75,39 +74,35 @@ export function OrganizationView(props: OrganizationViewProps) {
       ? revealParents(new Set(returned.expanded), organization, returned.focus)
       : new Set([organization.rootAgentId]),
   );
-  const [offline, setOffline] = useState(false);
   const [snapshot, setSnapshot] = useState<TeamRead | null>(null);
   const displayTeams = route.kind === 'teams' && !adding;
-  const acceptSnapshot = useEffectEvent((result: TeamRead) => {
-    if (result.status === 'loaded') {
-      if (result.organization.orgRevision < organization.orgRevision) return;
-      if (result.organization.orgRevision > organization.orgRevision) onSaved(result.organization);
-    }
-    setSnapshot(result);
-  });
+  const { companyId } = organization;
+  const { workspace } = route;
+  const acceptSnapshot = useEffectEvent(
+    (observedCompanyId: Organization['companyId'], result: TeamRead) => {
+      if (!displayTeams || observedCompanyId !== companyId) return;
+      if (result.status === 'loaded') {
+        if (
+          result.organization.companyId !== companyId ||
+          result.organization.orgRevision < organization.orgRevision
+        )
+          return;
+        if (result.organization.orgRevision > organization.orgRevision)
+          onSaved(result.organization);
+      }
+      setSnapshot(result);
+    },
+  );
   useEffect(() => {
     if (!displayTeams) return;
-    const activeStore = statusStore;
-    let generation = 0;
-    function refresh(source?: string | null) {
-      if (source === null) {
-        setOffline(true);
-        return;
-      }
-      const read = ++generation;
-      void activeStore.loadOrganizationStatus().then((result) => {
-        if (read === generation) acceptSnapshot(result);
-      });
-    }
-    const unsubscribe = activeStore.onWorkChanged(refresh);
-    refresh();
-    return () => {
-      generation++;
-      unsubscribe();
-    };
-  }, [statusStore, displayTeams]);
+    return teams.observeOrganizationStatus((result) => {
+      acceptSnapshot(companyId, result);
+    });
+  }, [companyId, displayTeams]);
   const statuses =
-    snapshot?.status === 'loaded' && snapshot.organization.orgRevision === organization.orgRevision
+    snapshot?.status === 'loaded' &&
+    snapshot.organization.companyId === organization.companyId &&
+    snapshot.organization.orgRevision === organization.orgRevision
       ? snapshot.agents
       : null;
   const pageRef = useRef<HTMLElement>(null);
@@ -139,7 +134,6 @@ export function OrganizationView(props: OrganizationViewProps) {
         )
         ?.focus();
   }, [returned]);
-  const { workspace } = route;
   const agents = new Map(organization.agents.map((agent) => [agent.id, agent]));
   const boards = new Map(organization.boards.map((board) => [board.ownerAgentId, board]));
   const root = agents.get(organization.rootAgentId);
@@ -192,7 +186,7 @@ export function OrganizationView(props: OrganizationViewProps) {
     const dot =
       status === 'Working'
         ? 'is-live'
-        : status === 'Waiting'
+        : status === 'Waiting' || status === 'Waiting for Start' || status === 'Selected for Start'
           ? 'is-wait'
           : status === 'Ready'
             ? 'is-done'
@@ -204,16 +198,67 @@ export function OrganizationView(props: OrganizationViewProps) {
           <strong>{status}</strong>
           {agent.kind === 'sme' && (
             <span>
-              {work.active} of {work.target} working{work.draining && ' · draining'}
+              {work.active} of {work.target}{' '}
+              {work.active === work.now.length ? 'working' : 'slots occupied'}
+              {work.draining && ' · draining'}
             </span>
           )}
         </div>
         {work.now.map((ticket) => (
-          <span key={ticket.id} className="org-current">
+          <span key={ticket.actionId} className="org-current">
             {ticketLink(ticket.key)} {ticket.brief?.title ?? ticket.openingMessage}
           </span>
         ))}
-        {status === 'Ready' && <span>{work.worklist.length} queued</span>}
+        {work.worklist.length > 0 && <span>{work.worklist.length} queued</span>}
+        {work.queuedRetained.length > 0 && (
+          <div role="list" aria-label="Queued on existing claims">
+            {work.queuedRetained.map((item) => (
+              <div role="listitem" key={item.actionId}>
+                {ticketLink(item.key)} · {item.readiness?.message}
+              </div>
+            ))}
+          </div>
+        )}
+        {work.selected.length > 0 && (
+          <div role="list" aria-label="Selected for Start">
+            {work.selected.map((item) => (
+              <div role="listitem" key={item.actionId}>
+                {ticketLink(item.key)} · {item.actionKind} · {item.readiness.message}
+              </div>
+            ))}
+          </div>
+        )}
+        {work.held.length > 0 && (
+          <div>
+            <span>
+              {work.held.length} {work.held.length === 1 ? 'action' : 'actions'} waiting for Start
+            </span>
+            <div role="list" aria-label="Waiting for Start">
+              {work.held.map((item) => (
+                <div role="listitem" key={item.actionId}>
+                  {ticketLink(item.key)} · {item.actionKind}
+                </div>
+              ))}
+            </div>
+            <WorkspaceLink
+              to={{ kind: 'agent', workspace, agentId: agent.id }}
+              navigate={openAgent}
+            >
+              Open {agent.name}’s worklist to select Start
+            </WorkspaceLink>
+          </div>
+        )}
+        {work.blocked.map((item) => (
+          <span key={item.actionId}>
+            {ticketLink(item.key)} · {item.readiness.message}
+          </span>
+        ))}
+        {work.waitingRetained.map((item) => (
+          <span key={item.actionId}>
+            {ticketLink(item.key)} ·{' '}
+            {item.readiness?.message ?? 'An existing claim holds this slot.'}
+          </span>
+        ))}
         {waits.map((wait) => (
           <span key={wait.ticket.id}>
             {wait.kind === 'question'
@@ -419,7 +464,7 @@ export function OrganizationView(props: OrganizationViewProps) {
               </button>
             </div>
             <div className="org-refresh">
-              <span className="muted-note">Refresh for changes made by external clients.</span>
+              <span className="muted-note">Status refreshes while Teams is open.</span>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -429,14 +474,9 @@ export function OrganizationView(props: OrganizationViewProps) {
               </button>
             </div>
           </div>
-          {offline && (
-            <p role="status" className="notice">
-              Live updates are off. Reload to refresh.
-            </p>
-          )}
           {snapshot?.status === 'failed' && (
             <p role="alert" className="failure">
-              Status unavailable ({snapshot.failure.errorType}). Reload to try again.
+              Status unavailable ({snapshot.failure.errorType}). Retrying while Teams is open.
             </p>
           )}
           {showList ? (

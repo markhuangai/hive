@@ -21,8 +21,27 @@ const providerCall = z.object({
   keyMatched: z.boolean(),
 });
 
+const linkedReplyReceipt = z.object({
+  ticketKey: z.string(),
+  clarificationId: z.string(),
+  claimId: z.string(),
+  sourceMessageId: z.string(),
+  operationId: z.uuid(),
+  nextHistoryPage: z.literal(1),
+});
 type Step =
   | { page: { data: { id: string }[]; has_more: boolean } }
+  | {
+      resolveLinkedReply: {
+        agentId: string;
+        ticketKey: string;
+        clarificationId: string;
+        sourceMessageId: string;
+        omittedMessage: string;
+        privateReply: string;
+      };
+      hold: true;
+    }
   | { capabilities: null }
   | { tool: string; input: Record<string, unknown> }
   | { text: string }
@@ -296,6 +315,18 @@ export async function startRunner({ startRelay = true } = {}) {
       close,
       async script(steps: Step[]) {
         await writeFile(join(path, 'script.json'), JSON.stringify(steps));
+      },
+      async linkedReplies() {
+        const data = await readFile(join(path, 'linked-replies.jsonl'), 'utf8');
+        return data.trim()
+          ? data
+              .trim()
+              .split('\n')
+              .map((line) => linkedReplyReceipt.parse(JSON.parse(line) as unknown))
+          : [];
+      },
+      async releaseProvider() {
+        await writeFile(join(path, 'release'), '', { mode: 0o600 });
       },
       async calls() {
         const data = await readFile(join(path, 'requests.jsonl'), 'utf8');

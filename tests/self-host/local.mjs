@@ -329,6 +329,35 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     rootManagerName: 'Rowan',
   });
   const agentId = company.organization.rootAgentId;
+  const permission = async (harness, approved) => {
+    const { revision } = await api('tool-policy');
+    const operationId = randomUUID();
+    if (approved) {
+      const worker = (await api('runners')).runners.find((row) => row.id === local.id);
+      assert.ok(worker?.available && worker.compatible && !worker.revoked && worker.epoch > 0);
+      assert.ok(worker.workspace && worker.shell);
+      assert.equal(worker.harness, harness);
+    }
+    const receipt = await api('tool-policy', {
+      kind: approved ? 'approveRuntime' : 'revokeRuntime',
+      operationId,
+      expectedRevision: revision,
+      runnerId: local.id,
+      agentId,
+      ...(approved ? { harness, mode: 'native_networked' } : {}),
+    });
+    const policy = await api('tool-policy');
+    assert.equal(receipt.operationId, operationId);
+    assert.equal(receipt.revision, policy.revision);
+    const active = policy.authorizations.filter(
+      (row) => row.approved && row.runnerId === local.id && row.agentId === agentId,
+    );
+    assert.equal(active.length, approved ? 1 : 0);
+    if (approved) {
+      assert.equal(active[0].harness, harness);
+      assert.equal(active[0].mode, 'native_networked');
+    }
+  };
   const { Client, StreamableHTTPClientTransport } = createRequire(resolve('web/package.json'))(
     '@modelcontextprotocol/client',
   );
@@ -461,23 +490,24 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
         .slice(index * 2)
         .every((r) => r.path.endsWith('/models') && r.keyMatched),
     );
-    for (const scope of [{ instance: true }, { agentId }]) {
-      await api('tool-policy', {
-        ...scope,
-        operationId: randomUUID(),
-        expectedRevision: (await api('tool-policy')).revision,
-        nativeAllowed: true,
-      });
-    }
     await page.goto(url + '/owner/agents/' + agentId);
     await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption(id);
     await page.getByRole('combobox', { name: 'Model', exact: true }).selectOption(model);
-    await label('Enable paid automation').check();
+    assert.equal(await label('Enable paid automation').count(), 0);
     await update('Save automation', 'providers');
     await api(codex ? 'tickets/NS-1/messages' : 'tickets', {
       operationId: randomUUID(),
       body: 'Reply with ' + answer,
     });
+    await until(
+      async () =>
+        (await api('tickets/work/' + agentId)).readiness?.status === 'authorization-required',
+      harness + ' waiting for runtime approval',
+    );
+    assert.equal((await api('runtime')).attempts.length, index);
+    assert.equal(requests().length, index * 2 + 1); // Exactly one listing, no inference.
+    assert.ok(!(await api('tool-policy')).authorizations.some((row) => row.approved));
+    await permission(harness, true);
     await until(async () => {
       const runs = (await api('runtime')).attempts;
       if (runs.length <= index || ['starting', 'running', 'cancelling'].includes(runs[0].status))
@@ -494,6 +524,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
         last.path === (codex ? '/prefix/responses' : '/prefix/v1/messages'),
     );
     assert.equal(requests().length, (index + 1) * 2);
+    await permission(harness, false);
   }
   compose('stop', 'hive-runner');
   compose(

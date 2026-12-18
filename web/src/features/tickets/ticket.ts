@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import type { Readiness } from '../../live/start';
 import { AgentIdSchema, type Agent } from '../agents/agent';
 import { CompanyIdSchema } from '../organization/company';
 import { BoardIdSchema } from './board';
+import { RetryBlockedReason } from './retry';
 import {
   ActivityIdSchema,
   ActorSchema,
@@ -136,10 +138,49 @@ export const WorkBriefSchema = z.object({
   criteria: z.string().trim().min(1).optional(),
 });
 
+const LinkedHandoffSchema = z
+  .object({
+    status: z.enum([
+      'awaiting-owner',
+      'awaiting-claim',
+      'external-claimed',
+      'run-cancelled',
+      'manual-hold',
+      'queued',
+      'starting',
+      'running',
+      'cancelling',
+      'timeout',
+      'failed',
+      'uncertain',
+      'retry-ready',
+      'retry-blocked',
+      'retrying',
+      'cancelled',
+      'resolved',
+    ]),
+    claimId: z.string().min(1).optional(),
+    attemptId: z.uuid().optional(),
+    generation: z.int().positive().optional(),
+    attemptProvenance: z.enum(['current', 'restored']).optional(),
+    retryBlockedReason: RetryBlockedReason.optional(),
+  })
+  .refine(
+    (value) =>
+      (value.attemptId === undefined) === (value.generation === undefined) &&
+      (!value.attemptProvenance || (!!value.attemptId && !!value.claimId)) &&
+      (value.status === 'retry-blocked') === (value.retryBlockedReason !== undefined) &&
+      (value.status !== 'retry-blocked' || (!!value.attemptId && !!value.claimId)) &&
+      (value.status !== 'external-claimed' || (!!value.claimId && !value.attemptId)) &&
+      (!['resolved', 'cancelled'].includes(value.status) || (!value.claimId && !value.attemptId)),
+  );
+export type LinkedHandoff = z.infer<typeof LinkedHandoffSchema>;
+
 export const EscalationLinkSchema = z.object({
   ticketId: TicketIdSchema,
   ticketKey: TicketKeySchema,
   clarificationId: ClarificationIdSchema,
+  handoff: LinkedHandoffSchema.optional(),
 });
 
 export const TicketSchema = z.object({
@@ -399,6 +440,7 @@ export const WorkProgressSchema = z.object({
 });
 
 export interface TicketDetail {
+  readiness?: Readiness | null | undefined;
   progress?: z.infer<typeof WorkProgressSchema>;
   ticket: Ticket;
   messages: TicketMessage[];

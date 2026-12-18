@@ -5,11 +5,22 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
 
+type LinkedReplyFixture = {
+  agentId: string;
+  ticketKey: string;
+  clarificationId: string;
+  sourceMessageId: string;
+  omittedMessage: string;
+  privateReply: string;
+};
+type Messages = { role: string; content: string | { text?: string }[] }[];
+
 type Step = {
   capabilities?: unknown;
   page?: unknown;
   delayMs?: number;
   tool?: string;
+  resolveLinkedReply?: LinkedReplyFixture;
   input?: unknown;
   text?: string;
   status?: number;
@@ -31,6 +42,7 @@ const name = process.env.PROVIDER_NAME ?? '127.0.0.1';
 const cert = join(dir, 'ca.pem');
 const key = join(dir, 'tls.pem');
 const requests = join(dir, 'requests.jsonl');
+const linkedReplies = join(dir, 'linked-replies.jsonl');
 const expected = join(dir, 'expected-key');
 const modelKeys = join(dir, 'expected-by-model.json');
 const scriptFile = join(dir, 'script.json');
@@ -58,6 +70,7 @@ execFileSync(
   { stdio: 'ignore' },
 );
 appendFileSync(requests, '', { mode: 0o600 });
+appendFileSync(linkedReplies, '', { mode: 0o600 });
 let script = '',
   next = 0;
 const counts = new Map<string, number>();
@@ -74,16 +87,18 @@ function step(ticket: string): Step {
   counts.set(ticket, index + 1);
   return steps[ticket]?.[index] ?? {};
 }
-function fill(
-  input: unknown,
-  messages: { role: string; content: string | { text?: string }[] }[],
-): unknown {
-  const texts = messages
+function userTexts(messages: Messages) {
+  return messages
     .filter((m) => m.role === 'user')
     .flatMap((m) =>
       typeof m.content === 'string' ? [m.content] : m.content.map((block) => block.text),
     );
-  const prompt = texts.find((text) => text?.trim().startsWith('{') && text.includes('"claimId"'));
+}
+
+function fill(input: unknown, messages: Messages): unknown {
+  const prompt = userTexts(messages).find(
+    (text) => text?.trim().startsWith('{') && text.includes('"claimId"'),
+  );
   const action = prompt ? JSON.parse(prompt) : {};
   const ticket = action.ticket?.ticket;
   const placeholders: Record<string, unknown> = {
@@ -102,6 +117,72 @@ function fill(
     if (typeof value === 'string' && value.startsWith('$')) return placeholders[value] ?? value;
     return value;
   });
+}
+// This opt-in scenario chooses the tool inputs from the trusted object on the actual
+// native CLI request, not from preset claim placeholders. Keep only safe receipt IDs.
+function receivedLinkedReply(
+  messages: Messages,
+  tools: { name?: string }[],
+  expected: LinkedReplyFixture,
+) {
+  const candidates = userTexts(messages).filter((text): text is string =>
+    Boolean(text?.trim().startsWith('{') && text.includes('"linkedOwnerReply"')),
+  );
+  const [wire] = candidates;
+  if (
+    candidates.length !== 1 ||
+    !wire ||
+    Buffer.byteLength(wire) > 64 * 1024 ||
+    wire.includes(expected.omittedMessage) ||
+    wire.includes(expected.privateReply) ||
+    !tools.some((t) => t.name === 'mcp__hive__ticket_direction')
+  ) {
+    return;
+  }
+  const job = JSON.parse(wire);
+  const { linkedOwnerReply: link, ticket } = job;
+  const input = link?.arguments;
+  if (
+    job.agentId !== expected.agentId ||
+    job.ticketKey !== expected.ticketKey ||
+    job.actionKind !== 'clarification' ||
+    job.actionId !== expected.clarificationId ||
+    typeof job.claimId !== 'string' ||
+    !/^activity-[a-f0-9-]{36}$/.test(job.claimId) ||
+    ticket?.nextHistoryPage !== 1 ||
+    !Array.isArray(ticket?.messages) ||
+    ticket.messages.length !== 8 ||
+    link?.tool !== 'ticket_direction' ||
+    link?.sourceMessageId !== expected.sourceMessageId ||
+    !input ||
+    Object.keys(input).sort().join(',') !== 'action,clarificationId,expectedAttemptId,ticketKey' ||
+    input.action !== 'resolve' ||
+    input.ticketKey !== job.ticketKey ||
+    input.clarificationId !== job.actionId ||
+    input.expectedAttemptId !== job.claimId
+  ) {
+    return;
+  }
+  const operationId = randomUUID();
+  appendFileSync(
+    linkedReplies,
+    JSON.stringify({
+      ticketKey: input.ticketKey,
+      clarificationId: input.clarificationId,
+      claimId: input.expectedAttemptId,
+      sourceMessageId: link.sourceMessageId,
+      operationId,
+      nextHistoryPage: ticket.nextHistoryPage,
+    }) + '\n',
+    { mode: 0o600 },
+  );
+  return {
+    operationId,
+    action: 'resolve',
+    ticketKey: input.ticketKey,
+    clarificationId: input.clarificationId,
+    expectedAttemptId: input.expectedAttemptId,
+  };
 }
 const server = createServer(
   { cert: readFileSync(cert), key: readFileSync(key) },
@@ -200,9 +281,34 @@ const server = createServer(
           : {}),
       }) + '\n',
     );
-    const current = step(
+    let current = step(
       String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
     );
+    if (current.resolveLinkedReply) {
+      const input =
+        keyMatched &&
+        !chat &&
+        !responses &&
+        req.method === 'POST' &&
+        path === '/gateway/v1/messages'
+          ? receivedLinkedReply(data.messages ?? [], data.tools ?? [], current.resolveLinkedReply)
+          : undefined;
+      if (!input) {
+        res
+          .writeHead(422, { 'content-type': 'application/json' })
+          .end(
+            JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message: 'Controlled linked prompt did not match',
+              },
+            }),
+          );
+        return;
+      }
+      current = { ...current, tool: 'ticket_direction', input };
+    }
     if (current.stall) return;
     if (current.hold) {
       while (!res.destroyed && !existsSync(join(dir, 'release'))) await delay(20);

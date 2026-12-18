@@ -1,4 +1,20 @@
+import { z } from 'zod';
+
 export type WorkspaceKind = 'owner';
+const AttemptTargetSchema = z.object({ id: z.uuid(), generation: z.int().positive() });
+export type AttemptTarget = z.infer<typeof AttemptTargetSchema>;
+
+function attemptTarget(search: string) {
+  const params = new URLSearchParams(search);
+  const ids = params.getAll('attemptId'),
+    generations = params.getAll('generation');
+  if (ids.length === 0 && generations.length === 0) return undefined;
+  const [raw] = generations;
+  if (ids.length !== 1 || generations.length !== 1 || !raw || !/^[1-9][0-9]*$/u.test(raw))
+    return null;
+  const parsed = AttemptTargetSchema.safeParse({ id: ids[0], generation: Number(raw) });
+  return parsed.success ? parsed.data : null;
+}
 
 export type Route =
   | { kind: 'board'; workspace: WorkspaceKind }
@@ -8,7 +24,7 @@ export type Route =
   | { kind: 'team'; workspace: WorkspaceKind; boardId: string }
   | { kind: 'agents'; workspace: WorkspaceKind }
   | { kind: 'agent'; workspace: WorkspaceKind; agentId: string }
-  | { kind: 'ticket'; workspace: WorkspaceKind; ticketKey: string };
+  | { kind: 'ticket'; workspace: WorkspaceKind; ticketKey: string; attempt?: AttemptTarget | null };
 
 function decodeSegment(segment: string): string {
   try {
@@ -18,7 +34,7 @@ function decodeSegment(segment: string): string {
   }
 }
 
-export function parseRoute(pathname: string): Route {
+export function parseRoute(pathname: string, search = ''): Route {
   let end = pathname.length;
   while (end > 0 && pathname[end - 1] === '/') end -= 1;
   const normalized = pathname.slice(0, end) || '/';
@@ -43,7 +59,13 @@ export function parseRoute(pathname: string): Route {
   if (ticketMatch !== null) {
     const workspace = 'owner';
     const rawKey = ticketMatch[1] ?? '';
-    return { kind: 'ticket', workspace, ticketKey: decodeSegment(rawKey) };
+    const attempt = attemptTarget(search);
+    return {
+      kind: 'ticket',
+      workspace,
+      ticketKey: decodeSegment(rawKey),
+      ...(attempt === undefined ? {} : { attempt }),
+    };
   }
   return { kind: 'board', workspace: 'owner' };
 }
@@ -59,5 +81,15 @@ export function formatRoute(route: Route): string {
     return `/${route.workspace}/teams/${encodeURIComponent(route.boardId)}`;
   if (route.kind === 'agent')
     return `/${route.workspace}/agents/${encodeURIComponent(route.agentId)}`;
-  return `/${route.workspace}/tickets/${encodeURIComponent(route.ticketKey)}`;
+  const ticket = `/${route.workspace}/tickets/${encodeURIComponent(route.ticketKey)}`;
+  if (route.attempt === null) return ticket + '?attemptId=invalid';
+  if (!route.attempt) return ticket;
+  return (
+    ticket +
+    '?' +
+    new URLSearchParams({
+      attemptId: route.attempt.id,
+      generation: String(route.attempt.generation),
+    }).toString()
+  );
 }

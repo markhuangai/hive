@@ -159,15 +159,14 @@ async function listen() {
           }
           case '/v1/model': {
             const input = lookup.parse(data);
-            const { operationId, agentId, connectionId, destinationRevision, model, context } =
-              input;
+            const { operationId, agentId, connectionId, destinationRevision, context } = input;
             const fields = {
               requestId,
               operationId,
               agentId,
               connectionId,
               destinationRevision,
-              model,
+              omittedModelCount: 1,
               companyId: context.companyId,
               keyId: context.secretId,
               keyVersion: context.version,

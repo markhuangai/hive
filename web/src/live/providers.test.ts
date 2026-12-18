@@ -121,50 +121,79 @@ function pendingCredential() {
   return { transport: vi.spyOn(globalThis, 'fetch'), request: vi.spyOn(api, 'request') };
 }
 
-it.each(['draft', 'saved'])('fences %s discovery and requires an exact receipt', async (mode) => {
-  const { transport, request } = pendingCredential();
-  const expectedRevision = 7;
-  const id = crypto.randomUUID();
-  const draft = {
-    id,
-    protocol: 'responses',
-    baseUrl: 'http://127.0.0.1/prefix',
-    auth: 'bearer',
-  } as const;
-  const input = mode === 'saved' ? { id, expectedRevision } : { draft, expectedRevision };
-  await expect(discoverPortable(input)).rejects.toMatchObject({
-    code: 'reconciliation-required',
-    unconfirmed: true,
-  });
-  expect(transport).not.toHaveBeenCalled();
+it.each(['draft', 'new', 'saved'])(
+  'fences %s discovery and requires an exact receipt',
+  async (mode) => {
+    const { transport, request } = pendingCredential();
+    const expectedRevision = 7;
+    const id = crypto.randomUUID();
+    const draft = {
+      id,
+      protocol: 'responses',
+      baseUrl: 'http://127.0.0.1/prefix',
+      auth: 'bearer',
+    } as const;
+    const newDraft = { protocol: draft.protocol, baseUrl: draft.baseUrl, auth: draft.auth };
+    const input =
+      mode === 'saved'
+        ? { id, expectedRevision }
+        : { draft: mode === 'new' ? newDraft : draft, expectedRevision };
+    await expect(discoverPortable(input)).rejects.toMatchObject({
+      code: 'reconciliation-required',
+      unconfirmed: true,
+    });
+    expect(transport).not.toHaveBeenCalled();
 
-  // Inspect the actual boundary schema without fabricating an HTTP response.
-  const call = request.mock.lastCall;
-  if (!call) throw new Error('Discovery did not reach the Hive request boundary');
-  const [path, receipt, body] = call;
-  expect(path).toBe('/api/providers/discover');
-  expect(body).toEqual(input);
-  const revision = mode === 'saved' ? expectedRevision + 1 : expectedRevision;
-  const models = ['Vendor/Q:V1@east', 'vendor/Q:V1@east', 'x'.repeat(200)];
-  expect(receipt.parse({ models, revision })).toEqual({ models, revision });
-  expect(receipt.parse({ models: [], revision })).toEqual({ models: [], revision });
-  const atLimit = Array.from({ length: 4096 }, (_, i) => 'model-' + String(i));
-  expect(receipt.safeParse({ models: atLimit, revision }).success).toBe(true);
-  const otherRevision = mode === 'saved' ? expectedRevision : expectedRevision + 1;
-  expect(receipt.safeParse({ models, revision: otherRevision }).success).toBe(false);
-  expect(receipt.safeParse({ models, revision, capabilities: [] }).success).toBe(false);
-  for (const [reason, invalid] of [
-    ['duplicate', ['Model', 'Model']],
-    ['dot', ['.']],
-    ['parent', ['..']],
-    ['leading dash', ['-not-a-model']],
-    ['space', ['embedded whitespace']],
-    ['overlong ID', ['x'.repeat(201)]],
-    ['oversized list', [...atLimit, 'one-too-many']],
-  ] as const) {
-    expect(receipt.safeParse({ models: invalid, revision }).success, reason).toBe(false);
-  }
-});
+    // Inspect the actual boundary schema without fabricating an HTTP response.
+    const call = request.mock.lastCall;
+    if (!call) throw new Error('Discovery did not reach the Hive request boundary');
+    const [path, receipt, body] = call;
+    expect(path).toBe('/api/providers/discover');
+    expect(body).toEqual(input);
+    const revision = mode === 'saved' ? expectedRevision + 1 : expectedRevision;
+    const models = ['Vendor/Q:V1@east', 'vendor/Q:V1@east', 'x'.repeat(200)];
+    const handle =
+      mode === 'saved'
+        ? {}
+        : {
+            previewReceipt: crypto.randomUUID(),
+            ...(mode === 'new' ? { draftId: crypto.randomUUID() } : {}),
+          };
+    expect(receipt.parse({ models, revision, ...handle })).toEqual({ models, revision, ...handle });
+    expect(receipt.parse({ models: [], revision, ...handle })).toEqual({
+      models: [],
+      revision,
+      ...handle,
+    });
+    expect(receipt.safeParse({ models, revision }).success).toBe(mode === 'saved');
+    expect(receipt.safeParse({ models, revision, ...handle, capabilities: [] }).success).toBe(
+      false,
+    );
+    expect(
+      receipt.safeParse({ models, revision, ...handle, draftId: crypto.randomUUID() }).success,
+    ).toBe(mode === 'new');
+    expect(
+      receipt.safeParse({ models, revision, ...handle, previewReceipt: 'not-a-receipt' }).success,
+    ).toBe(false);
+    const atLimit = Array.from({ length: 4096 }, (_, i) => 'model-' + String(i));
+    expect(receipt.safeParse({ models: atLimit, revision, ...handle }).success).toBe(true);
+    const otherRevision = mode === 'saved' ? expectedRevision : expectedRevision + 1;
+    expect(receipt.safeParse({ models, revision: otherRevision, ...handle }).success).toBe(false);
+    for (const [reason, invalid] of [
+      ['duplicate', ['Model', 'Model']],
+      ['dot', ['.']],
+      ['parent', ['..']],
+      ['leading dash', ['-not-a-model']],
+      ['space', ['embedded whitespace']],
+      ['overlong ID', ['x'.repeat(201)]],
+      ['oversized list', [...atLimit, 'one-too-many']],
+    ] as const) {
+      expect(receipt.safeParse({ models: invalid, revision, ...handle }).success, reason).toBe(
+        false,
+      );
+    }
+  },
+);
 
 it('keeps relay model refresh scoped to the agent, connection and key during reconciliation', async () => {
   const { transport, request } = pendingCredential();

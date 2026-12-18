@@ -172,7 +172,20 @@ enum Change {
         effort: Option<String>,
         max_turns: i64,
         seconds: i64,
+        #[serde(default = "default_enabled")]
         enabled: bool,
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        start_mode: Option<crate::tickets::start::Mode>,
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_start_mode_revision: Option<i64>,
     },
     Binding {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,11 +201,32 @@ enum Change {
         enabled: bool,
         #[serde(default)]
         levels: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        start_mode: Option<crate::tickets::start::Mode>,
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_start_mode_revision: Option<i64>,
     },
     Off {
         agent_id: String,
     },
 }
+fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Edit {
@@ -358,10 +392,27 @@ async fn permission(
     key_id: &str,
     c: &Connection,
 ) -> Result<Key> {
+    permitted_key(db, agent_id, key_id, c, true).await
+}
+
+async fn permitted_key(
+    db: &mut SqliteConnection,
+    agent_id: &str,
+    key_id: &str,
+    c: &Connection,
+    with_ciphertext: bool,
+) -> Result<Key> {
     if !c.enabled {
         return Err(Error("connection-disabled"));
     }
-    let k = key(db, key_id).await?;
+    // Readiness inspects metadata only. Never materialize ciphertext while projecting a queue.
+    let k = if with_ciphertext {
+        key(db, key_id).await?
+    } else {
+        sqlx::query_as::<_,Key>("SELECT id,name,private_owner,version,revoked,NULL AS ciphertext,operation_id,recovery_key_id
+             FROM provider_keys WHERE id=? AND NOT revoked AND ciphertext IS NOT NULL")
+            .bind(key_id).fetch_optional(&mut *db).await?.ok_or(Error("key-access-denied"))?
+    };
     let granted = match &k.private_owner {
         Some(id) => id == agent_id,
         None => {
@@ -450,16 +501,27 @@ async fn validate(
         _ => return Err(Error("incompatible-protocol")),
     }
     model_id(&b.model)?;
+    let portable = crate::portable::active(db).await?;
     if !(1..=10000).contains(&b.max_turns)
         || !(1..=86400).contains(&b.seconds)
         || b.budget.is_some_and(|v| v <= 0. || !v.is_finite())
-        || b.budget.is_none() != crate::portable::active(db).await?
+        || b.budget.is_none() != portable
     {
         return Err(Error("invalid-limits"));
     }
     check_levels(&b.levels, &c.provider)?;
     let known = capability(db, c, &b.model).await?;
-    let supported = known.as_ref().map_or(&[][..], |row| row.levels.as_slice());
+    let local;
+    let supported = if portable {
+        local = crate::portable::capabilities::resolve(
+            c.protocol,
+            &b.model,
+            known.as_ref().map(|r| (r.levels.as_slice(), r.verified)),
+        );
+        local.levels.as_slice()
+    } else {
+        known.as_ref().map_or(&[][..], |r| r.levels.as_slice())
+    };
     if (writing && b.levels.iter().any(|level| !supported.contains(level)))
         || b.effort
             .as_ref()
@@ -478,7 +540,19 @@ pub struct Access {
     pub revision: i64,
     pub payload: Value,
 }
+pub(crate) async fn check_binding(db: &mut SqliteConnection, b: &Binding) -> Result<()> {
+    admission(db, b, false).await.map(|_| ())
+}
+
 pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access> {
+    admission(db, b, true).await
+}
+
+async fn admission(
+    db: &mut SqliteConnection,
+    b: &Binding,
+    with_ciphertext: bool,
+) -> Result<Access> {
     let state = state(db).await?;
     if state.paused {
         return Err(Error("paused"));
@@ -505,7 +579,7 @@ pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access>
             payload: Value::Null,
         });
     }
-    let k = permission(db, &b.agent_id, &b.key_id, &c).await?;
+    let k = permitted_key(db, &b.agent_id, &b.key_id, &c, with_ciphertext).await?;
     if state.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
         return Err(Error("recovery-key-mismatch"));
     }
@@ -518,7 +592,11 @@ pub async fn authorize(db: &mut SqliteConnection, b: &Binding) -> Result<Access>
         price,
         version: k.version,
         revision: c.revision,
-        payload: json!({"context":context(&state,&k),"baseUrl":c.base_url,"ciphertext":k.ciphertext}),
+        payload: if with_ciphertext {
+            json!({"context":context(&state,&k),"baseUrl":c.base_url,"ciphertext":k.ciphertext})
+        } else {
+            Value::Null
+        },
     })
 }
 
@@ -530,17 +608,14 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     };
     let mut tx = pool.begin().await?;
     let s = state(&mut tx).await?;
-    let status = status.filter(|v| {
-        s.recovery_key_id
-            .as_ref()
-            .is_none_or(|pin| pin == &v.key_id)
-    });
+    let status = status.filter(|v| v.matches_recovery_key(s.recovery_key_id.as_deref()));
     let connections =
         sqlx::query_as::<_, Connection>("SELECT * FROM provider_connections ORDER BY name,id")
             .fetch_all(&mut *tx)
             .await?;
     let mut keys = vec![];
-    for k in sqlx::query_as::<_, Key>("SELECT * FROM provider_keys ORDER BY name,id")
+    for k in sqlx::query_as::<_, Key>("SELECT id,name,private_owner,version,revoked,NULL AS ciphertext,operation_id,recovery_key_id
+        FROM provider_keys ORDER BY name,id")
         .fetch_all(&mut *tx)
         .await?
     {
@@ -557,10 +632,28 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         item["approved"] = json!(approved);
         keys.push(item);
     }
-    let capabilities = sqlx::query_as::<_,Capability>("SELECT m.* FROM model_capabilities m JOIN provider_connections c ON m.connection_id=c.id AND m.destination_revision=c.destination_revision ORDER BY m.model")
-        .fetch_all(&mut *tx).await?;
+    let portable = crate::portable::active(&mut tx).await?;
+    let capabilities: Vec<Value> = if portable {
+        // Retain unlisted restrictions in storage but expose only currently listed/allowed IDs.
+        let rows=sqlx::query_as::<_,(String,i64,Protocol,String,Option<Json<Vec<String>>>,Option<bool>)>(
+            "WITH ids AS (SELECT p.connection_id,a.value AS model FROM portable_providers p,json_each(p.allowed) a
+              UNION SELECT p.connection_id,d.value FROM portable_providers p,json_each(p.discovered) d)
+             SELECT c.id,c.destination_revision,c.protocol,ids.model,m.levels,m.verified
+             FROM ids JOIN provider_connections c ON c.id=ids.connection_id
+             LEFT JOIN model_capabilities m ON m.connection_id=c.id AND m.destination_revision=c.destination_revision AND m.model=ids.model
+             WHERE c.enabled ORDER BY ids.model,c.id").fetch_all(&mut *tx).await?;
+        rows.into_iter().map(|(id,rev,protocol,model,levels,verified)| {
+            let e=crate::portable::capabilities::resolve(protocol,&model,
+                levels.as_ref().zip(verified).map(|(l,v)|(l.as_slice(),v)));
+            json!({"connectionId":id,"destinationRevision":rev,"model":model,"levels":e.levels,"verified":e.verified(),"source":e.source})
+        }).collect()
+    } else {
+        sqlx::query_as::<_,Capability>("SELECT m.* FROM model_capabilities m JOIN provider_connections c ON m.connection_id=c.id AND m.destination_revision=c.destination_revision ORDER BY m.model")
+            .fetch_all(&mut *tx).await?.into_iter().map(|row| json!(row)).collect()
+    };
     let environment = sqlx::query_as::<_, Key>(
-        "SELECT * FROM environment_secrets WHERE NOT revoked ORDER BY name,id",
+        "SELECT id,name,private_owner,version,revoked,NULL AS ciphertext,operation_id,recovery_key_id
+         FROM environment_secrets WHERE NOT revoked ORDER BY name,id",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -585,9 +678,16 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         json!({"connectionId":connection,"keyId":key,"models":models.0,"stale":stale,"staleReason":reason})
     ).collect::<Vec<_>>();
     let prices = pricing::read(&mut tx).await?;
-    let portable = crate::portable::active(&mut tx).await?;
-    let configured=sqlx::query_as::<_,(String,String,Json<Vec<String>>,Option<Json<Vec<String>>>)>("SELECT connection_id,auth,allowed,discovered FROM portable_providers JOIN provider_connections ON id=connection_id WHERE enabled OR review_denied")
-        .fetch_all(&mut *tx).await?.into_iter().map(|(id,auth,allowed,models)|json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models})).collect::<Vec<_>>();
+    let configured = sqlx::query_as::<_, (
+        String, String, Json<Vec<String>>, Option<Json<Vec<String>>>, Json<Vec<String>>,
+    )>("SELECT p.connection_id,p.auth,p.allowed,p.discovered,
+           (SELECT json_group_array(m.model ORDER BY m.position) FROM eligible_models m WHERE m.connection_id=p.connection_id)
+        FROM portable_providers p JOIN provider_connections c ON c.id=p.connection_id
+        WHERE c.enabled OR p.review_denied")
+        .fetch_all(&mut *tx).await?.into_iter()
+        .map(|(id, auth, allowed, models, eligible)| {
+            json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models,"eligibleModels":eligible})
+        }).collect::<Vec<_>>();
     let available = status.is_some() || (portable && crate::portable::online(&mut tx).await?);
     let mut bindings = vec![];
     for b in sqlx::query_as::<_, Binding>("SELECT * FROM effective_bindings ORDER BY agent_id")
@@ -595,13 +695,22 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         .await?
     {
         let mut item = json!(b);
-        let reason = match authorize(&mut tx, &b).await {
+        let withdrawal = if portable && !b.enabled {
+            crate::portable::binding_withdrawal(&mut tx, &b.agent_id).await?
+        } else {
+            None
+        };
+        let reason = match check_binding(&mut tx, &b).await {
             Ok(_) if !available => Some("runner-offline"),
             Ok(_) => None,
             Err(e) if e.status().is_server_error() => return Err(e),
             Err(e) => Some(e.0),
         };
-        item["reason"] = json!(reason);
+        item["reason"] = json!(
+            withdrawal
+                .map(crate::portable::BindingWithdrawal::cause)
+                .or(reason)
+        );
         bindings.push(item);
     }
     tx.commit().await?;
@@ -960,6 +1069,8 @@ async fn save(
             max_turns,
             seconds,
             enabled,
+            start_mode,
+            expected_start_mode_revision,
         } => {
             agent(db, &agent_id).await?;
             let c = connection(db, &connection_id.to_string()).await?;
@@ -986,8 +1097,15 @@ async fn save(
             if !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
                 return Err(Error("model-not-allowed"));
             }
+            crate::tickets::start::set_binding_mode(
+                db,
+                &b.agent_id,
+                start_mode,
+                expected_start_mode_revision,
+            )
+            .await?;
             sqlx::query("INSERT INTO portable_bindings(agent_id,connection_id,destination_revision,model,effort,enabled,harness,max_turns,seconds) VALUES(?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(agent_id) DO UPDATE SET connection_id=excluded.connection_id,destination_revision=excluded.destination_revision,model=excluded.model,effort=excluded.effort,enabled=excluded.enabled,harness=excluded.harness,max_turns=excluded.max_turns,seconds=excluded.seconds")
+             ON CONFLICT(agent_id) DO UPDATE SET connection_id=excluded.connection_id,destination_revision=excluded.destination_revision,model=excluded.model,effort=excluded.effort,enabled=excluded.enabled,harness=excluded.harness,max_turns=excluded.max_turns,seconds=excluded.seconds,invalidated_reason=NULL")
               .bind(b.agent_id).bind(c.id).bind(c.destination_revision).bind(b.model).bind(b.effort).bind(enabled).bind(harness).bind(max_turns).bind(seconds).execute(db).await?;
         }
         Change::Binding {
@@ -1002,6 +1120,8 @@ async fn save(
             budget,
             enabled,
             levels,
+            start_mode,
+            expected_start_mode_revision,
         } => {
             agent(db, &agent_id).await?;
             let c = connection(db, &connection_id.to_string()).await?;
@@ -1024,6 +1144,13 @@ async fn save(
             if b.enabled {
                 pricing::for_binding(db, &b).await?;
             }
+            crate::tickets::start::set_binding_mode(
+                db,
+                &b.agent_id,
+                start_mode,
+                expected_start_mode_revision,
+            )
+            .await?;
             sqlx::query(
                 "INSERT INTO agent_bindings(agent_id,connection_id,key_id,destination_revision,model,effort,max_turns,seconds,budget,enabled,levels,harness) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
                  UPDATE SET connection_id=excluded.connection_id, key_id=excluded.key_id,
@@ -1049,7 +1176,7 @@ async fn save(
         Change::Off { agent_id } => {
             agent(db, &agent_id).await?;
             sqlx::query(if crate::portable::active(db).await? {
-                "UPDATE portable_bindings SET enabled=0 WHERE agent_id=?"
+                "UPDATE portable_bindings SET enabled=0,invalidated_reason=NULL WHERE agent_id=?"
             } else {
                 "UPDATE agent_bindings SET enabled=0 WHERE agent_id=?"
             })
@@ -1077,6 +1204,7 @@ pub async fn receipt(pool: &SqlitePool, p: &Principal, id: &str) -> Result<Value
 }
 pub async fn write(
     pool: &SqlitePool,
+    portable: Option<&crate::portable::Host>,
     p: &Principal,
     operation: &Operation,
     input: Edit,
@@ -1114,6 +1242,10 @@ pub async fn write(
         return Err(Error("paused"));
     }
     if s.revision != expected_revision {
+        crate::diagnostics::runtime_event!(operation,tracing::Level::WARN,event="provider.settings",
+            stage="revision",operationId=%op,ownerId=owner_id,companyId=%s.company_id,
+            expectedRevision=expected_revision,observedRevision=s.revision,reason="stale-revision",
+            outcome="rejected",committed=false);
         return Err(Error("stale-revision"));
     }
     crate::portable::settled(&mut tx).await?;
@@ -1251,7 +1383,64 @@ pub async fn write(
         } => affected = affected_attempts(&mut tx, &id.to_string(), Some(agent_id)).await?,
         _ => {}
     }
-    let price = save(&mut tx, change, revision).await?;
+    // This optional trail looks up already-published portable model identity at the
+    // exact destination, independent of whether the submitted effort is accepted.
+    // A syntactically plausible unsaved model or a raw unknown effort is not telemetry.
+    let observed = if let Change::Direct {
+        agent_id,
+        connection_id,
+        model,
+        effort,
+        ..
+    } = &change
+        && tracing::enabled!(target:"hive",tracing::Level::WARN)
+    {
+        let saved: Option<(String, String, String, i64, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT a.id,c.id,e.model,c.destination_revision,c.name,p.verifier
+                 FROM agents a,provider_connections c JOIN eligible_models e ON e.connection_id=c.id
+                 JOIN portable_providers p ON p.connection_id=c.id
+                 WHERE a.id=? AND c.id=? AND c.enabled AND e.model=?",
+        )
+        .bind(agent_id)
+        .bind(connection_id.to_string())
+        .bind(model)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let effort = match effort.as_deref() {
+            None => Some("default"),
+            Some("none") => Some("none"),
+            Some("minimal") => Some("minimal"),
+            Some("low") => Some("low"),
+            Some("medium") => Some("medium"),
+            Some("high") => Some("high"),
+            Some("xhigh") => Some("xhigh"),
+            Some("max") => Some("max"),
+            Some(_) => None,
+        };
+        saved.map(|(agent, connection, id, destination, name, proof)| {
+            let approved = portable.is_some_and(|h| h.permits_model_log(&name, &proof, &id));
+            (
+                agent,
+                connection,
+                approved.then_some(id),
+                destination,
+                effort,
+            )
+        })
+    } else {
+        None
+    };
+    let price = save(&mut tx, change, revision).await.inspect_err(|e| {
+        if matches!(e.0,"unsupported-effort"|"model-not-allowed"|"stale-revision") {
+            let vals = observed.as_ref();
+            crate::diagnostics::runtime_event!(operation,tracing::Level::WARN,event="provider.settings",
+                stage="binding",operationId=%op,ownerId=owner_id,companyId=%s.company_id,
+                agentId=vals.map(|v|v.0.as_str()),connectionId=vals.map(|v|v.1.as_str()),
+                model=vals.and_then(|v|v.2.as_deref()),omittedModelCount=vals.map(|v|v.2.is_none() as u64),
+                destinationRevision=vals.map(|v|v.3),effort=vals.and_then(|v|v.4),
+                expectedRevision=expected_revision,observedRevision=s.revision,reason=e.0,outcome="rejected",committed=false);
+        }
+    })?;
     sqlx::query("UPDATE hive_runtime SET revision=?")
         .bind(revision)
         .execute(&mut *tx)
@@ -1261,6 +1450,16 @@ pub async fn write(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some((agent, connection, model, destination, effort)) = observed {
+        crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",
+            stage="binding",operationId=%op,ownerId=owner_id,companyId=%s.company_id,agentId=%agent,
+            connectionId=%connection,model=model.as_deref(),omittedModelCount=model.is_none() as u64,
+            effort,destinationRevision=destination,
+            expectedRevision=expected_revision,observedRevision=s.revision,resultingRevision=revision,
+            outcome="committed",committed=true);
+    } else {
+        crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",operationId=%op,ownerId=owner_id,companyId=%s.company_id,resultingRevision=revision,outcome="committed",committed=true);
+    }
     if !affected.is_empty() {
         crate::workers::release_relays(
             affected.iter().map(|(scope, _)| scope.id.clone()).collect(),
@@ -1270,9 +1469,8 @@ pub async fn write(
         crate::runtime::log_withdrawal(operation, &attempt, &id);
     }
     if let Some(saved) = price {
-        saved.record(operation, &op, owner_id, &s.company_id);
+        saved.record(operation, &op, owner_id, &s.company_id, portable);
     }
-    crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",operationId=%op,ownerId=owner_id,companyId=%s.company_id,resultingRevision=revision,outcome="committed",committed=true);
     Ok(json!({"operationId":op,"revision":revision}))
 }
 

@@ -7,6 +7,11 @@ import { ProviderForm } from '../agents/ProviderForm';
 import type { Organization } from './reporting';
 import { ControlFeedback } from '../../live/ControlFeedback';
 import { useControls, explain } from '../../live/controls';
+import { useAgentStartMode } from '../../live/start';
+import { StartModeField } from '../agents/StartModeField';
+import type { ProtocolAvailability } from '../../live/runners';
+import { useCatalogDraft } from './useCatalogDraft';
+import { DraftReview } from './DraftReview';
 import {
   approved,
   canEncrypt,
@@ -15,7 +20,6 @@ import {
   encodeChange,
   Protocol,
   type Catalog,
-  type Connection,
   type ProviderKey,
   type SaveProvider,
 } from '../../live/providers';
@@ -93,12 +97,23 @@ function readKey(
 function ConnectionForm({
   catalog,
   save,
-  connection,
+  connectionId,
   onClose,
-}: EditorProps & { connection: Connection | null; onClose: () => void }) {
-  const [shared, setShared] = useState(connection?.sharedKeyId ?? '');
-  const [protocol, setProtocol] = useState(connection?.protocol ?? 'messages');
-  const [base, setBase] = useState(connection?.baseUrl ?? 'https://api.anthropic.com');
+}: EditorProps & { connectionId: string | null; onClose: () => void }) {
+  const connection = catalog.connections.find((item) => item.id === connectionId);
+  const unavailable = connectionId !== null && !connection;
+  const savedProtocol: z.infer<typeof Protocol> = connection?.protocol ?? 'messages';
+  const draft = useCatalogDraft(
+    {
+      name: connection?.name ?? '',
+      shared: connection?.sharedKeyId ?? '',
+      protocol: savedProtocol,
+      base: connection?.baseUrl ?? 'https://api.anthropic.com',
+      enabled: connection?.enabled ?? true,
+    },
+    catalog.revision,
+  );
+  const { name, shared, protocol, base, enabled } = draft.value;
   const provider = protocol === 'messages' ? 'claude' : 'openai';
   const suffix =
     protocol === 'messages'
@@ -109,30 +124,54 @@ function ConnectionForm({
   const [invalid, setInvalid] = useState(false);
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (draft.stale || unavailable || (shared === 'new' && !canEncrypt(catalog))) return;
     const form = event.currentTarget;
     const key = shared === 'new' ? readKey(form, null) : null;
-    const fields = new FormData(form);
-    const url = Destination.safeParse(fields.get('url'));
+    const url = Destination.safeParse(base);
     setInvalid(!url.success);
     if (!url.success) return;
-    void save({
-      kind: 'connection',
-      id: connection?.id ?? crypto.randomUUID(),
-      name: z.string().trim().parse(fields.get('name')),
-      provider,
-      protocol,
-      baseUrl: url.data,
-      enabled: fields.has('enabled'),
-      sharedKeyId: key?.id ?? (shared || null),
-      ...(key ? { key } : {}),
-    });
+    void (async () => {
+      if (
+        await save(
+          {
+            kind: 'connection',
+            id: connectionId ?? crypto.randomUUID(),
+            name: name.trim(),
+            provider,
+            protocol,
+            baseUrl: url.data,
+            enabled,
+            sharedKeyId: key?.id ?? (shared || null),
+            ...(key ? { key } : {}),
+          },
+          draft.revision,
+        )
+      )
+        onClose();
+    })();
   }
   return (
     <form className="agent-form" onSubmit={submit} autoComplete="off">
+      {(draft.stale || unavailable) && (
+        <DraftReview
+          unavailable={unavailable}
+          review={() => {
+            draft.review();
+          }}
+          discard={onClose}
+        />
+      )}
       <div className="provider-row">
         <label className="field">
           Connection name
-          <input required name="name" defaultValue={connection?.name} />
+          <input
+            required
+            name="name"
+            value={name}
+            onChange={(event) => {
+              draft.change({ name: event.target.value });
+            }}
+          />
         </label>
         <label className="field">
           API protocol
@@ -140,14 +179,17 @@ function ConnectionForm({
             value={protocol}
             onChange={(event) => {
               const next = Protocol.parse(event.target.value);
-              if (
-                !connection &&
-                (base === 'https://api.anthropic.com' || base === 'https://api.openai.com/v1')
-              )
-                setBase(
-                  next === 'messages' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1',
-                );
-              setProtocol(next);
+              const defaultBase =
+                !connectionId &&
+                (base === 'https://api.anthropic.com' || base === 'https://api.openai.com/v1');
+              draft.change({
+                protocol: next,
+                base: defaultBase
+                  ? next === 'messages'
+                    ? 'https://api.anthropic.com'
+                    : 'https://api.openai.com/v1'
+                  : base,
+              });
             }}
           >
             <option value="messages">Anthropic Messages · Claude Code</option>
@@ -166,7 +208,7 @@ function ConnectionForm({
           aria-invalid={invalid}
           value={base}
           onChange={(event) => {
-            setBase(event.target.value);
+            draft.change({ base: event.target.value });
           }}
         />
       </label>
@@ -190,7 +232,7 @@ function ConnectionForm({
         <select
           value={shared}
           onChange={(event) => {
-            setShared(event.target.value);
+            draft.change({ shared: event.target.value });
           }}
         >
           <option value="">No shared key</option>
@@ -213,11 +255,23 @@ function ConnectionForm({
         selected key.
       </small>
       <label className="checkbox-field">
-        <input type="checkbox" name="enabled" defaultChecked={connection?.enabled ?? true} />
+        <input
+          type="checkbox"
+          name="enabled"
+          checked={enabled}
+          onChange={(event) => {
+            draft.change({ enabled: event.target.checked });
+          }}
+        />
         <span>Enabled</span>
       </label>
       <div className="provider-actions">
-        <button className="btn btn-primary">Save connection</button>
+        <button
+          className="btn btn-primary"
+          disabled={draft.stale || unavailable || (shared === 'new' && !canEncrypt(catalog))}
+        >
+          Save connection
+        </button>
         <button type="button" className="btn" onClick={onClose}>
           Cancel
         </button>
@@ -227,7 +281,7 @@ function ConnectionForm({
 }
 
 function Connections({ catalog, save }: EditorProps) {
-  const [editing, setEditing] = useState<Connection | null>();
+  const [editing, setEditing] = useState<string | null>();
   return (
     <section className="settings-section" aria-label="Connections">
       <div className="settings-aside">
@@ -248,8 +302,8 @@ function Connections({ catalog, save }: EditorProps) {
       <div className="settings-panel">
         {editing !== undefined && (
           <ConnectionForm
-            key={editing?.id ?? 'new'}
-            connection={editing}
+            key={editing ?? 'new'}
+            connectionId={editing}
             catalog={catalog}
             save={save}
             onClose={() => {
@@ -288,7 +342,7 @@ function Connections({ catalog, save }: EditorProps) {
                   type="button"
                   className="btn btn-sm"
                   onClick={() => {
-                    setEditing(connection);
+                    setEditing(connection.id);
                   }}
                 >
                   Edit {connection.name}
@@ -318,15 +372,25 @@ function KeyInventory({
   agents,
   privateOwner,
 }: EditorProps & { agents: Agent[]; privateOwner: AgentId | null }) {
-  const [editing, setEditing] = useState<ProviderKey | null>();
+  const [editing, setEditing] = useState<string | null>();
   const keys = catalog.keys.filter((key) => key.privateOwner === privateOwner);
+  const saved = keys.find((item) => item.id === editing && !item.revoked);
+  const unavailable = typeof editing === 'string' && !saved;
+  // The draft pins identity/version metadata only; a typed secret stays in the masked input.
+  const draft = useCatalogDraft({ key: saved }, catalog.revision);
+  const target = draft.value.key;
   const title = privateOwner ? 'Private keys' : 'Organization keys';
+  function openKey(id: string | null | undefined) {
+    draft.discard();
+    setEditing(id);
+  }
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    void save({
-      kind: 'key',
-      key: readKey(event.currentTarget, privateOwner, editing ?? undefined),
-    });
+    if (editing === undefined || draft.stale || unavailable || !canEncrypt(catalog)) return;
+    const key = readKey(event.currentTarget, privateOwner, target);
+    void (async () => {
+      if (await save({ kind: 'key', key }, draft.revision)) openKey(undefined);
+    })();
   }
   const addButton = (
     <button
@@ -334,7 +398,7 @@ function KeyInventory({
       className="btn btn-sm"
       disabled={!canEncrypt(catalog)}
       onClick={() => {
-        setEditing(null);
+        openKey(null);
       }}
     >
       {privateOwner ? 'Add private key' : 'Add organization key'}
@@ -345,19 +409,42 @@ function KeyInventory({
       {editing !== undefined && (
         <form
           className="agent-form"
-          key={editing?.id ?? 'new'}
+          key={editing ?? 'new'}
           onSubmit={submit}
+          onChange={() => {
+            draft.change({});
+          }}
           autoComplete="off"
         >
-          {editing && <strong>Rotate {editing.name}</strong>}
-          <KeyFields rotation={!!editing} />
+          {target && (
+            <strong>
+              Rotate {target.name} · Version {target.version}
+            </strong>
+          )}
+          {(draft.stale || unavailable) && (
+            <DraftReview
+              unavailable={unavailable}
+              review={() => {
+                draft.review({ key: saved });
+              }}
+              discard={() => {
+                openKey(undefined);
+              }}
+            />
+          )}
+          <KeyFields rotation={editing !== null} />
           <div className="provider-actions">
-            <button className="btn btn-primary">Save key</button>
+            <button
+              className="btn btn-primary"
+              disabled={draft.stale || unavailable || !canEncrypt(catalog)}
+            >
+              Save key
+            </button>
             <button
               type="button"
               className="btn"
               onClick={() => {
-                setEditing(undefined);
+                openKey(undefined);
               }}
             >
               Cancel
@@ -444,7 +531,7 @@ function KeyInventory({
                   className="btn btn-sm"
                   disabled={!canEncrypt(catalog)}
                   onClick={() => {
-                    setEditing(key);
+                    openKey(key.id);
                   }}
                 >
                   Rotate {key.name}
@@ -491,9 +578,23 @@ function KeyInventory({
 
 function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent | undefined }) {
   const secrets = catalog.environment ?? [];
-  const [rotation, setRotation] = useState<(typeof secrets)[number]>();
+  const secretForm = useRef<HTMLFormElement>(null);
+  const [rotation, setRotation] = useState<string>();
   const runners = catalog.enrolled ?? [];
   const grants = catalog.environmentGrants?.filter((item) => item.agentId === agent?.id) ?? [];
+  const current = secrets.find((item) => item.id === rotation);
+  const secretDraft = useCatalogDraft({ target: current }, catalog.revision);
+  const { target } = secretDraft.value;
+  const revoked = rotation !== undefined && !current;
+  const grantDraft = useCatalogDraft(
+    { id: '', runnerId: grants[0]?.runnerId ?? '', variable: '' },
+    catalog.revision,
+  );
+  const grant = grantDraft.value;
+  const validGrant =
+    secrets.some((item) => item.id === grant.id) &&
+    runners.some((item) => item.id === grant.runnerId) &&
+    (grants.length === 0 || grants[0]?.runnerId === grant.runnerId);
   const body = agent ? (
     <>
       {grants.map((item) => (
@@ -511,27 +612,55 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
           </button>
         </div>
       ))}
-      {secrets.length && runners.length ? (
+      {(secrets.length > 0 && runners.length > 0) || grantDraft.dirty ? (
         <form
           className="agent-form"
           onSubmit={(event) => {
             event.preventDefault();
-            const data = new FormData(event.currentTarget);
-            void save({
-              kind: 'environmentGrant',
-              grant: true,
-              agentId: agent.id,
-              id: z.string().parse(data.get('secretId')),
-              runnerId: z.string().parse(data.get('runnerId')),
-              variable: z.string().parse(data.get('variable')),
-            });
+            if (grantDraft.stale || !validGrant) return;
+            void (async () => {
+              if (
+                await save(
+                  {
+                    ...grant,
+                    kind: 'environmentGrant',
+                    grant: true,
+                    agentId: agent.id,
+                  },
+                  grantDraft.revision,
+                )
+              )
+                grantDraft.discard();
+            })();
           }}
         >
+          {grantDraft.stale && (
+            <DraftReview
+              review={() => {
+                grantDraft.review();
+              }}
+              discard={() => {
+                grantDraft.discard();
+              }}
+            />
+          )}
           <div className="provider-row">
             <label className="field">
               Session secret
-              <select required name="secretId" defaultValue="">
+              <select
+                required
+                name="secretId"
+                value={grant.id}
+                onChange={(event) => {
+                  grantDraft.change({ id: event.target.value });
+                }}
+              >
                 <option value="">Select secret</option>
+                {grant.id && !secrets.some((item) => item.id === grant.id) && (
+                  <option value={grant.id} disabled>
+                    Selected secret is no longer available
+                  </option>
+                )}
                 {secrets.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.name}
@@ -541,8 +670,20 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
             </label>
             <label className="field">
               Authorized runner
-              <select required name="runnerId" defaultValue={grants[0]?.runnerId ?? ''}>
+              <select
+                required
+                name="runnerId"
+                value={grant.runnerId}
+                onChange={(event) => {
+                  grantDraft.change({ runnerId: event.target.value });
+                }}
+              >
                 <option value="">Select runner</option>
+                {grant.runnerId && !runners.some((item) => item.id === grant.runnerId) && (
+                  <option value={grant.runnerId} disabled>
+                    Selected runner is no longer available
+                  </option>
+                )}
                 {runners.map((item) => (
                   <option
                     key={item.id}
@@ -560,6 +701,10 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
             <input
               required
               name="variable"
+              value={grant.variable}
+              onChange={(event) => {
+                grantDraft.change({ variable: event.target.value });
+              }}
               maxLength={64}
               placeholder="PROJECT_TOKEN"
               pattern="[A-Z][A-Z0-9_]*_(TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY)"
@@ -570,7 +715,9 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
             PROJECT_TOKEN. Runtime and provider variables are reserved.
           </small>
           <div className="provider-actions">
-            <button className="btn btn-primary">Grant session access</button>
+            <button className="btn btn-primary" disabled={grantDraft.stale || !validGrant}>
+              Grant session access
+            </button>
           </div>
         </form>
       ) : (
@@ -581,18 +728,52 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
     <>
       <form
         className="agent-form"
-        key={rotation?.id ?? 'new'}
+        key={rotation ?? 'new'}
+        ref={secretForm}
         autoComplete="off"
+        onChange={() => {
+          secretDraft.change({});
+        }}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!canEncrypt(catalog)) return;
-          void save({ kind: 'environment', key: readKey(event.currentTarget, null, rotation) });
+          if (!canEncrypt(catalog) || secretDraft.stale || revoked) return;
+          const form = event.currentTarget;
+          const key = readKey(form, null, target);
+          void (async () => {
+            if (await save({ kind: 'environment', key }, secretDraft.revision)) {
+              form.reset();
+              secretDraft.discard();
+              setRotation(undefined);
+            }
+          })();
         }}
       >
-        {rotation && <strong>Rotate {rotation.name}</strong>}
-        {canEncrypt(catalog) && <KeyFields environment rotation={!!rotation} />}
+        {target && (
+          <strong>
+            Rotate {target.name} · Version {target.version}
+          </strong>
+        )}
+        {(secretDraft.stale || revoked) && (
+          <DraftReview
+            unavailable={revoked}
+            review={() => {
+              secretDraft.review({ target: current });
+            }}
+            discard={() => {
+              secretForm.current?.reset();
+              secretDraft.discard();
+              setRotation(undefined);
+            }}
+          />
+        )}
+        {(canEncrypt(catalog) || secretDraft.dirty) && (
+          <KeyFields environment rotation={!!rotation} />
+        )}
         <div className="provider-actions">
-          <button className="btn btn-primary" disabled={!canEncrypt(catalog)}>
+          <button
+            className="btn btn-primary"
+            disabled={!canEncrypt(catalog) || secretDraft.stale || revoked}
+          >
             Save session secret
           </button>
           {rotation && (
@@ -600,6 +781,7 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
               type="button"
               className="btn"
               onClick={() => {
+                secretDraft.discard();
                 setRotation(undefined);
               }}
             >
@@ -617,7 +799,8 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
             className="btn btn-sm"
             type="button"
             onClick={() => {
-              setRotation(item);
+              secretDraft.discard();
+              setRotation(item.id);
             }}
           >
             Rotate {item.name}
@@ -664,31 +847,32 @@ function SessionSecrets({ catalog, save, agent }: EditorProps & { agent: Agent |
 export function ProviderSettings({
   organization,
   agent,
+  protocolAvailability,
+  inventoryFailed = false,
 }: {
   organization: Organization;
   agent?: Agent;
+  protocolAvailability?: ProtocolAvailability | undefined;
+  inventoryFailed?: boolean;
 }) {
-  const controls = useControls(organization.companyId, '/api/providers', CatalogSchema);
+  const controls = useControls(organization.companyId, '/api/providers', CatalogSchema, '', {
+    keepData: true,
+  });
   const catalog = controls.data;
-  const revision = useRef(catalog?.revision);
-  useEffect(() => {
-    revision.current = catalog?.revision;
-    function advance(event: Event) {
-      if (!(event instanceof CustomEvent) || revision.current === undefined) return;
-      // Skip only the known runtime write. A gap can include another tab's settings change.
-      const next = z
-        .object({ companyId: z.literal(organization.companyId), revision: z.int() })
-        .safeParse(event.detail);
-      if (next.success && next.data.revision === revision.current + 1) revision.current++;
-    }
-    window.addEventListener('hive:runtime-confirmed', advance);
-    return () => {
-      window.removeEventListener('hive:runtime-confirmed', advance);
-    };
-  }, [catalog?.revision, organization.companyId]);
-  const save: SaveProvider = async (change) => {
-    if (!catalog || revision.current === undefined) return false;
-    return controls.save((operation) => encodeChange(catalog, change, operation), revision.current);
+  const start = useAgentStartMode(agent?.id, controls.locked);
+  const save: SaveProvider = async (change, expectedRevision) => {
+    if (!catalog || (expectedRevision !== undefined && expectedRevision !== catalog.revision))
+      return false;
+    const bindingChange = change.kind === 'direct' || change.kind === 'binding';
+    if (bindingChange && (start.write.locked || start.conflict)) return false;
+    const modeEdit = bindingChange ? start.bindingEdit : undefined;
+    const selected = modeEdit ? { ...change, ...modeEdit } : change;
+    const confirmed = await controls.save(
+      (operation) => encodeChange(catalog, selected, operation),
+      expectedRevision ?? catalog.revision,
+    );
+    if (confirmed && modeEdit) start.confirmBinding(modeEdit);
+    return confirmed;
   };
   const body = (
     <>
@@ -696,12 +880,9 @@ export function ProviderSettings({
       {catalog?.portable && catalog.companyId === organization.companyId && (
         <fieldset
           className="settings-fieldset"
-          key={
-            agent
-              ? catalog.revision
-              : JSON.stringify(catalog.connections.map((c) => [c.id, c.revision]))
+          disabled={
+            controls.locked || catalog.paused || (agent && (start.write.locked || start.conflict))
           }
-          disabled={controls.locked || catalog.paused}
         >
           {catalog.paused && <p className="notice">{explain('paused')}</p>}
           <PortableSettings
@@ -709,6 +890,8 @@ export function ProviderSettings({
             agent={agent}
             save={save}
             refresh={controls.refresh}
+            protocolAvailability={protocolAvailability}
+            inventoryFailed={inventoryFailed}
           />
         </fieldset>
       )}
@@ -726,9 +909,19 @@ export function ProviderSettings({
               </p>
             )}
           </div>
-          <fieldset className="settings-fieldset" key={catalog.revision} disabled={controls.locked}>
+          <fieldset
+            className="settings-fieldset"
+            key={agent?.id ?? 'relay-settings'}
+            disabled={controls.locked}
+          >
             {agent ? (
-              <ProviderForm agent={agent} catalog={catalog} save={save} />
+              <ProviderForm
+                agent={agent}
+                catalog={catalog}
+                save={save}
+                protocolAvailability={protocolAvailability}
+                inventoryFailed={inventoryFailed}
+              />
             ) : (
               <Connections catalog={catalog} save={save} />
             )}
@@ -752,7 +945,10 @@ export function ProviderSettings({
           <p className="muted-note">Model binding, limits, secrets, and private keys.</p>
           <ControlFeedback controls={controls} label="settings" />
         </div>
-        <div className="settings-panel">{body}</div>
+        <div className="settings-panel">
+          <StartModeField mode={start} locked={controls.locked} />
+          {body}
+        </div>
       </section>
     );
   }

@@ -14,8 +14,7 @@ test('Teams and agent detail show the same queue and activity across clients', a
   await c.handoff('Rowan', 'Maya');
   await c.handoff('Maya', 'Ben');
   await c.act('Ben', 'claim', 'NS-1');
-  await page.getByRole('button', { name: 'Refresh status' }).click();
-  await expect(rowan).toContainText('Delegated NS-1');
+  await expect(rowan).toContainText('Delegated NS-1', { timeout: 10_000 });
   await page.getByRole('button', { name: 'Reporting lines' }).click();
   const ben = page.getByRole('group', { name: 'Ben', exact: true });
   await expect(ben).toContainText('Working');
@@ -29,6 +28,41 @@ test('Teams and agent detail show the same queue and activity across clients', a
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(ben).toBeVisible();
   await expect(page.getByRole('combobox', { name: /acting as/i })).toHaveCount(0);
+});
+
+test('Teams shows held Manual actions separately and links to the exact selection in the agent worklist', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  await c.post('agents/' + c.ids.Rowan + '/start-mode', { mode: 'manual', expectedRevision: 0 });
+  await c.post('tickets', { body: 'A second Manual action' });
+  await page.goto(live.url + '/owner/teams');
+  const root = page.getByRole('group', { name: 'Rowan', exact: true });
+  const held = root.getByRole('list', { name: 'Waiting for Start' });
+  await expect(root.getByText('Waiting for Start', { exact: true })).toBeVisible();
+  await expect(root).toContainText('2 actions waiting for Start');
+  await expect(held.getByRole('link', { name: 'NS-1', exact: true })).toHaveAttribute(
+    'href',
+    '/owner/tickets/NS-1',
+  );
+  await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
+  await expect(root.getByText(/^(Ready|Working|Idle)$/u)).toHaveCount(0);
+  await root.getByRole('link', { name: /open Rowan’s worklist/i }).click();
+  const [selected] = await Promise.all([
+    page.waitForResponse(
+      (r) => r.url().endsWith('/api/tickets/NS-2/start') && r.request().method() === 'POST',
+    ),
+    page.getByRole('button', { name: 'Start NS-2', exact: true }).click(),
+  ]);
+  expect(selected.status()).toBe(200);
+  await page.goto(live.url + '/owner/teams');
+  await expect(root).toContainText('1 action waiting for Start');
+  await expect(root.getByText('Selected for Start', { exact: true })).toBeVisible();
+  const queued = root.getByRole('list', { name: 'Selected for Start', exact: true });
+  await expect(queued.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
+  await expect(held.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
+  await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toHaveCount(0);
 });
 
 test('theme persists on the embedded board', async ({ page, live }) => {
@@ -56,10 +90,12 @@ test('Teams refreshes after a browser write and reports failures without inventi
   await other.getByRole('button', { name: 'Talk to Rowan' }).click();
   await other.getByLabel('Message to Rowan').fill('Second request');
   await other.getByRole('button', { name: 'Send request' }).click();
-  await expect(root).toContainText('2 queued');
-  await page.route('**/api/teams/status', (route) => route.abort(), { times: 1 });
+  await page.bringToFront();
+  await expect(root).toContainText('2 queued', { timeout: 10_000 });
+  await page.route('**/api/teams/status', (route) => route.abort());
   await page.getByRole('button', { name: 'Refresh status' }).click();
   await expect(root).toContainText('Status unavailable');
+  await page.unroute('**/api/teams/status');
   await page.getByRole('button', { name: 'Refresh status' }).click();
   await expect(root).toContainText('2 queued');
 });

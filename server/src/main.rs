@@ -246,6 +246,19 @@ async fn serve(
     portable::initialize(&pool, portable.as_deref(), false, operation)
         .await
         .map_err(|e| e.0)?;
+    match tool_policy::take_upgrade_evidence(&pool).await {
+        Ok(profiles) => {
+            for profile in profiles {
+                diagnostics::runtime_event!(operation,tracing::Level::INFO,event="provider.settings",
+                    agentId=%profile.agent_id,operationId=%operation.id,stage="schema-upgrade",
+                    reason=profile.reason.code(),outcome="applied",committed=true);
+            }
+        }
+        Err(error) => {
+            diagnostics::runtime_event!(operation,tracing::Level::ERROR,event="provider.settings",
+            operationId=%operation.id,stage="schema-upgrade",reason=error.0,outcome="diagnostic-read-failed")
+        }
+    }
     let listener = tokio::net::TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
     let origins = config::origins(config::browser_address(bound, compose_port), &public);
@@ -274,10 +287,12 @@ async fn serve(
         .with_json_response(true);
     let cancellation = mcp_config.cancellation_token.clone();
     let mcp_pool = pool.clone();
+    let mcp_portable = state.portable.clone();
     let mcp = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         move || {
             Ok(mcp::Identity {
                 pool: mcp_pool.clone(),
+                portable: mcp_portable.clone(),
             })
         },
         Arc::new(

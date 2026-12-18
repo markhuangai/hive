@@ -362,10 +362,8 @@ async function configure(call, agentId, destination) {
       model: limits.model,
       rates: { input: 1, output: 2 },
     });
-  await setNative(call, null, true);
-  await setNative(call, agentId, true);
   await save(profile);
-  if (paid) return;
+  if (paid) return { agentId };
   const ben = 'agent-' + randomUUID(),
     ada = 'agent-' + randomUUID();
   for (const [expectedRevision, name, id] of [
@@ -386,8 +384,6 @@ async function configure(call, agentId, destination) {
     });
   }
   await save({ kind: 'grant', id: keyId, agentId: ben, grant: true });
-  await setNative(call, ben, true);
-  await setNative(call, ada, true);
   await save({
     ...profile,
     agentId: ben,
@@ -478,14 +474,42 @@ async function verifyEffect(call, token, answer, index) {
   }
 }
 
-async function setNative(call, agentId, nativeAllowed) {
+async function compatibleWorker(call, runnerId) {
+  return (await call('runners')).runners.some(
+    (r) =>
+      r.id === runnerId &&
+      r.available &&
+      !r.revoked &&
+      r.compatible &&
+      r.workspace &&
+      r.shell &&
+      r.epoch > 0 &&
+      r.harness === harness,
+  );
+}
+async function setRuntime(call, runnerId, agentId, approved) {
+  if (approved) assert.ok(await compatibleWorker(call, runnerId), 'Exact runner heartbeat required');
   const { revision } = await call('tool-policy');
-  await call('tool-policy', {
-    operationId: randomUUID(),
+  const operationId = randomUUID();
+  const receipt = await call('tool-policy', {
+    kind: approved ? 'approveRuntime' : 'revokeRuntime',
+    operationId,
     expectedRevision: revision,
-    ...(agentId ? { agentId } : { instance: true }),
-    nativeAllowed,
+    runnerId,
+    agentId,
+    ...(approved ? { harness, mode: 'native_networked' } : {}),
   });
+  const policy = await call('tool-policy');
+  assert.equal(receipt.operationId, operationId);
+  assert.equal(receipt.revision, policy.revision);
+  const active = policy.authorizations.filter(
+    (r) => r.approved && r.runnerId === runnerId && r.agentId === agentId,
+  );
+  assert.equal(active.length, approved ? 1 : 0);
+  if (approved) {
+    assert.equal(active[0].harness, harness);
+    assert.equal(active[0].mode, 'native_networked');
+  }
 }
 async function enrollWorker(call, stack) {
   const registration = await call('runners', {
@@ -513,6 +537,8 @@ async function enrollWorker(call, stack) {
     remote ? '--no-build' : buildFlag,
     'runner',
   );
+  await until(() => compatibleWorker(call, registration.id), 90, 'No matching enrolled heartbeat');
+  return registration.id;
 }
 
 async function verifyHandoff(call, page, handoff) {
@@ -595,7 +621,7 @@ async function runSource(browser) {
     else assert.ok(existsSync(join(fixture, 'ca.pem')));
   }
   service(source, 'up', '-d', '--wait', 'hive', 'relay');
-  await enrollWorker(call, source);
+  const sourceRunner = await enrollWorker(call, source);
   for (const svc of ['hive', 'relay', 'runner']) {
     const id = service(source, 'ps', '-q', svc);
     const info = JSON.parse(invoke([], ['inspect', id]))[0];
@@ -623,6 +649,7 @@ async function runSource(browser) {
     'test ! -r /run/secrets/identity && test ! -x /run/workers && test ! -r /run/secrets/recovery && test ! -r /run/secrets/service && test ! -x /run/hive',
   );
   const config = await configure(call, agentId, destination);
+  config.runnerId = sourceRunner;
   const answer = 'Confirmed ' + randomUUID();
   if (!paid) {
     config.handoff = { name: randomUUID() + '.txt', text: randomUUID() };
@@ -636,6 +663,17 @@ async function runSource(browser) {
       answer +
       '". Use a fresh UUID operationId. Do nothing else.',
   });
+  assert.ok(!(await call('tool-policy')).authorizations.some((r) => r.approved));
+  assert.equal((await call('tickets/work/' + agentId)).readiness.status, 'authorization-required');
+  assert.equal((await call('runtime')).attempts.length, 0);
+  if (!paid) {
+    assert.equal(requests().length, 0);
+    await setRuntime(call, sourceRunner, config.ben, true);
+    await setRuntime(call, sourceRunner, config.ada, true);
+    assert.equal((await call('runtime')).attempts.length, 0);
+    assert.equal(requests().length, 0);
+  }
+  await setRuntime(call, sourceRunner, agentId, true);
   if (!paid) {
     await until(() => requests().length === 1, limits.seconds, 'No controlled HTTPS admission');
     service(
@@ -671,7 +709,7 @@ async function runSource(browser) {
   const before = await call('providers');
   config.fileId = await verifyHandoff(call, page, config.handoff);
   const snapshot = JSON.parse(cli(source, ['backup', '--output', '/snapshots/company']));
-  await setNative(call, agentId, false);
+  await setRuntime(call, sourceRunner, agentId, false);
   await config.save({ kind: 'grant', id: config.keyId, agentId: config.ben, grant: false });
   service(source, 'stop', 'hive', 'runner', 'relay');
   checkLogs(source, 'hive', 'before');
@@ -724,10 +762,11 @@ async function recover(browser, config, input, report, before, oldToken) {
   );
   assert.deepEqual(after.keys, before.keys);
   assert.deepEqual(after.connections, before.connections);
-  const files = async () =>
-    (await call('tool-policy')).policies.find((policy) => policy.agentId === config.agentId)
-      .nativeAllowed;
-  assert.equal(await files(), true);
+  const approved = async () => (await call('tool-policy')).authorizations.filter((r) => r.approved);
+  // Restoring company data must not authorize any old enrollment, even while paused.
+  assert.deepEqual(await approved(), []);
+  assert.equal((await call('runtime')).attempts.length, 1);
+  assert.equal(requests().length, 3);
   assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
   await call('tickets', { operationId: randomUUID(), body: 'paused' }, 409);
   service(restored, 'stop', 'hive');
@@ -746,7 +785,7 @@ async function recover(browser, config, input, report, before, oldToken) {
   service(restored, 'up', '-d', '--wait', 'hive');
   const ready = await call('providers');
   assert.equal(ready.paused, false);
-  assert.equal(await files(), false);
+  assert.deepEqual(await approved(), []);
   assert.equal(await verifyHandoff(call, page, config.handoff), config.fileId);
   console.log('Work attachment bytes, digest and later native execution denial verified');
   assert.equal(ready.keys.find((k) => k.id === config.keyId).grants.includes(config.ben), false);
@@ -757,14 +796,28 @@ async function recover(browser, config, input, report, before, oldToken) {
   hidden.push(fresh);
   assert.ok(fresh !== oldToken);
   env.HIVE_RUNNER_FILE = join(scratch, 'new-identity');
-  await setNative(call, config.agentId, true);
-  await enrollWorker(call, restored);
+  const restoredRunner = await enrollWorker(call, restored);
+  assert.notEqual(restoredRunner, config.runnerId);
+  assert.deepEqual(await approved(), []);
+  assert.equal((await call('runtime')).attempts.length, 1);
+  assert.equal(requests().length, 3);
   const answer = 'Recovered ' + randomUUID();
   script(answer, 0);
   await call('tickets/NS-1/messages', {
     operationId: randomUUID(),
     body: 'Confirm the restored assignment',
   });
+  assert.equal(
+    (await call('tickets/work/' + config.agentId)).readiness.status,
+    'authorization-required',
+  );
+  assert.equal((await call('runtime')).attempts.length, 1);
+  assert.equal(requests().length, 3);
+  await setRuntime(call, restoredRunner, config.agentId, true);
+  const grants = await approved();
+  assert.equal(grants.length, 1);
+  assert.equal(grants[0].runnerId, restoredRunner);
+  assert.equal(grants[0].agentId, config.agentId);
   await verifyEffect(call, fresh, answer, 1);
   service(restored, 'stop', 'hive', 'runner', 'relay');
   checkLogs(restored, 'hive', 'restored');

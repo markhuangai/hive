@@ -32,6 +32,16 @@ pub struct ClarificationClaim {
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnerClarificationAnswer {
+    #[schemars(with = "String")]
+    pub operation_id: Uuid,
+    pub ticket_key: String,
+    clarification_id: String,
+    body: String,
+}
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Direction {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
@@ -66,7 +76,178 @@ struct Clarification {
     owner_key: Option<String>,
     resolution: Option<String>,
 }
+fn direct_question_message(hops: &Value) -> Option<&str> {
+    hops[0]["questionMessageId"]
+        .as_str()
+        .filter(|id| valid_id(id, "msg-"))
+}
+
 impl Context<'_> {
+    pub(super) async fn validate_clarification_command(&mut self, cmd: &Command) -> Result<()> {
+        match cmd {
+            Command::OwnerClarificationAnswer(input) => {
+                // This runs before looking up a replay, under the same writer transaction.
+                let (_, clarification) = self.owner_question(input).await?;
+                if let Some(resolution) = clarification.resolution {
+                    let resolution = parse(&resolution)?;
+                    if let Some(source) = resolution["sourceMessageId"].as_str()
+                        && valid_id(source, "msg-")
+                    {
+                        self.f.source = source.to_owned();
+                    }
+                }
+            }
+            Command::Direction(input) => {
+                if let Some(scope) = self.scope
+                    && (scope.action_id != input.clarification_id
+                        || scope.claim_id != input.expected_attempt_id
+                        || scope.ticket_key != input.ticket_key
+                        || scope.agent_id != self.actor())
+                {
+                    return Err(Error::Denied("clarification-claim-mismatch"));
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    async fn owner_question(
+        &mut self,
+        input: &OwnerClarificationAnswer,
+    ) -> Result<(Row, Clarification)> {
+        if !self.owner() {
+            return Err(Error::Denied("owner-required"));
+        }
+        if !valid_id(&input.clarification_id, "clar-") {
+            return Err(Error::Invalid("invalid-clarification-id"));
+        }
+        let row = self.find(&input.ticket_key).await?;
+        self.f.before = row.status.label();
+        let c = sqlx::query_as::<_, Clarification>(
+            "SELECT * FROM clarifications WHERE id=? AND ticket_id=?",
+        )
+        .bind(&input.clarification_id)
+        .bind(&row.id)
+        .fetch_optional(&mut *self.db)
+        .await?
+        .ok_or(Error::Conflict("clarification-not-open"))?;
+        self.f.clarification.clone_from(&c.id);
+        self.f.respondent.clone_from(&c.respondent);
+        if !self.direct_owner_source(&row, &c, &parse(&c.hops)?).await? {
+            return Err(Error::Denied("not-direct-owner-brief"));
+        }
+        Ok((row, c))
+    }
+
+    // The question stays with its original named parties if the Work is delegated later.
+    // Both the visible control and the write/replay validate the same committed opening.
+    async fn direct_owner_source(
+        &mut self,
+        row: &Row,
+        c: &Clarification,
+        hops: &Value,
+    ) -> Result<bool> {
+        let owner = self.principal.owner_id();
+        let root = &self.org.root_agent_id.0;
+        let opened = &hops[0];
+        if !self.owner()
+            || !row.thread(self.org)
+            || row.kind != "work"
+            || row.requester_id != owner
+            || c.requester != *root
+            || c.respondent != owner
+            || c.route != "brief"
+            || c.owner_key.is_some()
+            || opened["action"] != "opened"
+            || opened["beforePosition"].as_i64() != Some(0)
+            || opened["actor"]["kind"] != "agent"
+            || opened["actor"]["agentId"].as_str() != Some(root.as_str())
+            || opened["toRespondent"]["kind"] != "owner"
+        {
+            return Ok(false);
+        }
+        let Some(message_id) = direct_question_message(hops) else {
+            return Ok(false);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ticket_receipts r JOIN ticket_messages m
+               ON m.id=r.message_id AND m.ticket_id=r.ticket_id AND m.operation_id=r.operation_id
+             WHERE r.owner_id=? AND r.principal_kind='agent' AND r.principal_id=?
+               AND r.operation_id=? AND r.action='ticket.clarify' AND r.ticket_id=?
+               AND r.requested_key=? AND r.result->>'$.clarificationId'=?
+               AND m.id=? AND m.agent_id=r.principal_id AND m.body=?)",
+        )
+        .bind(owner)
+        .bind(root)
+        .bind(&c.operation_id)
+        .bind(&row.id)
+        .bind(&row.ticket_key)
+        .bind(&c.id)
+        .bind(message_id)
+        .bind(&c.question)
+        .fetch_one(&mut *self.db)
+        .await?)
+    }
+
+    pub(super) async fn owner_clarification_answer(
+        &mut self,
+        input: &OwnerClarificationAnswer,
+        ms: i64,
+    ) -> Result<(String, Value)> {
+        let (row, c) = self.owner_question(input).await?;
+        if c.resolution.is_some() {
+            return Err(Error::Conflict("clarification-not-open"));
+        }
+        let body = text(&input.body, "answer-empty")?;
+        let who = self.actor().to_owned();
+        let message = self.message(&row.id, who, &body, ms).await?;
+        self.f.source.clone_from(&message);
+        let at = utc(ms)?;
+        let resolution = json!({
+            "decision":body,
+            "decidedBy":Actor::Owner,
+            "decidedAt":at,
+            "sourceDecision":"Direct owner reply",
+            "sourceMessageId":message
+        });
+        let mut hops = parse(&c.hops)?;
+        hops.as_array_mut()
+            .ok_or(Error::Corrupt)?
+            .push(json!({"at":at,"actor":Actor::Owner,"action":"resolved"}));
+        let changed = sqlx::query(
+            "UPDATE clarifications SET resolution=?,updated_ms=?,hops=?
+             WHERE id=? AND ticket_id=? AND resolution IS NULL",
+        )
+        .bind(resolution.to_string())
+        .bind(ms)
+        .bind(hops.to_string())
+        .bind(&c.id)
+        .bind(&row.id)
+        .execute(&mut *self.db)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict("clarification-not-open"));
+        }
+        let status = self.release(&row, &c.id, ms).await?;
+        self.activity(
+            &row.id,
+            &id("activity"),
+            ms,
+            json!({
+                "kind":"ticket-clarification-resolved",
+                "clarificationId":c.id,
+                "remainingBlockers":self.f.after_count,
+                "toStatus":status
+            }),
+        )
+        .await?;
+        Ok((
+            row.ticket_key,
+            json!({"clarificationId":c.id,"messageId":message}),
+        ))
+    }
+
     pub(super) async fn check_request(
         &mut self,
         row: &Row,
@@ -218,7 +399,7 @@ impl Context<'_> {
         }
         Ok((state, self.identity(&respondent)?))
     }
-    async fn brief_author(&mut self, row: &Row, actor: &str, before: i64) -> Result<(String, i64)> {
+    async fn brief_origin(&mut self, row: &Row, actor: &str, before: i64) -> Result<(String, i64)> {
         let from: Option<(String,i64)> = sqlx::query_as(
             "SELECT actor,position FROM ticket_activity WHERE ticket_id=? AND position<? AND json_extract(detail,
              '$.kind')='ticket-delegated' AND json_extract(detail,'$.recipientId')=? ORDER
@@ -226,9 +407,12 @@ impl Context<'_> {
         )
         .bind(&row.id)
         .bind(before).bind(actor)
-        .fetch_optional(&mut *self.db)
-        .await?;
-        let (author, position) = from.unwrap_or_else(|| (row.requester_id.clone(), 0));
+        .fetch_optional(&mut *self.db).await?;
+        Ok(from.unwrap_or_else(|| (row.requester_id.clone(), 0)))
+    }
+
+    async fn brief_author(&mut self, row: &Row, actor: &str, before: i64) -> Result<(String, i64)> {
+        let (author, position) = self.brief_origin(row, actor, before).await?;
         if author == actor || author == self.principal.owner_id() && !self.root() {
             return Err(Error::Conflict("no-respondent"));
         }
@@ -265,29 +449,42 @@ impl Context<'_> {
             .await?;
         Ok(key)
     }
-    pub(super) async fn owner_answer(&mut self, row: &Row, ms: i64) -> Result<()> {
-        let clar: Option<(String, String)> = sqlx::query_as(
-            "UPDATE clarifications SET respondent=?,updated_ms=? WHERE owner_key=? AND
-             respondent=? AND resolution IS NULL RETURNING id,ticket_id",
-        )
-        .bind(&self.org.root_agent_id.0)
-        .bind(ms)
-        .bind(&row.ticket_key)
-        .bind(self.principal.owner_id())
-        .fetch_optional(&mut *self.db)
-        .await?;
-        if let Some((id, origin)) = clar {
+    pub(super) async fn owner_answer(&mut self, row: &Row, message: &str, ms: i64) -> Result<()> {
+        let Some(link) = self.owner_link(row).await? else {
+            return Ok(());
+        };
+        if link.resolution.is_some() {
+            return Err(Error::Conflict("clarification-not-open"));
+        }
+        let root = &self.org.root_agent_id.0;
+        if link.respondent == self.principal.owner_id() {
+            sqlx::query(
+                "UPDATE clarifications SET respondent=?,updated_ms=?
+                 WHERE id=? AND ticket_id=? AND owner_key=? AND respondent=? AND resolution IS NULL",
+            )
+            .bind(root)
+            .bind(ms)
+            .bind(&link.clarification_id)
+            .bind(&link.origin_id)
+            .bind(&row.ticket_key)
+            .bind(self.principal.owner_id())
+            .execute(&mut *self.db)
+            .await?;
             self.enqueue(
-                &TicketId(origin.clone()),
-                &id,
-                &self.org.root_agent_id.0,
+                &link.origin_id,
+                &link.clarification_id,
+                root,
                 "clarification",
                 ms,
             )
             .await?;
-            self.f.clarification = id;
-            self.f.origin = origin;
+        } else if link.respondent != *root {
+            return Err(Error::Corrupt);
         }
+        self.f.clarification = link.clarification_id;
+        self.f.origin = link.origin_id.0;
+        self.f.source = message.to_owned();
+        self.f.respondent.clone_from(root);
         Ok(())
     }
     pub(super) async fn clarify(&mut self, i: &Clarify, ms: i64) -> Result<(String, Value)> {
@@ -308,12 +505,22 @@ impl Context<'_> {
         let cid = id("clar");
         self.f.clarification = cid.clone();
         self.f.respondent = respondent.clone();
-        let owner_key = if respondent == self.principal.owner_id() {
-            Some(self.owner_thread(&row, &question, ms).await?)
+        let direct = i.route_kind == Route::Brief
+            && self.root()
+            && cursor == 0
+            && respondent == self.principal.owner_id()
+            && row.root_owner_work(self.org, self.principal.owner_id());
+        let (owner_key, message) = if direct {
+            (
+                None,
+                Some(self.message(&row.id, who.clone(), &question, ms).await?),
+            )
+        } else if respondent == self.principal.owner_id() {
+            (Some(self.owner_thread(&row, &question, ms).await?), None)
         } else {
             self.enqueue(&row.id, &cid, &respondent, "clarification", ms)
                 .await?;
-            None
+            (None, None)
         };
         if i.blocking {
             self.block(&row, &cid, "clarification", ms).await?
@@ -323,7 +530,11 @@ impl Context<'_> {
         } else {
             "escalation"
         };
-        let hops = json!([{"at":utc(ms)?,"actor":self.identity(&who)?,"action":"opened","beforePosition":cursor,"toRespondent":self.identity(&respondent)?}]);
+        let mut hops = json!([{"at":utc(ms)?,"actor":self.identity(&who)?,"action":"opened","beforePosition":cursor,"toRespondent":self.identity(&respondent)?}]);
+        if let Some(message) = &message {
+            // This durable marker distinguishes new inline questions from pre-existing links.
+            hops[0]["questionMessageId"] = json!(message);
+        }
         sqlx::query(
             "INSERT INTO clarifications(id,ticket_id,requester,respondent,route,question,
              operation_id,created_ms,updated_ms,hops,owner_key) VALUES(?,?,?,?,?,?,?,?,?,?,
@@ -355,7 +566,11 @@ impl Context<'_> {
             }),
         )
         .await?;
-        Ok((row.ticket_key, json!({"clarificationId":cid})))
+        let mut receipt = json!({"clarificationId":cid});
+        if let Some(message) = message {
+            receipt["messageId"] = json!(message);
+        }
+        Ok((row.ticket_key, receipt))
     }
     pub(super) fn manager(&self, agent: &str) -> Result<String> {
         Ok(self
@@ -404,15 +619,19 @@ impl Context<'_> {
         let row = self.find(&i.ticket_key).await?;
         let c = self.pending(&row, &i.clarification_id).await?;
         let slot: Option<i64> = sqlx::query_scalar(
-            "DELETE FROM ticket_actions WHERE id=? AND actor=? AND attempt_id=? RETURNING slot",
+            "DELETE FROM ticket_actions
+             WHERE id=? AND actor=? AND attempt_id=? AND ticket_id=? AND kind='clarification'
+             RETURNING slot",
         )
         .bind(&c.id)
         .bind(&c.respondent)
         .bind(&i.expected_attempt_id)
+        .bind(&row.id)
         .fetch_optional(&mut *self.db)
         .await?;
         self.f.slot = slot.ok_or(Error::Conflict("claim-required"))?;
         self.f.attempt = i.expected_attempt_id.clone();
+        self.f.expected_attempt.clone_from(&i.expected_attempt_id);
         let actor = self.identity(&c.respondent)?;
         let mut hops = parse(&c.hops)?;
         let list = hops.as_array_mut().ok_or(Error::Corrupt)?;
@@ -422,29 +641,32 @@ impl Context<'_> {
                 "decidedAt":utc(ms)?,
                 "sourceDecision":"Direct respondent direction"
             });
-            if let Some(key) = &c.owner_key {
+            if c.owner_key.is_some() {
                 if !self.root() {
                     return Err(Error::Denied("root-required"));
                 }
-                let (source, message, body): (String, String, String) = sqlx::query_as(
-                    "SELECT t.id,m.id,m.body FROM tickets t JOIN ticket_messages m ON
-             m.ticket_id=t.id WHERE t.ticket_key=? AND m.owner_id=? ORDER BY m.position
-             DESC LIMIT 1",
+                // Re-read at resolution, never trust the source hint captured at pickup.
+                let source = super::linked_attempt::latest_owner_reply(
+                    self.db,
+                    &self.org.root_agent_id.0,
+                    self.principal.owner_id(),
+                    &row.ticket_key,
+                    &c.id,
                 )
-                .bind(key)
-                .bind(self.principal.owner_id())
-                .fetch_one(&mut *self.db)
-                .await?;
-                self.f.source = message.clone();
-                resolution["decision"] = json!(body);
+                .await?
+                .ok_or(Error::Conflict("owner-reply-required"))?;
+                self.f.source.clone_from(&source.message_id);
+                self.f.origin.clone_from(&row.id.0);
+                resolution["decision"] = json!(source.body);
                 resolution["decidedBy"] = json!(Actor::Owner);
-                resolution["sourceDecision"] = json!(format!("Owner reply via {key}"));
-                resolution["ownerThreadTicketKey"] = json!(key);
-                resolution["ownerThreadTicketId"] = json!(source);
-                resolution["sourceMessageId"] = json!(message);
+                resolution["sourceDecision"] =
+                    json!(format!("Owner reply via {}", source.ticket_key));
+                resolution["ownerThreadTicketKey"] = json!(source.ticket_key);
+                resolution["ownerThreadTicketId"] = json!(source.ticket_id);
+                resolution["sourceMessageId"] = json!(source.message_id);
                 sqlx::query("UPDATE tickets SET status='done',updated_ms=? WHERE id=?")
                     .bind(ms)
-                    .bind(source)
+                    .bind(&source.ticket_id)
                     .execute(&mut *self.db)
                     .await?;
             } else {
@@ -582,6 +804,10 @@ impl Context<'_> {
                     .fetch_optional(&mut *self.db)
                     .await?;
             let resolution = c.resolution.as_deref().map(parse).transpose()?;
+            let hops = parse(&c.hops)?;
+            let message = direct_question_message(&hops);
+            let can_answer =
+                resolution.is_none() && self.direct_owner_source(row, &c, &hops).await?;
             let status = if resolution.is_some() {
                 "resolved"
             } else {
@@ -600,9 +826,15 @@ impl Context<'_> {
                 "blocking":b.is_some(),
                 "createdAt":utc(c.created_ms)?,
                 "updatedAt":utc(c.updated_ms)?,
-                "hops":parse(&c.hops)?,
+                "hops":hops,
                 "status":status
             });
+            if let Some(message) = message {
+                item["questionMessageId"] = json!(message);
+            }
+            if can_answer {
+                item["canAnswer"] = json!(true);
+            }
             if let Some(key) = c.owner_key {
                 item["ownerThreadTicketKey"] = json!(key)
             }
