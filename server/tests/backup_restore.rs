@@ -1620,16 +1620,30 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     );
     let start_mode = format!("/api/agents/{}/start-mode", c.ids["Rowan"]);
     for (revision, mode) in [(0, "manual"), (1, "automatic")] {
+        let operation = Uuid::new_v4();
+        let response = c
+            .service
+            .client
+            .post(c.service.url(&start_mode))
+            .header("Origin", &c.service.base)
+            .header("x-operation-id", operation.to_string())
+            .json(&json!({
+                "operationId": operation,
+                "expectedRevision": revision,
+                "mode": mode
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{mode} Start mode");
         assert_eq!(
-            c.service
-                .post(
-                    &start_mode,
-                    json!({"operationId":Uuid::new_v4(),
-                "expectedRevision":revision,"mode":mode})
-                )
-                .await
-                .status(),
-            200
+            response.json::<Value>().await.unwrap(),
+            json!({
+                "agentId": c.ids["Rowan"],
+                "operationId": operation,
+                "mode": mode,
+                "revision": revision + 1
+            })
         );
     }
     c.service.stop();
