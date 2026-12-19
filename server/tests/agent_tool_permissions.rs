@@ -1,31 +1,71 @@
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
+use runtime_authority::{PATH, approve, permissions};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use workflow::Company;
 
-const PATH: &str = "/api/tool-policy";
-
-async fn permissions(c: &Company) -> Value {
-    let response = c
-        .service
-        .client
-        .get(c.service.url(PATH))
-        .send()
+async fn enroll(c: &Company, name: &str) -> String {
+    c.service
+        .post(
+            "/api/runners",
+            json!({"action":"enroll","operationId":Uuid::new_v4(),"name":name}),
+        )
         .await
-        .unwrap();
-    assert_eq!(response.status(), 200, "owner can read tool policy");
-    response.json().await.unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+// Only API authorization/receipt behavior is under test in this fixture. Native CLI,
+// kernel isolation and assignment are exercised in the separate worker suites.
+async fn observe_fixture(c: &Company, id: &str, harness: &str) {
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(c.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let rows = sqlx::query(
+        "UPDATE remote_runners SET instance=?1,epoch=1,lease_until=unixepoch()+30,
+         harness=?2,compatible=1,workspace=1,shell=1,claude=(?2='claude'),openai=(?2='codex')
+         WHERE id=?3 AND token_digest IS NOT NULL",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(harness)
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(rows, 1);
+    db.close().await;
+}
+
+fn edit(runner: &str, agent: &str) -> Value {
+    json!({"kind":"approveRuntime","operationId":Uuid::new_v4(),"expectedRevision":0,
+        "runnerId":runner,"agentId":agent,"harness":"claude","mode":"native_networked"})
 }
 
 #[tokio::test]
 async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
     let mut c = Company::new().await;
+    let runner = enroll(&c, "One").await;
+    observe_fixture(&c, &runner, "claude").await;
     let before = permissions(&c).await;
-    assert_eq!(before["revision"], 0);
-    assert_eq!(before["policies"], json!([]));
-    let edit = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"agentId":c.ids["Ben"],"nativeAllowed":true});
+    assert_eq!(
+        before,
+        json!({"revision":0,"authorizations":[],"blockedTickets":[]})
+    );
+    let edit = edit(&runner, &c.ids["Ben"]);
     for agent in ["Rowan", "Ben"] {
         let error = c
             .try_mcp(agent, "tool_policy_write", edit.clone())
@@ -52,6 +92,9 @@ async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
         ("files", json!("other")),
         ("root", json!("/")),
         ("agentId", json!("absent")),
+        ("runnerId", json!(Uuid::new_v4())),
+        ("harness", json!("codex")),
+        ("mode", json!("network_allowlist")),
     ] {
         let mut body = edit.clone();
         body[field] = invalid;
@@ -69,20 +112,25 @@ async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
     stale["operationId"] = json!(Uuid::new_v4());
     assert_eq!(c.service.post(PATH, stale).await.status(), 409);
     let mut changed = edit.clone();
-    changed["nativeAllowed"] = json!(false);
+    changed["agentId"] = json!(c.ids["Maya"]);
     assert_eq!(c.service.post(PATH, changed).await.status(), 409);
     c.service.restart().await;
     let saved = permissions(&c).await;
     assert_eq!(saved["revision"], 1);
-    for field in ["agentId", "nativeAllowed"] {
-        assert_eq!(saved["policies"][0][field], edit[field], "{field}");
+    assert_eq!(saved["authorizations"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["authorizations"][0]["approved"], true);
+    assert_eq!(saved["authorizations"][0]["version"], 1);
+    for field in ["runnerId", "agentId", "harness", "mode"] {
+        assert_eq!(saved["authorizations"][0][field], edit[field], "{field}");
     }
 }
 
 #[tokio::test]
-async fn owner_mcp_and_http_share_one_revision_for_ticket_and_instance_bounds() {
+async fn owner_mcp_and_http_share_one_revision_for_ticket_and_runtime_bounds() {
     let mut c = Company::new().await;
     c.create().await;
+    let runner = enroll(&c, "Worker").await;
+    observe_fixture(&c, &runner, "claude").await;
     let id = Uuid::new_v4();
     let token = c
         .service
@@ -105,33 +153,33 @@ async fn owner_mcp_and_http_share_one_revision_for_ticket_and_instance_bounds() 
         c.mcp("Owner", "tool_policy_read", json!({})).await,
         permissions(&c).await
     );
-    let mut body = json!({"operationId":Uuid::new_v4(),"expectedRevision":0,"instance":true,"nativeAllowed":true});
+    let body = edit(&runner, &c.ids["Rowan"]);
     let saved = c.mcp("Owner", "tool_policy_write", body.clone()).await;
     assert_eq!(saved["revision"], 1);
     assert_eq!(
         c.service
-            .post(PATH, body.clone())
+            .post(PATH, body)
             .await
             .json::<Value>()
             .await
             .unwrap(),
         saved
     );
-    body["operationId"] = json!(Uuid::new_v4());
-    body["expectedRevision"] = json!(1);
-    body["ticketKey"] = json!("NS-1");
+    let mut deny = json!({"kind":"setTicketBlock","operationId":Uuid::new_v4(),
+        "expectedRevision":1,"ticketKey":"NS-1","blocked":true});
+    deny["instance"] = json!(true);
     assert!(
-        c.try_mcp("Owner", "tool_policy_write", body.clone())
+        c.try_mcp("Owner", "tool_policy_write", deny.clone())
             .await
             .is_err()
     );
-    body["instance"] = json!(false);
-    assert_eq!(c.service.post(PATH, body.clone()).await.status(), 200);
+    deny.as_object_mut().unwrap().remove("instance");
+    assert_eq!(c.service.post(PATH, deny).await.status(), 200);
     let after = c.mcp("Owner", "tool_policy_read", json!({})).await;
     assert_eq!(after, permissions(&c).await);
     assert_eq!(after["revision"], 2);
-    assert_eq!(after["policies"][0]["ticketKey"], "NS-1");
-    assert_eq!(after["instance"]["nativeAllowed"], body["nativeAllowed"]);
+    assert_eq!(after["blockedTickets"], json!(["NS-1"]));
+    assert_eq!(after["authorizations"][0]["approved"], true);
 }
 
 #[tokio::test]
@@ -140,55 +188,108 @@ async fn owner_cannot_authorize_native_execution_with_a_legacy_policy() {
     let commands: Vec<_> = (0..32)
         .map(|i| json!(["echo", "a".repeat(256), i.to_string()]))
         .collect();
-    let body = json!({"agentId":c.ids["Ben"],"expectedRevision":0,"operationId":Uuid::new_v4(),
-        "files":"off","web":"off","hosts":[],"shell":"allowlisted","commands":commands});
-    let response = c.service.post(PATH, body).await;
-    assert!(response.status().is_client_error());
-    assert_eq!(
-        response.json::<Value>().await.unwrap()["code"],
-        "native-review-required"
-    );
+    for body in [
+        json!({"agentId":c.ids["Ben"],"expectedRevision":0,"operationId":Uuid::new_v4(),
+            "files":"off","web":"off","hosts":[],"shell":"allowlisted","commands":commands}),
+        json!({"instance":true,"nativeAllowed":true,"expectedRevision":0,"operationId":Uuid::new_v4()}),
+        json!({"agentId":c.ids["Ben"],"nativeAllowed":true,"expectedRevision":0,"operationId":Uuid::new_v4()}),
+    ] {
+        let response = c.service.post(PATH, body).await;
+        assert!(response.status().is_client_error());
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "invalid-input"
+        );
+    }
     assert_eq!(permissions(&c).await["revision"], 0);
 }
 
 #[tokio::test]
-async fn native_execution_requires_separate_scope_approvals() {
+async fn scope_does_not_expand_to_other_enrollments_and_revocation_survives_restart() {
     let mut c = Company::new().await;
     c.create().await;
-    let before = permissions(&c).await;
-    assert_eq!(before["instance"]["nativeAllowed"], false);
-    for (revision, scope) in [
-        (0, json!({"instance":true})),
-        (1, json!({"agentId":c.ids["Ben"]})),
-        (2, json!({"ticketKey":"NS-1"})),
-    ] {
-        let mut edit = scope;
-        edit["operationId"] = json!(Uuid::new_v4());
-        edit["expectedRevision"] = json!(revision);
-        edit["nativeAllowed"] = json!(true);
-        assert_eq!(c.service.post(PATH, edit.clone()).await.status(), 200);
-    }
-    c.service.restart().await;
-    let saved = permissions(&c).await;
-    assert_eq!(saved["instance"]["nativeAllowed"], true);
-    assert_eq!(saved["policies"].as_array().unwrap().len(), 2);
-    assert!(
-        saved["policies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v["nativeAllowed"] == true)
+    let worker = enroll(&c, "First").await;
+    let other = enroll(&c, "Second").await;
+    let too_early = c.service.post(PATH, edit(&worker, &c.ids["Ben"])).await;
+    assert_eq!(too_early.status(), 409);
+    assert_eq!(
+        too_early.json::<Value>().await.unwrap()["code"],
+        "runtime-worker-not-ready"
     );
-    let mut edit = json!({"ticketKey":"NS-1","expectedRevision":3});
-    edit["operationId"] = json!(Uuid::new_v4());
-    edit["nativeAllowed"] = json!(false);
-    assert_eq!(c.service.post(PATH, edit).await.status(), 200);
+    observe_fixture(&c, &worker, "claude").await;
+    observe_fixture(&c, &other, "claude").await;
+    assert_eq!(
+        approve(&c, &worker, &c.ids["Ben"], "claude").await["revision"],
+        1
+    );
+    let mut revoke = json!({"kind":"revokeRuntime","operationId":Uuid::new_v4(),
+        "expectedRevision":1,"runnerId":worker,"agentId":c.ids["Ben"]});
+    let mut wrong = revoke.clone();
+    wrong["runnerId"] = json!(other);
+    assert_eq!(c.service.post(PATH, wrong).await.status(), 404);
+    assert_eq!(c.service.post(PATH, revoke.clone()).await.status(), 200);
+    assert_eq!(c.service.post(PATH, revoke.clone()).await.status(), 200);
+    let prior = revoke["operationId"].as_str().unwrap();
+    let receipt = c
+        .service
+        .client
+        .get(c.service.url(&format!("/api/providers/operations/{prior}")))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(receipt["revision"], 2);
+    c.service.restart().await;
     let denied = permissions(&c).await;
-    assert!(
-        denied["policies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["ticketKey"] == "NS-1" && v["nativeAllowed"] == false)
+    assert_eq!(denied["authorizations"].as_array().unwrap().len(), 1);
+    assert_eq!(denied["authorizations"][0]["runnerId"], worker);
+    assert_eq!(denied["authorizations"][0]["agentId"], c.ids["Ben"]);
+    assert_eq!(denied["authorizations"][0]["approved"], false);
+    assert_eq!(denied["authorizations"][0]["version"], 2);
+    revoke["operationId"] = json!(Uuid::new_v4());
+    revoke["expectedRevision"] = json!(2);
+    assert_eq!(c.service.post(PATH, revoke).await.status(), 404);
+}
+
+#[tokio::test]
+async fn replacing_an_enrollment_invalidates_even_the_first_stale_owner_approval() {
+    let c = Company::new().await;
+    let worker = enroll(&c, "Replaceable").await;
+    observe_fixture(&c, &worker, "claude").await;
+    let old_choice = edit(&worker, &c.ids["Ben"]);
+    // Model replacing a local pairing that retains the same name and runner ID,
+    // with a compatible heartbeat under the replacement credential.
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(c.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE remote_runners SET token_digest=randomblob(32),instance=?,epoch=2
+         WHERE id=?",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&worker)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let stale = c.service.post(PATH, old_choice).await;
+    assert_eq!(stale.status(), 409);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["code"],
+        "stale-revision"
+    );
+    let denied = permissions(&c).await;
+    assert_eq!(denied["authorizations"], json!([]));
+    assert_eq!(denied["revision"], 1);
+    assert_eq!(
+        approve(&c, &worker, &c.ids["Ben"], "claude").await["revision"],
+        2,
     );
 }

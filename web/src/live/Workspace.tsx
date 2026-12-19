@@ -21,6 +21,7 @@ import {
 import { RemoteRunners } from './RemoteRunners';
 import { AgentAccess } from './AgentAccess';
 import { ToolPermissions } from '../features/agents/ToolPermissions';
+import { useRunnerInventory } from './runners';
 
 const destinations = [
   ['board', 'Board', 'M3 4h18v16H3zM9 4v16m6-16v16'],
@@ -46,7 +47,10 @@ export function LiveWorkspace({
   const [fields, setFields] = useState<SetupField[]>([]);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
-  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
+  const [route, setRoute] = useState<Route>(() =>
+    parseRoute(window.location.pathname, window.location.search),
+  );
+  const workers = useRunnerInventory(route.kind === 'agent' && !!company);
 
   const store = useMemo<Pick<WorkspaceStore, 'saveOrganization'>>(
     () => ({
@@ -77,7 +81,7 @@ export function LiveWorkspace({
 
   useEffect(() => {
     const pop = () => {
-      setRoute(parseRoute(window.location.pathname));
+      setRoute(parseRoute(window.location.pathname, window.location.search));
     };
     window.addEventListener('popstate', pop);
     return () => {
@@ -240,8 +244,18 @@ export function LiveWorkspace({
                     navigate={navigate}
                   />
                   <RunHistory organization={organization} agentId={agent.id} />
-                  <ProviderSettings organization={organization} agent={agent} />
-                  <ToolPermissions companyId={organization.companyId} agentId={agent.id} />
+                  <ProviderSettings
+                    organization={organization}
+                    agent={agent}
+                    protocolAvailability={workers.data?.protocolAvailability}
+                    inventoryFailed={workers.failed}
+                  />
+                  <ToolPermissions
+                    companyId={organization.companyId}
+                    agentId={agent.id}
+                    runners={workers.data?.runners}
+                    inventoryFailed={workers.failed}
+                  />
                   <AgentAccess agentId={agent.id} />
                 </>
               )}

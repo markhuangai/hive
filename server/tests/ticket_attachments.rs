@@ -88,6 +88,8 @@ async fn a_claimed_question_never_grants_attachment_access() {
 #[path = "support/provider.rs"]
 pub mod provider;
 use provider::{Runner, edit, state};
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 use std::{path::Path, process::Command, time::Duration};
 use uuid::Uuid;
 
@@ -133,18 +135,6 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
             "title":"Estimate","outcome":"Review the estimate","context":"See attached figures"}}
     ]);
     std::fs::write(dir.join("script.json"), steps.to_string()).unwrap();
-    for (revision, mut change) in [json!({"instance":true}), json!({"agentId":c.ids["Rowan"]})]
-        .into_iter()
-        .enumerate()
-    {
-        change["operationId"] = json!(Uuid::new_v4());
-        change["expectedRevision"] = json!(revision);
-        change["nativeAllowed"] = json!(true);
-        assert_eq!(
-            c.service.post("/api/tool-policy", change).await.status(),
-            200
-        );
-    }
     let key = Uuid::new_v4();
     let conn = Uuid::new_v4();
     for change in [
@@ -174,6 +164,13 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
         "codex",
         &codex,
     );
+    runtime_authority::approve(
+        &c,
+        registration["id"].as_str().unwrap(),
+        &c.ids["Rowan"],
+        "codex",
+    )
+    .await;
     let run = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             let history = c

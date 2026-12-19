@@ -6,7 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPCookieProcessor
 from urllib.error import HTTPError
-from uuid import uuid4
+from uuid import UUID, uuid4
+import base64
 import hashlib
 import http.client
 import json
@@ -65,7 +66,7 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header("Location", "/other")
             self.end_headers()
             return
-        if scenario == "revoke" or (scenario == "retry" and len(calls) == 1):
+        if scenario in ("revoke", "runtime-revoke") or (scenario == "retry" and len(calls) == 1):
             self.send_response(429)
             self.end_headers()
             started.set()
@@ -108,7 +109,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(raw[split:])
 
 
-def call(path, body=None, status=200, runner=None, *, operation=None, hidden=()):
+def call(path, body=None, status=200, runner=None, *, operation=None, parent=None, hidden=()):
     client = browser if runner is None else build_opener()
     h = {"Origin": base} if runner is None else {**headers, **runner}
     h["Content-Type"] = "application/json"
@@ -116,6 +117,8 @@ def call(path, body=None, status=200, runner=None, *, operation=None, hidden=())
         h["X-Operation-Id"] = body["operationId"]
     if operation is not None:
         h["X-Operation-Id"] = operation
+    if parent is not None:
+        h["X-Parent-Operation-Id"] = parent
     if runner is None:
         for cookie in browser.handlers:
             if isinstance(cookie, HTTPCookieProcessor):
@@ -223,7 +226,10 @@ def listing_source(tls, credential, protocol, header, body_marker):
             elif mode == "echo":
                 server.models.append(f"reflected/{server.credential}")
             listing = [{"id": m} for m in server.models]
-            if listing:
+            if server.listing is not None:
+                listing = server.listing
+                server.models = [row["id"] for row in listing]
+            elif listing:
                 listing[0]["capabilities"] = {"effort": {"high": {"supported": True}}}
             page = {"data": listing, "has_more": False}
             raw = json.dumps(page).encode()
@@ -254,6 +260,7 @@ def listing_source(tls, credential, protocol, header, body_marker):
         server.requests, server.models, server.status = [], [], 200
         server.credential, server.header = credential, header
         server.mode, server.fixed, server.cursor = "normal", [], "cursor." + uid()
+        server.listing = None
         server.arrived, server.resume = threading.Event(), threading.Event()
         server.url = f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -263,6 +270,16 @@ def listing_source(tls, credential, protocol, header, body_marker):
         finally:
             server.shutdown()
             thread.join()
+
+
+def check_preview(result, models, revision, new=False):
+    keys = {"models", "revision", "previewReceipt"} | ({"draftId"} if new else set())
+    assert set(result) == keys and result["models"] == models and result["revision"] == revision
+    for field in keys - {"models", "revision"}:
+        value = UUID(result[field])
+        assert value.version == 4 and str(value) == result[field]
+    if new:
+        assert result["draftId"] != result["previewReceipt"]
 
 
 def discovery_state():
@@ -275,7 +292,197 @@ def discovery_state():
             receipts, eligible, pending, disabled)
 
 
-def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret, auth_rejections):
+def restricted_effort_case(source, discover, agent_id):
+    models = ["claude-opus-4-7", "vendor/explicit-refusal", "vendor/omitted", "vendor/unselected"]
+    preview_rows = [[models[0], ["high"], "explicit", "provider", ["none", "high"]],
+                    [models[1], [], "refused", "provider", []],
+                    [models[2], [], "omitted", "unknown-model", []],
+                    [models[3], ["low"], "explicit", "provider", ["low"]]]
+    saved_rows = preview_rows[:3]
+    refresh_rows = [[model, levels, "omitted", provenance, []]
+                    for model, levels, _, provenance, _ in saved_rows]
+    refresh_rows.append([models[3], [], "omitted", "unknown-model", []])
+    source.listing = [
+        {"id": models[0], "capabilities": {"effort": {"none": {"supported": True}, "high": {"supported": True}}}},
+        {"id": models[1], "capabilities": {"effort": {"supported": False}}},
+        {"id": models[2]},
+        {"id": models[3], "capabilities": {"effort": {"low": {"supported": True}}}},
+    ]
+    source.credential = secret()
+    name = "private-provider-label-" + uid()
+    prefix = "/private-effort-path-" + uid()
+    draft = {"baseUrl": source.url + prefix, "protocol": "messages",
+             "auth": "x-api-key", "apiKey": source.credential}
+    hidden = [name, prefix[1:], draft["baseUrl"], source.credential]
+    for label in ("", name):  # Both preview/destination and published-file verifier forms.
+        verifier = hashlib.sha256(json.dumps(
+            [label, draft["protocol"], draft["baseUrl"], draft["apiKey"], draft["auth"]],
+            separators=(",", ":")).encode()).digest()
+        hidden.extend((verifier.hex(), verifier.hex().upper(), base64.b64encode(verifier).decode(),
+                       base64.urlsafe_b64encode(verifier).decode().rstrip("="), str(list(verifier)),
+                       json.dumps(list(verifier), separators=(",", ":"))))
+
+    ops = {phase: uid() for phase in ("preview", "save", "refresh", "stale", "reject", "correct")}
+    before = discovery_state()
+    revision = before[2]["revision"]
+    calls_before = len(source.requests)
+    listing_call = ("GET", prefix + "/v1/models", "x-api-key", True, True)
+    preview = discover({"expectedRevision": revision, "draft": draft}, op=ops["preview"])
+    check_preview(preview, models, revision, new=True)
+    assert discovery_state() == before and source.requests[calls_before:] == [listing_call]
+
+    save = dict(draft, name=name, allowedModels=models[:3], operationId=ops["save"],
+                expectedRevision=revision, previewReceipt=preview["previewReceipt"], draftId=preview["draftId"])
+    receipt = call("/api/providers/file", save, parent=ops["preview"])
+    assert receipt == {"operationId": ops["save"], "revision": revision + 1}
+    catalog = call("/api/providers")
+    connection = next(c for c in catalog["connections"] if c["name"] == name)
+    connection_id, destination_revision = connection["id"], connection["destinationRevision"]
+
+    def check_catalog(state, rows):
+        config_row = next(c for c in state["configured"] if c["id"] == connection_id)
+        assert config_row["allowedModels"] == models[:3]
+        present = {c["model"]: (c["levels"], c["source"], c["verified"], c["destinationRevision"])
+                   for c in state["capabilities"] if c["connectionId"] == connection_id}
+        assert present == {model: (levels, provenance, provenance == "provider", destination_revision)
+                           for model, levels, _, provenance, _ in rows}
+
+    check_catalog(catalog, saved_rows)
+    assert source.requests[calls_before:] == [listing_call]
+    source.listing = [{"id": model} for model in models]
+    refreshed = discover({"id": connection_id, "expectedRevision": receipt["revision"]},
+                         op=ops["refresh"], parent=ops["save"])
+    assert refreshed == {"models": models, "revision": revision + 2}
+    after_refresh = discovery_state()
+    check_catalog(after_refresh[2], refresh_rows)
+    assert source.requests[calls_before:] == [listing_call, listing_call]
+
+    binding = {"kind": "direct", "agentId": agent_id, "connectionId": connection_id, "model": models[0],
+               "effort": "max", "maxTurns": 2, "seconds": 60}
+    stale = dict(binding, operationId=ops["stale"], expectedRevision=receipt["revision"])
+    assert call("/api/providers", stale, 409, parent=ops["refresh"])["code"] == "stale-revision"
+    denied = dict(binding, operationId=ops["reject"], expectedRevision=refreshed["revision"])
+    assert call("/api/providers", denied, 422, parent=ops["refresh"])["code"] == "unsupported-effort"
+    assert discovery_state() == after_refresh
+    fix = dict(denied, operationId=ops["correct"], effort="high")
+    assert call("/api/providers", fix, parent=ops["reject"]) == {
+        "operationId": ops["correct"], "revision": revision + 3}
+    actual = next(b for b in call("/api/providers")["bindings"] if b["agentId"] == agent_id)
+    assert actual["enabled"] and actual["connectionId"] == connection_id
+    assert actual["model"] == models[0] and actual["effort"] == "high"
+    assert not call("/api/runtime")["attempts"]
+    assert not any(row["approved"] for row in call("/api/tool-policy")["authorizations"])
+    assert source.requests[calls_before:] == [listing_call, listing_call]
+    return (ops, revision, connection_id, destination_revision, agent_id, after_refresh[2]["companyId"],
+            source.server_port, preview_rows, saved_rows, refresh_rows, tuple(hidden))
+
+
+def check_effort_capture(events, summary, case):
+    (ops, revision, connection, destination, agent, company, port,
+     preview_rows, saved_rows, refresh_rows, _) = case
+    traces = {phase: [e for e in events if e.get("operationId") == op] for phase, op in ops.items()}
+
+    def one(phase, event, **fields):
+        rows = [e for e in traces[phase] if e["event"] == event
+                and all(e.get(k) == v for k, v in fields.items())]
+        assert len(rows) == 1, (phase, event, fields, len(rows))
+        return rows[0]
+
+    def fields(row, **expected):
+        assert {k: row[k] for k in expected} == expected
+
+    # Match producer events to one actual browser request per operation and link the requests
+    # across the workflow. The parent IDs group the case, not grant authority.
+    transport = {"preview": (None, "completed", 200, False),
+                 "save": ("preview", "completed", 200, True),
+                 "refresh": ("save", "completed", 200, True),
+                 "stale": ("refresh", "stale-revision", 409, False),
+                 "reject": ("refresh", "unsupported-effort", 422, False),
+                 "correct": ("reject", "completed", 200, True)}
+    starts, terminals = {}, {}
+    for phase, (parent, terminal, status, committed) in transport.items():
+        begin = one(phase, "request", outcome="started")
+        end = one(phase, terminal, status=status, transport="http")
+        fields(end, level="INFO" if status == 200 else "WARN", committed=committed,
+               parentOperationId=ops[parent] if parent is not None else "")
+        for event in traces[phase]:
+            fields(event, instanceId=end["instanceId"], requestId=end["requestId"])
+            assert begin["sequence"] <= event["sequence"] <= end["sequence"]
+        assert begin["sequence"] < end["sequence"]
+        if parent is not None:
+            assert terminals[parent]["sequence"] < begin["sequence"]
+        starts[phase], terminals[phase] = begin, end
+    instance, = {e["instanceId"] for e in terminals.values()}
+    assert len({e["requestId"] for e in starts.values()}) == len(transport)
+    capture = summary["instances"][instance]
+    first, last = starts["preview"]["sequence"], terminals["correct"]["sequence"]
+    assert summary["earliestRetainedUtc"] and not capture["truncated"]
+    assert capture["firstSequence"] <= first < last
+    assert all(after <= first or before >= last for before, after in capture["gaps"])
+    owner = terminals["save"]["ownerId"]
+    assert owner and terminals["refresh"]["ownerId"] == terminals["correct"]["ownerId"] == owner
+
+    def model_capture(phase, event, terminal, expected_rows, expected_connection):
+        parts = sorted((e for e in traces[phase] if e["event"] == event and "modelData" in e),
+                       key=lambda e: e["modelPart"])
+        fields(terminal, modelCount=len(expected_rows), modelParts=len(parts),
+               omittedModelCount=0, stage="result", level="INFO")
+        for index, part in enumerate(parts, 1):
+            fields(part, modelPart=index, modelParts=len(parts), stage="result", outcome="models", level="INFO")
+            assert part["sequence"] < terminal["sequence"]
+        assert all(e.get("connectionId") == expected_connection for e in [*parts, terminal])
+        actual = [row for part in parts for row in json.loads(part["modelData"])]
+        assert actual == expected_rows
+        return actual
+
+    for phase, key_source, start_revision in (("preview", "entered", revision), ("refresh", "stored", revision + 1)):
+        event = "provider.discovery"
+        dispatched = one(phase, event, outcome="dispatched")
+        fields(dispatched, level="INFO", stage="dispatch", mode=phase, method="GET", protocol="Messages",
+               page=1, cursorPosition=0, providerScheme="https", providerHost="127.0.0.1", providerPort=port,
+               routeSuffix="/v1/models", prefixSegments=1, omittedSegments=1, omissionReason="sensitive-prefix",
+               authType="x-api-key", keySource=key_source, pageTimeoutMs=5000, overallTimeoutMs=20000,
+               limitBytes=1024 * 1024, pageLimit=16)
+        received = one(phase, event, outcome="received")
+        fields(received, level="INFO", stage="headers", method="GET", page=1, status=200,
+               mode=phase, dispatched=True, committed=False)
+        assert type(received["durationMs"]) is int and received["durationMs"] >= 0
+        commit = phase == "refresh"
+        terminal = one(phase, event, outcome="committed" if commit else "preview")
+        fields(terminal, ownerId=owner, companyId=company, mode=phase, expectedRevision=start_revision,
+               observedRevision=start_revision, resultingRevision=start_revision + int(commit),
+               dispatched=True, committed=commit)
+        assert dispatched["sequence"] < received["sequence"] < terminal["sequence"]
+        rows = model_capture(phase, event, terminal, refresh_rows if commit else preview_rows,
+                             connection if commit else None)
+        if commit:
+            retained_refresh = rows
+
+    saved = one("save", "config.save", outcome="committed")
+    fields(saved, resultingRevision=revision + 1, omittedModelCount=0, committed=True)
+    assert {"allowedModels", "baseUrl", "protocol"} <= set(saved["changedFields"].split(","))
+    model_capture("save", "config.save", saved, saved_rows, connection)
+    stale = one("stale", "provider.settings", stage="revision", reason="stale-revision", outcome="rejected")
+    fields(stale, level="WARN", ownerId=owner, companyId=company, expectedRevision=revision + 1,
+           observedRevision=revision + 2, committed=False)
+    assert not {"agentId", "connectionId", "model", "effort"} & stale.keys()
+    denied = one("reject", "provider.settings", stage="binding", reason="unsupported-effort", outcome="rejected")
+    fixed = one("correct", "provider.settings", stage="binding", outcome="committed")
+    for row in (denied, fixed):
+        fields(row, ownerId=owner, companyId=company, agentId=agent, connectionId=connection,
+               destinationRevision=destination, model=refresh_rows[0][0], omittedModelCount=0,
+               expectedRevision=revision + 2, observedRevision=revision + 2)
+    fields(denied, level="WARN", effort="max", committed=False)
+    fields(fixed, level="INFO", effort="high", resultingRevision=revision + 3, committed=True)
+    # The retained producer output alone shows why the attempt was rejected and which
+    # supported choice corrected it. An omitted field did not replace the prior declaration.
+    model, = [row for row in retained_refresh if row[0] == denied["model"]]
+    assert model[2:] == ["omitted", "provider", []]
+    assert denied["effort"] not in model[1] and fixed["effort"] in model[1]
+
+
+def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret,
+                      auth_rejections, effort_case):
     capture = root / ("capture-" + level)
     collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"
     raw = log.read_bytes()
@@ -303,7 +510,12 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
     assert all(value.encode() not in result.stdout for value in hidden)
     all_events = [json.loads(line) for line in result.stdout.splitlines()]
     events = [e for e in all_events if e["event"] == "provider.discovery"]
-    assert "incompleteModelCaptures" not in json.loads(result.stderr)
+    summary = json.loads(result.stderr)
+    assert "incompleteModelCaptures" not in summary
+    if effort_case is not None:
+        assert level == "info"
+        assert (capture / "service.jsonl.1").exists()  # The existing large listing rotates the strict collector.
+        check_effort_capture(all_events, summary, effort_case)
     denial = [e for e in events if e.get("operationId") == failed and e.get("status") == 405]
     assert any(e.get("reason") == "provider-method-not-allowed" and e.get("stage") == "headers"
                and type(e.get("durationMs")) is int and not e["committed"] for e in denial)
@@ -337,7 +549,8 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
                      "prefixSegments": 2, "routeSuffix": "/models", "authType": "bearer", "keySource": "entered"}
         assert terminal[0]["modelCount"] == len(models) and terminal[0]["modelParts"] == len(parts)
         recovered = [model for part in parts for model in json.loads(part["modelData"])]
-        assert recovered == [[model, ["high"] if i == 0 else []] for i, model in enumerate(models)]
+        assert recovered == [[model, ["high"], "explicit", "provider", ["high"]] if i == 0
+                             else [model, [], "omitted", "unknown-model", []] for i, model in enumerate(models)]
     if level == "trace":
         assert any(e["level"] == "DEBUG" and e["outcome"] == "validated" for e in events)
         assert any(e["level"] == "TRACE" and e["stage"] == "body" and type(e.get("durationMs")) is int for e in events)
@@ -348,7 +561,11 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
         assert len(terminal) == 1 and all(e["connectionId"] == connection for e in terminal + parts)
         assert terminal[0]["modelCount"] == len(models) and terminal[0]["modelParts"] == len(parts)
         assert field in terminal[0]["changedFields"].split(",")
-        assert [model for part in parts for model in json.loads(part["modelData"])] == [[model, []] for model in models]
+        recovered = [model for part in parts for model in json.loads(part["modelData"])]
+        # The rename retains the observed ID; the manual-only ID was never in a listing.
+        assert recovered == [[model, [], "omitted",
+                              "unknown-model" if field == "name" and model == "only.a" else "needs-refresh", []]
+                             for model in models]
     if rejected_rotation:
         record = [e for e in all_events if e.get("operationId") == rejected_rotation]
         assert record and rotation_secret not in json.dumps(record)
@@ -363,8 +580,15 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
             if not ((e := json.loads(line)).get("operationId") == largest and e.get("modelPart") == 1)) + b"\n"
         subprocess.run([sys.executable, collector, truncated], input=partial, capture_output=True, check=True, timeout=10)
         result = subprocess.run([sys.executable, collector, "--read", truncated], capture_output=True, check=True, timeout=10)
+        partial_summary = json.loads(result.stderr)
         assert any(e["operationId"] == largest and e["expectedParts"] == e["retainedParts"] + 1 and e["terminalRetained"]
-                   for e in json.loads(result.stderr)["incompleteModelCaptures"])
+                   for e in partial_summary["incompleteModelCaptures"])
+        missing, = [e for e in events if e.get("operationId") == largest and e.get("modelPart") == 1]
+        assert any(before < missing["sequence"] < after
+                   for before, after in partial_summary["instances"][missing["instanceId"]]["gaps"])
+    if effort_case is not None:
+        print("Retained provider logs show the restriction survived refresh, stale settings were rejected, "
+              "and a supported effort corrected the selection without inference.", flush=True)
 
 
 def discovery_acceptance(tls, case, level="info"):
@@ -376,7 +600,7 @@ def discovery_acceptance(tls, case, level="info"):
     body_marker = "private-error-body-" + uid()
     secret_prefix = "private-prefix-" + uid()
     requests, saves = {}, {}
-    rejected_rotation = None
+    rejected_rotation = effort_case = None
     rotation_secret = "rotated-" + uid()
     path = "/api/providers/discover"
     failed = uid()
@@ -386,8 +610,15 @@ def discovery_acceptance(tls, case, level="info"):
           listing_source(None, fresh_key, "responses", "bearer", body_marker) as b, serve(quiet=level == "warn") as log):
         hidden = (fresh_key, body_marker, a.cursor, b.cursor, secret_prefix)
 
-        def discover(body, status=200, op=None):
-            return call(path, body, status, operation=op, hidden=hidden)
+        handles = set()
+
+        def discover(body, status=200, op=None, *, parent=None):
+            result = call(path, body, status, operation=op, parent=parent, hidden=hidden)
+            if "previewReceipt" in result:
+                handles.add(result["previewReceipt"])
+                if "draftId" in result:
+                    handles.add(result["draftId"])
+            return result
 
         denied = discover({"expectedRevision": 0, "draft": {"baseUrl": b.url + "/gateway/v1/", "protocol": "responses",
                                                            "auth": "bearer", "apiKey": fresh_key}}, 401, signed_out)
@@ -429,7 +660,8 @@ def discovery_acceptance(tls, case, level="info"):
                 result = discover(body, op=op)
                 requests[op] = (result["models"], b.server_port)
                 assert b.requests == [("GET", prefix + "/models", "bearer", True, True)] * count
-                assert result == {"models": b.models, "revision": catalog["revision"]} and b.models != previous
+                check_preview(result, b.models, catalog["revision"])
+                assert b.models != previous
                 previous = b.models
                 assert len(a.requests) == 1 and discovery_state() == unchanged
             assert discover(dict(body, draft=draft), 409)["code"] == "replacement-key-required"
@@ -455,8 +687,15 @@ def discovery_acceptance(tls, case, level="info"):
                 in_flight = uid()
                 discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, saves, in_flight)
                 auth_rejections[in_flight] = ("reauthorization", True)
+                prior_other_destination = len(b.requests)
+                effort_case = restricted_effort_case(a, discover, company["organization"]["rootAgentId"])
+                assert len(b.requests) == prior_other_destination
+    raw_log = log.read_text()
+    assert all(handle not in raw_log for handle in handles)
     if case is None:
-        discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret, auth_rejections)
+        privacy_markers = effort_case[-1] if effort_case is not None else ()
+        discovery_capture(log, level, (key, password, *hidden, *handles, *privacy_markers), requests,
+                          failed, saves, rejected_rotation, rotation_secret, auth_rejections, effort_case)
 
 
 def discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, saves, in_flight):
@@ -514,14 +753,15 @@ def discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, sav
     assert discovery_state() == unchanged
 
     new_entry = {k: v for k, v in body["draft"].items() if k != "id"}
-    assert discover(dict(body, draft=new_entry)) == {"models": b.models, "revision": saved["expectedRevision"]}
+    new_preview = discover(dict(body, draft=new_entry))
+    check_preview(new_preview, b.models, saved["expectedRevision"], new=True)
     no_dispatch(dict(body, draft={k: v for k, v in new_entry.items() if k != "apiKey"}), 409, "replacement-key-required")
     b.mode = "empty"
-    assert discover(body) == {"models": [], "revision": saved["expectedRevision"]}
+    check_preview(discover(body), [], saved["expectedRevision"])
     b.mode = "large"
     op = uid()
     large = discover(body, op=op)
-    assert large == {"models": b.models, "revision": saved["expectedRevision"]}
+    check_preview(large, b.models, saved["expectedRevision"])
     assert len(large["models"]) == 4096 and all(len(model) == 200 for model in large["models"])
     requests[op] = (large["models"], b.server_port)
     for mode, reason in [("too-many", "invalid-model-list"), ("oversized", "model-page-limit"),
@@ -637,6 +877,27 @@ def legacy_https_only(http_port):
         assert call("/api/providers") == catalog
 
 
+def runtime_permission(runner_id, agent_id, harness=None):
+    policy = call("/api/tool-policy")
+    change = {"kind": "revokeRuntime", "runnerId": runner_id, "agentId": agent_id,
+              "operationId": uid(), "expectedRevision": policy["revision"]}
+    if harness is not None:
+        worker = next(r for r in call("/api/runners")["runners"] if r["id"] == runner_id)
+        assert worker["available"] and worker["compatible"] and not worker["revoked"]
+        assert worker["workspace"] and worker["shell"] and worker["harness"] == harness and worker["epoch"] > 0
+        change.update(kind="approveRuntime", harness=harness, mode="native_networked")
+    receipt = call("/api/tool-policy", change)
+    updated = call("/api/tool-policy")
+    assert receipt["operationId"] == change["operationId"] and receipt["revision"] == updated["revision"]
+    active = [row for row in updated["authorizations"] if row["runnerId"] == runner_id and
+              row["agentId"] == agent_id and row["approved"]]
+    if harness is None:
+        assert not active
+    else:
+        assert len(active) == 1 and active[0]["harness"] == harness
+        assert active[0]["mode"] == "native_networked" and active[0]["version"] > 0
+
+
 def setup(harness):
     global scenario
     call("/api/sign-in", {"password": password})
@@ -670,9 +931,6 @@ def setup(harness):
     assert call("/api/providers")["configured"][0]["models"] == models["models"]
     edit.update(expectedRevision=rev + 2, allowedModels=["exact.A"])
     call("/api/providers/file", edit)
-    for subject in [{"instance": True}, {"agentId": agent}]:
-        call("/api/tool-policy", {**subject, "operationId": uid(), "nativeAllowed": True,
-                                  "expectedRevision": call("/api/tool-policy")["revision"]})
     binding = {"kind": "direct", "agentId": agent, "connectionId": provider, "model": "exact.A",
                "enabled": True, "seconds": 60, "maxTurns": 2, "operationId": uid(),
                "expectedRevision": call("/api/providers")["revision"]}
@@ -689,9 +947,14 @@ def setup(harness):
     call("/runner/v1/poll", dict(heartbeat, name="Wrong"), 409, worker)
     call("/api/tickets", {"operationId": uid(), "body": "Check the fixture."})
     poll = call("/runner/v1/poll", heartbeat, runner=worker)
-    assert poll["job"] is None and all("/models" in path for path,_ in calls)
+    assert poll["runnerId"] == registration["id"] and poll["epoch"] > 0 and poll["job"] is None
     worker["X-Hive-Epoch"] = str(poll["epoch"])
     call("/api/providers", binding)
+    blocked = call("/runner/v1/poll", heartbeat, runner=worker)
+    assert blocked["runnerId"] == registration["id"] and blocked["job"] is None
+    assert not call("/api/runtime")["attempts"] and all("/models" in path for path, _ in calls)
+    assert not any(row["approved"] for row in call("/api/tool-policy")["authorizations"])
+    runtime_permission(registration["id"], agent, harness)
     if mode == "retry":
         before = call("/api/providers")
         call("/api/providers/file", dict(edit, name="Renamed", operationId=uid(),
@@ -728,7 +991,7 @@ def setup(harness):
         call(route, body, 400, dict(worker, **{"anthropic-beta": "invalid!"}))
     call(route, dict(body, reasoning={"effort": 1}), 400, worker)
     assert not calls
-    return worker, registration, body, route
+    return worker, registration, agent, body, route
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -763,7 +1026,7 @@ with tempfile.TemporaryDirectory() as tmp:
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=http_server.serve_forever,daemon=True).start()
     legacy_https_only(http_server.server_port)
-    for mode in ["continuous","pending","retry","responses","redirect","revoke","stall","bad","gateway",
+    for mode in ["continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
                  "gateway-responses","remove","http-messages","http-responses"]:
         endpoint = (f"http://127.0.0.1:{http_server.server_port}/prefix" if mode.startswith("http-")
                     else f"https://127.0.0.1:{server.server_port}/prefix")
@@ -773,7 +1036,7 @@ with tempfile.TemporaryDirectory() as tmp:
         calls.clear()
         started.clear()
         with serve():
-            runner, registration, body, route = setup("codex" if mode.endswith("responses") else "claude")
+            runner, registration, agent, body, route = setup("codex" if mode.endswith("responses") else "claude")
             scenario = mode
             if mode == "pending":
                 op = uid()
@@ -786,21 +1049,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert call("/api/runtime", cancel)["revision"] == before
                 call("/api/runtime", dict(cancel, action="retry", operationId=uid()), 409)
                 assert not calls
-            elif mode in ("revoke","stall","continuous"):
+            elif mode in ("revoke","runtime-revoke","stall","continuous"):
                 release.clear()
                 with ThreadPoolExecutor() as executor:
-                    pending = executor.submit(call,route,body,400 if mode=="revoke" else 200,runner)
+                    pending = executor.submit(call,route,body,400 if mode in ("revoke","runtime-revoke") else 200,runner)
                     assert started.wait(4)
                     assert call(route,body,400,runner)["error"]["message"]=="unexpected-retry"
                     if mode == "continuous":
                         c = call("/api/providers")
                         call("/api/providers", {"kind": "off", "agentId": c["bindings"][0]["agentId"],
                              "operationId": uid(), "expectedRevision": c["revision"]})
+                    elif mode == "runtime-revoke":
+                        runtime_permission(registration["id"], agent)
                     else:
                         call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"]})
                     try:
                         pending.result(timeout=5)
-                        assert mode=="revoke"
+                        assert mode in ("revoke","runtime-revoke")
                     except TimeoutError:
                         raise
                     except (OSError, http.client.HTTPException):
@@ -960,6 +1225,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cli("resume","--report-sha256",digest,stdin=new)
     with serve():
         call("/api/sign-in",{"password":new})
+        assert not any(row["approved"] for row in call("/api/tool-policy")["authorizations"])
         assert not call("/api/providers")["bindings"]
     data=root/"matching-restore"
     data.mkdir()

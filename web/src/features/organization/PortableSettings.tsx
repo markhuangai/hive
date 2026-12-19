@@ -7,16 +7,21 @@ import {
   type Effort,
   type PortableAuth,
   type PortableProtocol,
+  type PortableListing,
   type SaveProvider,
 } from '../../live/providers';
 import { AccessFailure } from '../../live/api';
 import { explainPortable } from '../../live/controls';
+import { runnerDescription, type ProtocolAvailability } from '../../live/runners';
+import { useCatalogDraft } from './useCatalogDraft';
 
 type Props = {
   catalog: Catalog;
   save: SaveProvider;
   refresh: () => void;
   agent: Agent | undefined;
+  protocolAvailability?: ProtocolAvailability | undefined;
+  inventoryFailed?: boolean;
 };
 export function PortableSettings(props: Props) {
   return props.agent ? <Automation {...props} agent={props.agent} /> : <Providers {...props} />;
@@ -37,15 +42,69 @@ const initialFields: ConnectionFields = {
   auth: 'x-api-key',
 };
 type LoadMode = 'preview' | 'refresh';
-type Listing = { mode: LoadMode; revision: number; models: string[] };
+type Listing = PortableListing & { mode: LoadMode };
 type PickSource = 'saved' | 'preview';
+type RemovalReview = {
+  id: string;
+  name: string;
+  revision: number;
+  connectionRevision: number;
+  destinationRevision: number;
+  savedProtocol: Catalog['connections'][number]['protocol'];
+  savedOrigin: string | null;
+  hasHiddenPath: boolean;
+  differsFromDraft: boolean;
+  needsReview: boolean;
+};
+
+function reviewedEndpoint(baseUrl: string) {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      // Only the normalized origin belongs in the removal confirmation. Don't
+      // reveal user info, a private path, a token-like query, or a fragment.
+      return { savedOrigin: parsed.origin, hasHiddenPath: parsed.pathname !== '/' };
+    }
+  } catch {
+    // Don't fall back to the raw spelling of an unusable saved connection.
+  }
+  return { savedOrigin: null, hasHiddenPath: false };
+}
+
+const protocolLabels: Record<RemovalReview['savedProtocol'], string> = {
+  messages: 'Messages',
+  responses: 'Responses',
+  chat_completions: 'Chat Completions',
+};
 
 function defaultAuth(protocol: PortableProtocol) {
   return protocol === 'messages' ? 'x-api-key' : 'bearer';
 }
 
 function Providers({ catalog, save, refresh }: Props) {
-  const [form, setForm] = useState(initialFields);
+  const [providerId, setProviderId] = useState('');
+  const current = catalog.connections.find((connection) => connection.id === providerId);
+  const configured = catalog.configured?.find((connection) => connection.id === providerId);
+  const protocol = current?.protocol === 'responses' ? 'responses' : 'messages';
+  const savedForm: ConnectionFields = current
+    ? {
+        id: current.id,
+        name: current.name,
+        baseUrl: current.baseUrl,
+        protocol,
+        auth: configured?.auth ?? defaultAuth(protocol),
+      }
+    : { ...initialFields, id: providerId };
+  const draft = useCatalogDraft(
+    {
+      form: savedForm,
+      selected: new Map<string, PickSource>(
+        configured?.allowedModels.map((model) => [model, 'saved'] as const),
+      ),
+    },
+    catalog.revision,
+  );
+  const { form, selected } = draft.value;
   const [typedKey, setTypedKey] = useState(false);
   const password = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
@@ -54,13 +113,22 @@ function Providers({ catalog, save, refresh }: Props) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState(() => new Map<string, PickSource>());
   const [selectionReview, setSelectionReview] = useState('');
   const [requiredRevision, setRequiredRevision] = useState(0);
   const [uncertainRefresh, setUncertainRefresh] = useState(false);
-  const [removing, setRemoving] = useState(false);
-  const current = catalog.connections.find((connection) => connection.id === form.id);
-  const configured = catalog.configured?.find((connection) => connection.id === form.id);
+  const [removing, setRemoving] = useState<RemovalReview | null>(null);
+  const [removalPending, setRemovalPending] = useState(false);
+  const removalChanged =
+    !!removing &&
+    (removing.needsReview ||
+      !current ||
+      current.id !== removing.id ||
+      current.name !== removing.name ||
+      current.revision !== removing.connectionRevision ||
+      current.destinationRevision !== removing.destinationRevision ||
+      current.protocol !== removing.savedProtocol ||
+      reviewedEndpoint(current.baseUrl).savedOrigin !== removing.savedOrigin ||
+      catalog.revision !== removing.revision);
   const canReuseKey =
     current?.enabled === true &&
     current.baseUrl === form.baseUrl &&
@@ -68,9 +136,11 @@ function Providers({ catalog, save, refresh }: Props) {
   const savedAuth = configured?.auth ?? defaultAuth(form.protocol);
   const refreshSaved = canReuseKey && !typedKey && savedAuth === form.auth;
   const waiting = catalog.revision < requiredRevision;
+  const unavailable = !!providerId && (!current || !current.enabled);
   const blocked = catalog.paused || uncertainRefresh || waiting;
   const busy = loading !== null || blocked;
-  const connectionLocked = loading?.mode === 'refresh' || blocked || removing;
+  const connectionLocked = loading?.mode === 'refresh' || blocked || removing !== null;
+  const staleDraft = !waiting && draft.stale;
   const target = discoveryTarget(form.baseUrl, form.protocol);
   const validListing =
     listing &&
@@ -80,6 +150,19 @@ function Providers({ catalog, save, refresh }: Props) {
       ? listing
       : null;
   const models = validListing?.models ?? (refreshSaved ? (configured?.models ?? null) : null);
+  const stalePicks = [...selected].some(
+    ([id, source]) => source === 'preview' && !validListing?.models.includes(id),
+  );
+
+  function reconcileDraft() {
+    invalidateListing();
+    const savedChoices = refreshSaved
+      ? [...selected].filter(([, source]) => source === 'saved')
+      : [];
+    if (savedChoices.length < selected.size)
+      setSelectionReview('Review model selections against the current settings before saving.');
+    draft.review({ selected: new Map(savedChoices) });
+  }
 
   function clearKey() {
     if (password.current) password.current.value = '';
@@ -96,29 +179,42 @@ function Providers({ catalog, save, refresh }: Props) {
   function clearPicks(message: string, keepSaved = false) {
     const retained = keepSaved ? [...selected].filter(([, source]) => source === 'saved') : [];
     if (retained.length < selected.size) setSelectionReview(message);
-    setSelected(new Map(retained));
+    draft.change({ selected: new Map(retained) });
   }
   function selectProvider(id: string) {
-    const connection = catalog.connections.find((c) => c.id === id);
-    const config = catalog.configured?.find((c) => c.id === id);
-    const protocol = connection?.protocol === 'responses' ? 'responses' : 'messages';
-    setForm({
-      id,
-      name: connection?.name ?? '',
-      baseUrl: connection?.baseUrl ?? '',
-      protocol,
-      auth: config?.auth ?? defaultAuth(protocol),
-    });
-    setSelected(new Map(config?.allowedModels.map((model) => [model, 'saved'] as const)));
+    setProviderId(id);
+    draft.discard();
     setSelectionReview('');
     setSearch('');
-    setRemoving(false);
+    setRemoving(null);
     clearKey();
     invalidateListing();
   }
+  async function confirmRemoval() {
+    if (!removing || removalChanged || removalPending || busy) return;
+    const confirmedReview = removing;
+    setRemovalPending(true);
+    try {
+      // Never rebase a destructive review on background catalog updates. The server
+      // compares this exact reviewed revision again inside its write transaction.
+      const confirmed = await save(
+        { kind: 'file', removeId: confirmedReview.id },
+        confirmedReview.revision,
+      );
+      if (confirmed) {
+        selectProvider('');
+        return;
+      }
+    } finally {
+      setRemovalPending(false);
+    }
+    setRemoving({ ...confirmedReview, needsReview: true });
+    refresh();
+  }
   function changeDestination(next: ConnectionFields) {
-    setForm(next);
-    clearPicks('Destination changed. Load and select models for this URL and protocol.');
+    if (selected.size)
+      setSelectionReview('Destination changed. Load and select models for this URL and protocol.');
+    draft.change({ form: next, selected: new Map() });
     setSearch('');
     clearKey();
     invalidateListing();
@@ -131,7 +227,7 @@ function Providers({ catalog, save, refresh }: Props) {
     return '';
   }
   async function load() {
-    if (inFlight.current || busy || removing || (current && !current.enabled)) return;
+    if (inFlight.current || busy || staleDraft || removing || unavailable) return;
     const apiKey = password.current?.value ?? '';
     const validation = validateConnection(apiKey);
     if (validation) {
@@ -139,7 +235,7 @@ function Providers({ catalog, save, refresh }: Props) {
       return;
     }
     const mode = canReuseKey && !apiKey && savedAuth === form.auth ? 'refresh' : 'preview';
-    const expectedRevision = catalog.revision;
+    const expectedRevision = draft.revision;
     const ticket = ++generation.current;
     inFlight.current = true;
     setLoading({ mode, discarded: false });
@@ -163,6 +259,7 @@ function Providers({ catalog, save, refresh }: Props) {
       setListing({ mode, ...result });
       if (mode === 'refresh') {
         setRequiredRevision(result.revision);
+        draft.advance(expectedRevision, result.revision);
         refresh();
       }
     } catch (cause) {
@@ -204,13 +301,18 @@ function Providers({ catalog, save, refresh }: Props) {
         <label className="field">
           Provider
           <select
-            value={form.id}
+            value={providerId}
             disabled={connectionLocked}
             onChange={(e) => {
               selectProvider(e.target.value);
             }}
           >
             <option value="">Add provider</option>
+            {providerId && !current && (
+              <option value={providerId} disabled>
+                Saved provider unavailable
+              </option>
+            )}
             {catalog.connections
               .filter((c) => c.enabled || catalog.configured?.some((p) => p.id === c.id))
               .map((c) => (
@@ -223,9 +325,11 @@ function Providers({ catalog, save, refresh }: Props) {
         </label>
       </div>
       <div className="settings-panel">
-        {current && !current.enabled ? (
+        {unavailable && !draft.dirty ? (
           <p className="notice">
-            Recovery disabled this provider. Remove it and add it again to review access.
+            {current
+              ? 'Recovery disabled this provider. Remove it and add it again to review access.'
+              : 'This provider is no longer saved.'}
           </p>
         ) : (
           <form
@@ -234,20 +338,39 @@ function Providers({ catalog, save, refresh }: Props) {
             autoComplete="off"
             onSubmit={(e) => {
               e.preventDefault();
-              if (busy || inFlight.current || removing) return;
+              if (busy || staleDraft || stalePicks || inFlight.current || removing || unavailable)
+                return;
               const apiKey = password.current?.value ?? '';
               const validation = validateConnection(apiKey);
               if (validation) {
                 setError(validation);
                 return;
               }
-              void save({
-                ...form,
-                kind: 'file',
-                id: form.id || null,
-                ...(apiKey ? { apiKey } : {}),
-                allowedModels: [...selected.keys()],
-              });
+              const preview = validListing?.mode === 'preview' ? validListing : undefined;
+              const handle = preview?.previewReceipt
+                ? {
+                    previewReceipt: preview.previewReceipt,
+                    ...(preview.draftId ? { draftId: preview.draftId } : {}),
+                  }
+                : {};
+              void (async () => {
+                const confirmed = await save(
+                  {
+                    ...form,
+                    kind: 'file',
+                    id: form.id || null,
+                    ...(apiKey ? { apiKey } : {}),
+                    ...handle,
+                    allowedModels: [...selected.keys()],
+                  },
+                  draft.revision,
+                );
+                if (confirmed) selectProvider('');
+                else if (preview?.previewReceipt) {
+                  invalidateListing();
+                  clearPicks('Load models again and review the preview before saving.', true);
+                }
+              })();
             }}
           >
             <div className="provider-row">
@@ -259,7 +382,7 @@ function Providers({ catalog, save, refresh }: Props) {
                   value={form.name}
                   disabled={connectionLocked}
                   onChange={(e) => {
-                    setForm({ ...form, name: e.target.value });
+                    draft.change({ form: { ...form, name: e.target.value } });
                   }}
                 />
               </label>
@@ -323,9 +446,11 @@ function Providers({ catalog, save, refresh }: Props) {
                   value={form.auth}
                   disabled={connectionLocked}
                   onChange={(e) => {
-                    setForm({
-                      ...form,
-                      auth: e.target.value === 'bearer' ? 'bearer' : 'x-api-key',
+                    draft.change({
+                      form: {
+                        ...form,
+                        auth: e.target.value === 'bearer' ? 'bearer' : 'x-api-key',
+                      },
                     });
                     clearPicks(
                       'Authentication changed. Review models for this connection before saving.',
@@ -351,7 +476,7 @@ function Providers({ catalog, save, refresh }: Props) {
                 <button
                   className="btn btn-sm"
                   type="button"
-                  disabled={busy || removing}
+                  disabled={busy || staleDraft || removing !== null || unavailable}
                   onClick={() => void load()}
                 >
                   Load models
@@ -392,15 +517,39 @@ function Providers({ catalog, save, refresh }: Props) {
               disabled={connectionLocked}
               toggle={(model, checked) => {
                 if (checked) setSelectionReview('');
-                setSelected((prior) => {
-                  const next = new Map(prior);
-                  if (checked)
-                    next.set(model, validListing?.mode === 'preview' ? 'preview' : 'saved');
-                  else next.delete(model);
-                  return next;
-                });
+                const next = new Map(selected);
+                if (checked)
+                  next.set(model, validListing?.mode === 'preview' ? 'preview' : 'saved');
+                else next.delete(model);
+                draft.change({ selected: next });
               }}
             />
+            {unavailable && (
+              <p className="notice">
+                This provider is no longer available. This draft cannot be saved.
+              </p>
+            )}
+            {staleDraft && (
+              <div className="notice" role="status">
+                Saved settings changed. Review the latest settings without losing the provider
+                fields.
+                <button type="button" className="btn btn-sm" onClick={reconcileDraft}>
+                  Review latest settings
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    selectProvider(providerId);
+                  }}
+                >
+                  Discard provider draft
+                </button>
+              </div>
+            )}
+            {!staleDraft && stalePicks && (
+              <p className="notice">Uncheck selections missing from this preview before saving.</p>
+            )}
             {selectionReview && (
               <small className="notice" aria-live="polite">
                 {selectionReview}
@@ -413,53 +562,90 @@ function Providers({ catalog, save, refresh }: Props) {
               </small>
             )}
             <div className="provider-actions">
-              <button className="btn btn-primary" type="submit" disabled={busy || removing}>
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={busy || staleDraft || stalePicks || removing !== null || unavailable}
+              >
                 Save provider
               </button>
             </div>
           </form>
         )}
-        {current &&
-          (removing ? (
-            <div className="settings-confirm">
-              <p>
-                Remove {current.name} and its key from config.yaml? This disables its agent
-                bindings.
+        {removing ? (
+          <div className="settings-confirm" role="region" aria-label="Provider removal review">
+            <p>
+              Remove {removing.name} and its key from config.yaml? This disables its agent bindings.
+            </p>
+            <p className="muted-note">
+              Saved protocol: {protocolLabels[removing.savedProtocol]}. Saved destination origin:{' '}
+              {removing.savedOrigin ?? 'unavailable'}. Destination revision:{' '}
+              {removing.destinationRevision}.
+              {removing.hasHiddenPath && ' The custom path is hidden.'}
+            </p>
+            <p className="muted-note">
+              {removing.differsFromDraft
+                ? 'The current saved destination differs from the open draft. Only the saved destination will be removed.'
+                : 'This review applies to the current saved destination, not to an editor draft.'}
+              {removing.hasHiddenPath &&
+                ' To verify the hidden path, cancel and review the saved connection first.'}
+            </p>
+            {removalChanged && (
+              <p role="status" className="muted-note">
+                This removal is no longer current. Cancel and review the saved provider before
+                confirming again. Your editor draft has not changed.
               </p>
-              <div className="provider-actions">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={() => void save({ kind: 'file', removeId: current.id })}
-                >
-                  Confirm removal
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setRemoving(false);
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
+            )}
+            <div className="provider-actions">
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy || removalChanged || removalPending}
+                onClick={() => {
+                  void confirmRemoval();
+                }}
+              >
+                Confirm removal
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={removalPending}
+                onClick={() => {
+                  setRemoving(null);
+                }}
+              >
+                Cancel
+              </button>
             </div>
-          ) : (
+          </div>
+        ) : (
+          current && (
             <div className="provider-actions settings-danger-row">
               <button
                 type="button"
                 className="btn btn-danger"
                 disabled={busy}
                 onClick={() => {
-                  setRemoving(true);
+                  setRemoving({
+                    id: current.id,
+                    name: current.name,
+                    revision: catalog.revision,
+                    connectionRevision: current.revision,
+                    destinationRevision: current.destinationRevision,
+                    savedProtocol: current.protocol,
+                    ...reviewedEndpoint(current.baseUrl),
+                    differsFromDraft:
+                      current.baseUrl !== form.baseUrl || current.protocol !== form.protocol,
+                    needsReview: false,
+                  });
                 }}
               >
                 Remove provider
               </button>
             </div>
-          ))}
+          )
+        )}
       </div>
     </div>
   );
@@ -550,35 +736,72 @@ function ModelPicker({
     </fieldset>
   );
 }
-function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
+function Automation({
+  catalog,
+  save,
+  agent,
+  protocolAvailability,
+  inventoryFailed = false,
+}: Props & { agent: Agent }) {
   const b = catalog.bindings.find((item) => item.agentId === agent.id);
-  const [id, select] = useState(b?.connectionId ?? '');
-  const [model, setModel] = useState(b?.model ?? '');
-  const [enabled, enable] = useState(b?.enabled ?? false);
-  const [effort, setEffort] = useState<Effort | null>(b?.effort ?? null);
-  const config = catalog.connections.some((c) => c.id === id && c.enabled)
-    ? catalog.configured?.find((c) => c.id === id)
-    : undefined;
+  const savedEffort: Effort | null = b?.effort ?? null;
+  const draft = useCatalogDraft(
+    {
+      id: b?.connectionId ?? '',
+      model: b?.model ?? '',
+      effort: savedEffort,
+      turns: String(b?.maxTurns ?? 10),
+      seconds: String(b?.seconds ?? 300),
+    },
+    catalog.revision,
+  );
+  const { id, model, effort, turns, seconds } = draft.value;
+  const connection = catalog.connections.find((c) => c.id === id && c.enabled);
+  const config = connection ? catalog.configured?.find((c) => c.id === id) : undefined;
+  const harness =
+    connection?.protocol === 'messages'
+      ? 'claude'
+      : connection?.protocol === 'responses'
+        ? 'codex'
+        : b && id === b.connectionId
+          ? b.harness
+          : null;
   const models =
-    config?.allowedModels.filter((m) => !config.models || config.models.includes(m)) ?? [];
-  const levels =
-    catalog.capabilities.find((c) => c.connectionId === id && c.model === model)?.levels ?? [];
+    config?.eligibleModels ??
+    config?.allowedModels.filter((m) => !config.models || config.models.includes(m)) ??
+    [];
+  const support = catalog.capabilities.find(
+    (c) =>
+      c.connectionId === id &&
+      c.destinationRevision === connection?.destinationRevision &&
+      c.model === model,
+  );
+  const levels = support?.levels ?? [];
+  const stale = draft.stale;
   return (
     <form
       className="agent-form"
       onSubmit={(e) => {
         e.preventDefault();
-        const data = new FormData(e.currentTarget);
-        void save({
-          kind: 'direct',
-          agentId: agent.id,
-          connectionId: id,
-          model,
-          enabled,
-          effort,
-          maxTurns: Number(data.get('turns')),
-          seconds: Number(data.get('seconds')),
-        });
+        if (stale || !models.includes(model) || (effort !== null && !levels.includes(effort)))
+          return;
+        void (async () => {
+          if (
+            await save(
+              {
+                kind: 'direct',
+                agentId: agent.id,
+                connectionId: id,
+                model,
+                effort,
+                maxTurns: Number(turns),
+                seconds: Number(seconds),
+              },
+              draft.revision,
+            )
+          )
+            draft.discard();
+        })();
       }}
     >
       <div className="provider-row">
@@ -588,13 +811,15 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
             required
             value={id}
             onChange={(e) => {
-              select(e.target.value);
-              setModel('');
-              setEffort(null);
-              enable(false);
+              draft.change({ id: e.target.value, model: '', effort: null });
             }}
           >
             <option value="">Choose provider</option>
+            {id && !connection && (
+              <option value={id} disabled>
+                Saved provider unavailable
+              </option>
+            )}
             {catalog.connections
               .filter((c) => c.enabled)
               .map((c) => (
@@ -610,12 +835,15 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
             required
             value={model}
             onChange={(e) => {
-              setModel(e.target.value);
-              setEffort(null);
-              enable(false);
+              draft.change({ model: e.target.value, effort: null });
             }}
           >
             <option value="">Choose allowed model</option>
+            {model && !models.includes(model) && (
+              <option value={model} disabled>
+                {model} · Unavailable
+              </option>
+            )}
             {models.map((m) => (
               <option key={m}>{m}</option>
             ))}
@@ -628,12 +856,19 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
           <select
             value={effort ?? ''}
             onChange={(e) => {
-              setEffort(levels.find((l) => l === e.target.value) ?? null);
+              draft.change({ effort: levels.find((l) => l === e.target.value) ?? null });
             }}
           >
             <option value="">Provider default</option>
+            {effort && !levels.includes(effort) && (
+              <option value={effort} disabled>
+                {effort} · Unavailable
+              </option>
+            )}
             {levels.map((l) => (
-              <option key={l}>{l}</option>
+              <option key={l} value={l}>
+                {l === 'xhigh' ? 'Extra high' : l.charAt(0).toUpperCase() + l.slice(1)}
+              </option>
             ))}
           </select>
         </label>
@@ -645,7 +880,10 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
             type="number"
             min="1"
             max="10000"
-            defaultValue={b?.maxTurns ?? 10}
+            value={turns}
+            onChange={(e) => {
+              draft.change({ turns: e.target.value });
+            }}
           />
         </label>
         <label className="field">
@@ -656,31 +894,57 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
             type="number"
             min="1"
             max="86400"
-            defaultValue={b?.seconds ?? 300}
+            value={seconds}
+            onChange={(e) => {
+              draft.change({ seconds: e.target.value });
+            }}
           />
         </label>
       </div>
-      <label className="checkbox-field">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => {
-            enable(e.target.checked);
-          }}
-        />
-        <span>Enable paid automation</span>
-      </label>
+      {b?.enabled === false && b.reason && (
+        <p className="notice" role="status">
+          {b.reason === 'automation-off' ? 'Automation off.' : explainPortable(b.reason)}
+        </p>
+      )}
+      {model && <small>{supportLabel(support)}</small>}
+      {harness && (
+        <p className="muted-note">
+          {runnerDescription(harness, protocolAvailability, inventoryFailed)}
+        </p>
+      )}
       <p className="muted-note">
-        Set spending limits with your provider. Hive limits turns and time only. Native tool access
-        requires separate approval.
+        Save enables this model for automation. Set spending limits with your provider; Hive limits
+        turns and time. Saving does not approve native runtime access or bypass the start mode.
       </p>
-      {b?.reason === 'runner-offline' && (
-        <p className="notice">No compatible runner online. Check Remote runners in Settings.</p>
+      {stale && (
+        <div role="status" className="notice">
+          Saved settings changed. Review provider, model and limits before saving this draft.
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              draft.review();
+            }}
+          >
+            Use latest settings revision
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              draft.discard();
+            }}
+          >
+            Discard automation draft
+          </button>
+        </div>
       )}
       <div className="provider-actions">
         <button
           className="btn btn-primary"
-          disabled={!models.includes(model) || (effort !== null && !levels.includes(effort))}
+          disabled={
+            stale || !models.includes(model) || (effort !== null && !levels.includes(effort))
+          }
         >
           Save automation
         </button>
@@ -696,4 +960,13 @@ function Automation({ catalog, save, agent }: Props & { agent: Agent }) {
       </div>
     </form>
   );
+}
+
+function supportLabel(support: Catalog['capabilities'][number] | undefined) {
+  if (support?.source === 'provider' || support?.verified)
+    return 'Thinking levels reported by the provider for this model.';
+  if (support?.source === 'known-model')
+    return 'Inferred from the known model ID, not reported by the provider.';
+  if (support?.source === 'unknown-model') return 'Unknown model support. Use Provider default.';
+  return 'Thinking support not verified for this model. Refresh the saved catalog before choosing an explicit level.';
 }

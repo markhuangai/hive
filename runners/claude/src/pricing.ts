@@ -62,12 +62,37 @@ const lookup = z.object({
   operationId: z.uuid(),
 });
 const object = z.record(z.string(), z.unknown());
+type LookupFailure = 'catalog-unavailable' | 'invalid-catalog' | 'no-catalog-price';
+type PricingEvidence = { providerStatus: number; durationMs: number } & (
+  | { outcome: 'found'; rates: z.infer<typeof priceSchema>['rates'] }
+  | { outcome: 'failed'; reason: LookupFailure }
+);
+
+export function pricingLookupEvidence(
+  request: Pick<z.infer<typeof lookup>, 'operationId'>,
+  result: PricingEvidence,
+) {
+  // The relay cannot verify that its dynamic catalog identifiers omit Hive's
+  // configured secrets. Correlate to Hive by operation without retaining them.
+  const fields = {
+    operationId: request.operationId,
+    adapter: 'openai',
+    sdkVersion: manifest.version,
+    providerStatus: result.providerStatus,
+    durationMs: result.durationMs,
+    omittedModelCount: 1,
+  };
+  return result.outcome === 'found'
+    ? { ...fields, outcome: result.outcome, rates: result.rates }
+    : { ...fields, outcome: result.outcome, reason: result.reason };
+}
+
 export async function pricing(data: unknown) {
   const { log } = await import('./contract.ts');
   const ids = lookup.parse(data);
   const start = performance.now();
   let status = 0;
-  let reason = 'catalog-unavailable';
+  let reason: LookupFailure = 'catalog-unavailable';
   try {
     const signal = AbortSignal.timeout(15000);
     const response = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
@@ -103,26 +128,28 @@ export async function pricing(data: unknown) {
         size: 200_000,
       });
     tiers.parse(prices.tiers);
-    log('info', 'pricing.lookup', {
-      ...ids,
-      adapter: 'openai',
-      sdkVersion: manifest.version,
-      providerStatus: status,
-      outcome: 'found',
-      rates: prices,
-      durationMs: Math.round(performance.now() - start),
-    });
+    log(
+      'info',
+      'pricing.lookup',
+      pricingLookupEvidence(ids, {
+        providerStatus: status,
+        outcome: 'found',
+        rates: prices,
+        durationMs: Math.round(performance.now() - start),
+      }),
+    );
     return { rates: prices };
   } catch {
-    log('warn', 'pricing.lookup', {
-      ...ids,
-      adapter: 'openai',
-      sdkVersion: manifest.version,
-      providerStatus: status,
-      outcome: 'failed',
-      reason,
-      durationMs: Math.round(performance.now() - start),
-    });
+    log(
+      'warn',
+      'pricing.lookup',
+      pricingLookupEvidence(ids, {
+        providerStatus: status,
+        outcome: 'failed',
+        reason,
+        durationMs: Math.round(performance.now() - start),
+      }),
+    );
     return { reason };
   }
 }

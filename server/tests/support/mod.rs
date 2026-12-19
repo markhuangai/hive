@@ -65,6 +65,13 @@ impl Service {
         self.restart_with(&std::collections::HashMap::new()).await
     }
     pub async fn restart_with(&mut self, env: &std::collections::HashMap<String, String>) {
+        self.restart_with_origin(env, None).await;
+    }
+    pub async fn restart_with_origin(
+        &mut self,
+        env: &std::collections::HashMap<String, String>,
+        public_origin: Option<&str>,
+    ) {
         self.stop();
         let log = self
             .directory
@@ -72,9 +79,13 @@ impl Service {
             .join(format!("logs-{}", self.logs.len()));
         self.logs.push(log.clone());
         let listen = self.base.strip_prefix("http://").unwrap_or("127.0.0.1:0");
+        let mut server = Command::new(env!("CARGO_BIN_EXE_hive"));
+        server.arg("serve");
+        if let Some(origin) = public_origin {
+            server.args(["--public-origin", origin]);
+        }
         self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_hive"))
-                .arg("serve")
+            server
                 .envs(env)
                 .arg("--data-dir")
                 .arg(self.directory.path())

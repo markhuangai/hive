@@ -65,6 +65,8 @@ export const assignment = start.refine(
       ? !!job.harness && job.price === null && job.budget === null
       : job.price !== null && job.budget !== null) &&
     new Set(job.tools).size === job.tools.length &&
+    // A native assignment is pinned to its protocol's CLI, not just a similarly named model.
+    (!job.harness || (job.harness === 'claude') === (job.provider === 'claude')) &&
     (job.provider === 'claude'
       ? job.effort === null || effort.safeParse(job.effort).success
       : job.effort !== 'max'),
@@ -117,7 +119,9 @@ export function log(
         destinationRevision: job.destinationRevision,
         keyId: job.keyId,
         keyVersion: job.keyVersion,
-        model: job.model,
+        // The runner needs the executable model but cannot verify Hive's
+        // private settings for telemetry. Join the server's safe claim label.
+        omittedModelCount: 1,
         effort: job.effort,
       }
     : {};

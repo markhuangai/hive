@@ -203,8 +203,10 @@ export async function runCli(
       ENABLE_TOOL_SEARCH: 'false',
       CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
       CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1',
-      CLAUDE_CODE_EFFORT_LEVEL: job.effort ?? 'auto',
     });
+    // Provider default means no Hive-supplied override, not a synthetic effort called "auto".
+    if (job.effort === null) delete env.CLAUDE_CODE_EFFORT_LEVEL;
+    else env.CLAUDE_CODE_EFFORT_LEVEL = job.effort;
     args = [
       claudePath(),
       '-p',

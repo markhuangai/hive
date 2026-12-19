@@ -13,6 +13,14 @@ pub struct Status {
     pub public_key: String,
 }
 
+impl Status {
+    /// The process identity reported by the relay is independent of any enrolled
+    /// worker. Require the same pinned recovery key as the provider settings.
+    pub fn matches_recovery_key(&self, pinned: Option<&str>) -> bool {
+        pinned.is_none_or(|expected| expected == self.key_id)
+    }
+}
+
 pub struct Adapter {
     client: Client,
     service: Zeroizing<String>,

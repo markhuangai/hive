@@ -1,6 +1,8 @@
 import { useEffect, useRef, type ReactElement, type MouseEvent } from 'react';
 import { formatRoute } from '../../routing';
-import type { WorkspaceKind } from '../../routing';
+import type { AttemptTarget, WorkspaceKind } from '../../routing';
+import { LinkedHandoff } from './LinkedHandoff';
+import { WorkReadiness } from '../../live/WorkReadiness';
 import type { Workspace } from '../../workspace/store';
 import {
   formatActorName,
@@ -23,7 +25,7 @@ interface RootChatPanelProps {
   onSelectThread: (ticketId: TicketId | null) => void;
   onRetryDetail: () => void;
   onCloseDrawer: () => void;
-  onOpenTicket: (ticketKey: TicketKey) => void;
+  onOpenTicket: (ticketKey: TicketKey, attempt?: AttemptTarget) => void;
   composer: ReactElement;
 }
 function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
@@ -218,6 +220,13 @@ export function RootChatPanel({
               </ol>
             )}
 
+            {selectedDetail?.ticket.id === selectedTicket.id && selectedDetail.readiness && (
+              <WorkReadiness readiness={selectedDetail.readiness} />
+            )}
+            {selectedDetail?.ticket.id === selectedTicket.id &&
+              selectedDetail.ticket.escalationLink && (
+                <LinkedHandoff link={selectedDetail.ticket.escalationLink} open={onOpenTicket} />
+              )}
             {composer}
           </div>
         )}

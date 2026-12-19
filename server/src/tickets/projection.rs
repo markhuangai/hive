@@ -41,7 +41,6 @@ pub(super) struct Row {
     opening_body: String,
     pub message_count: i64,
     latest_ms: i64,
-    latest_agent: Option<String>,
     pub activity_count: i64,
 }
 impl Row {
@@ -50,6 +49,12 @@ impl Row {
     }
     pub fn thread(&self, org: &Organization) -> bool {
         self.issuer_id == org.board_id.0 && self.parent_id.is_none()
+    }
+    pub(super) fn root_owner_work(&self, org: &Organization, owner_id: &str) -> bool {
+        self.thread(org)
+            && self.kind == "work"
+            && self.requester_id == owner_id
+            && self.assignee_id == org.root_agent_id.0
     }
 }
 #[derive(sqlx::FromRow)]
@@ -152,13 +157,34 @@ impl Context<'_> {
                     .as_ref()
                     .filter(|id| valid_id(id, "activity-"))
                     .ok_or(Error::Corrupt)?;
-                if row.thread(self.org)
-                    && row.assignee_id == self.org.root_agent_id.0
-                    && row.latest_agent.as_ref() == Some(&row.assignee_id)
-                {
-                    let count:Option<i64>=sqlx::query_scalar("SELECT json_extract(detail,'$.messageCountAtClaim') FROM ticket_activity WHERE id=? AND ticket_id=?").bind(attempt).bind(&row.id).fetch_one(&mut *self.db).await?;
-                    if count.is_none_or(|n| row.message_count > n) {
-                        next = Actor::Owner;
+                if row.thread(self.org) && row.assignee_id == self.org.root_agent_id.0 {
+                    // A named brief question and its answer are visible conversation messages,
+                    // but neither changes whose turn it is in the ordinary Root conversation.
+                    let last: Option<(i64, Option<String>)> = sqlx::query_as(
+                        "SELECT m.position,m.agent_id FROM ticket_messages m WHERE m.ticket_id=?
+                         AND NOT EXISTS(SELECT 1 FROM clarifications c
+                            WHERE c.ticket_id=m.ticket_id AND c.route='brief' AND c.owner_key IS NULL
+                            AND json_type(c.hops,'$[0].questionMessageId')='text'
+                            AND m.id IN (c.hops->>'$[0].questionMessageId',c.resolution->>'$.sourceMessageId'))
+                         ORDER BY m.position DESC LIMIT 1",
+                    )
+                    .bind(&row.id)
+                    .fetch_optional(&mut *self.db)
+                    .await?;
+                    if let Some((position, Some(agent))) = last
+                        && agent == row.assignee_id
+                    {
+                        let count: Option<i64> = sqlx::query_scalar(
+                            "SELECT detail->>'$.messageCountAtClaim' FROM ticket_activity
+                             WHERE id=? AND ticket_id=?",
+                        )
+                        .bind(attempt)
+                        .bind(&row.id)
+                        .fetch_one(&mut *self.db)
+                        .await?;
+                        if count.is_none_or(|n| position > n) {
+                            next = Actor::Owner;
+                        }
                     }
                 }
                 json!({
@@ -182,15 +208,16 @@ impl Context<'_> {
  "kind":row.kind,"state":state,"requester":self.identity(&row.requester_id)?,"assigneeAgentId":row.assignee_id,"nextActor":next,
  "openingMessage":row.opening_body,"openingMessageId":row.opening_id,"messageCount":row.message_count,"activityCount":row.activity_count,
  "originalReadyAt":created,"createdAt":created,"updatedAt":utc(row.updated_ms.max(row.latest_ms))?});
-        let link: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT t.id,t.ticket_key,c.id FROM clarifications c JOIN tickets t ON
-             t.id=c.ticket_id WHERE c.owner_key=?",
-        )
-        .bind(&row.ticket_key)
-        .fetch_optional(&mut *self.db)
-        .await?;
-        if let Some((id, key, cid)) = link {
-            data["escalationLink"] = json!({"ticketId":id,"ticketKey":key,"clarificationId":cid});
+        if let Some(link) = self.owner_link(row).await? {
+            let mut edge = json!({
+                "ticketId":link.origin_id,
+                "ticketKey":link.origin_key,
+                "clarificationId":link.clarification_id
+            });
+            if self.owner() {
+                edge["handoff"] = self.owner_handoff_status(&link).await?;
+            }
+            data["escalationLink"] = edge;
         }
         if let Some(brief) = &row.brief {
             data["brief"] = parse(brief)?;
@@ -248,7 +275,7 @@ impl Context<'_> {
         let mut agents = Vec::new();
         for agent in &self.org.agents {
             let id = &agent.id.0;
-            let mut work = self.work(id).await?;
+            let mut work = self.work_projection(id, true).await?;
             let latest: Option<(String,String,i64)> = sqlx::query_as(
                 "SELECT ticket_key,kind,at_ms FROM (
                    SELECT t.ticket_key,json_extract(h.detail,'$.kind') kind,h.at_ms,h.position
@@ -272,6 +299,10 @@ impl Context<'_> {
     }
 
     pub(super) async fn work(&mut self, agent: &str) -> Result<Value> {
+        self.work_projection(agent, false).await
+    }
+
+    async fn work_projection(&mut self, agent: &str, teams: bool) -> Result<Value> {
         let actor = if agent == "owner" {
             self.principal.owner_id().to_owned()
         } else {
@@ -281,7 +312,9 @@ impl Context<'_> {
             return Err(Error::Forbidden);
         }
         let target = self.capacity(&actor)?;
+        let (profile, mut manual_items) = (self.start_work_info(&actor).await?, Vec::new());
         let mut now = vec![];
+        let mut working = vec![];
         let mut ready = vec![];
         let mut waiting = vec![];
         let queue = self.queue(&actor).await?;
@@ -291,15 +324,20 @@ impl Context<'_> {
         for (n, a) in queue.iter().enumerate() {
             let row = self.find(&a.ticket_key).await?;
             let mut item = self.summary(&row).await?;
-            if a.kind == "review" {
-                self.revisions(&row, &mut item, Some(ready.len() + 1))
-                    .await?;
-            }
             item["actionKind"] = json!(a.kind);
             item["actionId"] = json!(a.id);
             item["readyAt"] = json!(utc(a.ready_ms)?);
             if let Some(attempt) = &a.attempt_id {
                 item["attemptId"] = json!(attempt);
+            }
+            let (manual, eligible) = self.start_work_item(&actor, a, &mut item).await?;
+            if let Some(manual) = manual {
+                manual_items.push(manual);
+            }
+            let ready_for_queue = !a.paused && eligible;
+            if a.kind == "review" {
+                let position = (ready_for_queue && a.slot.is_none()).then_some(ready.len() + 1);
+                self.revisions(&row, &mut item, position).await?;
             }
             if a.paused {
                 let blockers: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -321,8 +359,13 @@ impl Context<'_> {
                 item["blockerCount"] = json!(blockers.len());
                 waiting.push(item)
             } else if a.slot.is_some() {
+                // Retained slots can outlive a run or an ordinary reply. Use the
+                // same already-projected handling decision as Work and History.
+                if teams && item["readiness"]["status"] == "running" {
+                    working.push(a.id.as_str());
+                }
                 now.push(item)
-            } else {
+            } else if ready_for_queue {
                 ready.push(item)
             }
             self.f.part = n + 1;
@@ -349,7 +392,7 @@ impl Context<'_> {
         }
         let active = now.len() as i64;
         self.f.occupied = active;
-        Ok(json!({
+        let mut result = json!({
             "now":now,
             "next":ready.first(),
             "queue":ready,
@@ -357,13 +400,48 @@ impl Context<'_> {
             "active":active,
             "target":target,
             "draining":active>target
-        }))
+        });
+        if teams {
+            result["workingActionIds"] = json!(working);
+        }
+        if actor != self.principal.owner_id() {
+            let fields = result.as_object_mut().ok_or(Error::Corrupt)?;
+            fields.extend(profile.as_object().ok_or(Error::Corrupt)?.clone());
+            fields.insert("manual".into(), json!(manual_items));
+        }
+        Ok(result)
     }
     pub(super) async fn detail(&mut self, row: &Row) -> Result<Value> {
         if !self.allowed(row).await? {
             return Err(Error::Forbidden);
         }
         let ticket = self.summary(row).await?;
+        let edge = &ticket["escalationLink"];
+        let handoff = &edge["handoff"];
+        if self.owner()
+            && let (
+                Some(origin),
+                Some(clarification),
+                Some(claim),
+                Some(attempt),
+                Some(generation),
+                Some(status),
+            ) = (
+                edge["ticketKey"].as_str(),
+                edge["clarificationId"].as_str(),
+                handoff["claimId"].as_str(),
+                handoff["attemptId"].as_str(),
+                handoff["generation"].as_i64(),
+                handoff["status"].as_str(),
+            )
+        {
+            crate::diagnostics::runtime_event!(self.op, tracing::Level::INFO,
+                event="runtime.history", rule="linked-owner", stage="selection", outcome="selected",
+                companyId=%self.org.company_id.0, ownerId=self.principal.owner_id(),
+                operationId=%self.op.id, ticketKey=origin, requestedKey=%row.ticket_key,
+                clarificationId=clarification, expectedAttemptId=claim,
+                executionAttemptId=attempt, generation, status);
+        }
         let mut messages = vec![];
         for m in sqlx::query_as::<_, Message>(
             "SELECT * FROM ticket_messages WHERE ticket_id=? ORDER BY position",
@@ -419,6 +497,26 @@ impl Context<'_> {
             activities.push(detail);
         }
         let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        if self.owner()
+            && let Some(edge) = data["ticket"].get("escalationLink")
+            && let Some(handoff) = edge.get("handoff")
+        {
+            crate::diagnostics::runtime_event!(self.op,tracing::Level::INFO,event="runtime.history",
+                rule="linked-owner",ownerId=self.principal.owner_id(),companyId=%self.org.company_id.0,
+                operationId=%self.op.id,requestedKey=%row.ticket_key,ticketKey=edge["ticketKey"].as_str(),
+                originTicketId=edge["ticketId"].as_str(),clarificationId=edge["clarificationId"].as_str(),
+                expectedAttemptId=handoff["claimId"].as_str(),executionAttemptId=handoff["attemptId"].as_str(),
+                generation=handoff["generation"].as_i64(),outcome=handoff["status"].as_str().unwrap_or("unknown"));
+        }
+
+        if self.owner()
+            && let Some(readiness) =
+                super::start::readiness_for(self.db, None, Some(&row.ticket_key))
+                    .await
+                    .map_err(super::start::ticket_error)?
+        {
+            data["readiness"] = readiness;
+        }
         if row.kind=="work" && let Some(progress)=sqlx::query_scalar::<_,String>(
             "SELECT data FROM work_progress p WHERE ticket_id=? AND (? OR EXISTS(
               SELECT 1 FROM ticket_actions a WHERE a.ticket_id=p.ticket_id AND a.actor=? AND a.attempt_id IS NOT NULL))")

@@ -292,17 +292,46 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
+        if change.kind == "runtime_ticket_block.set" {
+            // A later denial is safe to apply. A later unblocking never removes
+            // the restored ticket's restriction without fresh owner review.
+            count += sqlx::query(
+                "INSERT OR IGNORE INTO runtime_ticket_blocks(ticket_key)
+                 SELECT ticket_key FROM tickets WHERE ticket_key=?",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if change.kind == "agent_start_modes.manual" {
+            count += sqlx::query(
+                "INSERT INTO agent_start_modes(agent_id,mode,revision)
+                 SELECT id,'manual',1 FROM agents WHERE id=?
+                 ON CONFLICT(agent_id) DO UPDATE SET mode='manual',revision=agent_start_modes.revision+1
+                 WHERE agent_start_modes.mode<>'manual'",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if matches!(
             change.kind.as_str(),
             "tool_policy.insert" | "tool_policy.update" | "tool_policy.saved"
         ) {
             if let Some(key) = change.subject.strip_prefix("ticket:") {
-                count+=sqlx::query(r#"INSERT OR IGNORE INTO tool_policies(id,ticket_key,policy)
-                    SELECT ?,ticket_key,'{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
-                    FROM tickets WHERE ticket_key=?"#).bind(&change.subject).bind(key).execute(&mut *tx).await?.rows_affected();
+                count += sqlx::query(
+                    "INSERT OR IGNORE INTO runtime_ticket_blocks(ticket_key)
+                     SELECT ticket_key FROM tickets WHERE ticket_key=?",
+                )
+                .bind(key)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
             }
-            count += sqlx::query(r#"UPDATE tool_policies SET native_allowed=0,policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
-              WHERE id=? AND (native_allowed OR policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
+            count += sqlx::query(r#"UPDATE tool_policies SET policy='{"files":"off","web":"off","hosts":[],"shell":"off","commands":[]}'
+              WHERE id=? AND (policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
                 .bind(&change.subject).execute(&mut *tx).await?.rows_affected();
         }
         if change.kind.starts_with("model_prices.") || change.kind.starts_with("capabilities.") {
@@ -315,12 +344,16 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
             .rows_affected();
         }
         if change.kind.starts_with("agent_bindings.") {
-            count +=
-                sqlx::query("UPDATE agent_bindings SET enabled=0 WHERE agent_id=? AND enabled")
+            for statement in [
+                "UPDATE agent_bindings SET enabled=0 WHERE agent_id=? AND enabled",
+                "UPDATE portable_bindings SET enabled=0 WHERE agent_id=? AND enabled",
+            ] {
+                count += sqlx::query(statement)
                     .bind(&change.subject)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
+            }
         }
     }
     count+=sqlx::query("UPDATE agent_bindings AS b SET enabled=0 WHERE enabled AND NOT EXISTS(
@@ -404,6 +437,15 @@ pub(super) async fn resume(pool: &SqlitePool, digest: &str, op: &Operation) -> R
             && r.reviewed_seq == Some(saved.seq)
             && outstanding(pool).await?.is_empty(),
         "reconcile-before-resume",
+    )?;
+    require(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM runtime_authorizations WHERE approved)
+                OR EXISTS(SELECT 1 FROM manual_starts)",
+        )
+        .fetch_one(pool)
+        .await?,
+        "recovery-controls-not-cleared",
     )?;
     if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM provider_approvals) OR EXISTS(SELECT 1 FROM environment_secrets WHERE NOT revoked)")
         .fetch_one(pool)

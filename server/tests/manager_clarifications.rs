@@ -242,3 +242,477 @@ async fn reporting_edit_cancels_only_the_invalid_escalation() {
         retry["clarificationId"]
     );
 }
+
+#[tokio::test]
+async fn hive_87_direct_owner_brief_keeps_both_questions_and_the_wait_on_one_ticket() {
+    let c = Company::new().await;
+    let created = c.create().await;
+    let key = created["ticket"]["key"].as_str().unwrap();
+    let active = c.claim("Rowan", key).await;
+    let mut ids = Vec::new();
+    for (question, blocking) in [("Which region?", false), ("Which quarter?", true)] {
+        let result = c
+            .act(
+                "Rowan",
+                key,
+                "clarify",
+                json!({
+                    "expectedAttemptId": active["executionAttemptId"],
+                    "routeKind": "brief",
+                    "blocking": blocking,
+                    "question": question
+                }),
+            )
+            .await;
+        ids.push(result["clarificationId"].as_str().unwrap().to_owned());
+        let ticket = &result["ticket"];
+        assert_eq!(ticket["key"], key);
+        if blocking {
+            assert_eq!(ticket["state"]["status"], "waiting");
+            assert_eq!(ticket["nextActor"]["kind"], "owner");
+            assert_eq!(c.work("Rowan").await["active"], 0);
+        } else {
+            assert_eq!(ticket["state"]["status"], "in-progress");
+            assert_eq!(
+                ticket["state"]["executionAttemptId"],
+                active["executionAttemptId"]
+            );
+            assert_eq!(ticket["nextActor"]["agentId"], c.ids["Rowan"]);
+            assert_eq!(c.work("Rowan").await["active"], 1);
+        }
+    }
+    assert_ne!(ids[0], ids[1]);
+    let listed = c.call("Owner", "", serde_json::Value::Null, 200).await;
+    let keys: Vec<_> = listed["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ticket| ticket["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [key],
+        "a direct Root brief must not open a linked ticket"
+    );
+
+    let reply = c
+        .act(
+            "Owner",
+            key,
+            "messages",
+            json!({"body":"A general project note."}),
+        )
+        .await;
+    assert_eq!(reply["ticket"]["state"]["status"], "waiting");
+    let items = reply["clarifications"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for id in ids {
+        let item = items.iter().find(|c| c["id"] == id).unwrap();
+        assert_eq!(
+            item["status"], "open",
+            "ordinary chat is not a targeted answer"
+        );
+        assert!(item["ownerThreadTicketKey"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn hive_87_owner_answers_one_question_replays_across_transports_and_keeps_priority() {
+    let mut c = Company::new().await;
+    let initial = c.create().await;
+    let key = initial["ticket"]["key"].as_str().unwrap();
+    let ready = &initial["ticket"]["originalReadyAt"];
+    let active = c.claim("Rowan", key).await;
+    let mut waits = vec![];
+    for (question, expected) in [
+        ("Which output?", active["executionAttemptId"].clone()),
+        ("Which date?", serde_json::Value::Null),
+    ] {
+        let asked = c
+            .act(
+                "Rowan",
+                key,
+                "clarify",
+                json!({
+                    "routeKind":"brief","question":question,"blocking":true,
+                    "expectedAttemptId":expected
+                }),
+            )
+            .await;
+        assert_eq!(asked["ticket"]["state"]["status"], "waiting");
+        assert_eq!(asked["ticket"]["nextActor"]["kind"], "owner");
+        waits.push(asked["clarificationId"].clone());
+    }
+
+    let other = c.create().await;
+    let other = other["ticket"]["key"].as_str().unwrap();
+    let occupying = c.claim("Rowan", other).await;
+    let newer = c.create().await;
+    assert_ne!(newer["ticket"]["key"], key);
+    let op = Uuid::new_v4();
+    let reply = json!({"operationId":op,"clarificationId":waits[1],"body":"Thursday."});
+    let path = format!("/{key}/clarification_answer");
+    let saved = c.call("Owner", &path, reply.clone(), 200).await;
+    let source = &saved["messageId"];
+    assert_eq!(saved["outcome"], "committed");
+    assert_eq!(saved["clarifications"][0]["status"], "open");
+    assert_eq!(
+        saved["clarifications"][1]["resolution"]["sourceMessageId"],
+        *source
+    );
+    assert_eq!(saved["ticket"]["state"]["status"], "waiting");
+
+    // The same normalized body with another question is not a replay.
+    let mut changed = reply;
+    changed["clarificationId"] = waits[0].clone();
+    assert_eq!(
+        c.call("Owner", &path, changed, 409).await["code"],
+        "operation-id-conflict"
+    );
+
+    let mint_op = Uuid::new_v4().to_string();
+    let credential = c
+        .service
+        .client
+        .post(c.service.url("/api/credential"))
+        .header("Origin", &c.service.base)
+        .header("x-operation-id", &mint_op)
+        .json(&json!({"operationId":mint_op}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    c.tokens
+        .insert("Owner", credential["token"].as_str().unwrap().to_owned());
+    c.service.restart().await;
+    let replay = c
+        .mcp(
+            "Owner",
+            "ticket_clarification_answer",
+            json!({
+                "ticketKey":key,"operationId":op,"clarificationId":waits[1],
+                "body":"  Thursday.  "
+            }),
+        )
+        .await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(replay["messageId"], *source);
+
+    let final_op = Uuid::new_v4();
+    let final_answer = c
+        .act(
+            "Owner",
+            key,
+            "clarification_answer",
+            json!({"operationId":final_op,"clarificationId":waits[0],"body":"A one-page summary."}),
+        )
+        .await;
+    assert_eq!(final_answer["ticket"]["state"]["status"], "todo");
+    assert_eq!(final_answer["ticket"]["originalReadyAt"], *ready);
+    assert_eq!(
+        final_answer["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["body"] == "Thursday.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        c.get("Owner", other).await["ticket"]["state"]["executionAttemptId"],
+        occupying["executionAttemptId"],
+        "resolving the original does not preempt other active work"
+    );
+    c.act("Rowan", other, "delegate", c.brief(&occupying, "Maya"))
+        .await;
+    let queued = c.work("Rowan").await;
+    assert_eq!(queued["next"]["key"], key);
+    assert_eq!(c.claim("Rowan", key).await["ticket"]["key"], key);
+
+    // Use the production collector to reconstruct both waits and releases without bodies.
+    c.service.stop();
+    let capture = c.service.logs();
+    let logs: Vec<serde_json::Value> = capture
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    for (index, clarification) in waits.iter().enumerate() {
+        let open = logs
+            .iter()
+            .find(|row| {
+                row["event"] == "ticket.clarify"
+                    && row["committed"] == true
+                    && row["clarificationId"] == *clarification
+            })
+            .expect("retained log records the named wait");
+        assert_eq!(open["effectiveLevel"], "INFO");
+        assert_eq!(open["level"], "INFO");
+        assert_eq!(open["ticketKey"], key);
+        assert_eq!(open["afterState"], "waiting");
+        assert_eq!(open["beforeCount"], index);
+        assert_eq!(open["afterCount"], index + 1);
+    }
+    for (operation, target, source, count, after) in [
+        (op, &waits[1], source, 2, "waiting"),
+        (final_op, &waits[0], &final_answer["messageId"], 1, "todo"),
+    ] {
+        let complete: Vec<_> = logs
+            .iter()
+            .filter(|row| {
+                row["event"] == "ticket.clarification_answer"
+                    && row["committed"] == true
+                    && row["operationId"] == operation.to_string()
+            })
+            .collect();
+        assert_eq!(
+            complete.len(),
+            1,
+            "the same operation cannot release a second wait"
+        );
+        let answer = complete[0];
+        assert_eq!(answer["level"], "INFO");
+        assert_eq!(answer["effectiveLevel"], "INFO");
+        assert_eq!(answer["ticketKey"], key);
+        assert_eq!(answer["clarificationId"], *target);
+        assert_eq!(answer["sourceMessageId"], *source);
+        assert_eq!(answer["beforeCount"], count);
+        assert_eq!(answer["afterCount"], count - 1);
+        assert_eq!(answer["afterState"], after);
+    }
+    assert!(logs.iter().any(|row| {
+        row["event"] == "ticket.clarification_answer"
+            && row["operationId"] == op.to_string()
+            && row["replayed"] == true
+            && row["committed"] == false
+            && row["sourceMessageId"] == *source
+    }));
+    for text in [
+        "Which output?",
+        "Which date?",
+        "Thursday.",
+        "A one-page summary.",
+        &c.tokens["Rowan"],
+        &c.tokens["Owner"],
+    ] {
+        assert!(
+            !capture.contains(text),
+            "strict logs omit fixture bodies and credentials"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hive_87_nonblocking_question_does_not_take_an_existing_ordinary_turn() {
+    let c = Company::new().await;
+    let initial = c.create().await;
+    let key = initial["ticket"]["key"].as_str().unwrap();
+    let claim = c.claim("Rowan", key).await;
+    let sent = c
+        .act(
+            "Rowan",
+            key,
+            "messages",
+            json!({"body":"Please also review the units."}),
+        )
+        .await;
+    assert_eq!(sent["ticket"]["nextActor"]["kind"], "owner");
+    let asked = c
+        .act(
+            "Rowan",
+            key,
+            "clarify",
+            json!({
+                "question":"Which region?", "routeKind":"brief", "blocking":false,
+                "expectedAttemptId":claim["executionAttemptId"]
+            }),
+        )
+        .await;
+    assert_eq!(asked["ticket"]["nextActor"], sent["ticket"]["nextActor"]);
+    let current = c.get("Owner", key).await;
+    assert_eq!(current["clarifications"][0]["canAnswer"], true);
+    assert_eq!(
+        current["clarifications"][0]["questionMessageId"],
+        asked["messageId"]
+    );
+    assert!(asked["clarifications"][0].get("canAnswer").is_none());
+    let replied = c
+        .act(
+            "Owner",
+            key,
+            "clarification_answer",
+            json!({"clarificationId":asked["clarificationId"],"body":"Northwest."}),
+        )
+        .await;
+    assert_eq!(replied["ticket"]["state"], sent["ticket"]["state"]);
+    assert_eq!(replied["ticket"]["nextActor"], sent["ticket"]["nextActor"]);
+    assert_eq!(
+        replied["clarifications"][0]["resolution"]["sourceMessageId"],
+        replied["messageId"]
+    );
+    let ordinary = c
+        .act(
+            "Owner",
+            key,
+            "messages",
+            json!({"body":"The units look good."}),
+        )
+        .await;
+    assert_eq!(ordinary["ticket"]["nextActor"]["agentId"], c.ids["Rowan"]);
+}
+
+#[tokio::test]
+async fn hive_87_owner_can_answer_the_original_nonblocking_brief_after_a_work_handoff() {
+    let mut c = Company::new().await;
+    let initial = c.create().await;
+    let key = initial["ticket"]["key"].as_str().unwrap();
+    let claim = c.claim("Rowan", key).await;
+    let ask = |question: &str| {
+        json!({
+            "routeKind":"brief", "blocking":false, "question":question,
+            "expectedAttemptId":claim["executionAttemptId"]
+        })
+    };
+    let first = c.act("Rowan", key, "clarify", ask("Which region?")).await;
+    let second = c.act("Rowan", key, "clarify", ask("Which date?")).await;
+    let moved = c
+        .act("Rowan", key, "delegate", c.brief(&second, "Maya"))
+        .await;
+    assert_eq!(moved["ticket"]["id"], initial["ticket"]["id"]);
+    assert_eq!(moved["ticket"]["assigneeAgentId"], c.ids["Maya"]);
+
+    // The new assignee starts its own turn, with its own unrelated blocking brief to Root.
+    let delegated = c.claim("Maya", key).await;
+    let blocked = c
+        .act(
+            "Maya",
+            key,
+            "clarify",
+            json!({
+                "routeKind":"brief","blocking":true,"question":"Which unit for the report?",
+                "expectedAttemptId":delegated["executionAttemptId"]
+            }),
+        )
+        .await;
+    assert_eq!(blocked["ticket"]["state"]["status"], "waiting");
+    assert_eq!(blocked["ticket"]["nextActor"]["agentId"], c.ids["Rowan"]);
+    c.service.restart().await;
+    let ordinary = c
+        .act("Owner", key, "messages", json!({"body":"General comment."}))
+        .await;
+    let items = ordinary["clarifications"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for (entry, opening) in items.iter().zip([&first, &second]) {
+        assert_eq!(entry["id"], opening["clarificationId"]);
+        assert_eq!(entry["status"], "open");
+        assert_eq!(entry["questionMessageId"], opening["messageId"]);
+        assert_eq!(entry["requester"]["agentId"], c.ids["Rowan"]);
+        assert_eq!(entry["currentRespondent"]["kind"], "owner");
+        assert_eq!(entry["canAnswer"], true);
+        assert!(entry.get("ownerThreadTicketKey").is_none());
+    }
+    assert_eq!(items[2]["id"], blocked["clarificationId"]);
+    assert!(items[2].get("canAnswer").is_none());
+    assert!(
+        c.get("Maya", key).await["clarifications"][0]
+            .get("canAnswer")
+            .is_none()
+    );
+
+    let path = format!("/{key}/clarification_answer");
+    let answer = json!({"operationId":Uuid::new_v4(), "clarificationId":first["clarificationId"], "body":"Northwest."});
+    let saved = c.call("Owner", &path, answer.clone(), 200).await;
+    let replay = c.call("Owner", &path, answer, 200).await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(replay["messageId"], saved["messageId"]);
+    assert_eq!(replay["messages"], saved["messages"]);
+    assert_eq!(saved["ticket"]["id"], initial["ticket"]["id"]);
+    assert_eq!(
+        saved["ticket"]["assigneeAgentId"],
+        moved["ticket"]["assigneeAgentId"]
+    );
+    assert_eq!(saved["ticket"]["boardId"], moved["ticket"]["boardId"]);
+    assert_eq!(saved["ticket"]["state"], blocked["ticket"]["state"]);
+    assert_eq!(saved["ticket"]["nextActor"], blocked["ticket"]["nextActor"]);
+    assert_eq!(
+        saved["clarifications"][0]["resolution"]["sourceMessageId"],
+        saved["messageId"]
+    );
+    assert_eq!(saved["clarifications"][1], items[1]);
+    assert_eq!(saved["clarifications"][2], items[2]);
+    assert!(
+        saved["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["clarificationId"] == blocked["clarificationId"] && b["status"] == "open")
+    );
+}
+
+#[tokio::test]
+async fn hive_86_owner_link_distinguishes_an_external_claim_without_native_history() {
+    let c = Company::new().await;
+    c.create().await;
+    let owner_work = c.claim("Rowan", "NS-1").await;
+    let asked = c
+        .act(
+            "Rowan",
+            "NS-1",
+            "clarify",
+            json!({
+                "routeKind":"escalation","blocking":true,"question":"Which plan?",
+                "expectedAttemptId":owner_work["executionAttemptId"]
+            }),
+        )
+        .await;
+    let linked = asked["clarifications"][0]["ownerThreadTicketKey"]
+        .as_str()
+        .unwrap();
+
+    let waiting = c.get("Owner", linked).await;
+    assert_eq!(
+        waiting["ticket"]["escalationLink"]["handoff"],
+        json!({"status":"awaiting-owner"})
+    );
+    c.act("Owner", linked, "messages", json!({"body":"Plan B."}))
+        .await;
+    let claim = c
+        .act(
+            "Rowan",
+            "NS-1",
+            "clarification_claim",
+            json!({"clarificationId":asked["clarificationId"]}),
+        )
+        .await;
+    let held = c.get("Owner", linked).await;
+    assert_eq!(
+        held["ticket"]["escalationLink"]["handoff"],
+        json!({"status":"external-claimed","claimId":claim["executionAttemptId"]})
+    );
+    assert!(
+        c.get("Rowan", linked).await["ticket"]["escalationLink"]
+            .get("handoff")
+            .is_none(),
+        "link attempt state belongs in the owner view, not the agent projection"
+    );
+
+    let resolved = c
+        .act(
+            "Rowan",
+            "NS-1",
+            "direction",
+            json!({
+                "clarificationId":asked["clarificationId"],
+                "expectedAttemptId":claim["executionAttemptId"],"action":"resolve"
+            }),
+        )
+        .await;
+    assert_eq!(resolved["ticket"]["state"]["status"], "todo");
+    assert_eq!(
+        c.get("Owner", linked).await["ticket"]["escalationLink"]["handoff"],
+        json!({"status":"resolved"})
+    );
+}

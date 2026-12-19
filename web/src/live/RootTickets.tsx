@@ -3,12 +3,14 @@ import type { Organization } from '../features/organization/reporting';
 import { RootBoard } from '../features/tickets/RootBoard';
 import { RootChatPanel } from '../features/tickets/RootChatPanel';
 import { TicketDetail } from '../features/tickets/TicketDetail';
+import { RunHistory } from '../features/tickets/RunHistory';
+import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import {
   compareTicketOrder,
   type TicketDetail as Detail,
   type TicketKey,
 } from '../features/tickets/ticket';
-import type { Route } from '../routing';
+import type { AttemptTarget, Route } from '../routing';
 import type { Workspace } from '../workspace/store';
 import { AccessFailure } from './api';
 import {
@@ -100,6 +102,26 @@ export function RootTickets({
   useEffect(() => {
     const revision = savedRevision.current;
     let current = true;
+    let timer = 0;
+    async function pollDetail(ticketKey: string) {
+      try {
+        const record = await readTicket(ticketKey);
+        if (current && revision === savedRevision.current) setDetail(record);
+      } catch (error) {
+        if (
+          current &&
+          error instanceof AccessFailure &&
+          (error.code === 'unauthenticated' ||
+            error.code === 'owner-required' ||
+            error.code === 'not-found')
+        ) {
+          setDetail(null);
+          setFailure('Ticket access could not be verified. Reconnect and try again.');
+        }
+      } finally {
+        if (current) timer = window.setTimeout(() => void pollDetail(ticketKey), 4_000);
+      }
+    }
     const load = async () => {
       try {
         const [list, record, rootBoard] = await Promise.all([
@@ -119,18 +141,21 @@ export function RootTickets({
               ? 'Sign in again to see tickets. Use Reconnect to continue.'
               : 'Could not refresh tickets. Previously loaded data may be stale.',
           );
+      } finally {
+        if (current && key) timer = window.setTimeout(() => void pollDetail(key), 4_000);
       }
     };
     void load();
     return () => {
       current = false;
+      window.clearTimeout(timer);
     };
   }, [rootView, selectedBoard.id, key, refreshId, route, drawer, savedRevision, setTickets]);
 
-  function openTicket(ticketKey: TicketKey) {
+  function openTicket(ticketKey: TicketKey, attempt?: AttemptTarget) {
     view.current++;
     setDrawer(null);
-    navigate({ kind: 'ticket', workspace: 'owner', ticketKey });
+    navigate({ kind: 'ticket', workspace: 'owner', ticketKey, ...(attempt ? { attempt } : {}) });
   }
   function back(ticketKey?: TicketKey) {
     view.current++;
@@ -150,7 +175,9 @@ export function RootTickets({
     const session = view.current;
     const saved = await deliver(input);
     if (!saved) return;
-    const draftKey = input.ticketKey ?? 'new';
+    const draftKey = input.clarificationId
+      ? 'answer:' + input.clarificationId
+      : (input.ticketKey ?? 'new');
     setDrafts((previous) =>
       previous[draftKey]?.trim() === input.body ? { ...previous, [draftKey]: '' } : previous,
     );
@@ -202,6 +229,68 @@ export function RootTickets({
       </div>
     </form>
   );
+  const answers = active
+    ? active.clarifications
+        ?.filter(
+          (c) =>
+            !failure &&
+            c.ticketId === active.ticket.id &&
+            c.ticketKey === active.ticket.key &&
+            c.routeKind === 'brief' &&
+            c.status === 'open' &&
+            c.canAnswer === true &&
+            !c.ownerThreadTicketKey &&
+            c.currentRespondent.kind === 'owner' &&
+            active.messages.some(
+              (message) => message.id === c.questionMessageId && message.actor.kind === 'agent',
+            ),
+        )
+        .map((c) => {
+          const draftKey = 'answer:' + c.id;
+          const answer = drafts[draftKey] ?? '';
+          return (
+            <form
+              key={c.id}
+              className="composer"
+              aria-label={'Answer: ' + c.question}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!pending.input && !sending && answer.trim())
+                  void send({
+                    ticketKey: c.ticketKey,
+                    clarificationId: c.id,
+                    operationId: crypto.randomUUID(),
+                    body: answer.trim(),
+                  });
+              }}
+            >
+              <label className="field">
+                Answer
+                <textarea
+                  rows={3}
+                  required
+                  value={answer}
+                  onChange={(event) => {
+                    const body = event.target.value;
+                    setDrafts((previous) => ({ ...previous, [draftKey]: body }));
+                  }}
+                />
+              </label>
+              <p className="muted-note">Answering: {c.question}</p>
+              <div className="composer-actions">
+                <span className="composer-actor">Sending as Owner</span>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={sending || !!pending.input || !answer.trim()}
+                >
+                  Send answer
+                </button>
+              </div>
+            </form>
+          );
+        })
+    : null;
   const boardTickets = rootView ? [...tickets, ...rootItems] : tickets;
   const refreshButton = (
     <button type="button" className="btn btn-sm" onClick={refresh}>
@@ -256,8 +345,12 @@ export function RootTickets({
         <div role="alert" className="failure live-alert-row">
           <span>
             Unconfirmed{' '}
-            {pending.input.ticketKey ? 'reply to ' + pending.input.ticketKey : 'request'}. Retry the
-            original message.
+            {pending.input.clarificationId
+              ? 'answer to ' + (pending.input.ticketKey ?? '')
+              : pending.input.ticketKey
+                ? 'reply to ' + pending.input.ticketKey
+                : 'request'}
+            . Retry the original message.
           </span>
           <button
             type="button"
@@ -297,12 +390,35 @@ export function RootTickets({
     composer:
       active?.ticket.state.status !== 'done' &&
       (active?.ticket.requester.kind === 'owner' || active?.ticket.escalationLink) ? (
-        composer
+        <>
+          {answers}
+          {composer}
+        </>
       ) : (
-        <></>
+        <>{answers}</>
       ),
     onOpenLinkedTicket: openTicket,
   };
+  if (page && route.attempt !== undefined && active)
+    return (
+      <section className="live-tickets">
+        <header className="sheet-header">
+          <h1>Run for {active.ticket.key}</h1>
+          <WorkspaceLink
+            to={{ kind: 'ticket', workspace: 'owner', ticketKey: active.ticket.key }}
+            navigate={navigate}
+            className="btn"
+          >
+            Open ticket {active.ticket.key}
+          </WorkspaceLink>
+        </header>
+        <RunHistory
+          ticketKey={active.ticket.key}
+          organization={organization}
+          attempt={route.attempt}
+        />
+      </section>
+    );
   if (page)
     return (
       <section className="live-tickets">
@@ -382,7 +498,16 @@ export function RootTickets({
             {drawer.kind === 'chat' ? (
               <RootChatPanel
                 {...shared}
-                composer={selected?.state.status === 'done' ? <></> : composer}
+                composer={
+                  selected?.state.status === 'done' ? (
+                    <></>
+                  ) : (
+                    <>
+                      {answers}
+                      {composer}
+                    </>
+                  )
+                }
                 tickets={tickets}
                 threadError={null}
                 selectedTicket={selected}

@@ -5,13 +5,38 @@ import { randomUUID } from 'node:crypto';
 import { createSession, probe, runCli } from '../src/session.ts';
 import { readFile } from 'node:fs/promises';
 const completed = new Set();
+// Wire observations only: this fixture has no provider account, its server is loopback, and
+// the isolated Docker job has no external network. Do not request or execute tools in these cases.
+const wireCases = new Map();
 const server = createServer(async (req, res) => {
   let data = '';
   for await (const chunk of req) data += chunk;
   const json = JSON.parse(data || '{}');
-  const claude = req.url.startsWith('/v1/messages');
-  const first = !JSON.stringify(json).includes('hive-check-output');
-  if (!first) completed.add(json.model);
+  const { pathname } = new URL(req.url, 'http://127.0.0.1');
+  const isWireFixture = pathname.startsWith('/effort/');
+  const wireCase = isWireFixture && wireCases.get(pathname.split('/')[2]);
+  const claude = pathname.endsWith('/v1/messages');
+  if (isWireFixture) {
+    // An unknown route/key MUST NOT fall through into the unrelated legacy tool smoke.
+    const credential = claude
+      ? req.headers['x-api-key']
+      : req.headers.authorization?.replace(/^Bearer /, '');
+    if (
+      !wireCase ||
+      req.method !== 'POST' ||
+      pathname !== wireCase.path ||
+      credential !== wireCase.key
+    ) {
+      res.writeHead(404).end();
+      return;
+    }
+    wireCase.observed.push({
+      model: json.model,
+      effort: claude ? json.output_config?.effort : json.reasoning?.effort,
+    });
+  }
+  const first = !isWireFixture && !JSON.stringify(json).includes('hive-check-output');
+  if (!first && !isWireFixture) completed.add(json.model);
   const command = 'printf done > result; echo hive-check-output';
   const id = 'rsp_' + randomUUID();
   const call = 'call_' + randomUUID();
@@ -115,6 +140,51 @@ try {
           code: 'ENOENT',
         });
         await fresh.cleanup();
+        const wireModel = harness === 'claude' ? 'claude-opus-4-7' : 'gpt-5.4';
+        const levels =
+          harness === 'claude'
+            ? ['low', 'medium', 'high', 'xhigh', 'max']
+            : ['low', 'medium', 'high', 'xhigh'];
+        for (const effort of [null, ...levels]) {
+          const session = await createSession(index + 1);
+          const apiKey = randomUUID();
+          const fixture = randomUUID();
+          const prefix = '/effort/' + fixture;
+          const path = prefix + (harness === 'claude' ? '/v1/messages' : '/responses');
+          const entry = { key: apiKey, path, observed: [] };
+          wireCases.set(fixture, entry);
+          try {
+            const result = await runCli(
+              session,
+              {
+                model: wireModel,
+                prompt: 'Reply OK. Do not call any tools.',
+                effort,
+                provider: harness === 'claude' ? 'claude' : 'openai',
+              },
+              { url: url + prefix, apiKey },
+              AbortSignal.timeout(25000),
+            );
+            assert.equal(result.kind, 'result', `${version}, ${wireModel}, ${effort}`);
+            const observed = entry.observed;
+            assert.equal(observed.length, 1, 'Exactly one synthetic model request');
+            assert.equal(observed[0].model, wireModel);
+            if (effort === null) {
+              // Default belongs to the vendor. Record what the pinned CLI actually selected;
+              // do not assert that it must omit an API field it can fill in on its own.
+              const defaults =
+                harness === 'claude' ? ['auto', ...levels] : ['none', 'minimal', ...levels];
+              const actual = observed[0].effort;
+              assert.ok(actual == null || defaults.includes(actual), 'Unrecognized native default');
+              console.log(version, wireModel, 'native default:', actual ?? 'omitted');
+            } else {
+              assert.equal(observed[0].effort, effort, `CLI wire contract: ${wireModel}/${effort}`);
+            }
+          } finally {
+            wireCases.delete(fixture);
+            await session.cleanup();
+          }
+        }
       },
     ),
   );

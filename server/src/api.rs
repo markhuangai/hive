@@ -174,6 +174,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/runners", get(runners).post(manage_runner))
         .route("/api/teams/status", get(teams_status))
         .route("/api/tickets/work/{id}", get(ticket_work))
+        .route(
+            "/api/agents/{id}/start-mode",
+            get(agent_start_mode).post(edit_agent_start_mode),
+        )
         .route("/api/tickets/{key}/{action}", post(ticket_action))
         .route("/api/tickets/{key}", get(ticket_read))
         .route("/api/tickets/{key}/messages", post(ticket_append))
@@ -1247,6 +1251,8 @@ async fn ticket_action(
         "clarify" => "ticket_clarify",
         "clarification_claim" => "ticket_clarification_claim",
         "direction" => "ticket_direction",
+        "clarification_answer" => "ticket_clarification_answer",
+        "start" => "ticket_start",
         "progress" => "ticket_progress",
         "submit" => "ticket_submit",
         "review_start" => "ticket_review_start",
@@ -1282,16 +1288,40 @@ impl TicketCaller {
         ))
     }
 }
+async fn agent_start_mode(c: TicketCaller, Path(agent_id): Path<String>) -> ApiResult {
+    c.settings(
+        tickets::start::read_mode(&c.pool, &c.principal, &agent_id).await,
+        false,
+    )
+}
+async fn edit_agent_start_mode(
+    c: TicketCaller,
+    Path(agent_id): Path<String>,
+    Json(input): Json<tickets::start::ModeEdit>,
+) -> ApiResult {
+    c.settings(
+        tickets::start::edit_mode(&c.pool, &c.principal, &agent_id, input, &c.operation).await,
+        true,
+    )
+}
 async fn catalog(c: TicketCaller) -> ApiResult {
     c.settings(providers::read(&c.pool, &c.principal).await, false)
 }
 async fn configure(
+    State(app): State<AppState>,
     c: TicketCaller,
     input: Result<Json<providers::Edit>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(input) = input.map_err(|error| Failure::new(error.status(), "invalid-input"))?;
     c.settings(
-        providers::write(&c.pool, &c.principal, &c.operation, input).await,
+        providers::write(
+            &c.pool,
+            app.portable.as_deref(),
+            &c.principal,
+            &c.operation,
+            input,
+        )
+        .await,
         true,
     )
 }
@@ -1310,9 +1340,20 @@ async fn model(c: TicketCaller, Json(input): Json<providers::Lookup>) -> ApiResu
         false,
     )
 }
-async fn pricing(c: TicketCaller, Json(input): Json<crate::pricing::Lookup>) -> ApiResult {
+async fn pricing(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Json(input): Json<crate::pricing::Lookup>,
+) -> ApiResult {
     c.settings(
-        crate::pricing::lookup(&c.pool, &c.principal, input, &c.operation).await,
+        crate::pricing::lookup(
+            &c.pool,
+            app.portable.as_deref(),
+            &c.principal,
+            input,
+            &c.operation,
+        )
+        .await,
         false,
     )
 }
@@ -1408,9 +1449,14 @@ async fn save_file(
     input: Result<Json<crate::portable::Edit>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(edit) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
-    let result = file_host(&app, &c)?.save(&c.pool, edit, &c.operation).await;
+    let result = file_host(&app, &c)?
+        .save(&c.pool, edit, &c.operation, c.principal.owner_id())
+        .await;
     if let Err(e) = &result {
-        if matches!(e.0, "config-changed" | "stale-revision" | "pending-write") {
+        if matches!(
+            e.0,
+            "config-changed" | "stale-revision" | "pending-write" | "preview-expired"
+        ) {
             crate::diagnostics::runtime_event!(c.operation,tracing::Level::WARN,event="config.save",operationId=%c.operation.id,reason=e.0,outcome="conflict");
         } else {
             crate::diagnostics::runtime_event!(c.operation,tracing::Level::ERROR,event="config.save",operationId=%c.operation.id,reason=e.0,outcome="failed");

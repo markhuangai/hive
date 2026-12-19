@@ -216,6 +216,7 @@ export const ClarificationResolutionSchema = z.object({
   decidedBy: ActorSchema,
   decidedAt: z.iso.datetime(),
   sourceDecision: z.string().trim().min(1),
+  sourceMessageId: MessageIdSchema.optional(),
   ownerThreadTicketId: TicketIdSchema.optional(),
   ownerThreadTicketKey: TicketKeySchema.optional(),
 });
@@ -231,6 +232,8 @@ export const TicketClarificationSchema = z.object({
   blocking: z.boolean(),
   blockerId: BlockerIdSchema.optional(),
   question: z.string().trim().min(1),
+  questionMessageId: MessageIdSchema.optional(),
+  canAnswer: z.literal(true).optional(),
   status: z.enum(['open', 'resolved', 'cancelled']),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),

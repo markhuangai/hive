@@ -257,6 +257,11 @@ async fn owners_team_snapshot_matches_occupied_and_queued_agent_work() {
     for field in ["target", "active", "draining", "now", "queue", "waiting"] {
         assert_eq!(row[field], agent[field], "{field}");
     }
+    assert_eq!(
+        row["workingActionIds"],
+        json!([agent["now"][0]["actionId"]])
+    );
+    assert!(agent.get("workingActionIds").is_none());
     assert_eq!(row["latest"]["key"], "NS-1");
     assert_eq!(row["queue"][0]["key"], "NS-2");
 }

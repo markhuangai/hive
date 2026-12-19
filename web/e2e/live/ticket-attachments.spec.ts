@@ -57,9 +57,9 @@ test('the owner downloads only the selected handoff after delegation and restart
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
     await priceClaude(page);
-    await enrollNative(page, live, runner, 'claude');
+    const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
-    await approveNative(page);
+    await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');
     await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('claude-sonnet-4-6');

@@ -61,6 +61,9 @@ type Runner = {
   name: string;
   available: boolean;
   workspace: boolean;
+  shell: boolean;
+  compatible: boolean;
+  harness: 'claude' | 'codex' | null;
   epoch: number;
   capacity: number;
   revoked: boolean;
@@ -723,17 +726,39 @@ test(
         enabled,
         effort: null,
       });
-    for (const [expectedRevision, scope] of [
-      { instance: true },
-      { agentId: root },
-      { agentId: second },
-    ].entries()) {
-      await api('tool-policy', {
-        ...scope,
-        nativeAllowed: true,
-        expectedRevision,
-        operationId: randomUUID(),
+    const matchingWorker = (r: Runner) =>
+      r.available &&
+      !r.revoked &&
+      r.compatible &&
+      r.workspace &&
+      r.shell &&
+      r.epoch > 0 &&
+      r.harness === 'codex';
+    async function permission(runnerId: string, agentId: string, approved: boolean) {
+      const { revision } = await api('tool-policy');
+      if (approved)
+        assert.ok((await inventory()).some((r) => r.id === runnerId && matchingWorker(r)));
+      const operationId = randomUUID();
+      const receipt = await api('tool-policy', {
+        kind: approved ? 'approveRuntime' : 'revokeRuntime',
+        operationId,
+        expectedRevision: revision,
+        runnerId,
+        agentId,
+        ...(approved ? { harness: 'codex', mode: 'native_networked' } : {}),
       });
+      assert.equal(receipt.operationId, operationId);
+      const policy = await api('tool-policy');
+      assert.equal(receipt.revision, policy.revision);
+      const active = policy.authorizations.filter(
+        (r: { runnerId: string; agentId: string; approved: boolean }) =>
+          r.runnerId === runnerId && r.agentId === agentId && r.approved,
+      );
+      assert.equal(active.length, approved ? 1 : 0);
+      if (approved) {
+        assert.equal(active[0].harness, 'codex');
+        assert.equal(active[0].mode, 'native_networked');
+      }
     }
     for (const agentId of [root, second]) {
       await save({ kind: 'grant', id: keyId, agentId, grant: true });
@@ -833,7 +858,7 @@ test(
         matchesPair(
           await inventory(),
           [alpha, bravo],
-          (row) => row.available && row.workspace && row.capacity === 0,
+          (row) => matchingWorker(row) && row.capacity === 0,
         ),
       240000,
     );
@@ -847,6 +872,30 @@ test(
     });
     await delay(1100);
     assert.equal((await attempts()).length, 0);
+    draining = false;
+    await until('Both enrolled workers report capacity without authority', async () =>
+      matchesPair(
+        await inventory(),
+        [alpha, bravo],
+        (row) => matchingWorker(row) && row.capacity > 0,
+      ),
+    );
+    assert.equal((await api('tickets/work/' + root)).readiness.status, 'authorization-required');
+    assert.equal((await attempts()).length, 0);
+    assert.equal(sends, 0);
+    draining = true;
+    await until('Both workers drained before scope changes', async () =>
+      matchesPair(
+        await inventory(),
+        [alpha, bravo],
+        (row) => matchingWorker(row) && row.capacity === 0,
+      ),
+    );
+    // Neither enrollment nor a per-agent provider-key grant admits a worker.
+    for (const agentId of [second, root])
+      for (const runnerId of [alpha, bravo]) await permission(runnerId, agentId, true);
+    assert.equal((await attempts()).length, 0);
+    assert.equal(sends, 0);
     draining = false;
     await until('Committed handoff', async () => lost, mode === 'guest' ? 120000 : 30000);
     const [first] = await attempts();
@@ -932,6 +981,10 @@ test(
     const final = await attempts();
     assert.equal(final.length, 4);
     await until('Stale report refused', async () => staleReport);
+    const surviving = (await inventory()).find((r) => !r.revoked);
+    assert.ok(surviving);
+    for (const agentId of [root, second]) await permission(surviving.id, agentId, false);
+    assert.equal((await attempts()).length, 4);
     assert.ok(!failure);
     t.diagnostic(
       'Verified published bytes, progress, lost handoff, revocation and explicit review retry on two workers',

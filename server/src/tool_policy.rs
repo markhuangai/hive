@@ -4,6 +4,7 @@ use crate::{
     diagnostics::{Operation, runtime_event},
     providers::{self, Error},
     runtime::Scope,
+    workers::{Harness, Worker},
 };
 use axum::{Extension, Json, Router, extract::State, http::StatusCode, routing::post};
 use rmcp::model::Tool;
@@ -164,42 +165,167 @@ impl Policy {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
+pub enum RuntimeMode {
+    // The verified CLI runner enforces per-session filesystem isolation. Native
+    // commands and outbound requests are not filtered by an argv or host list.
+    NativeNetworked,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Edit {
-    operation_id: Uuid,
-    expected_revision: i64,
-    agent_id: Option<String>,
-    ticket_key: Option<String>,
-    #[serde(default)]
-    instance: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    native_allowed: Option<bool>,
-    #[serde(default)]
-    files: Files,
-    #[serde(default)]
-    web: Web,
-    #[serde(default)]
-    hosts: Vec<String>,
-    #[serde(default)]
-    shell: Shell,
-    #[serde(default)]
-    commands: Vec<Vec<String>>,
+pub struct RuntimeAuthority {
+    version: i64,
+    harness: Harness,
+    mode: RuntimeMode,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct AuthorizationRow {
+    runner_id: String,
+    agent_id: String,
+    harness: Harness,
+    mode: RuntimeMode,
+    version: i64,
+    approved: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
+#[sqlx(type_name = "TEXT")]
+pub enum AuthorityUpgradeReason {
+    #[sqlx(rename = "automation-off")]
+    AutomationOff,
+    #[sqlx(rename = "legacy-native-stop")]
+    LegacyNativeStop,
+    #[sqlx(rename = "recovery-paused")]
+    RecoveryPaused,
+    #[sqlx(rename = "legacy-approval-unscoped")]
+    LegacyApprovalUnscoped,
+    #[sqlx(rename = "runtime-approval-required")]
+    RuntimeApprovalRequired,
+}
+
+impl AuthorityUpgradeReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::AutomationOff => "automation-off",
+            Self::LegacyNativeStop => "legacy-native-stop",
+            Self::RecoveryPaused => "recovery-paused",
+            Self::LegacyApprovalUnscoped => "legacy-approval-unscoped",
+            Self::RuntimeApprovalRequired => "runtime-approval-required",
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct AuthorityUpgrade {
+    pub agent_id: String,
+    pub reason: AuthorityUpgradeReason,
+}
+
+// The migration record remains durable. Claim only this installation's
+// unreported rows once for INFO logging; a restored copy cannot replay them.
+pub async fn take_upgrade_evidence(pool: &SqlitePool) -> Result<Vec<AuthorityUpgrade>> {
+    let mut rows: Vec<AuthorityUpgrade> = sqlx::query_as(
+        "UPDATE runtime_authority_upgrade SET reported=1
+         WHERE NOT reported AND installation_id=(SELECT installation_id FROM hive_runtime)
+         RETURNING agent_id,reason",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.sort_unstable_by(|a, b| a.agent_id.cmp(&b.agent_id));
+    Ok(rows)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Edit {
+    ApproveRuntime {
+        operation_id: Uuid,
+        expected_revision: i64,
+        runner_id: Uuid,
+        agent_id: String,
+        harness: Harness,
+        mode: RuntimeMode,
+    },
+    RevokeRuntime {
+        operation_id: Uuid,
+        expected_revision: i64,
+        runner_id: Uuid,
+        agent_id: String,
+    },
+    SetTicketBlock {
+        operation_id: Uuid,
+        expected_revision: i64,
+        ticket_key: String,
+        blocked: bool,
+    },
+}
+
+impl Edit {
+    fn precondition(&self) -> (Uuid, i64) {
+        match self {
+            Self::ApproveRuntime {
+                operation_id,
+                expected_revision,
+                ..
+            }
+            | Self::RevokeRuntime {
+                operation_id,
+                expected_revision,
+                ..
+            }
+            | Self::SetTicketBlock {
+                operation_id,
+                expected_revision,
+                ..
+            } => (*operation_id, *expected_revision),
+        }
+    }
 }
 
 pub fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,
-        "required":["operationId","expectedRevision","nativeAllowed"],
-        "properties":{"operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer","minimum":0},
-        "agentId":{"type":"string"},"ticketKey":{"type":"string"},"instance":{"type":"boolean"},"nativeAllowed":{"type":"boolean"},
-        "files":{"enum":["off","read_only","read_write"]},"web":{"enum":["off","allowlist","public_web"]},
-        "shell":{"enum":["off","allowlisted","sandboxed"]},"hosts":{"type":"array","items":{"type":"string"}},
-        "commands":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}})
+    let edit = |kind: &str, fields: &[(&str, Value)]| {
+        let mut properties = serde_json::Map::from_iter([
+            ("kind".to_owned(), json!({"const":kind})),
+            (
+                "operationId".to_owned(),
+                json!({"type":"string","format":"uuid"}),
+            ),
+            (
+                "expectedRevision".to_owned(),
+                json!({"type":"integer","minimum":0}),
+            ),
+        ]);
+        properties.extend(fields.iter().cloned().map(|(k, v)| (k.to_owned(), v)));
+        let required = properties.keys().collect::<Vec<_>>();
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    };
+    let runner = ("runnerId", json!({"type":"string","format":"uuid"}));
+    let agent = ("agentId", json!({"type":"string"}));
+    json!({"type":"object","oneOf":[
+        edit("approveRuntime", &[
+            runner.clone(), agent.clone(),
+            ("harness", json!({"enum":["claude","codex"]})),
+            ("mode", json!({"const":"native_networked"}))
+        ]),
+        edit("revokeRuntime", &[runner, agent]),
+        edit("setTicketBlock", &[("ticketKey",json!({"type":"string"})),("blocked",json!({"type":"boolean"}))])
+    ]})
 }
 
 async fn revision(db: &mut SqliteConnection) -> Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM change_log WHERE kind IN ('tool_policy.insert','tool_policy.update','tool_policy.saved')",
+        "SELECT count(*) FROM change_log WHERE kind IN ('runtime_authorization.insert','runtime_authorization.update',
+         'runtime_authorization.enrollment','runtime_ticket_block.set','runtime_ticket_block.clear')",
     )
     .fetch_one(db)
     .await?)
@@ -209,30 +335,19 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
     providers::owner(p)?;
     let mut tx = pool.begin().await?;
     let revision = revision(&mut tx).await?;
-    let mut policies = Vec::new();
-    let mut ceiling = None;
-    for (agent, ticket, policy, native_allowed) in
-        sqlx::query_as::<_, (Option<String>, Option<String>, Stored<Policy>, bool)>(
-            "SELECT agent_id,ticket_key,policy,native_allowed FROM tool_policies ORDER BY id",
-        )
-        .fetch_all(&mut *tx)
-        .await?
-    {
-        policy.validate().map_err(|_| Error("corrupt-settings"))?;
-        let mut row = json!(policy.0);
-        row["nativeAllowed"] = json!(native_allowed);
-        if let Some(id) = agent {
-            row["agentId"] = json!(id);
-        } else if let Some(key) = ticket {
-            row["ticketKey"] = json!(key);
-        } else {
-            ceiling = Some(row);
-            continue;
-        }
-        policies.push(row);
-    }
+    let authorizations = sqlx::query_as::<_, AuthorizationRow>(
+        "SELECT runner_id,agent_id,harness,mode,version,approved
+         FROM runtime_authorizations ORDER BY runner_id,agent_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let blocked_tickets = sqlx::query_scalar::<_, String>(
+        "SELECT ticket_key FROM runtime_ticket_blocks ORDER BY ticket_key",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     Ok(
-        json!({"revision":revision,"policies":policies,"instance":ceiling.ok_or(Error("corrupt-settings"))?}),
+        json!({"revision":revision,"authorizations":authorizations,"blockedTickets":blocked_tickets}),
     )
 }
 
@@ -242,14 +357,23 @@ pub async fn write(
     operation: &Operation,
     input: Edit,
 ) -> Result<Value> {
-    let op = input.operation_id.to_string();
-    let owner=providers::owner(p).inspect_err(|e|{
-        if let Principal::Agent {agent_id,..}=p{
-            runtime_event!(operation,tracing::Level::WARN,event="tool.policy",operationId=%op,principalKind="agent",principalId=%agent_id,ownerId=%p.owner_id(),outcome="denied",reason=e.0);
+    let (operation_id, expected) = input.precondition();
+    let op = operation_id.to_string();
+    let owner = providers::owner(p).inspect_err(|e| {
+        if let Principal::Agent { agent_id, .. } = p {
+            runtime_event!(operation,tracing::Level::WARN,event="tool.policy",operationId=%op,
+                principalKind="agent",principalId=%agent_id,ownerId=%p.owner_id(),outcome="denied",reason=e.0);
         }
     })?;
     let intent = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM owners WHERE owner_id=?)")
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(Error("owner-required"));
+    }
     if let Some((previous, status, rev)) = sqlx::query_as::<_, (Vec<u8>, String, i64)>(
         "SELECT intent,status,revision FROM provider_writes WHERE operation_id=?",
     )
@@ -269,57 +393,141 @@ pub async fn write(
     if state.paused {
         return Err(Error("paused"));
     }
-    let rev = revision(&mut tx).await?;
-    if rev != input.expected_revision {
+    let prior = revision(&mut tx).await?;
+    if prior != expected {
         return Err(Error("stale-revision"));
     }
-    let policy = Policy {
-        files: input.files,
-        web: input.web,
-        hosts: input.hosts,
-        shell: input.shell,
-        commands: input.commands,
-    };
-    policy.validate()?;
-    let native_allowed = input
-        .native_allowed
-        .ok_or(Error("native-review-required"))?;
-    if policy.workspace() || policy.web != Web::Off {
-        return Err(Error("native-review-required"));
-    }
-    let id = match (&input.agent_id, &input.ticket_key, input.instance) {
-        (Some(agent), None, false)
-            if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)")
-                .bind(agent)
+
+    // A changed runtime decision replaces the version, not the active attempt's pin.
+    // All matching live attempts are fenced inside the same write transaction.
+    let (runner, agent, ticket, granting, reason) = match input {
+        Edit::ApproveRuntime {
+            runner_id,
+            agent_id,
+            harness,
+            mode,
+            ..
+        } => {
+            let runner = runner_id.to_string();
+            if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?)")
+                .bind(&agent_id)
                 .fetch_one(&mut *tx)
-                .await? =>
-        {
-            format!("agent:{agent}")
+                .await?
+            {
+                return Err(Error("not-found"));
+            }
+            let updated = sqlx::query(
+                "INSERT INTO runtime_authorizations(runner_id,agent_id,installation_id,owner_id,enrollment_digest,harness,mode,version,approved)
+                 SELECT id,?1,?2,?3,token_digest,harness,?4,1,1 FROM remote_runners
+                 WHERE id=?5 AND harness=?6 AND token_digest IS NOT NULL AND compatible AND workspace AND shell
+                   AND instance IS NOT NULL AND epoch>0 AND lease_until>unixepoch()
+                 ON CONFLICT(runner_id,agent_id) DO UPDATE SET installation_id=excluded.installation_id,
+                    owner_id=excluded.owner_id,enrollment_digest=excluded.enrollment_digest,harness=excluded.harness,
+                    mode=excluded.mode,version=runtime_authorizations.version+1,approved=1",
+            )
+            .bind(&agent_id)
+            .bind(&state.installation_id)
+            .bind(owner)
+            .bind(mode)
+            .bind(&runner)
+            .bind(harness)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated != 1 {
+                return Err(Error("runtime-worker-not-ready"));
+            }
+            (
+                Some(runner),
+                Some(agent_id),
+                None,
+                true,
+                "runtime-approval-changed",
+            )
         }
-        (None, Some(key), false)
-            if sqlx::query_scalar::<_, bool>(
+        Edit::RevokeRuntime {
+            runner_id,
+            agent_id,
+            ..
+        } => {
+            let runner = runner_id.to_string();
+            let updated = sqlx::query(
+                "UPDATE runtime_authorizations SET approved=0,version=version+1
+                 WHERE runner_id=? AND agent_id=? AND installation_id=? AND owner_id=? AND approved",
+            )
+            .bind(&runner)
+            .bind(&agent_id)
+            .bind(&state.installation_id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated != 1 {
+                return Err(Error("not-found"));
+            }
+            (
+                Some(runner),
+                Some(agent_id),
+                None,
+                false,
+                "runtime-approval-revoked",
+            )
+        }
+        Edit::SetTicketBlock {
+            ticket_key,
+            blocked,
+            ..
+        } => {
+            if !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM tickets WHERE ticket_key=?)",
             )
-            .bind(key)
+            .bind(&ticket_key)
             .fetch_one(&mut *tx)
-            .await? =>
-        {
-            format!("ticket:{key}")
+            .await?
+            {
+                return Err(Error("not-found"));
+            }
+            sqlx::query(if blocked {
+                "INSERT INTO runtime_ticket_blocks(ticket_key) VALUES(?) ON CONFLICT(ticket_key) DO NOTHING"
+            } else {
+                "DELETE FROM runtime_ticket_blocks WHERE ticket_key=?"
+            })
+            .bind(&ticket_key)
+            .execute(&mut *tx)
+            .await?;
+            (
+                None,
+                None,
+                Some(ticket_key),
+                !blocked,
+                if blocked {
+                    "restricted-ticket"
+                } else {
+                    "restriction-cleared"
+                },
+            )
         }
-        (None, None, true) => "instance".to_owned(),
-        _ => return Err(Error("invalid-input")),
     };
-    sqlx::query("INSERT INTO tool_policies(id,agent_id,ticket_key,policy,native_allowed) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy,native_allowed=excluded.native_allowed")
-        .bind(&id).bind(&input.agent_id).bind(&input.ticket_key).bind(sqlx::types::Json(&policy)).bind(native_allowed).execute(&mut *tx).await?;
-    let mut cancelled = Vec::new();
-    if !native_allowed {
-        cancelled = sqlx::query_scalar("UPDATE runtime_attempts SET lease_until=min(lease_until,unixepoch()), status='cancelling', reason='native-revoked', token_digest=NULL, cancel_generation=cancel_generation+1
-          WHERE status IN ('starting','running') AND (? OR agent_id=? OR ticket_key=?) RETURNING id")
-          .bind(input.instance).bind(&input.agent_id).bind(&input.ticket_key).fetch_all(&mut *tx).await?;
-    }
+    let cancelled = if ticket.is_none() || !granting {
+        sqlx::query_scalar(
+            "UPDATE runtime_attempts SET lease_until=min(lease_until,unixepoch()), status='cancelling',
+             reason=?1,token_digest=NULL,cancel_generation=cancel_generation+1
+             WHERE status IN ('starting','running') AND ((runner_id=?2 AND agent_id=?3) OR ticket_key=?4)
+             RETURNING id",
+        )
+        .bind(reason)
+        .bind(&runner)
+        .bind(&agent)
+        .bind(&ticket)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let rev = revision(&mut tx).await?;
     sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
         .bind(&op)
-        .bind(rev + 1)
+        .bind(rev)
         .bind(intent)
         .execute(&mut *tx)
         .await?;
@@ -327,21 +535,56 @@ pub async fn write(
     if !cancelled.is_empty() {
         crate::workers::release_relays(cancelled);
     }
-    runtime_event!(operation,tracing::Level::INFO,event="tool.policy",operationId=%op,ownerId=%owner,companyId=%state.company_id,policyId=%id,
-        expectedRevision=rev,resultingRevision=rev+1,policyMode="native",grant=native_allowed,outcome="committed",committed=true);
-    Ok(json!({"operationId":op,"revision":rev+1}))
+    runtime_event!(operation,tracing::Level::INFO,event="tool.policy",operationId=%op,ownerId=%owner,companyId=%state.company_id,
+        runnerId=runner.as_deref(),agentId=agent.as_deref(),ticketKey=ticket.as_deref(),
+        expectedRevision=prior,resultingRevision=rev,policyMode="native_networked",grant=granting,reason,outcome="committed",committed=true);
+    Ok(json!({"operationId":op,"revision":rev}))
 }
 
-pub async fn native_allowed(db: &mut SqliteConnection, agent: &str, ticket: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tool_policies WHERE id='instance' AND native_allowed)
-        AND EXISTS(SELECT 1 FROM tool_policies WHERE agent_id=? AND native_allowed)
-        AND NOT EXISTS(SELECT 1 FROM tool_policies WHERE ticket_key=? AND NOT native_allowed)",
+pub async fn ticket_blocked(db: &mut SqliteConnection, ticket: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runtime_ticket_blocks WHERE ticket_key=?)")
+            .bind(ticket)
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+// Used under the existing live-lease check when revalidating an attempt. The
+// view matches the exact current enrollment, owner, installation and harness.
+pub(crate) async fn runtime_authority(
+    db: &mut SqliteConnection,
+    agent: &str,
+    ticket: &str,
+    runner: &str,
+    harness: Harness,
+) -> Result<RuntimeAuthority> {
+    if ticket_blocked(db, ticket).await? {
+        return Err(Error("restricted-ticket"));
+    }
+    sqlx::query_as(
+        "SELECT version,harness,mode FROM authorized_runtime_workers
+         WHERE agent_id=? AND runner_id=? AND harness=?",
     )
     .bind(agent)
-    .bind(ticket)
-    .fetch_one(db)
-    .await?)
+    .bind(runner)
+    .bind(harness)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error("runtime-approval-required"))
+}
+
+pub async fn authorize_runtime(
+    db: &mut SqliteConnection,
+    agent: &str,
+    ticket: &str,
+    worker: &Worker,
+    harness: Harness,
+) -> Result<RuntimeAuthority> {
+    if !worker.live(db).await? {
+        return Err(Error("runner-expired"));
+    }
+    runtime_authority(db, agent, ticket, &worker.id, harness).await
 }
 
 pub async fn snapshot(

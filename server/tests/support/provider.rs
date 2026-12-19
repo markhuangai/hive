@@ -27,6 +27,17 @@ impl Runner {
         self.1.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     }
+    #[allow(dead_code)]
+    pub fn relay(&mut self, state: &str) {
+        assert!(matches!(state, "pause" | "start"));
+        writeln!(
+            self.0.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"testRelay":state})
+        )
+        .unwrap();
+        assert_eq!(self.read()["relay"], state);
+    }
     pub fn environment(&mut self, state: &Value, id: Uuid, version: i64) -> Value {
         let op = Uuid::new_v4();
         let context = json!({"purpose":"session-environment","vaultId":state["vaultId"],"companyId":state["companyId"],"recoveryKeyId":state["recoveryKeyId"],"secretId":id,"operationId":op,"privateOwner":null,"version":version});

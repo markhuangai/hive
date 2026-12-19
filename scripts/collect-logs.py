@@ -9,12 +9,13 @@ import os
 from pathlib import Path
 import stat
 import sys
+from uuid import UUID
 
 FIELDS = {
     "upstreamRequestId", "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
     "compatible", "toolCount", "hiveToolCount", "streamStage", "reapedCount",
     "bindingId", "bindingVersion", "grantRevision", "modelCount", "page", "protocol",
-    "cliVersion", "buildRevision", "protocolVersion", "occupied", "quarantined",
+    "cliVersion", "buildRevision", "expectedBuildRevision", "protocolVersion", "occupied", "quarantined",
     "physicalSlot", "previous", "freeCount",
     "limitBytes", "attemptCount", "callCount", "attemptIds", "callPairs", "omittedAttempts",
     "omittedCalls", "runnerAvailable",
@@ -49,10 +50,15 @@ FIELDS = {
     "prefixSegments", "omittedSegments", "authType", "keySource", "cursorPosition",
     "dispatched", "modelPart", "modelParts", "modelData", "omissionReason", "changedFields",
     "omittedModelCount", "pageTimeoutMs", "overallTimeoutMs", "pageLimit",
+    "startMode", "requiredRunner", "observedRunner", "actionOccurrence", "nextAction",
+    "occupiedSlots", "reservedSlots", "quarantinedSlots", "modeRevision", "parentSelectionId",
 }
 
 
 def validate_discovery(event):
+    omitted = event.get("omittedModelCount", 0)
+    if type(omitted) is not int or not 0 <= omitted <= 4096:
+        raise ValueError("Invalid omitted provider model count")
     if not {"modelPart", "modelParts", "modelData"} & event.keys():
         return
     if event.get("event") not in ("provider.discovery", "config.save") or any(
@@ -65,7 +71,7 @@ def validate_discovery(event):
         raise ValueError("Invalid provider model part count")
     if "modelPart" not in event and "modelData" not in event:
         count = event.get("modelCount")
-        if type(count) is not int or not parts <= count <= 4096 or (count > 0) != (parts > 0):
+        if type(count) is not int or not parts <= count <= 4096 - omitted or (count > 0) != (parts > 0):
             raise ValueError("Invalid provider model count")
         return
     part, data = event.get("modelPart"), event.get("modelData")
@@ -78,13 +84,60 @@ def validate_discovery(event):
     except json.JSONDecodeError:
         raise ValueError("Invalid provider model data") from None
     levels = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-    if not isinstance(models, list) or not models or not all(
-        isinstance(model, list) and len(model) == 2
-        and isinstance(model[0], str) and 1 <= len(model[0].encode("utf-8")) <= 200
-        and isinstance(model[1], list) and all(isinstance(level, str) and level in levels for level in model[1])
-        for model in models
-    ):
+    declarations = {"omitted", "explicit", "refused", "malformed"}
+    sources = {"provider", "known-model", "unknown-model", "needs-refresh"}
+
+    def valid_levels(items):
+        return (isinstance(items, list) and len(items) <= len(levels)
+                and all(isinstance(level, str) and level in levels for level in items)
+                and len(items) == len(set(items)))
+
+    def valid_model(model):
+        if (not isinstance(model, list) or len(model) not in (2, 5)
+                or not isinstance(model[0], str) or not 1 <= len(model[0].encode("utf-8")) <= 200
+                or not all(c.isascii() and (c.isalnum() or c in "-_.:/@") for c in model[0])
+                or not valid_levels(model[1])):
+            return False
+        if len(model) == 2:
+            return True
+        return (isinstance(model[2], str) and model[2] in declarations
+                and isinstance(model[3], str) and model[3] in sources
+                and valid_levels(model[4]))
+
+    if not isinstance(models, list) or not models or not all(map(valid_model, models)):
         raise ValueError("Invalid provider model data")
+
+
+def validate_workflow(event):
+    if "startMode" in event and event["startMode"] not in ("automatic", "manual"):
+        raise ValueError("Invalid workflow mode")
+    if "requiredRunner" in event and event["requiredRunner"] not in (None, "Claude Code", "Codex"):
+        raise ValueError("Invalid workflow runner")
+    if "observedRunner" in event and event["observedRunner"] not in (None, "Claude Code", "Codex"):
+        raise ValueError("Invalid observed runner")
+    build = event.get("expectedBuildRevision")
+    if build is not None and (not isinstance(build, str) or not 1 <= len(build) <= 128
+            or any(not (c.isascii() and (c.isalnum() or c in ".-+")) for c in build)):
+        raise ValueError("Invalid expected build revision")
+    if "actionOccurrence" in event and event["actionOccurrence"] is not None:
+        v = event["actionOccurrence"]
+        if (not isinstance(v, str) or len(v) != 32
+                or any(c not in "0123456789abcdef" for c in v)):
+            raise ValueError("Invalid workflow occurrence")
+    if event.get("nextAction") not in (None, "save-provider", "enable-automation", "finish-recovery",
+            "wait-for-answer", "wait-for-settings", "review-binding", "review-restriction",
+            "select-start", "connect-runner", "connect-assigned-runner", "wait-for-capacity",
+            "review-runtime-authorization", "restore-relay", "wait-for-ticket", "reply-if-needed",
+            "review-attempt", "resolve-uncertainty", "retry-attempt", "wait-for-worker", "none"):
+        raise ValueError("Invalid workflow next action")
+    for field in ("occupiedSlots", "reservedSlots", "quarantinedSlots", "modeRevision"):
+        if event.get(field) is not None and (type(event[field]) is not int or not 0 <= event[field] <=
+                (9007199254740991 if field == "modeRevision" else 256)):
+            raise ValueError("Invalid workflow count")
+    if event.get("parentSelectionId") is not None:
+        operation = event["parentSelectionId"]
+        if not isinstance(operation, str) or str(UUID(operation)) != operation:
+            raise ValueError("Invalid workflow selection operation")
 
 
 def incomplete_model_captures(events):
@@ -157,6 +210,7 @@ def main():
             ):
                 raise ValueError("Invalid diagnostic record")
             validate_discovery(event)
+            validate_workflow(event)
         instances = {}
         for event in events:
             if "sequence" in event:
@@ -191,6 +245,7 @@ def main():
         if unknown:
             raise ValueError(f"Unsupported diagnostic fields {sorted(unknown)}")
         validate_discovery(event)
+        validate_workflow(event)
         logger.info(json.dumps(event, separators=(",", ":")))
     handler.close()
 

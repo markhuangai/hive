@@ -31,3 +31,9 @@ Only the submitting respondent and authorized direct reviewer can read a Questio
 ## Recovery
 
 Stop the service and back up the entire data directory before upgrading. If migration fails, keep the database for forward repair or restore a complete backup and matching binary while stopped. Restoring loses later writes. Never downgrade a live database.
+
+## Start mode and occurrence
+
+An agent has one revisioned **Automatic / Manual** setting, independently of a binding. The owner can select any ready Manual assignment, review, clarification or dispatch without being forced to start the oldest unselected action. A selection is an idempotent receipt for that exact occurrence, not a claim, execution slot, authorization or result. Claim or retained-turn reservation consumes it in the same transaction. Failed transactions preserve it.
+
+Before ranking in either scheduler branch or HTTP/MCP pickup, exclude unselected Manual work. No ordinary restart discards a still-current choice. Changing the mode does not interrupt active work. Reroute, blocking, denying, replacing, cancelling or recovery pause invalidates the affected choices. Explicit **Retry** targets the next generation of the already checked claim; **Resolve** and **Cancel** never start a new generation.

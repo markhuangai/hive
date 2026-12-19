@@ -12,7 +12,7 @@ import {
 runtimeTest(
   'Responses uses the selected destination, commits once through scoped MCP and survives restart',
   async ({ page, live, runner }) => {
-    await company(page, live);
+    const c = await company(page, live);
     await page.goto(live.url);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await createShared(page, runner);
@@ -43,10 +43,10 @@ runtimeTest(
         },
       },
     ]);
-    await enrollNative(page, live, runner, 'codex');
+    const runnerId = await enrollNative(page, live, runner, 'codex');
     await profile(page, 'Rowan');
     await page.getByLabel('CLI harness').selectOption('codex');
-    await approveNative(page);
+    await approveNative(page, live, runnerId, c.ids.Rowan, 'codex');
     await page.getByLabel('Saved connection').selectOption({ label: 'Gateway' });
     await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
     await page.getByLabel('Model ID').fill('custom-model');

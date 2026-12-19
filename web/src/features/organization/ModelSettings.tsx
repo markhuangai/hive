@@ -2,6 +2,8 @@ import { useState, type SubmitEvent } from 'react';
 import { z } from 'zod';
 import { request, AccessFailure } from '../../live/api';
 import { explain } from '../../live/controls';
+import { useCatalogDraft } from './useCatalogDraft';
+import { DraftReview } from './DraftReview';
 import {
   Levels,
   Preview,
@@ -40,7 +42,11 @@ function Rates({ rates }: { rates: RateSheet }) {
 function PriceEditor({ connection, catalog, save, model }: Props & { model: string }) {
   const saved = catalog.prices.find((p) => p.connectionId === connection.id && p.model === model);
   const existing = saved?.catalog;
-  const [preview, setPreview] = useState<z.infer<typeof Preview>>();
+  const [lookupResult, setPreview] = useState<{
+    value: z.infer<typeof Preview>;
+    revision: number;
+  }>();
+  const preview = lookupResult?.revision === catalog.revision ? lookupResult.value : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [provider, setProvider] = useState(existing?.catalogProvider ?? '');
@@ -51,14 +57,13 @@ function PriceEditor({ connection, catalog, save, model }: Props & { model: stri
     setBusy(true);
     setError('');
     try {
-      setPreview(
-        await request('/api/providers/pricing', Preview, {
-          connectionId: connection.id,
-          model,
-          catalogProvider: provider.trim(),
-          catalogModel: catalogModel.trim(),
-        }),
-      );
+      const value = await request('/api/providers/pricing', Preview, {
+        connectionId: connection.id,
+        model,
+        catalogProvider: provider.trim(),
+        catalogModel: catalogModel.trim(),
+      });
+      setPreview({ value, revision: catalog.revision });
     } catch (err) {
       setError(
         err instanceof AccessFailure ? explain(err.code) : 'Could not load catalog pricing.',
@@ -210,8 +215,22 @@ function PriceEditor({ connection, catalog, save, model }: Props & { model: stri
 
 export function ModelSettings({ connection, catalog, save }: Props) {
   const [mode, setMode] = useState<'price' | 'support'>();
-  const [wireId, setWireId] = useState('');
-  const model = wireId.trim();
+  const draft = useCatalogDraft(
+    { wireId: '', destination: connection.destinationRevision },
+    catalog.revision,
+  );
+  const model = draft.value.wireId.trim();
+  const wrongDestination = draft.value.destination !== connection.destinationRevision;
+  function close() {
+    setMode(undefined);
+    draft.discard();
+  }
+  const persist: SaveProvider = async (change) => {
+    if (draft.stale || wrongDestination) return false;
+    const done = await save(change, draft.revision);
+    if (done) close();
+    return done;
+  };
   const supports = catalog.capabilities.filter((r) => r.connectionId === connection.id);
   const declared = supports.find((item) => item.model === model);
   const prices = catalog.prices.filter((p) => p.connectionId === connection.id);
@@ -220,7 +239,7 @@ export function ModelSettings({ connection, catalog, save }: Props) {
   function support(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget).getAll('levels');
-    void save({
+    void persist({
       kind: 'support',
       connectionId: connection.id,
       model,
@@ -239,7 +258,11 @@ export function ModelSettings({ connection, catalog, save }: Props) {
           className="btn btn-sm"
           type="button"
           onClick={() => {
-            setMode(mode === 'support' ? undefined : 'support');
+            if (mode === 'support') close();
+            else {
+              draft.discard();
+              setMode('support');
+            }
           }}
         >
           Model support for {connection.name}
@@ -249,7 +272,11 @@ export function ModelSettings({ connection, catalog, save }: Props) {
             className="btn btn-sm"
             type="button"
             onClick={() => {
-              setMode(mode === 'price' ? undefined : 'price');
+              if (mode === 'price') close();
+              else {
+                draft.discard();
+                setMode('price');
+              }
             }}
           >
             Model pricing for {connection.name}
@@ -258,62 +285,73 @@ export function ModelSettings({ connection, catalog, save }: Props) {
       </div>
       {mode && (
         <section className="agent-form">
-          <label className="field">
-            Model ID or alias
-            <input
-              list={'models-' + connection.id}
-              value={wireId}
-              maxLength={200}
-              onChange={(e) => {
-                setWireId(e.target.value);
+          {(draft.stale || wrongDestination) && (
+            <DraftReview
+              unavailable={wrongDestination}
+              review={() => {
+                draft.review();
               }}
+              discard={close}
             />
-          </label>
-          <datalist id={'models-' + connection.id}>
-            {Array.from(models).map((m) => (
-              <option value={m} key={m} />
-            ))}
-          </datalist>
-          {mode === 'price' ? (
-            <PriceEditor
-              key={model}
-              connection={connection}
-              catalog={catalog}
-              save={save}
-              model={model}
-            />
-          ) : (
-            <form className="agent-form" key={model} onSubmit={support}>
-              <strong>Supported thinking levels</strong>
-              {declared?.verified ? (
-                <small>Verified by the provider. Refresh from Agent Detail.</small>
-              ) : (
-                <small>
-                  Declare only levels supported by this exact model and destination. Leave all
-                  unchecked for Provider default only.
-                </small>
-              )}
-              <div className="provider-actions">
-                {options.map((level) => (
-                  <label key={level} className="checkbox-field">
-                    <input
-                      disabled={!model || declared?.verified}
-                      name="levels"
-                      value={level}
-                      type="checkbox"
-                      defaultChecked={declared?.levels.includes(level)}
-                    />
-                    <span>{level}</span>
-                  </label>
-                ))}
-              </div>
-              <div className="provider-actions">
-                <button className="btn btn-primary" disabled={!model || declared?.verified}>
-                  Save model support
-                </button>
-              </div>
-            </form>
           )}
+          <fieldset className="settings-fieldset" disabled={draft.stale || wrongDestination}>
+            <label className="field">
+              Model ID or alias
+              <input
+                list={'models-' + connection.id}
+                value={draft.value.wireId}
+                maxLength={200}
+                onChange={(e) => {
+                  draft.change({ wireId: e.target.value });
+                }}
+              />
+            </label>
+            <datalist id={'models-' + connection.id}>
+              {Array.from(models).map((m) => (
+                <option value={m} key={m} />
+              ))}
+            </datalist>
+            {mode === 'price' ? (
+              <PriceEditor
+                key={model}
+                connection={connection}
+                catalog={catalog}
+                save={persist}
+                model={model}
+              />
+            ) : (
+              <form className="agent-form" key={model} onSubmit={support}>
+                <strong>Supported thinking levels</strong>
+                {declared?.verified ? (
+                  <small>Verified by the provider. Refresh from Agent Detail.</small>
+                ) : (
+                  <small>
+                    Declare only levels supported by this exact model and destination. Leave all
+                    unchecked for Provider default only.
+                  </small>
+                )}
+                <div className="provider-actions">
+                  {options.map((level) => (
+                    <label key={level} className="checkbox-field">
+                      <input
+                        disabled={!model || declared?.verified}
+                        name="levels"
+                        value={level}
+                        type="checkbox"
+                        defaultChecked={declared?.levels.includes(level)}
+                      />
+                      <span>{level}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="provider-actions">
+                  <button className="btn btn-primary" disabled={!model || declared?.verified}>
+                    Save model support
+                  </button>
+                </div>
+              </form>
+            )}
+          </fieldset>
         </section>
       )}
     </>

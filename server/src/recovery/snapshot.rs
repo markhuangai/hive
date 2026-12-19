@@ -260,6 +260,23 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
     sqlx::query("UPDATE runtime_attempts SET token_digest=NULL WHERE token_digest IS NOT NULL")
         .execute(&mut *tx)
         .await?;
+    // A pre-recovery Retry is historical intent, not permission to run after
+    // reconciling. Keep its exact claim and generation for a fresh owner decision.
+    sqlx::query(
+        "UPDATE runtime_attempts SET status='resolved',reason='recovery-retry-held',
+         token_digest=NULL,cancel_generation=cancel_generation+1
+         WHERE status='retry'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // A restored installation never inherits usable runtime consent or pending Starts.
+    // Clear these even if the pause is repeated on an already-paused source.
+    sqlx::query("UPDATE runtime_authorizations SET approved=0,version=version+1 WHERE approved")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM manual_starts")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE provider_writes SET status='cancelled' WHERE status='pending'")
         .execute(&mut *tx)
         .await?;
@@ -268,12 +285,27 @@ pub(super) async fn pause(tx: &mut sqlx::SqliteConnection) -> Result<u64> {
     sqlx::query("UPDATE portable_bindings SET enabled=0 WHERE enabled")
         .execute(&mut *tx)
         .await?;
+    // A snapshot's focused selection may predate a later full discovery. Do
+    // not carry that extra positive hint into recovery review or authorization.
+    sqlx::query("UPDATE portable_providers SET selected_models='[]' WHERE selected_models<>'[]'")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM environment_grants")
         .execute(&mut *tx)
         .await?;
+    // A revoked enrollment in a previously written schema-11 source may still
+    // carry its last observation. It was never authority; clear it without
+    // rotating an already-revoked epoch or counting it as a revoked credential.
+    sqlx::query(
+        "UPDATE remote_runners SET observed_until=0,observed_active='[]'
+        WHERE token_digest IS NULL AND (observed_until<>0 OR observed_active<>'[]')",
+    )
+    .execute(&mut *tx)
+    .await?;
     let mut invalidated = 0;
     for statement in [
-        "UPDATE remote_runners SET token_digest=NULL,instance=NULL,epoch=epoch+1,lease_until=0 WHERE token_digest IS NOT NULL",
+        "UPDATE remote_runners SET token_digest=NULL,instance=NULL,epoch=epoch+1,lease_until=0,
+            observed_until=0,observed_active='[]' WHERE token_digest IS NOT NULL",
         "DELETE FROM tower_sessions",
         "DELETE FROM enrollment_codes",
         "UPDATE credentials SET revoked_at=unixepoch() WHERE revoked_at IS NULL",
@@ -358,4 +390,74 @@ pub(super) async fn restore(path: &Path, input: &Snapshot, op: &Operation) -> Re
         json!({"installationId":installation,"snapshotId":m.snapshot_id,"paused":true,"pendingAttempts":m.pending_attempts})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_scrubs_only_focused_portable_presence_evidence() {
+        let data = tempfile::tempdir().unwrap();
+        let pool = db::open(data.path()).await.unwrap();
+        SqliteStore::new(pool.clone()).migrate().await.unwrap();
+        let id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO portable_store(singleton,document_hash) VALUES(1,?)")
+            .bind(vec![0u8; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,destination_revision,protocol)
+            VALUES(?,'fixture','claude','http://127.0.0.1:9',1,1,1,'messages')")
+            .bind(&id).execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO portable_providers(connection_id,verifier,auth,allowed,discovered,selected_models)
+            VALUES(?,?,'x-api-key','["listed","focused"]','["listed"]','["focused"]')"#)
+            .bind(&id).bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO model_capabilities(connection_id,destination_revision,model,levels,verified)
+            VALUES(?,1,'focused','["high"]',1)"#)
+            .bind(&id).execute(&pool).await.unwrap();
+
+        let models = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT model FROM eligible_models WHERE connection_id=? ORDER BY model",
+            )
+            .bind(&id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(models().await, ["focused", "listed"]);
+        assert!(
+            sqlx::query(include_str!("invalid.sql"))
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut tx = pool.begin().await.unwrap();
+        pause(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(models().await, ["listed"]);
+        let (allowed, discovered, selected): (String, String, String) = sqlx::query_as(
+            "SELECT allowed,discovered,selected_models FROM portable_providers WHERE connection_id=?"
+        ).bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(allowed, r#"["listed","focused"]"#);
+        assert_eq!(discovered, r#"["listed"]"#);
+        assert_eq!(selected, "[]");
+        let corroboration: String = sqlx::query_scalar(
+            "SELECT levels FROM model_capabilities WHERE connection_id=? AND model='focused'",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(corroboration, r#"["high"]"#);
+        assert!(
+            sqlx::query(include_str!("invalid.sql"))
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

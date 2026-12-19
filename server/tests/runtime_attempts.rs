@@ -1,3 +1,5 @@
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
@@ -92,7 +94,8 @@ async fn upgrade_from(version: i64) {
     INSERT INTO tickets SELECT * FROM original.tickets;
     INSERT INTO ticket_messages SELECT * FROM original.ticket_messages;
     INSERT INTO ticket_activity SELECT * FROM original.ticket_activity;
-    INSERT INTO ticket_actions SELECT * FROM original.ticket_actions;
+    INSERT INTO ticket_actions(id,ticket_id,actor,kind,ready_ms,paused,attempt_id,slot,claimed_ms)
+      SELECT id,ticket_id,actor,kind,ready_ms,paused,attempt_id,slot,claimed_ms FROM original.ticket_actions;
     INSERT INTO ticket_receipts SELECT * FROM original.ticket_receipts;
  ",
     )
@@ -205,9 +208,10 @@ async fn upgrade_from(version: i64) {
                 2,
             ),
             (
-                "SELECT count(*) FROM tool_policies WHERE NOT native_allowed AND json_extract(policy,'$.shell')='off'",
+                "SELECT count(*) FROM tool_policies WHERE json_extract(policy,'$.shell')='off'",
                 3,
             ),
+            ("SELECT count(*) FROM authorized_runtime_workers", 0),
             (
                 "SELECT count(*) FROM remote_runners WHERE instance IS NULL AND capacity=0 AND NOT compatible AND epoch>1",
                 1,
@@ -296,6 +300,7 @@ struct Automation {
     _worker: native::Worker,
     _root: tempfile::TempDir,
     _relay: Runner,
+    runner_id: String,
 }
 
 async fn automation(
@@ -321,8 +326,6 @@ async fn automation(
     let key = Uuid::new_v4();
     let connection = Uuid::new_v4();
     let agent = &c.ids[who];
-    tool_policy(c, 0, json!({"instance":true,"nativeAllowed":true})).await;
-    tool_policy(c, 1, json!({"agentId":agent,"nativeAllowed":true})).await;
     for change in [
         runner.envelope(&initial, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":"openai","protocol":"responses","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
@@ -350,6 +353,8 @@ async fn automation(
         "codex",
         &codex,
     );
+    let runner_id = registration["id"].as_str().unwrap().to_owned();
+    runtime_authority::approve(c, &runner_id, agent, "codex").await;
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -362,6 +367,7 @@ async fn automation(
             _worker: worker,
             _root: root,
             _relay: runner,
+            runner_id,
         },
         pool,
         dir,
@@ -571,12 +577,6 @@ async fn manual_claim_races_enabled_scheduler_for_one_slot() {
     }
 }
 
-async fn tool_policy(c: &Company, revision: i64, mut edit: Value) {
-    edit["operationId"] = json!(Uuid::new_v4());
-    edit["expectedRevision"] = json!(revision);
-    assert_eq!(c.service.post("/api/tool-policy", edit).await.status(), 200);
-}
-
 #[tokio::test]
 async fn native_shell_cannot_submit_work_by_exiting_successfully() {
     let mut c = Company::new().await;
@@ -604,7 +604,7 @@ async fn native_shell_cannot_submit_work_by_exiting_successfully() {
 async fn withdrawing_native_permission_stops_a_held_request() {
     let mut c = Company::new().await;
     let key = c.assign("Ben").await;
-    let (_runner,_,dir)=automation(&mut c,"Ben",json!([{"hold":true,"tool":"ticket_submit","input":{"ticketKey":"$ticketKey","expectedAttemptId":"$claimId","operationId":"$operationId","result":"Late","evidence":[{"kind":"note","body":"Late"}]}}])).await;
+    let (runner,pool,dir)=automation(&mut c,"Ben",json!([{"hold":true,"tool":"ticket_submit","input":{"ticketKey":"$ticketKey","expectedAttemptId":"$claimId","operationId":"$operationId","result":"Late","evidence":[{"kind":"note","body":"Late"}]}}])).await;
     timeout(Duration::from_secs(20), async {
         while std::fs::metadata(dir.join("requests.jsonl")).unwrap().len() == 0 {
             sleep(Duration::from_millis(50)).await;
@@ -612,7 +612,11 @@ async fn withdrawing_native_permission_stops_a_held_request() {
     })
     .await
     .unwrap();
-    tool_policy(&c, 2, json!({"agentId":c.ids["Ben"],"nativeAllowed":false})).await;
+    runtime_authority::change(
+        &c,
+        json!({"kind":"revokeRuntime","runnerId":runner.runner_id,"agentId":c.ids["Ben"]}),
+    )
+    .await;
     let attempt = settled(&c).await;
     std::fs::write(dir.join("release"), "").unwrap();
     assert_eq!(attempt["status"], "cancelled");
@@ -622,6 +626,29 @@ async fn withdrawing_native_permission_stops_a_held_request() {
             .unwrap()
             .is_empty()
     );
+    // The authenticated fake relay is still listening, but neither read surface nor
+    // poll dispatch may treat its different recovery identity as this installation's.
+    assert_eq!(state(&c).await["runnerAvailable"], true);
+    sqlx::query("UPDATE hive_runtime SET recovery_key_id=?")
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state(&c).await["runnerAvailable"], false);
+    let history = c
+        .service
+        .client
+        .get(c.service.url(&format!("/api/runtime?ticketKey={key}")))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(history["runnerAvailable"], false);
+    assert_eq!(history["attempts"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -875,4 +902,568 @@ async fn relay_limits_require_reconciliation_when_usage_is_missing() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn hive_84_schema_ten_upgrade_preserves_explicit_native_stop_without_a_resave() {
+    // An actual schema-ten input, not a current database with its version counter changed.
+    // Take only the temporary company's identities; do not copy any ticket or runner.
+    let mut c = Company::new().await;
+    c.service.stop();
+    let destination = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(destination.path().join("hive.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run_to(10, &pool).await.unwrap();
+    sqlx::query("ATTACH DATABASE ? AS original")
+        .bind(
+            c.service
+                .directory
+                .path()
+                .join("hive.sqlite3")
+                .to_str()
+                .unwrap(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO owners SELECT singleton,owner_id,password_hash,created_at FROM original.owners;
+         INSERT INTO companies SELECT singleton,id,owner_id,name,root_agent_id,board_id,revision,
+             setup_operation_id,setup_company_name,setup_manager_name,created_at FROM original.companies;
+         INSERT INTO agents SELECT id,company_id,kind,name,manager_id,role,responsibilities,scale,
+             created_at FROM original.agents;
+         INSERT INTO boards SELECT id,company_id,owner_agent_id,team_name,prefix,created_at FROM original.boards;
+         INSERT INTO prefixes SELECT prefix,board_id,issued_at FROM original.prefixes;",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let key = Uuid::new_v4().to_string();
+    let connection = Uuid::new_v4().to_string();
+    let recovery = "ab".repeat(32);
+    sqlx::query("UPDATE hive_runtime SET recovery_key_id=? WHERE singleton=1")
+        .bind(&recovery)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_keys(id,name,version,revoked,ciphertext,operation_id,recovery_key_id)
+         VALUES(?,'Fixture',1,0,'unusable-test-envelope',?,?)",
+    )
+    .bind(&key)
+    .bind(Uuid::new_v4().to_string())
+    .bind(&recovery)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,
+            destination_revision,shared_key_id,protocol)
+         VALUES(?,'Fixture','claude','https://127.0.0.1:1',1,1,1,?,'messages')",
+    )
+    .bind(&connection)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO provider_approvals VALUES(?,?,1)")
+        .bind(&key)
+        .bind(&connection)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO model_prices(connection_id,destination_revision,model,revision,custom)
+         VALUES(?,1,'fixture-model',1,'{\"input\":1,\"output\":2}')",
+    )
+    .bind(&connection)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (name, enabled) in [("Rowan", true), ("Maya", false), ("Ben", true)] {
+        let agent = &c.ids[name];
+        sqlx::query("INSERT INTO provider_grants VALUES(?,?)")
+            .bind(&key)
+            .bind(agent)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_bindings(agent_id,connection_id,key_id,destination_revision,model,
+                max_turns,seconds,budget,enabled,levels,harness)
+             VALUES(?,?,?,1,'fixture-model',2,30,0.25,?,'[]','claude')",
+        )
+        .bind(agent)
+        .bind(&connection)
+        .bind(&key)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    // In schema ten the seeded installation row alone is not an owner action. Ben, unlike
+    // Rowan, has an explicit revocation with both the policy row and historic change-log entry.
+    sqlx::query(
+        "INSERT INTO tool_policies(id,agent_id,policy,native_allowed)
+         SELECT 'agent:'||?, ?, policy,1 FROM tool_policies WHERE id='instance'",
+    )
+    .bind(&c.ids["Ben"])
+    .bind(&c.ids["Ben"])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tool_policies SET native_allowed=0 WHERE agent_id=?")
+        .bind(&c.ids["Ben"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM change_log WHERE subject='agent:'||? AND kind='tool_policy.saved'",
+        )
+        .bind(&c.ids["Ben"])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    pool.close().await;
+    c.service.directory = destination;
+    c.service.restart().await;
+    c.service
+        .post("/api/sign-in", json!({"password":support::test_password()}))
+        .await
+        .error_for_status()
+        .unwrap();
+    let catalog = state(&c).await;
+    for (name, expected) in [("Rowan", true), ("Maya", false), ("Ben", false)] {
+        let binding = catalog["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|binding| binding["agentId"] == c.ids[name])
+            .expect("the upgrade must preserve the binding");
+        assert_eq!(
+            binding["enabled"].as_bool(),
+            Some(expected),
+            "schema-ten upgrade changed intent for {name}: untouched, already off, and explicitly revoked must remain distinct"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hive_84_manual_start_survives_restart_and_only_one_poll_can_claim_that_selection() {
+    let mut c = Company::new().await;
+    let older = c.assign("Ben").await;
+    let second = c.assign("Ben").await;
+    let agent = &c.ids["Ben"];
+    let mode_url = c.service.url(&format!("/api/agents/{agent}/start-mode"));
+    let mode_operation = Uuid::new_v4();
+    let mode_payload = json!({"operationId":mode_operation,"mode":"manual","expectedRevision":0});
+    for _ in 0..2 {
+        let response = c
+            .service
+            .client
+            .post(&mode_url)
+            .header("Origin", &c.service.base)
+            .header("x-operation-id", mode_operation.to_string())
+            .json(&mode_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<Value>().await.unwrap()["revision"], 1);
+    }
+    let work = c.get("Owner", &format!("work/{agent}")).await;
+    assert!(work["next"].is_null());
+    assert!(work["queue"].as_array().unwrap().is_empty());
+    assert_eq!(work["manual"].as_array().unwrap().len(), 2);
+    let selected = &work["manual"][1];
+    assert_eq!(selected["key"], second);
+    let operation = Uuid::new_v4();
+    let start = json!({"operationId":operation,"agentId":agent,"actionId":selected["actionId"],
+        "actionKind":selected["actionKind"],"occurrence":selected["start"]["occurrence"],
+        "expectedModeRevision":selected["start"]["expectedModeRevision"],
+        "expectedGeneration":selected["start"]["expectedGeneration"],
+        "expectedClaimId":selected["start"]["expectedClaimId"]});
+    let path = format!("/{second}/start");
+    c.call("Ben", &path, start.clone(), 403).await;
+    assert_eq!(
+        c.call("Owner", &path, start.clone(), 200).await["outcome"],
+        "committed"
+    );
+    assert_eq!(
+        c.call("Owner", &path, start.clone(), 200).await["outcome"],
+        "replayed"
+    );
+    let mut altered = start.clone();
+    altered["expectedGeneration"] = json!(7);
+    assert_eq!(
+        c.call("Owner", &path, altered, 409).await["code"],
+        "operation-id-conflict"
+    );
+    c.service.restart().await;
+    let still = c.get("Owner", &format!("work/{agent}")).await;
+    assert_eq!(still["next"]["key"], second);
+    assert_eq!(still["manual"][0]["start"]["selected"], false);
+    assert_eq!(still["manual"][1]["start"]["selected"], true);
+    let (left, right) = tokio::join!(
+        c.send("Ben", "/claim", json!({"ticketKey":second})),
+        c.send("Ben", "/claim", json!({"ticketKey":second})),
+    );
+    let mut codes = [left.status().as_u16(), right.status().as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409]);
+    assert_eq!(
+        c.get("Owner", &older).await["ticket"]["state"]["status"],
+        "todo"
+    );
+    let later = c.get("Owner", &format!("work/{agent}")).await;
+    assert_eq!(
+        later["active"], 1,
+        "one selection does not fill both Scale slots"
+    );
+    assert!(later["next"].is_null());
+    assert_eq!(later["manual"][0]["key"], older);
+    assert_eq!(
+        c.call("Owner", &path, start, 200).await["outcome"],
+        "replayed"
+    );
+    let no_run = c
+        .service
+        .client
+        .get(c.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        no_run["attempts"],
+        json!([]),
+        "an external pickup isn't native execution"
+    );
+}
+
+#[tokio::test]
+async fn hive_84_legacy_binding_and_initial_mode_commit_together_and_stale_edit_rolls_back() {
+    let c = Company::new().await;
+    let root = &c.ids["Rowan"];
+    let connection = Uuid::new_v4().to_string();
+    let key = Uuid::new_v4().to_string();
+    let fingerprint = "a".repeat(64);
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(c.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // Setup only a disposable provider/key/price record at an unreachable HTTPS
+    // destination. No relay, worker, usable key, or provider is present.
+    sqlx::query("UPDATE hive_runtime SET recovery_key_id=?")
+        .bind(&fingerprint)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_keys(id,name,version,ciphertext,operation_id,recovery_key_id)
+        VALUES(?,'Unavailable fixture key',1,'unusable.synthetic.envelope.no.dispatch',?,?)",
+    )
+    .bind(&key)
+    .bind(Uuid::new_v4().to_string())
+    .bind(&fingerprint)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,destination_revision,shared_key_id,protocol)
+        VALUES(?,'Unavailable fixture','openai','https://127.0.0.1:1/v1',1,1,1,?,'responses')")
+        .bind(&connection).bind(&key).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO provider_approvals VALUES(?,?,1)")
+        .bind(&key)
+        .bind(&connection)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO provider_grants VALUES(?,?)")
+        .bind(&key)
+        .bind(root)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO model_prices VALUES(?,1,'gpt-5.4',1,NULL,json_object('input',1,'output',2))",
+    )
+    .bind(&connection)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut binding = json!({"kind":"binding","harness":"codex","agentId":root,"connectionId":connection,
+        "keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true,
+        "startMode":"manual","expectedStartModeRevision":0});
+    edit(&c, binding.clone(), 200).await;
+    binding["seconds"] = json!(31);
+    edit(&c, binding.clone(), 409).await;
+    let (mode, revision, seconds): (String, i64, i64) = sqlx::query_as(
+        "SELECT m.mode,m.revision,b.seconds
+        FROM agent_start_modes m JOIN agent_bindings b ON b.agent_id=m.agent_id WHERE m.agent_id=?",
+    )
+    .bind(root)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((mode.as_str(), revision, seconds), ("manual", 1, 30));
+    binding.as_object_mut().unwrap().remove("startMode");
+    binding
+        .as_object_mut()
+        .unwrap()
+        .remove("expectedStartModeRevision");
+    edit(&c, binding, 200).await;
+    let (mode, revision, seconds): (String, i64, i64) = sqlx::query_as(
+        "SELECT m.mode,m.revision,b.seconds
+        FROM agent_start_modes m JOIN agent_bindings b ON b.agent_id=m.agent_id WHERE m.agent_id=?",
+    )
+    .bind(root)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((mode.as_str(), revision, seconds), ("manual", 1, 31));
+    let key = c.create().await;
+    assert_eq!(key["ticket"]["key"], "NS-1");
+    let work = c.get("Owner", &format!("work/{root}")).await;
+    assert!(work["next"].is_null());
+    assert_eq!(
+        work["manual"][0]["readiness"]["status"],
+        "waiting-for-start"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_attempts")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_authorizations")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn hive_86_restricted_retry_is_denied_for_automatic_and_manual_in_the_same_history_gate() {
+    let c = Company::new().await;
+    c.create().await;
+    let claim = c.claim("Rowan", "NS-1").await;
+    let actor = &c.ids["Rowan"];
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(c.service.directory.path().join("hive.sqlite3")),
+    )
+    .await
+    .unwrap();
+    let attempt = Uuid::new_v4();
+    let action = &claim["ticket"]["id"];
+    sqlx::query("INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,
+        status,reason,operation_id,started_at,lease_until,config,generation)
+        SELECT ?,installation_id,?,'NS-1',?,'assignment',?,1,'failed','timeout',?,unixepoch(),unixepoch(),
+           json_object('model','synthetic','connectionId',?),1 FROM hive_runtime")
+        .bind(attempt.to_string()).bind(actor).bind(action.as_str().unwrap())
+        .bind(claim["executionAttemptId"].as_str().unwrap()).bind(Uuid::new_v4().to_string())
+        .bind(Uuid::new_v4().to_string()).execute(&db).await.unwrap();
+    let history = || {
+        c.service
+            .client
+            .get(c.service.url("/api/runtime?ticketKey=NS-1"))
+            .send()
+    };
+    let before = history()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(before["attempts"][0]["canRetry"], true);
+    assert_eq!(before["readiness"]["status"], "timed-out");
+    runtime_authority::change(
+        &c,
+        json!({"kind":"setTicketBlock","ticketKey":"NS-1","blocked":true}),
+    )
+    .await;
+    for mode in ["automatic", "manual"] {
+        if mode == "manual" {
+            let op = Uuid::new_v4();
+            c.service
+                .client
+                .post(c.service.url(&format!("/api/agents/{actor}/start-mode")))
+                .header("Origin", &c.service.base)
+                .header("x-operation-id", op.to_string())
+                .json(&json!({"operationId":op,"mode":"manual","expectedRevision":0}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let denied = history()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(denied["attempts"][0]["canRetry"], false);
+        assert_eq!(
+            denied["attempts"][0]["retryBlockedReason"],
+            "ticket-restricted"
+        );
+        assert_eq!(denied["readiness"]["status"], "restricted-ticket");
+        let op = Uuid::new_v4();
+        let request=c.service.post("/api/runtime",
+            json!({"operationId":op,"attemptId":attempt,"action":"retry","expectedGeneration":1})).await;
+        assert!(request.status().is_client_error());
+        assert_eq!(
+            request.json::<Value>().await.unwrap()["code"],
+            "ticket-restricted"
+        );
+        let retained: String = sqlx::query_scalar("SELECT status FROM runtime_attempts WHERE id=?")
+            .bind(attempt.to_string())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(retained, "failed");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM manual_starts")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn hive_82_external_http_and_mcp_pickup_is_in_progress_until_the_ordinary_turn_ends() {
+    for use_mcp in [false, true] {
+        let c = Company::new().await;
+        let created = c.create().await;
+        let actor = &c.ids["Rowan"];
+        let id = created["ticket"]["id"].as_str().unwrap();
+        let claimed = if use_mcp {
+            c.mcp(
+                "Rowan",
+                "ticket_claim",
+                json!({"operationId":Uuid::new_v4(),"ticketKey":"NS-1"}),
+            )
+            .await
+        } else {
+            c.claim("Rowan", "NS-1").await
+        };
+        let claim = claimed["executionAttemptId"].as_str().unwrap();
+        assert_eq!(claimed["ticket"]["state"]["executionAttemptId"], claim);
+        let history = || {
+            c.service
+                .client
+                .get(c.service.url("/api/runtime?ticketKey=NS-1"))
+                .send()
+        };
+        let teams = || {
+            c.service
+                .client
+                .get(c.service.url("/api/teams/status"))
+                .send()
+        };
+        let tracked = c.get("Owner", "NS-1").await;
+        assert_eq!(tracked["readiness"]["status"], "running");
+        assert_eq!(tracked["readiness"]["nextAction"], "none");
+        assert!(
+            tracked["readiness"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("outside a Hive runner")
+        );
+        let native = history()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(native["readiness"]["status"], "running");
+        assert_eq!(native["attempts"], json!([]));
+        let active = teams()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let work = active["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["agentId"] == actor.as_str())
+            .unwrap();
+        assert_eq!(work["workingActionIds"], json!([id]));
+        let reply = json!({"operationId":Uuid::new_v4(),"ticketKey":"NS-1","body":"Synthetic end of the ordinary turn"});
+        if use_mcp {
+            c.mcp("Rowan", "ticket_message_append", reply).await;
+        } else {
+            c.act(
+                "Rowan",
+                "NS-1",
+                "messages",
+                json!({"body":"Synthetic end of the ordinary turn"}),
+            )
+            .await;
+        }
+        let waiting = history()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(waiting["readiness"]["status"], "awaiting-conversation");
+        assert_eq!(waiting["attempts"], json!([]));
+        assert_eq!(
+            c.get("Owner", "NS-1").await["ticket"]["state"]["executionAttemptId"],
+            claim
+        );
+        let idle = teams()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let work = idle["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["agentId"] == actor.as_str())
+            .unwrap();
+        assert_eq!(work["workingActionIds"], json!([]));
+    }
 }

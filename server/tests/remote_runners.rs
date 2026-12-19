@@ -1,3 +1,5 @@
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
@@ -285,27 +287,6 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
     } else {
         ("codex","openai","responses","gpt-5.4",std::fs::canonicalize("../runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex").unwrap())
     };
-    for (revision, mut change) in [
-        json!({"instance":true}),
-        json!({"agentId":company.ids[older]}),
-        json!({"agentId":company.ids[newer]}),
-        json!({"agentId":company.ids["Ada"]}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        change["operationId"] = json!(Uuid::new_v4());
-        change["expectedRevision"] = json!(revision);
-        change["nativeAllowed"] = json!(true);
-        assert_eq!(
-            company
-                .service
-                .post("/api/tool-policy", change)
-                .await
-                .status(),
-            200
-        );
-    }
     for change in [
         runner.envelope(&state(&company).await, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":provider,"protocol":protocol,"name":"Shared","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
@@ -343,6 +324,10 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
     )
     .await;
     edit(&company,json!({"kind":"environmentGrant","agentId":company.ids[older],"runnerId":registration["id"],"id":secret,"variable":"PROJECT_TOKEN","grant":true}),200).await;
+    // The relay is deliberately offline while the owner establishes each scope. A
+    // worker heartbeat must not start work in this window. After the grant receipts,
+    // both ready competitors become dispatchable on the same next poll.
+    runner.relay("pause");
     let mut worker = native::Worker::with_capacity(
         root.path(),
         registration["token"].as_str().unwrap(),
@@ -350,6 +335,22 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
         &bin,
         capacity,
     );
+    let runner_id = registration["id"].as_str().unwrap();
+    for who in [newer, "Ada", older] {
+        runtime_authority::approve(&company, runner_id, &company.ids[who], harness).await;
+    }
+    let no_attempts = company
+        .service
+        .client
+        .get(company.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(no_attempts["attempts"], json!([]));
+    runner.relay("start");
     let history = timeout(Duration::from_secs(10), async {
         loop {
             let history = company
@@ -748,18 +749,6 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
     ] {
         edit(&c, change, 200).await;
     }
-    for (revision, mut change) in [json!({"instance":true}), json!({"agentId":agent})]
-        .into_iter()
-        .enumerate()
-    {
-        change["expectedRevision"] = json!(revision);
-        change["operationId"] = json!(Uuid::new_v4());
-        change["nativeAllowed"] = json!(true);
-        assert_eq!(
-            c.service.post("/api/tool-policy", change).await.status(),
-            200
-        );
-    }
     let host = PathBuf::from(&env["HIVE_SOCKET_DIR"]);
     let check = r#"if test -n "$PROJECT_TOKEN" && test -z "$HIVE_SERVICE_KEY_FILE" && test -z "$HIVE_RUNNER_FILE"; then printf quote > quote.txt; printf '%s%s' session-binding- verified; fi"#;
     let check = if cleanup_fault {
@@ -809,6 +798,7 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
                 .success()
         );
     }
+    runtime_authority::approve(&c, registration["id"].as_str().unwrap(), agent, harness).await;
     let ticket = c.assign("Ben").await;
     let attempt = timeout(Duration::from_secs(52), async {
         loop {

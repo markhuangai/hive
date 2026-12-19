@@ -376,3 +376,142 @@ async fn direct_manager_cannot_delegate_back_and_notes_are_optional() {
     c.act("Rowan", "SAL-1", "review_decide", approval(&review))
         .await;
 }
+
+#[tokio::test]
+async fn hive_84_manual_dispatch_clarification_and_review_each_need_their_own_selection() {
+    let c = Company::new().await;
+    let key = c.assign("Ada").await;
+    let assignment = c.claim("Ada", &key).await;
+    let clarification=c.act("Ada",&key,"clarify",json!({
+        "expectedAttemptId":assignment["executionAttemptId"],"question":"Hidden clarification text fixture",
+        "routeKind":"brief","blocking":true
+    })).await;
+    let request=c.act("Ada",&key,"question",json!({"targetAgentId":c.ids["Ben"],"questionPrompt":"Hidden question prompt fixture","blocking":true})).await;
+    for who in ["Avery", "Maya"] {
+        let op = Uuid::new_v4();
+        assert_eq!(
+            c.service
+                .client
+                .post(
+                    c.service
+                        .url(&format!("/api/agents/{}/start-mode", c.ids[who]))
+                )
+                .header("Origin", &c.service.base)
+                .header("x-operation-id", op.to_string())
+                .json(&json!({"operationId":op,"mode":"manual","expectedRevision":0}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let select = |who: &str, item: &Value| {
+        json!({
+            "agentId":c.ids[who],"actionId":item["actionId"],"actionKind":item["actionKind"],
+            "occurrence":item["start"]["occurrence"],"expectedClaimId":item["start"]["expectedClaimId"],
+            "expectedGeneration":item["start"]["expectedGeneration"],"expectedModeRevision":item["start"]["expectedModeRevision"]
+        })
+    };
+    let work = c.get("Owner", &format!("work/{}", c.ids["Avery"])).await;
+    assert!(work["next"].is_null());
+    let items = work["manual"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let dispatch = items
+        .iter()
+        .find(|item| item["actionKind"] == "dispatch")
+        .unwrap();
+    let answer_question = items
+        .iter()
+        .find(|item| item["actionKind"] == "clarification")
+        .unwrap();
+    let dispatch_payload = json!({"assistanceRequestId":request["assistanceRequestId"]});
+    let clarification_payload = json!({"clarificationId":clarification["clarificationId"]});
+    c.call(
+        "Avery",
+        &format!("/{key}/dispatch"),
+        dispatch_payload.clone(),
+        409,
+    )
+    .await;
+    c.call(
+        "Avery",
+        &format!("/{key}/clarification_claim"),
+        clarification_payload.clone(),
+        409,
+    )
+    .await;
+    c.act("Owner", &key, "start", select("Avery", dispatch))
+        .await;
+    let issued = c.act("Avery", &key, "dispatch", dispatch_payload).await;
+    assert_eq!(issued["questionTicketKey"], "FIN-1");
+    c.call(
+        "Avery",
+        &format!("/{key}/clarification_claim"),
+        clarification_payload.clone(),
+        409,
+    )
+    .await;
+    c.act("Owner", &key, "start", select("Avery", answer_question))
+        .await;
+    let answered = c
+        .act("Avery", &key, "clarification_claim", clarification_payload)
+        .await;
+    let still=c.act("Avery",&key,"direction",json!({"clarificationId":clarification["clarificationId"],
+        "expectedAttemptId":answered["executionAttemptId"],"action":"resolve","decision":"Synthetic result only"})).await;
+    assert_eq!(still["ticket"]["state"]["status"], "waiting");
+    assert_eq!(
+        still["readiness"],
+        Value::Null,
+        "agent response does not carry owner operator readiness"
+    );
+
+    let receiver = c.get("Owner", &format!("work/{}", c.ids["Maya"])).await;
+    let assigned = receiver["manual"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == "FIN-1")
+        .unwrap();
+    c.act("Owner", "FIN-1", "start", select("Maya", assigned))
+        .await;
+    c.handoff("Maya", "FIN-1", "Ben").await;
+    let response = answer(&c, "Ben", "FIN-1", "Hidden specialist draft fixture").await;
+    let reviews = c.get("Owner", &format!("work/{}", c.ids["Maya"])).await;
+    assert!(reviews["next"].is_null());
+    let review = reviews["manual"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["actionKind"] == "review")
+        .unwrap();
+    assert_eq!(review["key"], "FIN-1");
+    c.call("Maya","/FIN-1/review_start",json!({"expectedRevisionId":response["revisionId"],"expectedRevisionNumber":response["revisionNumber"]}),409).await;
+    let selection = c
+        .act("Owner", "FIN-1", "start", select("Maya", review))
+        .await;
+    assert_eq!(selection["ticket"]["state"]["status"], "in-review");
+    let review = start(&c, "Maya", "FIN-1", &response).await;
+    assert!(review["ticket"]["state"]["approvedRevisionNumber"].is_null());
+    let approved = c
+        .act("Maya", "FIN-1", "review_decide", approval(&review))
+        .await;
+    assert_eq!(approved["ticket"]["state"]["status"], "done");
+    assert_eq!(
+        c.get("Owner", &key).await["ticket"]["state"]["status"],
+        "todo"
+    );
+    let history = c
+        .service
+        .client
+        .get(c.service.url("/api/runtime"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(history["attempts"], json!([]));
+}

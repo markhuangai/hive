@@ -1,25 +1,27 @@
 import { test, expect } from './service';
 import { company } from './workflow';
 import { profile } from './providers';
+import { z } from 'zod';
 
-test('native tool approval is explicit for the instance and each agent', async ({ page, live }) => {
+test('an owner cannot authorize an unenrolled runner from an agent profile', async ({
+  page,
+  live,
+}) => {
   await company(page, live);
   await page.goto(live.url);
   await profile(page, 'Ben');
   const policy = page.getByRole('region', { name: 'Tool permissions' });
-  const instance = policy.getByRole('button', {
-    name: 'Allow native execution for this installation',
-  });
-  const agent = policy.getByRole('button', { name: 'Allow native execution for this agent' });
-  await expect(instance).toBeVisible();
-  await expect(agent).toBeDisabled();
-  await instance.click();
-  await agent.click();
-  await expect(policy.getByText('Confirmed revision 2.')).toBeVisible();
+  await expect(policy.getByRole('button', { name: 'Authorize native runtime' })).toBeDisabled();
+  await expect(policy.getByRole('button', { name: 'Revoke native runtime' })).toHaveCount(0);
+  await expect(policy).toContainText(/commands|network/iu);
+  const read = await page.request.get(live.url + '/api/tool-policy');
+  expect(read.status()).toBe(200);
+  const parsed = z
+    .object({ revision: z.int(), authorizations: z.array(z.unknown()) })
+    .parse(await read.json());
+  expect(parsed.authorizations).toHaveLength(0);
   await page.reload();
-  await expect(
-    policy.getByRole('button', { name: 'Disable native execution for this agent' }),
-  ).toBeVisible();
+  await expect(policy.getByRole('button', { name: 'Authorize native runtime' })).toBeDisabled();
   await profile(page, 'Rowan');
-  await expect(agent).toBeEnabled();
+  await expect(policy.getByRole('button', { name: 'Authorize native runtime' })).toBeDisabled();
 });

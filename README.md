@@ -18,7 +18,7 @@ Choose **Talk to** on the board to open your first Work ticket. The browser, [ti
 
 Automation starts off. [Configure a provider](docs/self-hosting.md#private-server-and-claude-worker) when ready. Hive keeps provider keys on the server and saves progress, review decisions and published files on each ticket. Workers need Linux with Landlock. Each session has network access and unattended shell permissions, so use a trusted host.
 
-Native execution requires approval for the installation and the agent. An approved agent can publish a selected handoff file to a Work ticket before its temporary workspace is removed. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
+Native execution requires a separate owner authorization for an enrolled runner and the agent it may serve. In **Automatic**, the agent joins the eligible queue. In **Manual**, the owner can select **Start** on one action and let the agent wait again afterward. Selecting a model or starting a ticket does not give a runner access to commands, the network, or secrets, and does not approve the result. An approved agent can publish a selected handoff file to a Work ticket before its temporary workspace is removed. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
 
 Protect [company backups](docs/self-hosting.md) and keep a separate copy of your settings or recovery key. A restored company starts paused so you can review later work and permission changes before resuming.
 

@@ -478,3 +478,388 @@ async fn browser_and_service_agree_on_message_boundaries() {
         .unwrap();
     assert_eq!(appended["messages"][1]["body"], reply["body"]);
 }
+
+#[tokio::test]
+async fn hive_84_external_root_followup_needs_a_new_start_on_the_same_claim_without_an_attempt() {
+    let (mut service, org) = company().await;
+    let root = credential(&service, &org["rootAgentId"]).await;
+    {
+        use rmcp::{
+            ServiceExt,
+            model::{ClientConfig, ProtocolVersion},
+            transport::{
+                StreamableHttpClientTransport,
+                streamable_http_client::StreamableHttpClientTransportConfig,
+            },
+        };
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(service.url("/mcp"))
+                .auth_header(root["token"].as_str().unwrap()),
+        );
+        let client = ClientConfig::default()
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+            .serve(transport)
+            .await
+            .unwrap();
+        let names = client.list_all_tools().await.unwrap();
+        assert!(names.iter().any(|t| t.name == "ticket_message_append"));
+        for name in [
+            "agent_start_mode_read",
+            "agent_start_mode_write",
+            "ticket_clarification_answer",
+            "ticket_start",
+        ] {
+            assert!(!names.iter().any(|t| t.name == name));
+        }
+        client.cancel().await.unwrap();
+    }
+    let agent = org["rootAgentId"].as_str().unwrap();
+    let mode = format!("/api/agents/{agent}/start-mode");
+    let work_url = format!("/api/tickets/work/{agent}");
+    let select = "/api/tickets/NS-1/start";
+    let messages = "/api/tickets/NS-1/messages";
+    assert_eq!(
+        write(
+            &service,
+            &mode,
+            &json!({"operationId":Uuid::new_v4(),"mode":"manual","expectedRevision":0})
+        )
+        .await
+        .status(),
+        200
+    );
+    let opening = "private-hive-external-root-opening";
+    for body in [opening, "older queued alternate probe"] {
+        assert_eq!(
+            write(
+                &service,
+                "/api/tickets",
+                &json!({"operationId":Uuid::new_v4(),"body":body})
+            )
+            .await
+            .status(),
+            200
+        );
+    }
+    let params = |item: &Value| {
+        json!({
+            "operationId":Uuid::new_v4(),"agentId":agent,"actionId":item["actionId"],"actionKind":"assignment",
+            "occurrence":item["start"]["occurrence"],"expectedClaimId":item["start"]["expectedClaimId"],
+            "expectedGeneration":item["start"]["expectedGeneration"],
+            "expectedModeRevision":item["start"]["expectedModeRevision"],
+        })
+    };
+    let manual = read(&service, &work_url).await;
+    assert!(manual["next"].is_null());
+    let first = params(&manual["manual"][0]);
+    assert!(first["expectedClaimId"].is_null());
+    assert_eq!(write(&service, select, &first).await.status(), 200);
+    let claim = agent_write(
+        &service,
+        &root,
+        "/api/tickets/claim",
+        &json!({"operationId":Uuid::new_v4(),"ticketKey":"NS-1"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    let claim_id = &claim["executionAttemptId"];
+    assert!(!claim_id.is_null());
+    let send = |body: &str| json!({"operationId":Uuid::new_v4(),"body":body});
+    assert_eq!(
+        agent_write(
+            &service,
+            &root,
+            messages,
+            &send("private-root-first-response")
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        agent_write(
+            &service,
+            &root,
+            messages,
+            &send("private-root-premature-response")
+        )
+        .await
+        .status(),
+        409
+    );
+    let old_reply = send("private-owner-first-followup");
+    let new_reply = send("private-owner-latest-followup");
+    assert_eq!(write(&service, messages, &old_reply).await.status(), 200);
+    let first_turn = read(&service, &work_url).await;
+    let retained = &first_turn["manual"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "NS-1")
+        .unwrap();
+    let obsolete = params(retained);
+    assert_eq!(obsolete["expectedClaimId"], *claim_id);
+    assert_eq!(
+        obsolete["expectedGeneration"], 0,
+        "an external claim is not a fake native attempt"
+    );
+    assert_ne!(obsolete["occurrence"], first["occurrence"]);
+    assert_eq!(write(&service, select, &obsolete).await.status(), 200);
+    assert_eq!(write(&service, messages, &new_reply).await.status(), 200);
+    let updated = read(&service, &work_url).await;
+    let latest = params(
+        updated["manual"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == "NS-1")
+            .unwrap(),
+    );
+    assert_ne!(latest["occurrence"], obsolete["occurrence"]);
+    assert_eq!(latest["expectedClaimId"], *claim_id);
+    let mut stale = obsolete.clone();
+    stale["operationId"] = json!(Uuid::new_v4());
+    assert_eq!(write(&service, select, &stale).await.status(), 409);
+    assert_eq!(
+        agent_write(
+            &service,
+            &root,
+            messages,
+            &send("private-root-awaiting-start")
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(write(&service, select, &latest).await.status(), 200);
+    service.restart().await;
+    let reply = send("private-root-followup-on-existing-claim");
+    let one = agent_write(&service, &root, messages, &reply)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(one["ticket"]["state"]["executionAttemptId"], *claim_id);
+    let same = agent_write(&service, &root, messages, &reply)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(same["outcome"], "replayed");
+    assert_eq!(one["messageId"], same["messageId"]);
+    assert_eq!(
+        agent_write(
+            &service,
+            &root,
+            messages,
+            &send("private-root-unselected-third-response")
+        )
+        .await
+        .status(),
+        409
+    );
+    assert_eq!(
+        read(&service, "/api/runtime?ticketKey=NS-1").await["attempts"],
+        json!([])
+    );
+    assert_eq!(
+        read(&service, "/api/tickets/NS-2").await["ticket"]["state"]["status"],
+        "todo"
+    );
+    service.stop();
+    let logs = service.logs();
+    assert!(!logs.contains("private-"));
+    assert!(!logs.contains(root["token"].as_str().unwrap()));
+    let events: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| e["event"] == "ticket.pickup"
+        && e["outcome"] == "selected"
+        && e["actionOccurrence"] == latest["occurrence"]
+        && e["expectedAttemptId"] == *claim_id
+        && e["startMode"] == "manual"));
+    assert!(events.iter().any(|e| e["event"] == "ticket.start"
+        && e["level"] == "WARN"
+        && e["reason"] == "stale-start"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event"] == "runtime.claim" && e["admitted"] == true)
+    );
+}
+
+#[tokio::test]
+async fn hive_84_manual_retained_root_submit_reuses_the_admitted_turn() {
+    gated_retained_root_mutations(false).await;
+}
+
+#[tokio::test]
+async fn hive_84_manual_retained_root_delegation_reuses_the_admitted_turn() {
+    gated_retained_root_mutations(true).await;
+}
+
+async fn gated_retained_root_mutations(delegate: bool) {
+    let (service, org) = company().await;
+    let root = credential(&service, &org["rootAgentId"]).await;
+    let actor = org["rootAgentId"].as_str().unwrap();
+    let child = format!("agent-{}", Uuid::new_v4());
+    let structure=service.post("/api/organization",json!({"expectedRevision":0,"change":{"kind":"team",
+        "agentId":child,"managerId":actor,"name":"Fixture manager","teamName":"Fixture team","prefix":"FXT",
+        "role":"","responsibilities":"Synthetic Work"}})).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+    let revision = structure["organization"]["orgRevision"].as_i64().unwrap();
+    let mode = format!("/api/agents/{actor}/start-mode");
+    write(
+        &service,
+        &mode,
+        &json!({"operationId":Uuid::new_v4(),"mode":"manual","expectedRevision":0}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    write(
+        &service,
+        "/api/tickets",
+        &json!({"operationId":Uuid::new_v4(),"body":"Synthetic Work with a real retained claim"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let work_path = format!("/api/tickets/work/{actor}");
+    let acknowledge = |item: &Value| {
+        json!({
+            "operationId":Uuid::new_v4(),"agentId":actor,"actionId":item["actionId"],"actionKind":"assignment",
+            "occurrence":item["start"]["occurrence"],"expectedModeRevision":item["start"]["expectedModeRevision"],
+            "expectedClaimId":item["start"]["expectedClaimId"],"expectedGeneration":item["start"]["expectedGeneration"],
+        })
+    };
+    let initial = read(&service, &work_path).await;
+    let start_path = "/api/tickets/NS-1/start";
+    write(&service, start_path, &acknowledge(&initial["manual"][0]))
+        .await
+        .error_for_status()
+        .unwrap();
+    let claimed = agent_write(
+        &service,
+        &root,
+        "/api/tickets/claim",
+        &json!({"operationId":Uuid::new_v4(),"ticketKey":"NS-1"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    let claim = &claimed["executionAttemptId"];
+    let messages = "/api/tickets/NS-1/messages";
+    agent_write(
+        &service,
+        &root,
+        messages,
+        &json!({"operationId":Uuid::new_v4(),"body":"Synthetic initial Root reply"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    write(
+        &service,
+        messages,
+        &json!({"operationId":Uuid::new_v4(),"body":"Synthetic owner next turn"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let before = read(&service, "/api/tickets/NS-1").await;
+    let submit_path = "/api/tickets/NS-1/submit";
+    let delegate_path = "/api/tickets/NS-1/delegate";
+    let submit = || {
+        json!({"operationId":Uuid::new_v4(),"expectedAttemptId":claim,"result":"Fixture outcome",
+        "evidence":[{"kind":"note","body":"No real files or provider"}]})
+    };
+    let handoff = |ticket: &Value| {
+        json!({"operationId":Uuid::new_v4(),"expectedAttemptId":claim,
+        "expectedRevision":revision,"expectedActivityCount":ticket["ticket"]["activityCount"],
+        "expectedMessageCount":ticket["ticket"]["messageCount"],"recipientId":child,
+        "title":"Follow-up task","outcome":"Synthetic handoff","context":"Fixture workflow only"})
+    };
+    for (path, input) in [(submit_path, submit()), (delegate_path, handoff(&before))] {
+        let denial = agent_write(&service, &root, path, &input).await;
+        assert_eq!(denial.status(), 409);
+        assert_eq!(
+            denial.json::<Value>().await.unwrap()["code"],
+            "manual-start-required"
+        );
+    }
+    assert_eq!(
+        read(&service, "/api/tickets/NS-1").await["ticket"]["state"],
+        before["ticket"]["state"]
+    );
+    let held = read(&service, &work_path).await;
+    assert_eq!(held["manual"][0]["start"]["expectedClaimId"], *claim);
+    write(&service, start_path, &acknowledge(&held["manual"][0]))
+        .await
+        .error_for_status()
+        .unwrap();
+    let progress_path = "/api/tickets/NS-1/progress";
+    let progress = json!({"operationId":Uuid::new_v4(),"expectedAttemptId":claim,"completed":"Examined the fixture","next":"Advance the same turn"});
+    let advanced = agent_write(&service, &root, progress_path, &progress)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(advanced["ticket"]["state"]["executionAttemptId"], *claim);
+    let replay = agent_write(&service, &root, progress_path, &progress)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(replay["outcome"], "replayed");
+    let working = read(&service, &work_path).await;
+    assert_eq!(working["readiness"]["status"], "running");
+    assert!(working["manual"].as_array().unwrap().is_empty());
+    let same = read(&service, "/api/tickets/NS-1").await;
+    let (path, input) = if delegate {
+        (delegate_path, handoff(&same))
+    } else {
+        (submit_path, submit())
+    };
+    let outcome = agent_write(&service, &root, path, &input)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome["ticket"]["state"]["status"],
+        if delegate { "todo" } else { "in-review" }
+    );
+    if delegate {
+        assert_eq!(outcome["ticket"]["assigneeAgentId"], child);
+    }
+    let again = agent_write(&service, &root, path, &input)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(again["outcome"], "replayed");
+    assert_eq!(
+        read(&service, "/api/runtime?ticketKey=NS-1").await["attempts"],
+        json!([])
+    );
+}

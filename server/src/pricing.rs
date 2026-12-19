@@ -202,6 +202,7 @@ enum Response {
 
 pub async fn lookup(
     pool: &SqlitePool,
+    portable: Option<&crate::portable::Host>,
     principal: &Principal,
     input: Lookup,
     op: &Operation,
@@ -229,9 +230,10 @@ pub async fn lookup(
         }
     }.await;
     let rates = result.inspect_err(|e| {
+        let labels = pricing_labels(portable, &input.model, Some((&input.catalog_provider, &input.catalog_model)));
         runtime_event!(op,tracing::Level::WARN,event="pricing.lookup",adapter="openai",operationId=%op.id,ownerId=owner,companyId=%s.company_id,
-            connectionId=%c.id,destinationRevision=c.destination_revision,model=%input.model,catalogProvider=%input.catalog_provider,
-            catalogModel=%input.catalog_model,reason=e.0,outcome="failed");
+            connectionId=%c.id,destinationRevision=c.destination_revision,model=labels.model,catalogProvider=labels.provider,
+            catalogModel=labels.catalog,omittedModelCount=labels.omitted,reason=e.0,outcome="failed");
     })?;
     let quote = Quote {
         catalog_provider: input.catalog_provider,
@@ -253,9 +255,14 @@ pub async fn lookup(
         .bind(&c.id).bind(c.destination_revision).bind(&input.model).bind(quote_id.to_string()).bind(Json(&quote))
         .execute(&mut *tx).await?;
     tx.commit().await?;
+    let labels = pricing_labels(
+        portable,
+        &input.model,
+        Some((&quote.catalog_provider, &quote.catalog_model)),
+    );
     runtime_event!(op,tracing::Level::INFO,event="pricing.lookup",adapter="openai",operationId=%op.id,ownerId=owner,companyId=%s.company_id,
-        connectionId=%c.id,destinationRevision=c.destination_revision,model=%input.model,catalogProvider=%quote.catalog_provider,
-        catalogModel=%quote.catalog_model,rates=%json!(quote.rates),outcome="preview");
+        connectionId=%c.id,destinationRevision=c.destination_revision,model=labels.model,catalogProvider=labels.provider,
+        catalogModel=labels.catalog,omittedModelCount=labels.omitted,rates=%json!(quote.rates),outcome="preview");
     Ok(json!({"quoteId":quote_id,"catalog":quote}))
 }
 
@@ -270,12 +277,46 @@ pub struct Edit {
     reset: bool,
 }
 
+struct PricingLabels<'a> {
+    model: Option<&'a str>,
+    provider: Option<&'a str>,
+    catalog: Option<&'a str>,
+    omitted: u8,
+}
+fn pricing_labels<'a>(
+    host: Option<&crate::portable::Host>,
+    model: &'a str,
+    quote: Option<(&'a str, &'a str)>,
+) -> PricingLabels<'a> {
+    let (provider, catalog) = quote.unzip();
+    let [model, safe_provider, safe_catalog] = host.map_or([None; 3], |host| {
+        host.diagnostic_fields([
+            Some(model).filter(|id| providers::model_id(id).is_ok()),
+            provider,
+            catalog,
+        ])
+    });
+    PricingLabels {
+        model,
+        provider: safe_provider,
+        catalog: safe_catalog,
+        omitted: u8::from(model.is_none()) + u8::from(catalog.is_some() && safe_catalog.is_none()),
+    }
+}
+
 pub struct Saved {
     row: Row,
     price: Price,
 }
 impl Saved {
-    pub fn record(&self, operation: &Operation, id: &str, owner: &str, company: &str) {
+    pub fn record(
+        &self,
+        operation: &Operation,
+        id: &str,
+        owner: &str,
+        company: &str,
+        portable: Option<&crate::portable::Host>,
+    ) {
         let row = &self.row;
         let quote = row.catalog.as_deref();
         let source = match self.price.source {
@@ -283,10 +324,15 @@ impl Saved {
             Source::Manual => "manual",
             Source::Override => "override",
         };
+        let labels = pricing_labels(
+            portable,
+            &row.model,
+            quote.map(|q| (q.catalog_provider.as_str(), q.catalog_model.as_str())),
+        );
         runtime_event!(operation,tracing::Level::INFO,event="pricing.save",adapter="openai",
             operationId=id,ownerId=owner,companyId=company,connectionId=%row.connection_id,destinationRevision=row.destination_revision,
-            model=%row.model,priceRevision=self.price.revision,priceSource=source,rates=%json!(self.price.rates),
-            catalogProvider=quote.map(|q|q.catalog_provider.as_str()),catalogModel=quote.map(|q|q.catalog_model.as_str()),
+            model=labels.model,priceRevision=self.price.revision,priceSource=source,rates=%json!(self.price.rates),
+            catalogProvider=labels.provider,catalogModel=labels.catalog,omittedModelCount=labels.omitted,
             outcome="committed",committed=true);
     }
 }

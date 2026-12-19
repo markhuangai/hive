@@ -1,6 +1,9 @@
 import { useState, type SubmitEvent } from 'react';
 import { AccessFailure } from '../../live/api';
 import { explain } from '../../live/controls';
+import { runnerDescription, type ProtocolAvailability } from '../../live/runners';
+import { useCatalogDraft } from '../organization/useCatalogDraft';
+import { DraftReview } from '../organization/DraftReview';
 import {
   approved,
   Harness,
@@ -23,36 +26,60 @@ export function ProviderForm({
   agent,
   catalog,
   save,
+  protocolAvailability,
+  inventoryFailed = false,
 }: {
   agent: Agent;
   catalog: Catalog;
   save: SaveProvider;
+  protocolAvailability?: ProtocolAvailability | undefined;
+  inventoryFailed?: boolean;
 }) {
   const binding = catalog.bindings.find((item) => item.agentId === agent.id);
-  const [automate, setAutomate] = useState(binding?.enabled ?? false);
-  const [harness, setHarness] = useState(binding?.harness ?? 'claude');
+  const savedConnection = catalog.connections.find((item) => item.id === binding?.connectionId);
+  const current =
+    !!savedConnection && savedConnection.destinationRevision === binding?.destinationRevision;
+  const savedHarness: NonNullable<Catalog['bindings'][number]['harness']> =
+    binding?.harness ?? 'claude';
+  const savedEffort: Effort | null = current ? binding.effort : null;
+  const draft = useCatalogDraft(
+    {
+      automate: binding?.enabled ?? false,
+      harness: savedHarness,
+      connectionId: binding?.connectionId ?? '',
+      keyId: current ? binding.keyId : '',
+      model: binding?.model ?? '',
+      effort: savedEffort,
+      turns: String(binding?.maxTurns ?? 10),
+      seconds: String(binding?.seconds ?? 120),
+      budget: String(binding?.budget ?? 1),
+    },
+    catalog.revision,
+  );
+  const { automate, harness, connectionId, keyId, model, effort, turns, seconds, budget } =
+    draft.value;
   const compatible = catalog.connections.filter(
     (item) => item.protocol === (harness === 'claude' ? 'messages' : 'responses'),
   );
-  const [connectionId, setConnection] = useState(binding?.connectionId ?? '');
-  const [model, setModel] = useState(binding?.model ?? '');
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState('');
   const connection = compatible.find((item) => item.id === connectionId);
-  const current = connection?.destinationRevision === binding?.destinationRevision;
-  const [keyId, setKey] = useState(current && binding ? binding.keyId : '');
   const matches = catalog.capabilities.filter((item) => item.connectionId === connectionId);
   const prices = catalog.prices.filter((item) => item.connectionId === connectionId);
   const price = prices.find((item) => item.model === model.trim())?.price;
   const ids = new Set([...matches, ...prices].map((item) => item.model));
   const [discovery, setDiscovery] = useState<{ catalog: Catalog; levels: Map<string, Effort[]> }>();
   const lookups = discovery?.catalog.revision === catalog.revision ? discovery.levels : undefined;
-  const lookupKey = JSON.stringify([connectionId, connection?.destinationRevision, model.trim()]);
+  const lookupKey = JSON.stringify([
+    connectionId,
+    connection?.destinationRevision,
+    keyId,
+    model.trim(),
+  ]);
   const discovered = lookups?.get(lookupKey);
   const support = matches.find((item) => item.model === model.trim());
   const levels = discovered ?? support?.levels ?? [];
   const verified = discovered !== undefined || support?.verified;
-  const [effort, setEffort] = useState<Effort | null>(current ? (binding?.effort ?? null) : null);
   const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
   const chosen = keys.find((item) => item.id === keyId);
@@ -73,6 +100,7 @@ export function ProviderForm({
   if (authorized) for (const id of list?.models ?? []) ids.add(id);
 
   async function refresh() {
+    if (draft.stale || !authorized) return;
     setChecking(true);
     setMessage('');
     try {
@@ -94,12 +122,8 @@ export function ProviderForm({
   }
   const original = catalog.keys.find((key) => key.id === binding?.keyId);
 
-  function resetSelection() {
-    setAutomate(false);
-    setEffort(null);
-    setMessage('');
-  }
   async function discover() {
+    if (draft.stale || !authorized || !model.trim()) return;
     setMessage('');
     setChecking(true);
     try {
@@ -123,26 +147,33 @@ export function ProviderForm({
   }
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (unavailable) return;
-    const data = new FormData(event.currentTarget);
-    if (Number(data.get('budget')) <= 0) {
+    if (draft.stale || unavailable || !authorized || !model.trim()) return;
+    if (Number(budget) <= 0) {
       setMessage('Estimated spend must be greater than zero.');
       return;
     }
-    void save({
-      kind: 'binding',
-      harness,
-      agentId: agent.id,
-      keyId,
-      connectionId,
-      model: model.trim(),
-      effort,
-      levels,
-      enabled: data.has('automate'),
-      maxTurns: Number(data.get('turns')),
-      seconds: Number(data.get('seconds')),
-      budget: Number(data.get('budget')),
-    });
+    void (async () => {
+      if (
+        await save(
+          {
+            kind: 'binding',
+            harness,
+            agentId: agent.id,
+            keyId,
+            connectionId,
+            model: model.trim(),
+            effort,
+            levels,
+            enabled: automate && !!price && authorized,
+            maxTurns: Number(turns),
+            seconds: Number(seconds),
+            budget: Number(budget),
+          },
+          draft.revision,
+        )
+      )
+        draft.discard();
+    })();
   }
 
   return (
@@ -179,17 +210,34 @@ export function ProviderForm({
           <select
             value={harness}
             onChange={(event) => {
-              setHarness(Harness.parse(event.target.value));
-              setConnection('');
-              setKey('');
-              setModel('');
-              resetSelection();
+              draft.change({
+                harness: Harness.parse(event.target.value),
+                connectionId: '',
+                keyId: '',
+                model: '',
+                effort: null,
+                automate: false,
+              });
+              setMessage('');
             }}
           >
             <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
           </select>
         </label>
+        <p className="muted-note">
+          {runnerDescription(harness, protocolAvailability, inventoryFailed)}
+        </p>
+        {draft.stale && (
+          <DraftReview
+            review={() => {
+              draft.review();
+            }}
+            discard={() => {
+              draft.discard();
+            }}
+          />
+        )}
         {binding && !binding.harness && (
           <p>Legacy profile inactive. Select a compatible connection and review native access.</p>
         )}
@@ -199,13 +247,22 @@ export function ProviderForm({
             required
             value={connectionId}
             onChange={(event) => {
-              setConnection(event.target.value);
-              setModel('');
-              setKey('');
-              resetSelection();
+              draft.change({
+                connectionId: event.target.value,
+                model: '',
+                keyId: '',
+                effort: null,
+                automate: false,
+              });
+              setMessage('');
             }}
           >
             <option value="">Choose a connection</option>
+            {connectionId && !connection && (
+              <option value={connectionId} disabled>
+                Saved connection unavailable
+              </option>
+            )}
             {compatible.map((item) => (
               <option key={item.id} value={item.id} disabled={!item.enabled}>
                 {item.name}
@@ -229,8 +286,8 @@ export function ProviderForm({
                 required
                 value={keyId}
                 onChange={(event) => {
-                  setKey(event.target.value);
-                  resetSelection();
+                  draft.change({ keyId: event.target.value, effort: null, automate: false });
+                  setMessage('');
                 }}
               >
                 <option value="">Choose an authorized key</option>
@@ -251,7 +308,7 @@ export function ProviderForm({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!authorized || catalog.paused || !catalog.runnerAvailable}
+              disabled={draft.stale || !authorized || catalog.paused || !catalog.runnerAvailable}
               onClick={() => void refresh()}
             >
               Refresh models
@@ -270,8 +327,11 @@ export function ProviderForm({
                 list="known-models"
                 value={model}
                 onChange={(event) => {
-                  if (event.target.value.trim() !== model.trim()) resetSelection();
-                  setModel(event.target.value);
+                  const next = event.target.value;
+                  if (next.trim() !== model.trim()) {
+                    draft.change({ model: next, effort: null, automate: false });
+                    setMessage('');
+                  } else draft.change({ model: next });
                 }}
               />
             </label>
@@ -297,7 +357,11 @@ export function ProviderForm({
                   className="btn btn-sm"
                   type="button"
                   disabled={
-                    !authorized || !model.trim() || !catalog.runnerAvailable || catalog.paused
+                    draft.stale ||
+                    !authorized ||
+                    !model.trim() ||
+                    !catalog.runnerAvailable ||
+                    catalog.paused
                   }
                   onClick={() => {
                     void discover();
@@ -313,7 +377,9 @@ export function ProviderForm({
               <select
                 value={effort ?? ''}
                 onChange={(event) => {
-                  setEffort(levels.find((item) => item === event.target.value) ?? null);
+                  draft.change({
+                    effort: levels.find((item) => item === event.target.value) ?? null,
+                  });
                 }}
               >
                 <option value="">Provider default</option>
@@ -350,7 +416,10 @@ export function ProviderForm({
                   min="1"
                   max="10000"
                   step="1"
-                  defaultValue={binding?.maxTurns ?? 10}
+                  value={turns}
+                  onChange={(event) => {
+                    draft.change({ turns: event.target.value });
+                  }}
                 />
               </label>
               <label className="field">
@@ -362,7 +431,10 @@ export function ProviderForm({
                   min="1"
                   max="86400"
                   step="1"
-                  defaultValue={binding?.seconds ?? 120}
+                  value={seconds}
+                  onChange={(event) => {
+                    draft.change({ seconds: event.target.value });
+                  }}
                 />
               </label>
               <label className="field">
@@ -373,7 +445,10 @@ export function ProviderForm({
                   type="number"
                   min="0"
                   step="any"
-                  defaultValue={binding?.budget ?? 1}
+                  value={budget}
+                  onChange={(event) => {
+                    draft.change({ budget: event.target.value });
+                  }}
                 />
               </label>
             </div>
@@ -385,7 +460,7 @@ export function ProviderForm({
                 disabled={!price || !authorized}
                 checked={automate && !!price && authorized}
                 onChange={(event) => {
-                  setAutomate(event.target.checked);
+                  draft.change({ automate: event.target.checked });
                 }}
               />
               <span>Enable automation</span>
@@ -393,7 +468,9 @@ export function ProviderForm({
             <div className="provider-actions">
               <button
                 className="btn btn-primary"
-                disabled={unavailable || !authorized || !model.trim() || catalog.paused}
+                disabled={
+                  draft.stale || unavailable || !authorized || !model.trim() || catalog.paused
+                }
               >
                 Save provider settings
               </button>
