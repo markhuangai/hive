@@ -282,6 +282,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
             },
             job,
           );
+          streamStage = 'backoff';
           await delay(1000, undefined, { signal });
           continue;
         }
@@ -356,27 +357,39 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         break;
       }
     } catch (error) {
-      if (closed.signal.aborted && !parent.aborted && !(error instanceof RunFailure)) {
+      const providerError = error instanceof ProviderFailure ? error : undefined;
+      if (
+        closed.signal.aborted &&
+        !parent.aborted &&
+        !(error instanceof RunFailure) &&
+        !providerError?.status
+      ) {
         if (streamStage !== 'confirmed') terminal = true;
+        const interrupted = streamStage === 'stream';
         log(
-          'warn',
+          interrupted ? 'error' : 'warn',
           'provider.use',
           {
             ...evidence(),
             requestId,
             attempt: calls,
+            durationMs: sent ? duration() : undefined,
+            ...(interrupted ? streamBody?.() : undefined),
             outcome: 'interrupted',
             reason: 'client-disconnected',
           },
           job,
         );
+        if (interrupted) await reportFailure(providerStatus, 'provider-transport');
         return;
       }
       const reason =
         error instanceof RunFailure || error instanceof ProviderFailure
           ? error.message
           : 'gateway-failed';
-      const status = error instanceof ProviderFailure ? error.status : providerStatus;
+      const status = providerError?.status || providerStatus;
+      const streamFailure =
+        streamStage === 'stream' || (streamStage === 'confirmed' && error instanceof RunFailure);
       failure ??= reason;
       log(
         reason === 'authorize-denied' ? 'warn' : 'error',
@@ -386,11 +399,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
           requestId,
           attempt: calls,
           providerStatus: status,
-          ...(error instanceof ProviderFailure
-            ? error.diagnostic
-            : streamStage === 'stream'
-              ? streamBody?.()
-              : undefined),
+          ...(providerError?.diagnostic ?? (streamFailure ? streamBody?.() : undefined)),
           durationMs: sent ? duration() : undefined,
           outcome: 'denied',
           reason,
@@ -402,11 +411,11 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         },
         job,
       );
-      if (streamStage === 'send' || streamStage === 'stream') {
+      if (streamStage === 'send' || streamFailure) {
         await reportFailure(
           status,
-          error instanceof ProviderFailure && status
-            ? (error.category ?? error.message)
+          providerError?.status
+            ? (providerError.category ?? providerError.message)
             : [
                   'provider-stream-error',
                   'invalid-event-stream',
@@ -419,6 +428,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
               : 'provider-transport',
         );
       }
+      if (res.destroyed) return;
       if (!res.headersSent)
         json(res, status === 401 ? 401 : 400, {
           type: 'error',

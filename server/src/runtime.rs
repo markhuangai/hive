@@ -878,6 +878,32 @@ async fn relay_failure(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }
+// A history insert must never roll back usage or replace the provider outcome.
+pub(crate) async fn record_response(
+    app: &AppState,
+    attempt_id: &str,
+    request_id: Uuid,
+    status: Option<u16>,
+    reason: &str,
+    duration_ms: u64,
+) {
+    let write = async {
+        let mut db = app.pool.acquire().await?;
+        event(&mut db, attempt_id, "provider.response",
+            json!({"requestId":request_id,"status":status,"reason":reason,"durationMs":duration_ms})).await
+    };
+    if write.await.is_err() {
+        let op = Operation::new(
+            app.instance_id.clone(),
+            Some(&request_id.to_string()),
+            "runtime",
+            "provider",
+        );
+        runtime_event!(op,tracing::Level::WARN,event="provider.use",operationId=%request_id,
+            executionAttemptId=attempt_id,reason="storage-failed",outcome="diagnostic-unconfirmed");
+    }
+}
+
 async fn record_usage(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -906,14 +932,11 @@ async fn record_usage(
     }
     let prior=sqlx::query_scalar::<_,Json<Value>>("SELECT detail FROM runtime_events WHERE attempt_id=? AND kind='provider.usage' AND detail->>'$.requestId'=?")
         .bind(&scope.id).bind(receipt.request_id.to_string()).fetch_optional(&mut *tx).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(value) = prior {
+    if let Some(value) = &prior {
         if value.0 != json!(receipt) {
             return Err(StatusCode::CONFLICT);
         }
     } else {
-        if let (Some(duration), Some(status)) = (receipt.duration_ms, receipt.status) {
-            event(&mut tx,&scope.id,"provider.response",json!({"requestId":receipt.request_id,"status":status,"reason":"confirmed","durationMs":duration})).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
         event(&mut tx, &scope.id, "provider.usage", json!(receipt))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -921,6 +944,19 @@ async fn record_usage(
     tx.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if prior.is_none()
+        && let (Some(duration), Some(status)) = (receipt.duration_ms, receipt.status)
+    {
+        record_response(
+            &app,
+            &scope.id,
+            receipt.request_id,
+            Some(status),
+            "confirmed",
+            duration.into(),
+        )
+        .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -68,8 +68,18 @@ export class ResponseCapture {
     this.truncated = false;
     this.push(Buffer.from(data));
   }
+  text() {
+    return this.bytes.toString('utf8', 0, this.length);
+  }
   fields(key: string) {
-    const text = this.bytes.toString('utf8', 0, this.length);
+    let text = this.text();
+    if (text.includes('\\u') || text.includes('\\/')) {
+      try {
+        text = JSON.stringify(JSON.parse(text));
+      } catch {
+        return { responseBody: '[REDACTED]', truncated: this.truncated };
+      }
+    }
     const hidden = new Uint8Array(text.length);
     for (const value of new Set([key, JSON.stringify(key).slice(1, -1)])) {
       if (!value) continue;
@@ -114,7 +124,7 @@ async function rejection(response: IncomingMessage, key: string, failure: Provid
   if (failure.status >= 500) failure.category = 'provider-unavailable';
   if ([400, 422].includes(failure.status)) {
     try {
-      const { error } = JSON.parse(failure.diagnostic.responseBody);
+      const { error } = JSON.parse(capture.text());
       if (
         typeof error?.message === 'string' &&
         error.message.includes('Function tools with reasoning_effort are not supported')
@@ -175,6 +185,7 @@ export function send(
   url.pathname = url.pathname.replace(/\/$/, '') + path;
   if (after) url.searchParams.set(path === '/models' ? 'after' : 'after_id', after);
   return new Promise((resolve, reject) => {
+    let rejectedHeaders = false;
     const req = request(
       url,
       {
@@ -213,10 +224,12 @@ export function send(
                   : 'provider-rejected',
           status,
         );
+        rejectedHeaders = true;
         void rejection(res, key, failure).then(reject, reject);
       },
     );
-    req.on('error', () =>
+    req.on('error', () => {
+      if (rejectedHeaders) return;
       reject(
         new ProviderFailure(
           signal.aborted
@@ -225,8 +238,8 @@ export function send(
               : 'cancelled'
             : 'provider-transport',
         ),
-      ),
-    );
+      );
+    });
     req.end(body);
   });
 }

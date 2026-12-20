@@ -1532,7 +1532,8 @@ impl Host {
                 page,protocol=?p.protocol,status=status.as_u16(),durationMs=sent.elapsed().as_millis() as u64,
                 stage=run.stage,outcome="received",dispatched=true,committed=false);
             if let Err(error) = listing_status(status) {
-                let capture = crate::diagnostics::provider::Capture::read(response).await;
+                let mut capture = crate::diagnostics::provider::Capture::default();
+                capture.read(response).await;
                 runtime_event!(run.op,tracing::Level::ERROR,event="provider.discovery",operationId=%run.op.id,
                     page,protocol=?p.protocol,status=status.as_u16(),reason=error.0,
                     responseBody=capture.body(self,p),truncated=capture.incomplete,stage="body",outcome="failed");

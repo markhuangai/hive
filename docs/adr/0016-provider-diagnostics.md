@@ -4,7 +4,7 @@ A gateway can reject the combination of function tools and reasoning even when a
 
 ## Decision
 
-The service communicating with the provider owns the diagnostic. Apply this policy to discovery, connection tests, inference and new integrations. Keep runner execution, tool decisions and ticket commits correlated by attempt and operation. Record their outcome and reason without logging tool arguments or ticket writes. A provider success alone cannot establish a committed ticket operation.
+The service communicating with the provider owns the diagnostic. Apply this policy to discovery, connection tests, inference and new integrations. Keep runner execution, tool decisions and ticket commits correlated by attempt and operation. Execution events record outcomes and reasons without copying tool arguments or ticket writes. Private provider response captures can contain proposed tool arguments, including when a stream fails before completion. A provider success alone cannot establish a committed ticket operation.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
 
 - ERROR records the original failure response when available. WARN identifies retries and recoverable failures. INFO records dispatch, status, timing and confirmed usage. DEBUG enables successful response bodies on the portable server and legacy relay.
 - Capture up to 8 KiB per response. Stop reading an HTTP rejection after two seconds. Mark incomplete captures with `truncated`. Stream forwarding and usage checks remain independent of capture limits.
-- Mask configured credentials before emission. Do not log request bodies, headers or credentials. Keep response bodies in private service logs only. Strip `responseBody` before writing a collected artifact.
+- Mask configured credentials before emission. Normalize alternate JSON escape sequences before matching credentials and withhold ambiguous fragments when decoding fails. Do not log request bodies, headers or credentials. Keep response bodies in private service logs only. Strip `responseBody` before writing a collected artifact.
 - For inference, persist only the HTTP status when available, duration, a fixed reason and the exchange UUID on the originating attempt. Match the portal trace to `operationId` on the portable server or `requestId` on the legacy relay and check `executionAttemptId`. Automatic retries share the exchange ID. Owner retries create a new attempt. Older attempts remain readable without details.
 
 ## Risk

@@ -206,6 +206,35 @@ test('Responses keeps the HTTPS prefix and records usage only after completion',
       e.status === 200 &&
       e.diagnostic?.responseBody.includes('unexpected JSON [REDACTED]') === true,
   );
+  await provider.script([
+    { status: 400, param: 'model' },
+    { status: 401, keepOpen: true },
+  ]);
+  await t.test('classify before masking', async () => {
+    await assert.rejects(
+      send(target, 'model', '/responses', AbortSignal.timeout(3000)),
+      (e) =>
+        e instanceof ProviderFailure &&
+        e.category === 'invalid-model' &&
+        e.diagnostic?.responseBody.includes('model') === false,
+    );
+  });
+  await t.test('timeout after rejected headers retains the status and partial body', async () => {
+    await assert.rejects(
+      send(target, provider.key, '/responses', AbortSignal.timeout(500)),
+      (e) =>
+        e instanceof ProviderFailure &&
+        e.status === 401 &&
+        e.diagnostic?.truncated === true &&
+        e.diagnostic.responseBody === 'incomplete rejection',
+    );
+  });
+});
+
+test('alternate JSON escapes cannot expose a credential in response logs', () => {
+  const capture = new ResponseCapture();
+  capture.push(Buffer.from(String.raw`{"message":"ab\u0063\/def"}`));
+  assert.ok(capture.fields('abc/def').responseBody.includes('[REDACTED]'));
 });
 
 test('a complete key at the capture boundary is masked before a partial match', () => {
@@ -369,14 +398,30 @@ test('incomplete Responses still records billed usage once', async () => {
   assert.deepEqual(recorded, [4]);
 });
 
-test('host relay accepts the next turn after a confirmed tool stream is closed', async (t) => {
+const relayScenarios = {
+  'closed tool stream': [{ tool: 'ticket_read', keepOpen: true }, {}],
+  'invalid usage': [{ usage: { input_tokens: 1, output_tokens: 1, total_tokens: 3 } }],
+  'event after usage': [{ extraEvent: 'event' }],
+  'invalid encoding after usage': [{ extraEvent: 'utf8' }],
+  'null event': [{ nullEvent: true }],
+  'disconnect during stream': [{ partialStream: true }],
+  'disconnect during rejection': [{ status: 401, keepOpen: true }],
+  'cancel during backoff': [{ status: 429 }],
+};
+for (const [scenario, steps] of Object.entries(relayScenarios)) {
+  test('host relay: ' + scenario, (t) => exerciseRelay(t, scenario, steps));
+}
+
+async function exerciseRelay(t: TestContext, scenario: string, steps: unknown[]) {
   const { createServer } = await import('node:http');
   const { generateKeyPairSync } = await import('node:crypto');
   const { CompactEncrypt } = await import('jose');
   const { providerSession } = await import('../src/gateway.ts');
   const { loadVault } = await import('../src/vault.ts');
   const provider = await endpoint(t);
-  await provider.script([{ tool: 'ticket_read', keepOpen: true }, {}]);
+  await provider.script(steps);
+  const parent = new AbortController();
+  const client = new AbortController();
   await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-host-turn-'));
   const file = join(dir.path, 'recovery');
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -396,7 +441,14 @@ test('host relay accepts the next turn after a confirmed tool stream is closed',
     .encrypt(publicKey);
   const socket = join(dir.path, 'host.sock');
   let receipts = 0;
-  const host = createServer((req, res) => {
+  const failures: { status: number; reason: string }[] = [];
+  const host = createServer(async (req, res) => {
+    if (req.url === '/v1/provider-failure') {
+      failures.push(JSON.parse((await buffer(req)).toString()));
+      if (scenario === 'cancel during backoff') parent.abort();
+      res.writeHead(204).end();
+      return;
+    }
     req.resume();
     if (req.url === '/v1/authorize')
       res
@@ -409,7 +461,12 @@ test('host relay accepts the next turn after a confirmed tool stream is closed',
   });
   host.listen(socket);
   await once(host, 'listening');
-  const session = providerSession(socket, job, vault, AbortSignal.timeout(10000));
+  const session = providerSession(
+    socket,
+    job,
+    vault,
+    AbortSignal.any([parent.signal, AbortSignal.timeout(10000)]),
+  );
   const finished = Promise.withResolvers<void>();
   const relay = createServer(async (req, res) => {
     await session.serve(req, res);
@@ -429,8 +486,80 @@ test('host relay accepts the next turn after a confirmed tool stream is closed',
           input: [],
           tools: [{ name: 'mcp__hive__ticket_read' }],
         }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)]),
       });
+    if (scenario === 'disconnect during rejection') {
+      const logs = t.mock.method(process.stderr, 'write', () => true);
+      const push = ResponseCapture.prototype.push;
+      t.mock.method(
+        ResponseCapture.prototype,
+        'push',
+        function (this: ResponseCapture, chunk: Buffer) {
+          push.call(this, chunk);
+          client.abort();
+        },
+      );
+      await assert.rejects(turn(), { name: 'AbortError' });
+      await finished.promise;
+      assert.deepEqual(
+        failures.map((f) => f.status),
+        [401],
+      );
+      assert.ok(
+        logs.mock.calls.some((c) => String(c.arguments[0]).includes('incomplete rejection')),
+      );
+      return;
+    }
+    if (scenario === 'cancel during backoff') {
+      await turn();
+      await finished.promise;
+      assert.deepEqual(
+        failures.map((f) => f.status),
+        [429],
+      );
+      assert.equal((await provider.calls()).length, 1);
+      return;
+    }
+    if (scenario !== 'closed tool stream') {
+      const logs = t.mock.method(process.stderr, 'write', () => true);
+      const disconnected = scenario === 'disconnect during stream';
+      if (disconnected) {
+        const reader = (await turn()).body!.getReader();
+        assert.equal((await reader.read()).done, false);
+        await reader.cancel();
+      } else {
+        await assert.rejects(turn().then((r) => r.text()));
+      }
+      await finished.promise;
+      assert.equal((await provider.calls()).length, 1);
+      const invalid = scenario === 'invalid usage';
+      assert.equal(receipts, scenario.endsWith('after usage') ? 1 : 0);
+      assert.deepEqual(
+        failures.map(({ status, reason }) => [status, reason]),
+        [
+          [
+            200,
+            disconnected
+              ? 'provider-transport'
+              : invalid
+                ? 'invalid-usage'
+                : 'invalid-event-stream',
+          ],
+        ],
+      );
+      assert.ok(
+        logs.mock.calls.some(
+          (c) =>
+            String(c.arguments[0]).includes('responseBody') &&
+            String(c.arguments[0]).includes('"level":"ERROR"') &&
+            String(c.arguments[0]).includes('"durationMs":') &&
+            String(c.arguments[0]).includes(
+              scenario === 'null event' ? 'null' : 'response.created',
+            ),
+        ),
+      );
+      return;
+    }
     const first = await turn();
     assert.equal(first.status, 200);
     const reader = first.body!.getReader();
@@ -452,7 +581,7 @@ test('host relay accepts the next turn after a confirmed tool stream is closed',
       server.close();
     }
   }
-});
+}
 
 test('a plain-text upstream rejection leaves a terminal relay reason', async () => {
   const { createServer } = await import('node:http');

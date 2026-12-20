@@ -30,6 +30,9 @@ type Step = {
   usage?: unknown;
   location?: string;
   keepOpen?: boolean;
+  extraEvent?: 'event' | 'utf8';
+  partialStream?: boolean;
+  nullEvent?: boolean;
   oversizedStream?: boolean;
   stall?: boolean;
   hold?: boolean;
@@ -319,6 +322,10 @@ const server = createServer(
     if (status < 200 || status >= 300) {
       if (current.location) res.setHeader('location', current.location);
       res.writeHead(status, { 'content-type': 'application/json' });
+      if (current.keepOpen) {
+        res.write('incomplete rejection');
+        return;
+      }
       res.end(
         JSON.stringify({
           type: 'error',
@@ -383,6 +390,11 @@ const server = createServer(
       const event = (type: string, extra: object) =>
         res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
       event('response.created', { response: { id, status: 'in_progress', output: [] } });
+      if (current.partialStream) return;
+      if (current.nullEvent) {
+        res.end('data: null\n\n');
+        return;
+      }
       event('response.output_item.done', { output_index: 0, item });
       event('response.completed', {
         response: {
@@ -395,6 +407,11 @@ const server = createServer(
               : { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
         },
       });
+      if (current.extraEvent) {
+        await delay(100);
+        if (current.extraEvent === 'utf8') res.write(Buffer.from([0xff]));
+        else event('response.created', {});
+      }
       if (current.keepOpen) {
         const timer = setInterval(() => res.write(': keepalive\n\n'), 20);
         res.on('close', () => clearInterval(timer));

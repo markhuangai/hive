@@ -49,6 +49,7 @@ export async function* nativeStream(
       let data;
       try {
         data = JSON.parse(event.data);
+        if (typeof data?.type !== 'string') throw new RunFailure('invalid-event-stream');
       } catch {
         capture?.event(event.data);
         throw new RunFailure('invalid-event-stream');
@@ -67,9 +68,13 @@ export async function* nativeStream(
           prompt_tokens_details: v.input_tokens_details,
           completion_tokens_details: v.output_tokens_details,
         });
+        const output = data.response.output ?? [];
+        if (!Array.isArray(output) || output.some((item) => typeof item?.type !== 'string')) {
+          throw new RunFailure('invalid-event-stream');
+        }
         terminal =
           data.type === 'response.incomplete' ||
-          !data.response.output?.some((item: { type: string }) => item.type.endsWith('_call'));
+          !output.some((item) => item.type.endsWith('_call'));
         complete = true;
       } else if (data.type === 'message_start') {
         start = parseUsage(messages, data.message?.usage);
@@ -99,18 +104,25 @@ export async function* nativeStream(
     },
   });
   const decoder = new TextDecoder('utf-8', { fatal: true });
+  function decode(chunk?: Buffer) {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      throw new RunFailure('invalid-event-stream');
+    }
+  }
   for await (const chunk of source) {
     capture?.push(chunk);
     bytes += chunk.length;
     if (bytes > 16 * 1024 * 1024) throw new RunFailure('provider-response-too-large');
-    parser.feed(decoder.decode(chunk, { stream: true }));
+    parser.feed(decode(chunk));
     if (complete && usage) {
       await record(usage, terminal);
       usage = undefined;
     }
     yield chunk;
   }
-  parser.feed(decoder.decode());
+  parser.feed(decode());
   if (complete && usage) await record(usage, terminal);
   if (!complete) {
     if (capture) capture.truncated = true;
