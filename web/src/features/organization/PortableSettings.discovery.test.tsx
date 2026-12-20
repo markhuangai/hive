@@ -109,10 +109,57 @@ test('a saved model refresh waits for its catalog revision and preserves a pendi
         allowedModels: models,
       },
       11,
+      expect.any(Function),
     ],
   ]);
-  await expect.element(field('Provider name')).toHaveValue('');
+  await expect.element(combo('Provider')).toHaveValue(id);
+  await expect.element(button('Save provider')).toBeDisabled();
+  await expect.element(field('vision')).toBeChecked();
+  await view.rerender(
+    editor({
+      ...catalog,
+      revision: 12,
+      connections: catalog.connections.map((c) => ({ ...c, name: 'Reviewed studio' })),
+      configured: [{ id, auth: 'x-api-key', models, allowedModels: models }],
+    }),
+  );
+  await expect.element(field('Provider name')).toHaveValue('Reviewed studio');
+  await expect.element(field('vision')).toBeChecked();
+  await expect.element(button('Save provider')).toBeEnabled();
   expect(http.fetch).toHaveBeenCalledTimes(1);
+});
+
+test('a delayed catalog cannot select a later provider that reused the saved name', async () => {
+  const editor = (value: Catalog) => (
+    <PortableSettings
+      catalog={value}
+      agent={undefined}
+      save={() => Promise.resolve(true)}
+      refresh={() => {}}
+    />
+  );
+  const view = await render(editor({ ...catalog, connections: [], configured: [] }));
+  await field('Provider name').fill('Studio');
+  await field('Base URL').fill(baseUrl);
+  await field('API key').fill('synthetic-first');
+  await button('Save provider').click();
+  await expect.element(field('API key')).toHaveValue('');
+  await expect.element(button('Save provider')).toBeDisabled();
+  await view.rerender(
+    editor({
+      ...catalog,
+      revision: 13,
+      connections: catalog.connections.map((c) => ({
+        ...c,
+        revision: 13,
+        destinationRevision: 13,
+      })),
+    }),
+  );
+  await expect.element(combo('Provider')).toHaveValue('');
+  await expect.element(field('Provider name')).toHaveValue('');
+  await expect.element(button('Remove provider')).not.toBeInTheDocument();
+  await expect.element(button('Save provider')).toBeEnabled();
 });
 
 test('a rejected save retires the preview receipt and clears preview-only picks without dropping saved access', async () => {
@@ -152,10 +199,18 @@ test('a rejected save retires the preview receipt and clears preview-only picks 
     auth: 'bearer',
   };
   expect(save.mock.calls).toEqual([
-    [{ ...savedFields, allowedModels: ['core', 'vision'], previewReceipt }, 10],
+    [
+      { ...savedFields, allowedModels: ['core', 'vision'], previewReceipt },
+      10,
+      expect.any(Function),
+    ],
   ]);
   await button('Save provider').click();
-  expect(save.mock.calls[1]).toEqual([{ ...savedFields, allowedModels: ['core'] }, 10]);
+  expect(save.mock.calls[1]).toEqual([
+    { ...savedFields, allowedModels: ['core'] },
+    10,
+    expect.any(Function),
+  ]);
   expect(save).toHaveBeenCalledTimes(2);
   expect(refresh).not.toHaveBeenCalled();
 });
@@ -221,6 +276,7 @@ test('editing a new destination abandons an in-flight preview; only the replacem
         allowedModels: ['new-model'],
       },
       10,
+      expect.any(Function),
     ],
   ]);
   expect(refresh).not.toHaveBeenCalled();

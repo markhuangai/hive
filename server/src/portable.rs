@@ -8,7 +8,7 @@ use capabilities::{Declaration, Observation, Previews, Scope as PreviewScope};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -355,6 +355,28 @@ impl Host {
         let settings = self.settings.try_read().ok()?;
         settings.unchanged().ok()?;
         Some(f(&settings.document))
+    }
+    pub(crate) fn key_hints(&self) -> HashMap<Vec<u8>, String> {
+        // The verifier binds each hint to the published name, destination, auth and key.
+        self.verified_document(|doc| {
+            doc.providers
+                .iter()
+                .filter_map(|p| {
+                    let key = &p.api_key;
+                    // Validated portable keys contain only printable ASCII.
+                    let hint = if key.len() <= 6 {
+                        "*****".to_owned()
+                    } else {
+                        format!("{}*****{}", &key[..2], &key[key.len() - 4..])
+                    };
+                    // Asterisks are valid in credentials, including other providers' keys.
+                    doc.known_secrets(None)
+                        .permits_text(&hint)
+                        .then(|| (p.verifier(), hint))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
     pub(crate) fn permits_model_log(&self, name: &str, proof: &[u8], model: &str) -> bool {
         self.verified_document(|doc| doc.permits_model_log(name, proof, model))

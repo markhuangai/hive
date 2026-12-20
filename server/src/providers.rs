@@ -601,6 +601,14 @@ async fn admission(
 }
 
 pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
+    read_catalog(pool, p, None).await
+}
+
+pub(crate) async fn read_catalog(
+    pool: &SqlitePool,
+    p: &Principal,
+    portal: Option<&crate::portable::Host>,
+) -> Result<Value> {
     owner(p)?;
     let status = match Adapter::configured() {
         Some(a) => a.status().await.ok(),
@@ -678,15 +686,22 @@ pub async fn read(pool: &SqlitePool, p: &Principal) -> Result<Value> {
         json!({"connectionId":connection,"keyId":key,"models":models.0,"stale":stale,"staleReason":reason})
     ).collect::<Vec<_>>();
     let prices = pricing::read(&mut tx).await?;
+    let hints = portal
+        .map(crate::portable::Host::key_hints)
+        .unwrap_or_default();
     let configured = sqlx::query_as::<_, (
-        String, String, Json<Vec<String>>, Option<Json<Vec<String>>>, Json<Vec<String>>,
-    )>("SELECT p.connection_id,p.auth,p.allowed,p.discovered,
+        String, String, Option<Vec<u8>>, Json<Vec<String>>, Option<Json<Vec<String>>>, Json<Vec<String>>,
+    )>("SELECT p.connection_id,p.auth,CASE WHEN c.enabled THEN p.verifier END,p.allowed,p.discovered,
            (SELECT json_group_array(m.model ORDER BY m.position) FROM eligible_models m WHERE m.connection_id=p.connection_id)
         FROM portable_providers p JOIN provider_connections c ON c.id=p.connection_id
         WHERE c.enabled OR p.review_denied")
         .fetch_all(&mut *tx).await?.into_iter()
-        .map(|(id, auth, allowed, models, eligible)| {
-            json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models,"eligibleModels":eligible})
+        .map(|(id, auth, verifier, allowed, models, eligible)| {
+            let mut item = json!({"id":id,"auth":auth,"allowedModels":allowed,"models":models,"eligibleModels":eligible});
+            if let Some(hint) = verifier.and_then(|proof| hints.get(&proof)) {
+                item["keyHint"] = json!(hint);
+            }
+            item
         }).collect::<Vec<_>>();
     let available = status.is_some() || (portable && crate::portable::online(&mut tx).await?);
     let mut bindings = vec![];

@@ -242,6 +242,59 @@ async fn optional_diagnostics_omit_when_the_file_or_settings_lock_is_unverified(
 }
 
 #[tokio::test]
+async fn portal_key_hints_require_a_verified_published_provider() {
+    let f = Fixture::new().await;
+    let owner = Principal::Owner {
+        owner_id: f.owner.clone(),
+    };
+    f.save(&f.request(None, None).await).await.unwrap();
+    let portal = || providers::read_catalog(&f.pool, &owner, Some(&f.host));
+    let catalog = portal().await.unwrap();
+    assert_eq!(catalog["configured"][0]["keyHint"], "fi*****-key");
+    assert!(!catalog.to_string().contains(&f.provider().api_key));
+    let external = providers::read(&f.pool, &owner).await.unwrap();
+    assert!(external["configured"][0].get("keyHint").is_none());
+
+    {
+        let _writer = f.host.settings.write().await;
+        assert!(portal().await.unwrap()["configured"][0]["keyHint"].is_null());
+    }
+    let mut change = f.request(Some(f.id().await), None).await;
+    change["apiKey"] = json!("short!");
+    f.save(&change).await.unwrap();
+    let catalog = portal().await.unwrap();
+    assert_eq!(catalog["configured"][0]["keyHint"], "*****");
+    assert!(!catalog.to_string().contains("short!"));
+
+    sqlx::query("UPDATE portable_providers SET verifier=zeroblob(32)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(portal().await.unwrap()["configured"][0]["keyHint"].is_null());
+}
+
+#[tokio::test]
+async fn portal_hints_cannot_repeat_another_providers_key() {
+    let f = Fixture::new().await;
+    let owner = Principal::Owner {
+        owner_id: f.owner.clone(),
+    };
+    // A valid key can look like its own mask or another provider's hint.
+    let mut masked = f.request(None, None).await;
+    masked["apiKey"] = json!("sk*****abcd");
+    f.save(&masked).await.unwrap();
+    let mut other = f.request(None, None).await;
+    other["name"] = json!("Other");
+    other["apiKey"] = json!("sk-synthetic-abcd");
+    f.save(&other).await.unwrap();
+    let catalog = providers::read_catalog(&f.pool, &owner, Some(&f.host))
+        .await
+        .unwrap();
+    assert_eq!(catalog["configured"].as_array().unwrap().len(), 2);
+    assert!(!catalog.to_string().contains("sk*****abcd"));
+}
+
+#[tokio::test]
 async fn selected_receipt_only_same_file_replay_and_rotation() {
     let mut f = Fixture::new().await;
     let disk = std::fs::read(&f.path).unwrap();

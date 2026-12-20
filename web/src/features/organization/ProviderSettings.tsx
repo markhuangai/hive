@@ -860,7 +860,7 @@ export function ProviderSettings({
   });
   const catalog = controls.data;
   const start = useAgentStartMode(agent?.id, controls.locked);
-  const save: SaveProvider = async (change, expectedRevision) => {
+  const save: SaveProvider = async (change, expectedRevision, onRecovered) => {
     if (!catalog || (expectedRevision !== undefined && expectedRevision !== catalog.revision))
       return false;
     const bindingChange = change.kind === 'direct' || change.kind === 'binding';
@@ -870,6 +870,7 @@ export function ProviderSettings({
     const confirmed = await controls.save(
       (operation) => encodeChange(catalog, selected, operation),
       expectedRevision ?? catalog.revision,
+      onRecovered,
     );
     if (confirmed && modeEdit) start.confirmBinding(modeEdit);
     return confirmed;

@@ -82,6 +82,15 @@ async function loadModels(page: Page) {
   return (await modelResponse(page)).ok();
 }
 
+async function expectSavedKey(page: Page, key: string) {
+  const input = page.getByLabel('API key', { exact: true });
+  await expect(input).toBeDisabled();
+  await expect(input).toHaveAttribute('type', 'text');
+  await expect(input).toHaveValue(
+    key.length <= 6 ? '*****' : key.slice(0, 2) + '*****' + key.slice(-4),
+  );
+}
+
 function checkBrowserDiagnostics(page: Page, markers: readonly string[]) {
   let leaked = false;
   const check = (value: string) => {
@@ -378,7 +387,8 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       save.click(),
     ]);
     expect(receipt.ok()).toBe(true);
-    await selectProvider();
+    await expect(combobox('Provider').locator('option:checked')).toHaveText(providerName);
+    await expectSavedKey(page, target.key);
     expect(target.calls).toEqual([request]);
     await page.reload();
     await selectProvider();
@@ -453,8 +463,8 @@ test('edited portable connection uses B and its new key without refreshing saved
     await label('API key').fill(runner.key);
     await page.getByRole('button', { name: 'Save provider', exact: true }).click();
     const chooseA = () => combobox('Provider').selectOption({ label: 'Saved A' });
-    await chooseA();
-    await expect(label('API key')).toHaveValue('');
+    await expect(combobox('Provider').locator('option:checked')).toHaveText('Saved A');
+    await expectSavedKey(page, runner.key);
     await runner.script([{ page: { data: [{ id: 'Saved-A-only' }], has_more: false } }]);
     const unchanged = await unchangedProviderState(page, portable);
     await label('Base URL').fill(target.url + '/proxy/v1');
@@ -495,12 +505,81 @@ test('edited portable connection uses B and its new key without refreshing saved
     await page.reload();
     await chooseA();
     await expect(label('Base URL')).toHaveValue(runner.url + '/initial');
-    await expect(label('API key')).toHaveValue('');
+    await expectSavedKey(page, runner.key);
     await expect(rows).toHaveCount(0);
     await unchanged();
   } finally {
     await target.close();
   }
+});
+
+test('saved keys stay masked across replacement, failed saves and provider switches', async ({
+  page,
+  portable: { service, runner, config },
+}) => {
+  const name = page.getByLabel('Provider name', { exact: true });
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  const key = page.getByLabel('API key', { exact: true });
+  const save = page.getByRole('button', { name: 'Save provider', exact: true });
+  const replace = page.getByRole('button', { name: 'Replace key' });
+  const short = 'xy' + randomUUID().slice(0, 4);
+  const next = 'sk' + randomUUID().slice(0, 5);
+  const saveProvider = async (valid = true) => {
+    const [response] = await Promise.all([
+      page.waitForResponse('**/api/providers/file'),
+      save.click(),
+    ]);
+    expect(response.ok()).toBe(valid);
+    await expect(save).toBeEnabled();
+  };
+  for (const [label, value] of [
+    ['First', runner.key],
+    ['Second', short],
+  ] as const) {
+    await provider.selectOption({ label: 'Add provider' });
+    await name.fill(label);
+    await page.getByLabel('Base URL', { exact: true }).fill(runner.url);
+    await key.fill(value);
+    await saveProvider();
+    await expect(provider.locator('option:checked')).toHaveText(label);
+    await expectSavedKey(page, value);
+  }
+  await replace.click();
+  await expect(key).toHaveAttribute('type', 'password');
+  await expect(key).toHaveValue('');
+  await key.fill(randomUUID());
+  await provider.selectOption({ label: 'First' });
+  await expectSavedKey(page, runner.key);
+  await replace.click();
+  await expect(key).toHaveValue('');
+  await key.fill(next);
+  await name.fill('Second');
+  await saveProvider(false);
+  await expect(provider.locator('option:checked')).toHaveText('First');
+  expect((await key.inputValue()) === next).toBe(true);
+  expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(true);
+  await name.fill('Renamed');
+  await page.route('**/api/providers', (route) => route.abort(), { times: 1 });
+  await save.click();
+  await expect(page.getByRole('alert')).toContainText('Hive could not load these settings');
+  await expect(save).toBeDisabled();
+  await expect(key).toBeDisabled();
+  await expect(key).toHaveValue('*****');
+  await page.getByRole('button', { name: 'Refresh settings' }).click();
+  await expect(provider.locator('option:checked')).toHaveText('Renamed');
+  await expectSavedKey(page, next);
+  const body = await (await page.request.get(service.url + '/api/providers')).text();
+  expect([short, next, runner.key].some((value) => body.includes(value))).toBe(false);
+  expect(body.includes(next.slice(0, 2) + '*****' + next.slice(-4))).toBe(true);
+  await runner.expectKey(next);
+  await runner.script([{ page: { data: [], has_more: false } }]);
+  const response = await modelResponse(page);
+  expect(response.ok()).toBe(true);
+  expect(response.request().postDataJSON()).toEqual({
+    id: await provider.inputValue(),
+    expectedRevision: z.object({ revision: z.int() }).parse(JSON.parse(body) as unknown).revision,
+  });
+  expect(await runner.calls()).toMatchObject([{ keyMatched: true }]);
 });
 
 test('portal writes a portable provider, retains models after failed discovery and rotates login', async ({
@@ -524,13 +603,9 @@ test('portal writes a portable provider, retains models after failed discovery a
   } else {
     await button('Save provider').click();
   }
-  const select = async () => {
-    await page
-      .getByRole('combobox', { name: 'Provider', exact: true })
-      .selectOption({ label: 'Studio' });
-  };
-  await select();
-  await expect(label('API key')).toHaveValue('');
+  const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+  await expect(provider.locator('option:checked')).toHaveText('Studio');
+  await expectSavedKey(page, runner.key);
   expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(true);
   const savedRequest = {
     method: 'GET',
@@ -575,9 +650,18 @@ test('portal writes a portable provider, retains models after failed discovery a
   await expect(label('exact-2')).toBeVisible();
   expect(await runner.calls()).toMatchObject([savedRequest, savedRequest]);
   await expect(label('exact-1')).toBeChecked();
-  await button('Save provider').click();
-  await expect(page.getByRole('combobox', { name: 'Provider', exact: true })).toHaveValue('');
-  await select();
+  await label('exact-2').check();
+  const id = await provider.inputValue();
+  const [saved] = await Promise.all([
+    page.waitForResponse('**/api/providers/file'),
+    button('Save provider').click(),
+  ]);
+  expect(saved.ok()).toBe(true);
+  expect(saved.request().postDataJSON()).not.toHaveProperty('apiKey');
+  await expect(button('Save provider')).toBeEnabled();
+  await expect(provider).toHaveValue(id);
+  await expectSavedKey(page, runner.key);
+  await expect(label('exact-2')).toBeChecked();
   await button('Load models').click();
   await expect(page.getByRole('alert')).toContainText('rejected by the provider');
   expect(await runner.calls()).toMatchObject([savedRequest, savedRequest, savedRequest]);
@@ -585,6 +669,9 @@ test('portal writes a portable provider, retains models after failed discovery a
   await button('Remove provider').click();
   await button('Confirm removal').click();
   await expect(page.getByRole('option', { name: 'Studio' })).toHaveCount(0);
+  await expect(provider).toHaveValue('');
+  await expect(label('API key')).toBeEditable();
+  await expect(label('API key')).toHaveValue('');
   expect((await readFile(config, 'utf8')).includes(runner.key)).toBe(false);
   await service.stop();
   await writeFile(config, (await readFile(config, 'utf8')).replace(password, randomUUID()));
