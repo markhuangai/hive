@@ -105,7 +105,8 @@ function Providers({ catalog, save, refresh }: Props) {
     catalog.revision,
   );
   const { form, selected } = draft.value;
-  const [typedKey, setTypedKey] = useState(false);
+  const [savedRevision, setSavedRevision] = useState<number | null>(null);
+  const [keyMode, setKeyMode] = useState<'saved' | 'replace' | 'typed'>('saved');
   const password = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const inFlight = useRef(false);
@@ -133,9 +134,12 @@ function Providers({ catalog, save, refresh }: Props) {
     current?.enabled === true &&
     current.baseUrl === form.baseUrl &&
     current.protocol === form.protocol;
+  const showSavedKey = canReuseKey && keyMode === 'saved';
+  const keyHint = savedRevision === null ? configured?.keyHint : undefined;
+  const typedKey = keyMode === 'typed';
   const savedAuth = configured?.auth ?? defaultAuth(form.protocol);
   const refreshSaved = canReuseKey && !typedKey && savedAuth === form.auth;
-  const waiting = catalog.revision < requiredRevision;
+  const waiting = catalog.revision < requiredRevision || savedRevision !== null;
   const unavailable = !!providerId && (!current || !current.enabled);
   const blocked = catalog.paused || uncertainRefresh || waiting;
   const busy = loading !== null || blocked;
@@ -154,6 +158,19 @@ function Providers({ catalog, save, refresh }: Props) {
     ([id, source]) => source === 'preview' && !validListing?.models.includes(id),
   );
 
+  // A file save publishes one provider. Wait for that revision before retiring the
+  // draft, and never follow a different provider that later reuses the same name.
+  if (savedRevision !== null && catalog.revision >= savedRevision) {
+    if (!form.id) {
+      const created = catalog.connections.find(
+        (c) => c.enabled && c.revision === savedRevision && c.name === form.name,
+      );
+      setProviderId(created?.id ?? '');
+    }
+    draft.discard();
+    setSavedRevision(null);
+  }
+
   function reconcileDraft() {
     invalidateListing();
     const savedChoices = refreshSaved
@@ -166,7 +183,7 @@ function Providers({ catalog, save, refresh }: Props) {
 
   function clearKey() {
     if (password.current) password.current.value = '';
-    setTypedKey(false);
+    setKeyMode('saved');
   }
   function invalidateListing() {
     generation.current++;
@@ -181,14 +198,21 @@ function Providers({ catalog, save, refresh }: Props) {
     if (retained.length < selected.size) setSelectionReview(message);
     draft.change({ selected: new Map(retained) });
   }
-  function selectProvider(id: string) {
-    setProviderId(id);
-    draft.discard();
+  function clearEditor() {
     setSelectionReview('');
     setSearch('');
     setRemoving(null);
     clearKey();
     invalidateListing();
+  }
+  function selectProvider(id: string) {
+    setProviderId(id);
+    draft.discard();
+    clearEditor();
+  }
+  function finishSave() {
+    setSavedRevision(draft.revision + 1);
+    clearEditor();
   }
   async function confirmRemoval() {
     if (!removing || removalChanged || removalPending || busy) return;
@@ -200,6 +224,9 @@ function Providers({ catalog, save, refresh }: Props) {
       const confirmed = await save(
         { kind: 'file', removeId: confirmedReview.id },
         confirmedReview.revision,
+        () => {
+          selectProvider('');
+        },
       );
       if (confirmed) {
         selectProvider('');
@@ -353,6 +380,7 @@ function Providers({ catalog, save, refresh }: Props) {
                     ...(preview.draftId ? { draftId: preview.draftId } : {}),
                   }
                 : {};
+              const ticket = generation.current;
               void (async () => {
                 const confirmed = await save(
                   {
@@ -364,8 +392,10 @@ function Providers({ catalog, save, refresh }: Props) {
                     allowedModels: [...selected.keys()],
                   },
                   draft.revision,
+                  finishSave,
                 );
-                if (confirmed) selectProvider('');
+                if (ticket !== generation.current) return;
+                if (confirmed) finishSave();
                 else if (preview?.previewReceipt) {
                   invalidateListing();
                   clearPicks('Load models again and review the preview before saving.', true);
@@ -424,20 +454,25 @@ function Providers({ catalog, save, refresh }: Props) {
             <div className="provider-row">
               <label className="field">
                 API key
-                <input
-                  ref={password}
-                  type="password"
-                  name="apiKey"
-                  autoComplete="new-password"
-                  maxLength={8192}
-                  required={!canReuseKey}
-                  disabled={connectionLocked}
-                  onChange={(e) => {
-                    setTypedKey(e.target.value !== '');
-                    clearPicks('API key changed. Load and select models for this key.');
-                    invalidateListing();
-                  }}
-                />
+                {showSavedKey ? (
+                  <input key="hint" type="text" disabled value={keyHint ?? '*****'} />
+                ) : (
+                  <input
+                    key="credential"
+                    ref={password}
+                    type="password"
+                    name="apiKey"
+                    autoComplete="new-password"
+                    maxLength={8192}
+                    required={!canReuseKey}
+                    disabled={connectionLocked}
+                    onChange={(e) => {
+                      setKeyMode(e.target.value ? 'typed' : 'replace');
+                      clearPicks('API key changed. Load and select models for this key.');
+                      invalidateListing();
+                    }}
+                  />
+                )}
               </label>
               <label className="field">
                 Authentication
@@ -465,10 +500,24 @@ function Providers({ catalog, save, refresh }: Props) {
               </label>
             </div>
             {current && (
-              <small>
-                Leave the key blank to keep it for the same URL and protocol. Changing either clears
-                the entered key and model selections.
-              </small>
+              <div className="provider-actions">
+                {showSavedKey && (
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={connectionLocked}
+                    onClick={() => {
+                      setKeyMode('replace');
+                    }}
+                  >
+                    Replace key
+                  </button>
+                )}
+                <small>
+                  {canReuseKey && !showSavedKey && 'Leave the key blank to keep the saved key. '}
+                  Changing the URL or protocol clears the entered key and model selections.
+                </small>
+              </div>
             )}
             <div className="portable-discovery">
               <p>GET destination: {target ? <code>{target}</code> : 'Enter a valid base URL.'}</p>

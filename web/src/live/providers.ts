@@ -98,6 +98,10 @@ export const CatalogSchema = z
         z.object({
           id: Id,
           auth: z.enum(['bearer', 'x-api-key']),
+          keyHint: z
+            .string()
+            .regex(/^(?:\*{5}|[!-~]{2}\*{5}[!-~]{4})$/u)
+            .optional(),
           allowedModels: z.array(z.string()),
           models: z.array(z.string()).nullable(),
           eligibleModels: z.array(Name).max(4096).optional(),
@@ -204,7 +208,11 @@ export type ProviderChange =
       { quoteId: string } | { rates: z.infer<typeof TextRates> } | { reset: true }
     ))
   | { kind: 'off'; agentId: AgentId };
-export type SaveProvider = (change: ProviderChange, expectedRevision?: number) => Promise<boolean>;
+export type SaveProvider = (
+  change: ProviderChange,
+  expectedRevision?: number,
+  onRecovered?: () => void,
+) => Promise<boolean>;
 
 export function approved(key: ProviderKey, connection: Connection) {
   return key.approved.some(

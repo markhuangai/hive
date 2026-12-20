@@ -116,9 +116,9 @@ const Pending = z.object({
   expectedRevision: z.int().nonnegative().nullable(),
   runtimeTarget: RuntimeTarget.optional(),
 });
-type Pending = z.infer<typeof Pending>;
+type Pending = z.infer<typeof Pending> & { onRecovered?: () => void };
 
-function readPending(key: string) {
+function readPending(key: string): Pending | null | 'unavailable' {
   try {
     const raw = sessionStorage.getItem(key);
     return raw === null ? null : Pending.parse(JSON.parse(raw) as unknown);
@@ -248,6 +248,7 @@ export function useControls<T>(
   async function save(
     build: (operationId: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
     expectedRevision: number | null = null,
+    onRecovered?: () => void,
   ) {
     if (busy || pending || confirming) return false;
     setBusy(true);
@@ -271,7 +272,8 @@ export function useControls<T>(
       };
       if (readPending(key) !== null) throw new AccessFailure('recovery-storage', false);
       sessionStorage.setItem(key, JSON.stringify(operation));
-      return await run(operation, payload);
+      // Only the open editor can resume after a lost response. Keep its callback out of storage.
+      return await run(onRecovered ? { ...operation, onRecovered } : operation, payload);
     } catch (error) {
       setError(
         error instanceof AccessFailure
@@ -289,7 +291,7 @@ export function useControls<T>(
     setError('');
     setNotice('');
     try {
-      await run(pending, undefined, cancel);
+      if (await run(pending, undefined, cancel)) pending.onRecovered?.();
     } finally {
       setBusy(false);
     }

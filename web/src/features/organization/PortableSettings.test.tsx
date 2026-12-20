@@ -177,6 +177,9 @@ test('destination edits and provider switching clear the typed key and stale acc
   const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
   const apiKey = field('API key');
   await provider.selectOptions('Studio');
+  await expect.element(apiKey).toBeDisabled();
+  await expect.element(apiKey).toHaveValue('*****');
+  await button('Replace key').click();
   await apiKey.fill('synthetic-local-key');
   await field('Base URL').fill('http://127.0.0.1:21300/prefix');
   await expect.element(apiKey).toHaveValue('');
@@ -188,6 +191,8 @@ test('destination edits and provider switching clear the typed key and stale acc
     .toHaveTextContent('Enter the API key for this URL and protocol.');
   await apiKey.fill('another-synthetic-local-key');
   await provider.selectOptions('Other');
+  await expect.element(apiKey).toBeDisabled();
+  await button('Replace key').click();
   await expect.element(apiKey).toHaveValue('');
   await expect.element(field('Base URL')).toHaveValue('https://example.org');
 });
@@ -284,6 +289,7 @@ test('signed-out discovery labels prior saved results but never reuses them for 
   await expect.element(button('Reload saved settings')).not.toBeInTheDocument();
 
   const key = crypto.randomUUID();
+  await button('Replace key').click();
   await field('API key').fill(key);
   await load.click();
   await expect.element(alert).toHaveTextContent('Sign in again to manage provider settings.');

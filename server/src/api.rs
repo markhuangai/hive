@@ -1304,8 +1304,12 @@ async fn edit_agent_start_mode(
         true,
     )
 }
-async fn catalog(c: TicketCaller) -> ApiResult {
-    c.settings(providers::read(&c.pool, &c.principal).await, false)
+async fn catalog(State(app): State<AppState>, c: TicketCaller) -> ApiResult {
+    let portal = app.portable.as_deref().filter(|_| c.browser);
+    c.settings(
+        providers::read_catalog(&c.pool, &c.principal, portal).await,
+        false,
+    )
 }
 async fn configure(
     State(app): State<AppState>,
