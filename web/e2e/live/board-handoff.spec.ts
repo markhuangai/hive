@@ -12,7 +12,7 @@ test('a delegated quote retains its brief and appears on the receiving board aft
   await page.goto(live.url + '/owner/tickets/NS-1');
   await expect(page.getByTestId('ticket-assignee')).toHaveText('Ben');
   await expect(page.getByText('Calculate cost')).toBeVisible();
-  await page.getByRole('tab', { name: 'History' }).click();
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(page.getByText(/Forecast experience/)).toHaveCount(2);
   await page.getByRole('link', { name: 'Back to Maya’s board' }).click();
   await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();

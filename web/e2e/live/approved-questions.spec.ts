@@ -29,8 +29,8 @@ test('one Finance Question keeps drafts private until manager approval', async (
           'Queued for review · #1 in queue · Reviewer Maya · Revision ' + String(index + 1),
         );
       }
-      for (const name of ['Overview', 'Conversation', 'History']) {
-        await page.getByRole('tab', { name }).click();
+      for (const name of ['Overview', 'Conversation', 'History', 'Run history']) {
+        await page.getByRole('tab', { name, exact: true }).click();
         await expect(page.locator('body')).not.toContainText(
           /Total 17|Private worksheet|Private draft|Private guidance/,
         );

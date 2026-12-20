@@ -77,9 +77,11 @@ runtimeTest(
     await live.stop();
     await live.start();
     await page.goto(live.url + '/owner/tickets/NS-1');
+    await page.getByRole('tab', { name: 'Run history' }).click();
     const restored = history.getByRole('article').filter({ hasText: attempt });
     await expect(restored).toContainText('completed');
-    await expect(restored).toContainText('ticket_submit');
+    await restored.locator('summary').first().click();
+    await expect(restored.getByText(/ticket_submit/).first()).toBeVisible();
     await expect(restored).toContainText('OpenAI-compatible · custom-model');
     await expect(restored).toContainText('30 input tokens · 16 output tokens');
     await expect(restored).toContainText('HTTP 201');

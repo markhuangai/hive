@@ -40,8 +40,17 @@ test('an unconfigured runtime leaves ready work visible and manual pickup availa
   await c.act('Rowan', 'claim', 'NS-1');
   await page.getByRole('button', { name: 'Refresh work' }).click();
   await expect(page.getByRole('region', { name: 'Now' })).toContainText('NS-1');
-  await history(() => page.goto(live.url + '/owner/tickets/NS-1'), 'ticketKey=NS-1');
-  await history(() => page.reload(), 'ticketKey=NS-1');
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const openRuns = () => page.getByRole('tab', { name: 'Run history' }).click();
+  for (const visit of [1, 2]) {
+    if (visit === 2) await page.reload();
+    await expect(page.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByRole('region', { name: 'Run history' })).toHaveCount(0);
+    await history(openRuns, 'ticketKey=NS-1');
+  }
 });
 
 runtimeTest(
@@ -141,7 +150,20 @@ runtimeTest(
         { status: 'retry' },
       ]);
     await page.goto(live.url + '/owner/tickets/NS-1');
-    await expect(history).toContainText('ticket_message_append');
+    const runsTab = page.getByRole('tab', { name: 'Run history' });
+    await runsTab.click();
+    const first = history.getByRole('article').first();
+    const previous = history.getByRole('article').nth(1);
+    await expect(history.locator('details.run-entry:not([open])')).toHaveCount(3);
+    await expect(first.getByText(/ticket_message_append/)).toBeHidden();
+    await first.locator('summary').first().click();
+    await expect(first.getByText(/ticket_message_append/)).toBeVisible();
+    await expect(previous.getByText(trace)).toBeHidden();
+    await previous.locator('summary').first().click();
+    await expect(previous.getByText(trace)).toBeVisible();
+    await expect(first.getByText(/ticket_message_append/)).toBeVisible();
+    await first.locator('summary').first().click();
+    await expect(first.getByText(/ticket_message_append/)).toBeHidden();
     await expect(history).toContainText(/HTTP 200 · \d+ ms · Usage confirmed Trace [a-f0-9-]{36}/);
     await expect(history.getByRole('article')).toHaveCount(3);
     await expect(history.getByRole('article').nth(1)).toContainText(trace);
@@ -161,7 +183,9 @@ runtimeTest(
         { status: 'retry' },
       ]);
     await page.reload();
-    await expect(history).toContainText('ticket_submit');
+    await runsTab.click();
+    await history.getByRole('article').first().locator('summary').first().click();
+    await expect(history.getByText(/ticket_submit/).first()).toBeVisible();
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     const calls = await runner.calls();
     expect(calls).toHaveLength(4);
