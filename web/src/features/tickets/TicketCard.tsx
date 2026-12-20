@@ -1,4 +1,4 @@
-import type { MouseEvent } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import { formatRoute } from '../../routing';
 import type { WorkspaceKind } from '../../routing';
 import type { Agent } from '../agents/agent';
@@ -13,6 +13,7 @@ import {
 interface TicketCardProps {
   workspaceKind: WorkspaceKind;
   ticket: Ticket;
+  children?: ReactNode;
   agents: readonly Agent[];
   selected: boolean;
   onOpenTicket: (ticketKey: TicketKey) => void;
@@ -26,6 +27,7 @@ function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
 export function TicketCard({
   workspaceKind,
   ticket,
+  children,
   agents,
   selected,
   onOpenTicket,
@@ -103,6 +105,7 @@ export function TicketCard({
           </div>
         </a>
       </div>
+      {children}
     </article>
   );
 }

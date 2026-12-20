@@ -1163,6 +1163,23 @@ button.primary:hover:not(:disabled),
   border: 0;
 }
 
+.runner-choices {
+  display: grid;
+  gap: 0.6rem;
+  max-height: 16rem;
+  overflow-y: auto;
+  padding: 0.8rem;
+  background: var(--sheet);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+
+.runner-choices code {
+  display: block;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
 .agent-form legend {
   padding: 0 0 1rem;
   font-weight: 600;
@@ -1298,6 +1315,61 @@ button.primary:hover:not(:disabled),
   margin: 0 0 0.9rem;
   font-size: 13px;
   color: var(--muted);
+}
+
+.board-filter,
+.history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.board-filter,
+.history-toolbar .field {
+  width: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.board-filter select,
+.history-toolbar select {
+  width: auto;
+  min-height: 30px;
+  padding: 0.3rem 0.6rem;
+  max-width: min(14rem, 100%);
+  min-width: 0;
+}
+
+.board-work-summary {
+  margin-bottom: 1rem;
+}
+
+.board-work-summary,
+.board-action {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.board-action {
+  border-top: 1px solid var(--rule);
+  padding: 0.6rem 0.7rem;
+}
+
+.board-action strong {
+  color: var(--accent);
+}
+
+.board-work-summary p,
+.board-action p {
+  margin: 0;
 }
 
 .kanban-5col {
@@ -3063,7 +3135,17 @@ button.primary:hover:not(:disabled),
   padding: 0.75rem 0.9rem;
 }
 
+.org-page > [role='tabpanel'] {
+  margin-top: 1.25rem;
+}
+
+.org-page > [role='tabpanel'] > .settings-section {
+  border: 0;
+  padding-top: 0;
+}
+
 .run-history-list {
+  min-width: 0;
   display: grid;
   gap: 0.75rem;
 }
@@ -3385,6 +3467,15 @@ button.primary:hover:not(:disabled),
 }
 
 @media (max-width: 40rem) {
+  .run-entry time {
+    order: 1;
+    flex-basis: 100%;
+  }
+
+  .run-entry .chip {
+    margin-left: auto;
+  }
+
   .provider-row {
     grid-template-columns: minmax(0, 1fr);
   }

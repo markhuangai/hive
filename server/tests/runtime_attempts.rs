@@ -754,8 +754,58 @@ async fn scoped_history_keeps_order_and_limits_calls_to_matching_attempts() {
             .collect();
         assert_eq!(rows, matching);
     }
+    for i in 0..25 {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO runtime_attempts
+            (id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,status,
+             reason,operation_id,started_at,lease_until,config,generation)
+             SELECT ?1,installation_id,agent_id,ticket_key,?1,action_kind,?1,slot,'completed',
+              reason,?1,3,lease_until,config,generation FROM runtime_attempts WHERE id=?2",
+        )
+        .bind(&id)
+        .bind(&attempts[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+        if i == 0 {
+            attempts.push(id);
+        }
+    }
+    let page = read(&agent)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["attempts"].as_array().unwrap().len(), 25);
+    assert_eq!(page["nextCursor"], attempts[4]);
+    assert_eq!(page["toolCalls"], json!([]));
+    let older = read(&format!("{agent}&before={}", attempts[4]))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(older["attempts"].as_array().unwrap().len(), 3);
+    assert_eq!(older["attempts"][0]["id"], attempts[1]);
+    assert_eq!(older["toolCalls"].as_array().unwrap().len(), 19);
+    assert!(older["nextCursor"].is_null());
+    let failed = read(&format!("{agent}&status=failed"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(failed["attempts"], older["attempts"]);
     let mut rejected = Vec::new();
     for query in [
+        &format!("{agent}&before={}", attempts[2]),
+        &format!("{agent}&status=unknown"),
+        "?ticketKey=NS-1&status=failed",
         "?agentId=",
         "?ticketKey=NS-01",
         "?ticketKey=NS-1&ticketKey=NS-2",

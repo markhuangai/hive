@@ -19,6 +19,8 @@ test('a delegated quote retains its brief and appears on the receiving board aft
   await page.reload();
   await page.getByRole('link', { name: 'Agents', exact: true }).click();
   await page.getByRole('link', { name: 'Ben', exact: true }).click();
+  await page.getByRole('link', { name: 'View work on board' }).click();
+  await expect(page.getByLabel('Filter by agent')).toHaveValue(c.ids.Ben);
   await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
 });
 

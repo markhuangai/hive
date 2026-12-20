@@ -84,12 +84,32 @@ struct Summary {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryFilter {
+    before: Option<Uuid>,
+    status: Option<RunStatus>,
     agent_id: Option<String>,
     ticket_key: Option<String>,
 }
 
+#[derive(Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+enum RunStatus {
+    Starting,
+    Running,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+    Uncertain,
+    Resolved,
+    Retry,
+}
+
 impl HistoryFilter {
     fn rule(&self) -> Result<Option<&'static str>> {
+        if self.agent_id.is_none() && (self.before.is_some() || self.status.is_some()) {
+            return Err(Error("invalid-input"));
+        }
         match (self.agent_id.as_deref(), self.ticket_key.as_deref()) {
             (None, None) => Ok(None),
             (Some(id), None) if crate::organization::valid_id(id, "agent-") => Ok(Some("agent")),
@@ -122,12 +142,32 @@ pub async fn read(
     )
     .fetch_one(&mut *tx)
     .await?;
+    const PAGE_SIZE: usize = 25;
+    let cursor: Option<(i64, i64)> = if let Some(id) = filter.before {
+        Some(
+            sqlx::query_as(
+                "SELECT started_at,rowid FROM runtime_attempts WHERE id=? AND agent_id=?",
+            )
+            .bind(id.to_string())
+            .bind(&filter.agent_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error("invalid-input"))?,
+        )
+    } else {
+        None
+    };
     let history_query = concat!(
-        "WITH focused AS (
-           SELECT r.*,r.rowid source_rowid,",
-        retry_denial_sql!(),
-        " AS retry_denial FROM runtime_attempts r
+        "WITH page AS (
+           SELECT r.*,r.rowid source_rowid FROM runtime_attempts r
            WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
+             AND (?3 IS NULL OR r.status=?3)
+             AND (?4 IS NULL OR (r.started_at,r.rowid)<(?4,?5))
+           ORDER BY r.started_at DESC,r.rowid DESC LIMIT ?6
+         ), focused AS (
+           SELECT r.*,",
+        retry_denial_sql!(),
+        " AS retry_denial FROM page r
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
@@ -144,11 +184,25 @@ pub async fn read(
          (r.retry_denial IS NULL) can_retry,NULLIF(r.retry_denial,'invalid-transition') AS retry_blocked_reason
          FROM focused r ORDER BY started_at DESC,source_rowid DESC",
     );
-    let attempts = sqlx::query_as::<_, Summary>(history_query)
+    let mut attempts = sqlx::query_as::<_, Summary>(history_query)
         .bind(&filter.agent_id)
         .bind(&filter.ticket_key)
+        .bind(&filter.status)
+        .bind(cursor.map(|c| c.0))
+        .bind(cursor.map(|c| c.1))
+        .bind(if filter.agent_id.is_some() {
+            PAGE_SIZE as i64 + 1
+        } else {
+            -1
+        })
         .fetch_all(&mut *tx)
         .await?;
+    let next_cursor = if filter.agent_id.is_some() && attempts.len() > PAGE_SIZE {
+        attempts.truncate(PAGE_SIZE);
+        attempts.last().map(|run| &run.id)
+    } else {
+        None
+    };
     let ids = rule.map(|_| attempts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
     let calls = crate::tool_policy::history(&mut tx, ids.as_deref()).await?;
     let portable = crate::portable::active(&mut tx).await?;
@@ -203,7 +257,7 @@ pub async fn read(
             stage="selection",outcome="selected");
     }
     Ok(
-        json!({"portable":portable,"paused":paused,"attempts":attempts,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
+        json!({"portable":portable,"paused":paused,"attempts":attempts,"nextCursor":next_cursor,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
     )
 }
 #[derive(Deserialize, Serialize)]

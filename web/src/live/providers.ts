@@ -1,6 +1,6 @@
 import { CompactEncrypt, importSPKI } from 'jose';
 import { z } from 'zod';
-import { AgentIdSchema, type AgentId } from '../features/agents/agent';
+import { AgentIdSchema, Harness, type AgentId } from '../features/agents/agent';
 import { CompanyIdSchema } from '../features/organization/company';
 import { AccessFailure, request } from './api';
 import type { OptionalStartModeEdit } from './start';
@@ -30,7 +30,7 @@ export function discoveryTarget(baseUrl: string, protocol: PortableProtocol) {
 
 export const Provider = z.enum(['claude', 'openai']);
 export const Protocol = z.enum(['messages', 'responses', 'chat_completions']);
-export const Harness = z.enum(['claude', 'codex']);
+export { Harness };
 const ConnectionSchema = z.object({
   id: Id,
   name: Name,

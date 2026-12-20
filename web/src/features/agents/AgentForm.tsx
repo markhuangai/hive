@@ -7,6 +7,7 @@ import {
 } from '../organization/reporting';
 import { deriveTicketPrefix } from '../tickets/board';
 import type { OwnerActor } from '../tickets/ticket';
+import { canApproveRunner, harnessName, useRunnerInventory } from '../../live/runners';
 import { newAgentId, type Agent } from './agent';
 
 interface AgentFormProps {
@@ -19,6 +20,8 @@ interface AgentFormProps {
 }
 
 const rejectionMessages: Record<RejectionReason, string> = {
+  'runtime-worker-not-ready':
+    'A selected runner changed or went offline. Review the available runners and try again.',
   'stale-revision': 'The organization changed in another tab. Reload before editing again.',
   'reporting-cycle':
     'This would create a reporting cycle. Choose someone who does not report to this manager, directly or indirectly.',
@@ -40,6 +43,26 @@ export function AgentForm({
   onCancel,
 }: AgentFormProps) {
   const agent = typeof target === 'string' ? null : target;
+  const inventory = useRunnerInventory(!agent, false);
+  const eligible = (inventory.data?.runners ?? []).filter(canApproveRunner);
+  const [selection, setSelection] = useState<Set<string>>();
+  const [confirmed, setConfirmed] = useState<string | null>(null);
+  const approvals = eligible.flatMap((runner) =>
+    runner.harness && (!selection || selection.has(runner.id))
+      ? [
+          {
+            runnerId: runner.id,
+            expectedEpoch: runner.epoch,
+            harness: runner.harness,
+            mode: 'native_networked' as const,
+          },
+        ]
+      : [],
+  );
+  const consent = JSON.stringify(approvals);
+  const awaitingPermission =
+    !agent &&
+    ((!inventory.data && !inventory.failed) || (approvals.length > 0 && confirmed !== consent));
   const managers = organization.agents.filter(
     (item) => item.kind === 'manager' && item.id !== agent?.id,
   );
@@ -59,7 +82,7 @@ export function AgentForm({
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    if (saving || awaitingPermission) return;
     const data = new FormData(event.currentTarget);
     const text = (key: string) => {
       const value = data.get(key);
@@ -81,6 +104,7 @@ export function AgentForm({
         : {
             ...base,
             kind: target,
+            ...(approvals.length ? { runtimeApprovals: approvals } : {}),
             name: text('name'),
             ...(target === 'team' ? { teamName: team.trim(), prefix: text('prefix') } : {}),
           },
@@ -114,6 +138,10 @@ export function AgentForm({
       setError({
         message: `Hive couldn’t save this profile (${result.failure.errorType}). Reconnect and try again.`,
       });
+    } else if (result.reason === 'runtime-worker-not-ready') {
+      setConfirmed(null);
+      inventory.refresh();
+      setError({ message: rejectionMessages[result.reason] });
     } else if (result.reason === 'stale-revision') {
       setError({ message: rejectionMessages[result.reason], stale: true });
     } else {
@@ -224,6 +252,78 @@ export function AgentForm({
             defaultValue={agent?.responsibilities}
           />
         </div>
+        {!agent && (
+          <section className="settings-subsection" aria-label="Runner access">
+            <div className="section-head">
+              <h3>Runner access</h3>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setConfirmed(null);
+                  inventory.refresh();
+                }}
+              >
+                Refresh runners
+              </button>
+            </div>
+            {inventory.failed ? (
+              <p role="alert">
+                Could not load runners. You can create this agent without access and authorize
+                runners later in Tool permissions.
+              </p>
+            ) : !inventory.data ? (
+              <p className="muted-note">Loading eligible runners…</p>
+            ) : eligible.length === 0 ? (
+              <p className="muted-note">
+                No eligible runners online. You can authorize runners later in Tool permissions.
+              </p>
+            ) : (
+              <>
+                <p className="muted-note">
+                  Only selected runners get access. Runners added later need separate approval.
+                </p>
+                <div className="runner-choices">
+                  {eligible.map((runner) => (
+                    <label key={runner.id} className="checkbox-field">
+                      <input
+                        type="checkbox"
+                        checked={!selection || selection.has(runner.id)}
+                        onChange={(event) => {
+                          const next = new Set(approvals.map((a) => a.runnerId));
+                          if (event.target.checked) next.add(runner.id);
+                          else next.delete(runner.id);
+                          setSelection(next);
+                          setConfirmed(null);
+                        }}
+                      />
+                      <span>
+                        {runner.name} · {runner.harness && harnessName[runner.harness]}{' '}
+                        <code>{runner.id}</code>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                {approvals.length > 0 && (
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={confirmed === consent}
+                      onChange={(event) => {
+                        setSelection(new Set(approvals.map((a) => a.runnerId)));
+                        setConfirmed(event.target.checked ? consent : null);
+                      }}
+                    />
+                    <span>
+                      Allow this agent to run commands, edit workspace files and access the network
+                      on the selected runners without further prompts.
+                    </span>
+                  </label>
+                )}
+              </>
+            )}
+          </section>
+        )}
         {agent?.kind === 'sme' && (
           <div className="field">
             <label htmlFor="agent-scale">Scale</label>
@@ -258,7 +358,11 @@ export function AgentForm({
         </div>
       )}
       <div className="header-actions">
-        <button className="btn btn-primary" type="submit" disabled={saving || error?.stale}>
+        <button
+          className="btn btn-primary"
+          type="submit"
+          disabled={saving || awaitingPermission || error?.stale}
+        >
           {saving
             ? 'Saving…'
             : agent

@@ -56,6 +56,50 @@ fn edit(runner: &str, agent: &str) -> Value {
 }
 
 #[tokio::test]
+async fn creation_grants_only_confirmed_live_runners_or_rolls_back() {
+    let c = Company::new().await;
+    let first = enroll(&c, "One").await;
+    let second = enroll(&c, "Two").await;
+    observe_fixture(&c, &first, "claude").await;
+    let agent = format!("agent-{}", Uuid::new_v4());
+    let body = json!({"expectedRevision":c.revision,"change":{
+        "kind":"sme","agentId":agent,"name":"New agent","managerId":c.ids["Rowan"],
+        "role":"","responsibilities":"","runtimeApprovals":[
+            {"runnerId":first,"harness":"claude","mode":"native_networked","expectedEpoch":1},
+            {"runnerId":second,"harness":"codex","mode":"native_networked","expectedEpoch":1}]}});
+    let create = |v| c.service.post("/api/organization", v);
+    assert_eq!(create(body.clone()).await.status(), 409);
+    assert_eq!(permissions(&c).await["revision"], 0);
+    observe_fixture(&c, &second, "codex").await;
+    let mut duplicate = body.clone();
+    duplicate["change"]["runtimeApprovals"][1] = body["change"]["runtimeApprovals"][0].clone();
+    assert!(create(duplicate).await.status().is_client_error());
+    assert_eq!(create(body.clone()).await.status(), 200);
+    assert_eq!(create(body).await.status(), 409);
+    let later = enroll(&c, "Later").await;
+    observe_fixture(&c, &later, "claude").await;
+    let policy = permissions(&c).await;
+    let rows = policy["authorizations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for runner in [&first, &second] {
+        assert!(rows.iter().any(|row| row["agentId"] == agent
+            && row["runnerId"] == *runner
+            && row["approved"] == true));
+    }
+    let revoke = json!({"kind":"revokeRuntime","operationId":Uuid::new_v4(),"expectedRevision":policy["revision"],"agentId":agent,"runnerId":first});
+    assert_eq!(c.service.post(PATH, revoke).await.status(), 200);
+    let policy = permissions(&c).await;
+    let enabled: Vec<_> = policy["authorizations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["approved"] == true)
+        .collect();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled[0]["runnerId"], second);
+}
+
+#[tokio::test]
 async fn only_the_owner_can_enable_tools_and_bounds_are_durable() {
     let mut c = Company::new().await;
     let runner = enroll(&c, "One").await;
@@ -261,6 +305,11 @@ async fn replacing_an_enrollment_invalidates_even_the_first_stale_owner_approval
     let worker = enroll(&c, "Replaceable").await;
     observe_fixture(&c, &worker, "claude").await;
     let old_choice = edit(&worker, &c.ids["Ben"]);
+    let create = json!({"expectedRevision":c.revision,"change":{
+        "kind":"team","agentId":format!("agent-{}",Uuid::new_v4()),"name":"Lead",
+        "teamName":"Research","prefix":"LAB","managerId":c.ids["Rowan"],
+        "role":"","responsibilities":"","runtimeApprovals":[
+            {"runnerId":worker,"harness":"claude","mode":"native_networked","expectedEpoch":1}]}});
     // Model replacing a local pairing that retains the same name and runner ID,
     // with a compatible heartbeat under the replacement credential.
     let db = sqlx::SqlitePool::connect_with(
@@ -279,6 +328,12 @@ async fn replacing_an_enrollment_invalidates_even_the_first_stale_owner_approval
     .await
     .unwrap();
     db.close().await;
+    let stale_creation = c.service.post("/api/organization", create).await;
+    assert_eq!(stale_creation.status(), 409);
+    assert_eq!(
+        stale_creation.json::<Value>().await.unwrap()["code"],
+        "runtime-worker-not-ready"
+    );
     let stale = c.service.post(PATH, old_choice).await;
     assert_eq!(stale.status(), 409);
     assert_eq!(

@@ -29,6 +29,8 @@ A fresh session reads its instructions, decisions, approved feedback and deliver
 
 Publish the server and both runner variants together after eligible main builds. Promote tested digests manually. Install an official verified Claude binary at deployment and record the resolved version even when requesting latest.
 
+When creating a team manager or SME, the owner can confirm several named runners together. Preselect the compatible, online runners with workspace and shell access. Bind confirmation to the selected IDs, harnesses, worker epochs and native mode. Recheck each in the same transaction as agent creation so a replacement pairing cannot inherit a stale choice. If any selection is stale, save neither the agent nor its grants. Each grant can be revoked independently. A later enrollment requires its own approval.
+
 ## Major-version baselines
 
 Keep published migration checksums immutable throughout a major version. A new major gets a fresh-install baseline and a separate upgrade path for every released schema of its immediate predecessor. This bounds the active chain while retaining the data transformations that an early installation needs.

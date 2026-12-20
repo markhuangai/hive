@@ -1,7 +1,7 @@
 import { test, expect } from './service';
 import { company, ticketResult } from './workflow';
 
-test('Teams and agent detail show the same queue and activity across clients', async ({
+test('Teams and the agent board show the same queue and activity across clients', async ({
   page,
   live,
 }) => {
@@ -22,7 +22,10 @@ test('Teams and agent detail show the same queue and activity across clients', a
   await expect(ben).toContainText('Claimed NS-1');
   const link = ben.getByRole('link', { name: 'Ben', exact: true });
   await link.press('Enter');
+  await page.getByRole('link', { name: 'View work on board' }).click();
   await expect(page.getByText(/Scale 2 · 1 active/)).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible();
   await page.goBack();
   await expect(link).toBeFocused();
   await page.setViewportSize({ width: 390, height: 844 });
@@ -30,7 +33,7 @@ test('Teams and agent detail show the same queue and activity across clients', a
   await expect(page.getByRole('combobox', { name: /acting as/i })).toHaveCount(0);
 });
 
-test('Teams shows held Manual actions separately and links to the exact selection in the agent worklist', async ({
+test('Teams shows held Manual actions separately and links to the exact selection in the agent board', async ({
   page,
   live,
 }) => {
@@ -48,7 +51,7 @@ test('Teams shows held Manual actions separately and links to the exact selectio
   );
   await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
   await expect(root.getByText(/^(Ready|Working|Idle)$/u)).toHaveCount(0);
-  await root.getByRole('link', { name: /open Rowan’s worklist/i }).click();
+  await root.getByRole('link', { name: /open Rowan’s board/i }).click();
   const [selected] = await Promise.all([
     page.waitForResponse(
       (r) => r.url().endsWith('/api/tickets/NS-2/start') && r.request().method() === 'POST',
@@ -63,6 +66,81 @@ test('Teams shows held Manual actions separately and links to the exact selectio
   await expect(queued.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
   await expect(held.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
   await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toHaveCount(0);
+});
+
+test('a crowded agent board keeps later actions reachable and clears them on filter change', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  await c.post('agents/' + c.ids.Rowan + '/start-mode', { mode: 'manual', expectedRevision: 0 });
+  for (let i = 2; i <= 21; i++) await c.post('tickets', { body: 'Request ' + String(i) });
+  await c.post('tool-policy', {
+    kind: 'setTicketBlock',
+    expectedRevision: 0,
+    ticketKey: 'NS-2',
+    blocked: true,
+  });
+  await page.goto(live.url);
+  const filter = page.getByLabel('Filter by agent');
+  await filter.selectOption(c.ids.Rowan);
+  const lane = page.getByRole('region', { name: 'To Do' });
+  await expect(lane.getByRole('article')).toHaveCount(20);
+  await expect(page.getByText(/No provider is configured/)).toHaveCount(1);
+  const restricted = lane
+    .getByRole('article')
+    .filter({ has: page.getByRole('link', { name: 'NS-2', exact: true }) });
+  await expect(restricted).toContainText('Native execution is restricted');
+  await expect(restricted.getByRole('button', { name: 'Start NS-2', exact: true })).toBeDisabled();
+  await expect(lane.locator('.col-count')).toHaveText('21');
+  await lane.getByRole('button', { name: 'Show more To Do tickets' }).click();
+  await expect(lane.getByRole('article')).toHaveCount(21);
+  const preview = lane.getByRole('link', { name: /Preview NS-21 / });
+  await page.route('**/api/tickets/NS-21', (route) => route.abort());
+  await preview.click();
+  const dialog = page.getByRole('dialog', { name: 'Ticket preview' });
+  await expect(dialog.getByRole('alert')).toContainText('Could not refresh');
+  await page.unroute('**/api/tickets/NS-21');
+  await dialog.getByRole('button', { name: 'Refresh tickets' }).click();
+  await expect(dialog.getByTestId('ticket-header')).toBeVisible();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(preview).toBeFocused();
+  await lane.getByRole('button', { name: 'Start NS-21' }).click();
+  await expect(lane.getByText(/Selected · queued/)).toHaveCount(1);
+  await expect(lane.getByRole('article')).toHaveCount(21);
+  await filter.selectOption(c.ids.Ben);
+  await expect(page.getByText('No open work for Ben.')).toBeVisible();
+  await expect(lane.getByRole('article')).toHaveCount(0);
+  await filter.selectOption('');
+  await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+});
+
+test('the board distinguishes agents who share a name before selecting work', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  const other = 'agent-' + crypto.randomUUID();
+  await c.post('organization', {
+    expectedRevision: 4,
+    change: {
+      kind: 'sme',
+      agentId: other,
+      name: 'Ben',
+      managerId: c.ids.Avery,
+      role: '',
+      responsibilities: '',
+    },
+  });
+  await c.handoff('Rowan', 'Maya');
+  await c.handoff('Maya', 'Ben');
+  await page.goto(live.url);
+  const filter = page.getByLabel('Filter by agent');
+  await filter.selectOption({ label: 'Ben · ' + c.ids.Ben });
+  await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
+  await filter.selectOption({ label: 'Ben · ' + other });
+  await expect(page.getByText('No open work for Ben.')).toBeVisible();
 });
 
 test('theme persists on the embedded board', async ({ page, live }) => {
@@ -129,7 +207,8 @@ test('Scale drains racing claims and preserves ready order', async ({ page, live
     '2 of 1 working · draining',
   );
   await page.getByRole('link', { name: 'Ben', exact: true }).click();
-  await expect(page.getByRole('region', { name: 'Next' })).toContainText('NS-3');
+  await page.getByRole('link', { name: 'View work on board' }).click();
+  await expect(page.getByRole('article').filter({ hasText: 'NS-3' })).toContainText('Next ·');
 });
 
 test('phone and keyboard can reach all five columns, preview, full ticket and return to chat', async ({
@@ -167,6 +246,7 @@ test('live routes keep their heading, current destination and viewport', async (
   if (!team) throw new Error('Missing team board');
   for (const [path, destination] of [
     ['/', 'Board'],
+    ['/?agentId=' + ids.Rowan, 'Board'],
     [team, 'Board'],
     ['/owner/tickets/NS-1', 'Board'],
     ['/owner/teams', 'Teams'],

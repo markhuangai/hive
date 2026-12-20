@@ -455,9 +455,9 @@ test('Hive #84 Manual holds both ready actions and the owner can select only the
   expect(saved.status()).toBe(200);
   for (const body of ['Older action', 'Selected second action'])
     await site.api('tickets', { body });
-  await page.reload();
+  await page.getByRole('link', { name: 'View work on board' }).click();
   const row = (key: string) =>
-    page.getByRole('listitem').filter({ has: page.getByRole('link', { name: key, exact: true }) });
+    page.getByRole('article').filter({ has: page.getByRole('link', { name: key, exact: true }) });
   const start = (key: string) => row(key).getByRole('button', { name: /^start\b/iu });
   await expect(start('NS-1')).toBeEnabled();
   await expect(start('NS-2')).toBeEnabled();
@@ -1031,6 +1031,7 @@ test.describe('retained readiness diagnostic evidence', () => {
     await site.api(work);
     await saveBinding(site, 'responses', {});
     await openProfile(page);
+    await page.getByRole('tab', { name: 'Run history' }).click();
     const history = page.getByRole('region', { name: 'Run history', exact: true });
     await expect(history).toContainText(original.key);
     await expect(history).toContainText(/no compatible Codex runner/iu);

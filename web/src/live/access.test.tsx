@@ -373,7 +373,9 @@ async function exerciseRuntime(root: Agent) {
   await button('Save provider settings').click();
   await expect.element(page.getByText('Automation enabled')).toBeVisible();
   await page.getByLabelText('Model ID').fill('draft-model');
+  await page.getByRole('tab', { name: 'Run history' }).click();
   await button('Refresh runs').click();
+  await page.getByRole('tab', { name: 'Overview' }).click();
   const runtime = await api('/api/runtime', z.object({ attempts: z.array(z.unknown()) }));
   expect(runtime.attempts).toHaveLength(0);
   await expect.element(page.getByLabelText('Model ID')).toHaveValue('draft-model');
@@ -480,6 +482,7 @@ async function ownerWorkflow(authorization: string) {
   }
   await direction('escalate-owner');
   await link('Maya').click();
+  await link('View work on board').click();
   await link('NS-2').click();
   await link('Owner thread NS-3').click();
   await button('Return to NS-2').click();

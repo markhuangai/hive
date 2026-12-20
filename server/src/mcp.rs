@@ -31,6 +31,10 @@ fn change_schema(kind: &str) -> serde_json::Value {
         properties["managerId"] = json!({"type":["string","null"]});
     } else {
         properties["name"] = json!({"type":"string","minLength":1});
+        properties["runtimeApprovals"] = json!({"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["runnerId","harness","mode","expectedEpoch"],
+            "properties":{"runnerId":{"type":"string","format":"uuid"},"harness":{"enum":["claude","codex"]},
+                "mode":{"const":"native_networked"},"expectedEpoch":{"type":"integer","minimum":1}}}});
         required.extend(["name", "managerId"]);
     }
     if kind == "team" {

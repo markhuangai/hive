@@ -36,4 +36,6 @@ Stop the service and back up the entire data directory before upgrading. If migr
 
 An agent has one revisioned **Automatic / Manual** setting, independently of a binding. The owner can select any ready Manual assignment, review, clarification or dispatch without being forced to start the oldest unselected action. A selection is an idempotent receipt for that exact occurrence, not a claim, execution slot, authorization or result. Claim or retained-turn reservation consumes it in the same transaction. Failed transactions preserve it.
 
+The owner manages open work on the board. Filtering by agent uses that agent’s actions across teams, including reviews and retained claims. Group actions by ticket so that one card can offer the correct Start for each occurrence. Keep configuration on the agent profile. Filtering or expanding a column never changes scheduler order.
+
 Before ranking in either scheduler branch or HTTP/MCP pickup, exclude unselected Manual work. No ordinary restart discards a still-current choice. Changing the mode does not interrupt active work. Reroute, blocking, denying, replacing, cancelling or recovery pause invalidates the affected choices. Explicit **Retry** targets the next generation of the already checked claim; **Resolve** and **Cancel** never start a new generation.

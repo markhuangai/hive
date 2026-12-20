@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
 import type { Request, Route } from '@playwright/test';
 import { test, expect } from './service';
 import { company } from './workflow';
@@ -14,6 +16,61 @@ import {
   settings,
 } from './providers';
 
+test('agent history loads on demand, pages by run and keeps work on the board', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'), { timeout: 5_000 });
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const add = db.prepare(`INSERT INTO runtime_attempts
+        (id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,status,
+         reason,operation_id,started_at,lease_until,config,generation)
+        SELECT ?,installation_id,?,'NS-1',?,'assignment',?,1,?,'no-submission',?,1,1,
+         json_object('model','fixture','connectionId',?),1 FROM hive_runtime`);
+    for (let i = 0; i < 26; i++) {
+      const id = crypto.randomUUID();
+      add.run(id, c.ids.Rowan, id, id, i === 0 ? 'failed' : 'completed', id, crypto.randomUUID());
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/runtime') reads.push(request.url());
+  });
+  await page.goto(live.url + '/owner/agents/' + c.ids.Rowan);
+  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Now' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Run history' })).toHaveCount(0);
+  expect(reads).toHaveLength(0);
+  await page.getByRole('tab', { name: 'Overview' }).press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Run history' })).toBeFocused();
+  const history = page.getByRole('region', { name: 'Run history' });
+  const runs = history.locator('details.run-entry');
+  await expect(runs).toHaveCount(25);
+  await expect(history.locator('details[open]')).toHaveCount(0);
+  await runs.first().locator('summary').first().press('Enter');
+  await expect(history.locator('details[open]')).toHaveCount(1);
+  await history.getByRole('button', { name: 'Older' }).click();
+  await expect(runs).toHaveCount(1);
+  await expect(runs).toContainText('failed');
+  await history.getByRole('button', { name: 'Newer' }).click();
+  await expect(runs).toHaveCount(25);
+  await history.getByLabel('Run status').selectOption('failed');
+  await expect(runs).toHaveCount(1);
+  await page.getByRole('tab', { name: 'Run history' }).press('Home');
+  await expect(page.getByRole('tab', { name: 'Overview' })).toBeFocused();
+  await expect(history).toHaveCount(0);
+  await page.getByRole('link', { name: 'View work on board' }).click();
+  await expect(page.getByLabel('Filter by agent')).toHaveValue(c.ids.Rowan);
+  await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel('Filter by agent')).toHaveValue(c.ids.Rowan);
+});
+
 test('an unconfigured runtime leaves ready work visible and manual pickup available', async ({
   page,
   live,
@@ -27,8 +84,10 @@ test('an unconfigured runtime leaves ready work visible and manual pickup availa
     expect((await response).url()).toBe(live.url + '/api/runtime?' + selector);
     await expect(page.getByText('No automated attempts yet.')).toBeVisible();
   };
+  await page.goto(live.url + '/owner/agents/' + c.ids.Rowan);
+  await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
   await history(
-    () => page.goto(live.url + '/owner/agents/' + c.ids.Rowan),
+    () => page.getByRole('tab', { name: 'Run history' }).click(),
     'agentId=' + c.ids.Rowan,
   );
   await history(
@@ -36,10 +95,9 @@ test('an unconfigured runtime leaves ready work visible and manual pickup availa
     'agentId=' + c.ids.Rowan,
   );
   await expect(page.getByRole('heading', { name: 'Run history' })).toBeVisible();
-  await expect(page.getByText('Automation off', { exact: true })).toBeVisible();
   await c.act('Rowan', 'claim', 'NS-1');
-  await page.getByRole('button', { name: 'Refresh work' }).click();
-  await expect(page.getByRole('region', { name: 'Now' })).toContainText('NS-1');
+  await page.getByRole('link', { name: 'View work on board' }).click();
+  await expect(page.getByRole('region', { name: 'In Progress' })).toContainText('NS-1');
   await page.goto(live.url + '/owner/tickets/NS-1');
   const openRuns = () => page.getByRole('tab', { name: 'Run history' }).click();
   for (const visit of [1, 2]) {
@@ -121,23 +179,32 @@ runtimeTest(
     expect(binding.model === model).toBe(true);
     expect(binding.effort, 'Provider default persists without a Hive override').toBeNull();
     await expect.poll(async () => (await runner.calls()).length, { timeout: 20_000 }).toBe(1);
-    await button('Refresh runs').click();
+    await page.getByRole('tab', { name: 'Run history' }).click();
     await expect(history).toContainText('running');
+    await history.locator('summary').first().click();
     await expect(history).toContainText('Claude · claude-sonnet-4-6');
     await expect(history).toContainText(/Runner [a-f0-9-]{36}/);
     await dropResponse(page, 'runtime');
     await button('Cancel attempt').click();
     await expect(button('Check operation')).toBeVisible();
     await page.reload();
+    await page.getByRole('tab', { name: 'Run history' }).click();
     await button('Check operation').click();
     await expect(button('Check operation')).toHaveCount(0);
     await expect.poll(attempts, { timeout: 20_000 }).toMatchObject([{ status: 'cancelled' }]);
     await button('Refresh runs').click();
+    await history.locator('summary').first().click();
     await button('Retry work').click();
     await expect
       .poll(attempts, { timeout: 20_000 })
       .toMatchObject([{ status: 'failed' }, { status: 'retry' }]);
     await button('Refresh runs').click();
+    await history
+      .getByRole('article')
+      .filter({ hasText: 'HTTP 400' })
+      .locator('summary')
+      .first()
+      .click();
     const rejection = history.getByText(/HTTP 400 .*function tools with reasoning/);
     await expect(rejection).toBeVisible();
     const trace = await rejection.locator('code').innerText();
@@ -299,8 +366,9 @@ runtimeTest(
       return data.attempts[0]?.status;
     };
     await expect.poll(latest, { timeout: 25_000 }).toBe('uncertain');
-    await button('Refresh runs').click();
+    await page.getByRole('tab', { name: 'Run history' }).click();
     await expect(history).toContainText('uncertain');
+    await history.locator('summary').first().click();
     await expect(button('Retry work')).toHaveCount(0);
     expect(await runner.calls()).toHaveLength(1);
     await page.getByLabel('Reconciliation note').fill('Reviewed the ticket. No changes were made.');

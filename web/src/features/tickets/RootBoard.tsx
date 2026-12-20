@@ -1,5 +1,5 @@
 import { getInitials, type Agent } from '../agents/agent';
-import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { WorkspaceKind } from '../../routing';
 import type { Workspace } from '../../workspace/store';
 import { type Ticket, type TicketId, type TicketKey } from './ticket';
@@ -12,6 +12,9 @@ interface RootBoardProps {
   selection: BoardContext;
   tickets: readonly Ticket[];
   agents: readonly Agent[];
+  filteredAgent?: Agent;
+  loading?: boolean;
+  actions?: (ticket: Ticket) => ReactNode;
   notice: string | null;
   actionError: string | null;
   headerAction?: ReactNode;
@@ -32,6 +35,9 @@ export function RootBoard({
   selection,
   tickets,
   agents,
+  filteredAgent,
+  loading,
+  actions,
   notice,
   actionError,
   headerAction,
@@ -47,6 +53,8 @@ export function RootBoard({
 }: RootBoardProps) {
   const { board, manager } = selection;
   const isRoot = board.id === workspace.board.id;
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const pageSize = 20;
   const boardRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -100,24 +108,32 @@ export function RootBoard({
       <div className="sheet-header">
         <div className="sheet-title-group">
           <span className="avatar" aria-hidden="true">
-            {getInitials(manager.name)}
+            {getInitials(filteredAgent?.name ?? manager.name)}
           </span>
           <div className="sheet-headings">
             <div className="sheet-title-row">
-              <h1 className="sheet-company">{isRoot ? workspace.company.name : board.teamName}</h1>
-              <span className="prefix-pill" data-testid="ticket-prefix">
-                {board.prefix}
-              </span>
+              <h1 className="sheet-company">
+                {filteredAgent
+                  ? filteredAgent.name
+                  : isRoot
+                    ? workspace.company.name
+                    : board.teamName}
+              </h1>
+              {!filteredAgent && (
+                <span className="prefix-pill" data-testid="ticket-prefix">
+                  {board.prefix}
+                </span>
+              )}
             </div>
             <h2 id="board-title" className="sheet-board-title">
-              {manager.name}’s board
+              {filteredAgent ? 'Open work across teams' : manager.name + '’s board'}
             </h2>
           </div>
         </div>
 
         <div className="header-actions">
           {headerAction}
-          {isRoot && (
+          {isRoot && !filteredAgent && (
             <button
               ref={chatTriggerRef}
               type="button"
@@ -139,8 +155,12 @@ export function RootBoard({
         </div>
       )}
 
-      {tickets.length === 0 && (
-        <p className="empty">No tickets yet. Work assigned to {manager.name} will appear here.</p>
+      {!loading && tickets.length === 0 && (
+        <p className="empty">
+          {filteredAgent
+            ? 'No open work for ' + filteredAgent.name + '.'
+            : 'No tickets yet. Work assigned to ' + manager.name + ' will appear here.'}
+        </p>
       )}
 
       <div className={tickets.length === 0 ? 'kanban-5col is-empty' : 'kanban-5col'}>
@@ -157,7 +177,7 @@ export function RootBoard({
               {lane.items.length === 0 ? (
                 <p className="empty-slot">No tickets</p>
               ) : (
-                lane.items.map((ticket) => (
+                lane.items.slice(0, limits[lane.title] ?? pageSize).map((ticket) => (
                   <TicketCard
                     key={ticket.id}
                     workspaceKind={workspaceKind}
@@ -166,8 +186,24 @@ export function RootBoard({
                     selected={selectedDrawerTicketId === ticket.id}
                     onOpenTicket={onOpenTicket}
                     onSelectTicket={onSelectTicketDrawer}
-                  />
+                  >
+                    {actions?.(ticket)}
+                  </TicketCard>
                 ))
+              )}
+              {lane.items.length > (limits[lane.title] ?? pageSize) && (
+                <button
+                  className="btn btn-sm"
+                  type="button"
+                  onClick={() => {
+                    setLimits((previous) => ({
+                      ...previous,
+                      [lane.title]: (previous[lane.title] ?? pageSize) + pageSize,
+                    }));
+                  }}
+                >
+                  Show more {lane.title} tickets
+                </button>
               )}
             </div>
           </section>

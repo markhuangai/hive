@@ -11,6 +11,7 @@ import type { Route } from '../../routing';
 import { z } from 'zod';
 import type { WorkspaceStore } from '../../workspace/store';
 import { AgentIdSchema, getInitials, type Agent, type AgentId } from '../agents/agent';
+import { RunHistory } from '../tickets/RunHistory';
 import { AgentForm } from '../agents/AgentForm';
 import { AgentName, Agents } from '../agents/Agents';
 import { formatActorName, type OwnerActor, type TicketKey } from '../tickets/ticket';
@@ -66,6 +67,7 @@ interface OrganizationViewProps {
 
 export function OrganizationView(props: OrganizationViewProps) {
   const { store, organization, route, actor, navigate, onSaved } = props;
+  const [showRuns, setShowRuns] = useState(false);
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
   const [showList, setShowList] = useState(returned?.showList ?? false);
@@ -240,11 +242,8 @@ export function OrganizationView(props: OrganizationViewProps) {
                 </div>
               ))}
             </div>
-            <WorkspaceLink
-              to={{ kind: 'agent', workspace, agentId: agent.id }}
-              navigate={openAgent}
-            >
-              Open {agent.name}’s worklist to select Start
+            <WorkspaceLink to={{ kind: 'board', workspace, agentId: agent.id }} navigate={navigate}>
+              Open {agent.name}’s board to select Start
             </WorkspaceLink>
           </div>
         )}
@@ -363,26 +362,76 @@ export function OrganizationView(props: OrganizationViewProps) {
               </span>
             </div>
           </div>
-          {boardLink(agent.kind === 'manager' ? agent.id : agent.managerId)}
+          <WorkspaceLink
+            className="btn"
+            to={{ kind: 'board', workspace, agentId: agent.id }}
+            navigate={navigate}
+          >
+            View work on board
+          </WorkspaceLink>
         </header>
-        <section className="settings-section" aria-label="Profile">
-          <div className="settings-aside">
-            <h2>Profile</h2>
-            <p className="muted-note">
-              Reporting line, instructions, and responsibilities for {agent.name}.
-            </p>
-          </div>
-          <div className="settings-panel">
-            <AgentForm
-              target={agent}
-              owner={actor}
-              store={store}
-              organization={organization}
-              onSaved={onSaved}
-            />
-          </div>
-        </section>
-        <div className="agent-sections">{props.agentPanel(agent)}</div>
+        <div className="detail-tabs" role="tablist" aria-label="Agent views">
+          {(['overview', 'runs'] as const).map((tab) => {
+            const selected = (tab === 'runs') === showRuns;
+            return (
+              <button
+                type="button"
+                key={tab}
+                id={'agent-tab-' + tab}
+                role="tab"
+                aria-controls={'agent-panel-' + tab}
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                className={selected ? 'detail-tab active' : 'detail-tab'}
+                onClick={() => {
+                  setShowRuns(tab === 'runs');
+                }}
+                onKeyDown={(event) => {
+                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                  event.preventDefault();
+                  const runs = event.key === 'End' || (event.key !== 'Home' && !showRuns);
+                  setShowRuns(runs);
+                  document.getElementById(runs ? 'agent-tab-runs' : 'agent-tab-overview')?.focus();
+                }}
+              >
+                {tab === 'runs' ? 'Run history' : 'Overview'}
+              </button>
+            );
+          })}
+        </div>
+        <div
+          role="tabpanel"
+          id="agent-panel-overview"
+          aria-labelledby="agent-tab-overview"
+          hidden={showRuns}
+        >
+          <section className="settings-section" aria-label="Profile">
+            <div className="settings-aside">
+              <h2>Profile</h2>
+              <p className="muted-note">
+                Reporting line, instructions, and responsibilities for {agent.name}.
+              </p>
+            </div>
+            <div className="settings-panel">
+              <AgentForm
+                target={agent}
+                owner={actor}
+                store={store}
+                organization={organization}
+                onSaved={onSaved}
+              />
+            </div>
+          </section>
+          <div className="agent-sections">{props.agentPanel(agent)}</div>
+        </div>
+        <div
+          role="tabpanel"
+          id="agent-panel-runs"
+          aria-labelledby="agent-tab-runs"
+          hidden={!showRuns}
+        >
+          {showRuns && <RunHistory organization={organization} agentId={agent.id} />}
+        </div>
       </section>
     );
   }

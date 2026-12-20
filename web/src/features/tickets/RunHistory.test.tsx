@@ -198,7 +198,8 @@ test('agent history shows exact action scope and refuses a ticket-restricted ret
     const view = await render(<RunHistory organization={org} agentId={org.rootAgentId} />);
     const history = page.getByRole('region', { name: 'Run history' });
     const article = history.getByRole('article');
-    await expect.element(history.getByText('NS-1 · assignment', { exact: true })).toBeVisible();
+    await expect.element(article.getByText('NS-1 · assignment', { exact: true })).toBeVisible();
+    await article.getByText('NS-1 · assignment', { exact: true }).click();
     await expect.element(article.getByRole('button', { name: 'Retry work' })).toBeDisabled();
     await expect.element(article).toMatchTextContent('review this ticket’s execution restriction');
     await expect.element(history.getByText('NS-2', { exact: false })).not.toBeInTheDocument();

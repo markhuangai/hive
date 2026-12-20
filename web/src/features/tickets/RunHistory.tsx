@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { z } from 'zod';
 import type { AttemptTarget } from '../../routing';
 import { Readiness } from '../../live/start';
@@ -25,7 +25,19 @@ const ToolCall = z.object({
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
+const RunStatus = z.enum([
+  'starting',
+  'running',
+  'cancelling',
+  'completed',
+  'failed',
+  'cancelled',
+  'uncertain',
+  'resolved',
+  'retry',
+]);
 const Runtime = z.object({
+  nextCursor: z.uuid().nullish(),
   portable: z.boolean().optional(),
   paused: z.boolean(),
   runnerAvailable: z.boolean(),
@@ -48,17 +60,7 @@ const Runtime = z.object({
       agentId: AgentIdSchema,
       ticketKey: TicketKeySchema,
       actionKind: z.string(),
-      status: z.enum([
-        'starting',
-        'running',
-        'cancelling',
-        'completed',
-        'failed',
-        'cancelled',
-        'uncertain',
-        'resolved',
-        'retry',
-      ]),
+      status: RunStatus,
       reason: z.string(),
       providerExchanges: z
         .array(
@@ -126,7 +128,12 @@ export function RunHistory(props: Props) {
     'agentId' in props ? { agentId: props.agentId } : { ticketKey: props.ticketKey },
   );
   const inTicket = 'ticketKey' in props;
-  const collapsible = inTicket && props.attempt === undefined;
+  const collapsible = !inTicket || props.attempt === undefined;
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [status, setStatus] = useState('');
+  const before = cursors.at(-1);
+  if (!inTicket && before) query.set('before', before);
+  if (!inTicket && status) query.set('status', status);
   const selection = inTicket ? props.attempt : undefined;
   const controls = useControls(organization.companyId, '/api/runtime', Runtime, query.toString(), {
     observe: true,
@@ -194,12 +201,59 @@ export function RunHistory(props: Props) {
           <ControlFeedback controls={scopedControls} label="runs" />
         </div>
       )}
-      <div className={inTicket ? 'run-history-list' : 'settings-panel'}>
+      <div className="run-history-list">
+        {!inTicket && (
+          <div className="history-toolbar">
+            <label className="field">
+              Run status
+              <select
+                value={status}
+                onChange={(event) => {
+                  setStatus(event.target.value);
+                  setCursors([]);
+                }}
+              >
+                <option value="">All statuses</option>
+                {RunStatus.options.map((option) => (
+                  <option key={option} value={option}>
+                    {option.charAt(0).toUpperCase() + option.slice(1)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="header-actions" role="group" aria-label="Run history pages">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!before}
+                onClick={() => {
+                  setCursors((previous) => previous.slice(0, -1));
+                }}
+              >
+                Newer
+              </button>
+              <span className="muted-note" aria-live="polite">
+                Page {cursors.length + 1}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!runtime?.nextCursor}
+                onClick={() => {
+                  const cursor = runtime?.nextCursor;
+                  if (cursor) setCursors((previous) => [...previous, cursor]);
+                }}
+              >
+                Older
+              </button>
+            </div>
+          </div>
+        )}
         {runtime?.readiness && selection === undefined && (
           <div>
             {!inTicket && runtime.readiness.ticketKey && (
               <strong>
-                {runtime.readiness.ticketKey}
+                Current action · {runtime.readiness.ticketKey}
                 {runtime.readiness.actionKind && ' · ' + runtime.readiness.actionKind}
               </strong>
             )}
@@ -221,7 +275,9 @@ export function RunHistory(props: Props) {
           </p>
         ) : null}
         {selection === undefined && attempts?.length === 0 && (
-          <p className="muted-note">No automated attempts yet.</p>
+          <p className="muted-note">
+            {status || before ? 'No matching runs on this page.' : 'No automated attempts yet.'}
+          </p>
         )}
         {(selection === undefined ? attempts : matched ? [matched] : [])?.map((run) => (
           <article
@@ -236,9 +292,14 @@ export function RunHistory(props: Props) {
                 <span className="agent-work-heading">
                   <strong>
                     {run.ticketKey} ·{' '}
-                    {organization.agents.find((agent) => agent.id === run.agentId)?.name ??
-                      run.agentId}{' '}
-                    · {run.actionKind}
+                    {inTicket && (
+                      <>
+                        {organization.agents.find((agent) => agent.id === run.agentId)?.name ??
+                          run.agentId}{' '}
+                        ·{' '}
+                      </>
+                    )}
+                    {run.actionKind}
                   </strong>
                   {collapsible && (
                     <time dateTime={new Date(run.startedAt * 1000).toISOString()}>

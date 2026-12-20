@@ -65,6 +65,7 @@ runtimeTest(
           call.keyMatched,
       ),
     ).toBe(true);
+    await page.getByRole('tab', { name: 'Run history' }).click();
     await expect(async () => {
       await button('Refresh runs').click();
       await expect(page.getByRole('region', { name: 'Run history' })).toContainText('completed', {
@@ -72,6 +73,7 @@ runtimeTest(
       });
     }).toPass({ timeout: 8000 });
     const history = page.getByRole('region', { name: 'Run history' });
+    await history.locator('summary').first().click();
     const attempt = (await history.innerText()).match(/Attempt [a-f0-9-]{36}/)?.[0];
     if (!attempt) throw new Error('Missing completed attempt ID');
     await live.stop();

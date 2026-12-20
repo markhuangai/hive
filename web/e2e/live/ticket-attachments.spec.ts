@@ -65,6 +65,7 @@ test('the owner downloads only the selected handoff after delegation and restart
     await page.getByLabel('Model ID').fill('claude-sonnet-4-6');
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
+    await page.getByRole('tab', { name: 'Run history' }).click();
     const history = page.getByRole('region', { name: 'Run history' });
     await expect(async () => {
       await button('Refresh runs').click();

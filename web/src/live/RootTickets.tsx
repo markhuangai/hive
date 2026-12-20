@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Organization } from '../features/organization/reporting';
+import { useAgentWork } from './agentWork';
 import { RootBoard } from '../features/tickets/RootBoard';
 import { RootChatPanel } from '../features/tickets/RootChatPanel';
 import { TicketDetail } from '../features/tickets/TicketDetail';
@@ -46,6 +47,9 @@ export function RootTickets({
 }: Props) {
   const { rootAgent, board } = workspace;
   const rootView = board.id === selectedBoard.id;
+  const filter = route.kind === 'board' ? route.agentId : undefined;
+  const agent = filter ? organization.agents.find((a) => a.id === filter) : undefined;
+  const work = useAgentWork(agent?.id);
   const {
     pending,
     sending,
@@ -70,7 +74,7 @@ export function RootTickets({
   const active = detail?.ticket.key === key ? detail : null;
   const selected = active?.ticket ?? tickets.find((t) => t.key === key) ?? null;
   const currentBoard =
-    page && active
+    (page || filter) && active
       ? organization.boards.find((b) => b.id === active.ticket.boardId)
       : selectedBoard;
   const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
@@ -78,10 +82,11 @@ export function RootTickets({
   const [rootItems, setRootItems] = useState<Detail['ticket'][]>([]);
   const close = useCallback(() => {
     view.current++;
+    if (filter) setFailure('');
     if (drawer?.kind === 'preview') setFocus(drawer.key);
     else restoreChatFocus.current = true;
     setDrawer(null);
-  }, [drawer]);
+  }, [drawer, filter]);
 
   useEffect(() => {
     if (!drawer && restoreChatFocus.current) {
@@ -106,10 +111,13 @@ export function RootTickets({
     async function pollDetail(ticketKey: string) {
       try {
         const record = await readTicket(ticketKey);
-        if (current && revision === savedRevision.current) setDetail(record);
+        if (current && revision === savedRevision.current) {
+          setDetail(record);
+          if (filter) setFailure('');
+        }
       } catch (error) {
+        if (!current || revision !== savedRevision.current) return;
         if (
-          current &&
           error instanceof AccessFailure &&
           (error.code === 'unauthenticated' ||
             error.code === 'owner-required' ||
@@ -117,6 +125,8 @@ export function RootTickets({
         ) {
           setDetail(null);
           setFailure('Ticket access could not be verified. Reconnect and try again.');
+        } else if (filter) {
+          setFailure('Could not refresh this ticket. Previously loaded data may be stale.');
         }
       } finally {
         if (current) timer = window.setTimeout(() => void pollDetail(ticketKey), 4_000);
@@ -145,12 +155,24 @@ export function RootTickets({
         if (current && key) timer = window.setTimeout(() => void pollDetail(key), 4_000);
       }
     };
-    void load();
+    if (filter) {
+      if (key) void pollDetail(key);
+    } else void load();
     return () => {
       current = false;
       window.clearTimeout(timer);
     };
-  }, [rootView, selectedBoard.id, key, refreshId, route, drawer, savedRevision, setTickets]);
+  }, [
+    filter,
+    rootView,
+    selectedBoard.id,
+    key,
+    refreshId,
+    route,
+    drawer,
+    savedRevision,
+    setTickets,
+  ]);
 
   function openTicket(ticketKey: TicketKey, attempt?: AttemptTarget) {
     view.current++;
@@ -291,9 +313,16 @@ export function RootTickets({
           );
         })
     : null;
-  const boardTickets = rootView ? [...tickets, ...rootItems] : tickets;
+  const boardTickets = filter ? work.tickets : rootView ? [...tickets, ...rootItems] : tickets;
   const refreshButton = (
-    <button type="button" className="btn btn-sm" onClick={refresh}>
+    <button
+      type="button"
+      className="btn btn-sm"
+      onClick={() => {
+        if (filter) work.refresh();
+        refresh();
+      }}
+    >
       Refresh tickets
     </button>
   );
@@ -365,6 +394,15 @@ export function RootTickets({
       )}
     </div>
   ) : null;
+  if (filter && !agent)
+    return (
+      <section className="unavailable">
+        <h1>Agent not found</h1>
+        <WorkspaceLink to={{ kind: 'board', workspace: 'owner' }} navigate={navigate}>
+          Show board
+        </WorkspaceLink>
+      </section>
+    );
   if (!currentBoard || !currentManager)
     return (
       <section className="unavailable">
@@ -458,12 +496,55 @@ export function RootTickets({
       <div className="board-layer" inert={!!drawer}>
         <RootBoard
           {...shared}
-          headerAction={drawer ? null : refreshButton}
-          alerts={drawer ? null : alerts}
+          headerAction={
+            drawer ? null : (
+              <>
+                <label className="board-filter field">
+                  <span>Filter by agent</span>
+                  <select
+                    value={agent?.id ?? ''}
+                    onChange={(event) => {
+                      const agentId = event.target.value;
+                      navigate({
+                        kind: 'board',
+                        workspace: 'owner',
+                        ...(agentId ? { agentId } : {}),
+                      });
+                    }}
+                  >
+                    <option value="">{rootView ? 'Root board' : 'Team board'}</option>
+                    {organization.agents
+                      .toSorted((a, b) => a.name.localeCompare(b.name))
+                      .map(({ id, name }, index, agents) => {
+                        const duplicate =
+                          agents[index - 1]?.name === name || agents[index + 1]?.name === name;
+                        return (
+                          <option key={id} value={id}>
+                            {duplicate ? name + ' · ' + id : name}
+                          </option>
+                        );
+                      })}
+                  </select>
+                </label>
+                {refreshButton}
+              </>
+            )
+          }
+          alerts={
+            drawer ? null : (
+              <>
+                {alerts}
+                {work.summary}
+              </>
+            )
+          }
           notice={null}
-          tickets={boardTickets
-            .filter((t) => t.boardId === selectedBoard.id)
-            .sort(compareTicketOrder)}
+          {...(agent ? { filteredAgent: agent, actions: work.actions, loading: !work.loaded } : {})}
+          tickets={
+            filter
+              ? boardTickets
+              : boardTickets.filter((t) => t.boardId === selectedBoard.id).sort(compareTicketOrder)
+          }
           agents={organization.agents}
           selectedDrawerTicketId={drawer?.kind === 'preview' ? (selected?.id ?? null) : null}
           chatOpen={drawer?.kind === 'chat'}

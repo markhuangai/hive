@@ -38,6 +38,7 @@ test('owner consent is specific to the runner, harness and revision; revocation 
   const first: Runner = {
     id: crypto.randomUUID(),
     name: 'Studio',
+    epoch: 1,
     harness: 'claude',
     available: true,
     compatible: true,

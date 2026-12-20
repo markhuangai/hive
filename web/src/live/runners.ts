@@ -7,6 +7,7 @@ const Runner = z.object({
   name: z.string(),
   revoked: z.boolean(),
   available: z.boolean(),
+  epoch: z.int().nonnegative(),
   capacity: z.int().nonnegative(),
   occupied: z.int().nonnegative(),
   quarantined: z.int().nonnegative(),
@@ -28,14 +29,15 @@ export const harnessName: Record<z.infer<typeof Harness>, string> = {
 };
 export type Runner = z.infer<typeof Runner>;
 
-export function useRunnerInventory(enabled: boolean) {
-  return useOwnerRead(enabled ? '/api/runners' : null, RunnerInventorySchema, true);
+export function useRunnerInventory(enabled: boolean, observe = true) {
+  return useOwnerRead(enabled ? '/api/runners' : null, RunnerInventorySchema, observe);
 }
 
 export function canApproveRunner(runner: Runner) {
   return (
     !runner.revoked &&
     runner.available &&
+    runner.epoch > 0 &&
     runner.compatible &&
     runner.harness !== null &&
     runner.workspace &&
