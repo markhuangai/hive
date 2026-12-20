@@ -18,7 +18,7 @@ flowchart LR
 - ERROR records the original failure response when available. WARN identifies retries and recoverable failures. INFO records dispatch, status, timing and confirmed usage. DEBUG enables successful response bodies on the portable server and legacy relay.
 - Capture up to 8 KiB per response. Stop reading an HTTP rejection after two seconds. Mark incomplete captures with `truncated`. Stream forwarding and usage checks remain independent of capture limits.
 - Mask configured credentials before emission. Normalize alternate JSON escape sequences before matching credentials and withhold ambiguous fragments when decoding fails. Do not log request bodies, headers or credentials. Keep response bodies in private service logs only. Strip `responseBody` before writing a collected artifact.
-- For inference, persist only the HTTP status when available, duration, a fixed reason and the exchange UUID on the originating attempt. Match the portal trace to `operationId` on the portable server or `requestId` on the legacy relay and check `executionAttemptId`. Automatic retries share the exchange ID. Owner retries create a new attempt. Older attempts remain readable without details.
+- For inference, persist only the HTTP status when available, duration, a fixed reason and the exchange UUID on the originating attempt. Match the portal trace to `operationId` on the portable server or `requestId` on the legacy relay and check `executionAttemptId`. Automatic retries share the exchange ID. Owner retries create a new attempt. Older attempts remain readable without details. Store confirmed summaries with the usage receipt so acknowledgement requires a single commit. Limit the wait for portable failure history to 250 ms and log unconfirmed writes.
 
 ## Risk
 

@@ -74,6 +74,12 @@ class Provider(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if scenario == "locked-rejection":
+            started.set()
+            release.wait(5)
+            self.send_response(400)
+            self.end_headers()
+            return
         if scenario in ("oversize-error", "stalled-error", "cancel-rejection", "disconnect-rejection"):
             self.send_response(400)
             self.end_headers()
@@ -142,6 +148,9 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         split = raw.find("文".encode()) + 1
+        if scenario == "disconnect-terminal":
+            started.set()
+            release.wait(5)
         self.wfile.write(raw[:split])
         time.sleep(.05)
         self.wfile.write(raw[split:])
@@ -1068,7 +1077,7 @@ with tempfile.TemporaryDirectory() as tmp:
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=http_server.serve_forever,daemon=True).start()
     legacy_https_only(http_server.server_port)
-    for mode in ["disconnect-rejection","disconnect","cancel-rejection","retry-write-failure","broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
+    for mode in ["disconnect-terminal","locked-rejection","disconnect-rejection","disconnect","cancel-rejection","retry-write-failure","broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
                  "gateway-responses","remove","http-messages","http-responses"]:
         selected = "auto" if mode == "tool-default" else "exact.A"
         endpoint = (f"http://127.0.0.1:{http_server.server_port}/prefix" if mode.startswith("http-")
@@ -1083,7 +1092,16 @@ with tempfile.TemporaryDirectory() as tmp:
         with serve() as log:
             runner, registration, agent, body, route = setup("codex" if mode.endswith("responses") else "claude")
             scenario = mode
-            if mode == "disconnect-rejection":
+            if mode == "locked-rejection":
+                release.clear()
+                with ThreadPoolExecutor() as executor, sqlite3.connect(data/"hive.sqlite3") as db:
+                    pending = executor.submit(call,route,body,400,runner)
+                    assert started.wait(4)
+                    db.execute("BEGIN IMMEDIATE")
+                    release.set()
+                    assert pending.result(timeout=2)["error"]["message"] == "provider-rejected"
+                    assert "diagnostic-unconfirmed" in log.read_text()
+            elif mode == "disconnect-rejection":
                 release.clear()
                 conn = http.client.HTTPConnection(base.split("://")[1], timeout=5)
                 try:
@@ -1106,13 +1124,22 @@ with tempfile.TemporaryDirectory() as tmp:
                 finally:
                     conn.close()
                     release.set()
-            elif mode == "disconnect":
+            elif mode in ("disconnect", "disconnect-terminal"):
                 release.clear()
                 request = Request(base + route, data=json.dumps(body).encode(),
                                   headers={**headers, **runner, "Content-Type": "application/json"})
                 try:
                     with build_opener().open(request, timeout=5) as stream:
-                        assert stream.readline() == b": keep-alive\n"
+                        if mode == "disconnect-terminal":
+                            assert started.wait(4)
+                            with sqlite3.connect(data/"hive.sqlite3") as db:
+                                db.execute("BEGIN IMMEDIATE")
+                                release.set()
+                                time.sleep(.2)
+                                stream.close()
+                                time.sleep(.1)
+                        else:
+                            assert stream.readline() == b": keep-alive\n"
                     deadline = time.monotonic() + 3
                     while not (exchanges := call("/api/runtime")["attempts"][0]["providerExchanges"]):
                         assert time.monotonic() < deadline, "missing interrupted provider exchange"
@@ -1122,7 +1149,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     event, = [e for e in map(json.loads,log.read_text().splitlines())
                               if e.get("operationId")==exchange["requestId"] and "responseBody" in e]
                     assert event["providerStatus"]==200 and event["durationMs"]>=0
-                    assert event["level"]=="ERROR" and event["truncated"] and ": keep-alive" in event["responseBody"]
+                    assert event["level"]=="ERROR" and event["truncated"]
+                    assert ("message_stop" if mode == "disconnect-terminal" else ": keep-alive") in event["responseBody"]
                 finally:
                     release.set()
             elif mode == "cancel-rejection":
@@ -1148,7 +1176,9 @@ with tempfile.TemporaryDirectory() as tmp:
                        WHEN NEW.kind='provider.response'
                        BEGIN SELECT RAISE(FAIL,'diagnostic unavailable'); END""")
                 assert b"data:" in call(route,body,runner=runner)
-                assert len(calls)==2 and log.read_text().count("diagnostic-unconfirmed")==2
+                assert len(calls)==2 and log.read_text().count("diagnostic-unconfirmed")==1
+                success, = call("/api/runtime")["attempts"][0]["providerExchanges"]
+                assert success["reason"] == "confirmed" and success["status"] == 200
                 with sqlite3.connect(data/"hive.sqlite3") as db:
                     assert db.execute("SELECT count(*) FROM runtime_events WHERE kind='provider.usage'").fetchone()==(1,)
                 collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"

@@ -237,6 +237,12 @@ test('alternate JSON escapes cannot expose a credential in response logs', () =>
   assert.ok(capture.fields('abc/def').responseBody.includes('[REDACTED]'));
 });
 
+test('nested JSON escapes cannot expose a credential in response logs', () => {
+  const capture = new ResponseCapture();
+  capture.push(Buffer.from(JSON.stringify({ message: String.raw`{"example":"ab\u0063\/def"}` })));
+  assert.equal(capture.fields('abc/def').responseBody, '[REDACTED]');
+});
+
 test('a complete key at the capture boundary is masked before a partial match', () => {
   const capture = new ResponseCapture();
   const key = 'x-synthetic-credential-x';

@@ -336,19 +336,18 @@ impl Exchange {
         let mut tx = self.app.pool.begin_with("BEGIN IMMEDIATE").await?;
         self.scope.check(&mut tx).await?;
         let receipt = json!({"requestId":self.id,"usage":usage,"terminal":terminal});
-        let prior=sqlx::query_scalar::<_,sqlx::types::Json<Value>>("SELECT detail FROM runtime_events WHERE attempt_id=? AND kind='provider.usage' AND detail->>'$.requestId'=?")
-            .bind(&self.scope.id).bind(self.id.to_string()).fetch_optional(&mut *tx).await?;
-        if let Some(existing) = &prior {
-            if existing.0 != receipt {
-                return Err(Error("usage-conflict"));
-            }
-        } else {
-            runtime::event(&mut tx, &self.scope.id, "provider.usage", receipt).await?
+        if !runtime::store_usage(
+            &mut tx,
+            &self.scope.id,
+            self.id,
+            receipt,
+            Some((status.as_u16(), sent.elapsed().as_millis() as u64)),
+        )
+        .await?
+        {
+            return Err(Error("usage-conflict"));
         }
         tx.commit().await?;
-        if prior.is_none() {
-            self.record_response(Some(status), "confirmed", sent).await;
-        }
         runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,durationMs=sent.elapsed().as_millis() as u64,inputTokens=usage["inputTokens"].as_u64(),outputTokens=usage["outputTokens"].as_u64(),outcome="confirmed",committed=true);
         Ok(())
     }
@@ -401,23 +400,15 @@ struct Stream {
     start: Option<Value>,
     receipt: Option<(Value, bool)>,
     done: bool,
+    outcome_recorded: bool,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.done {
+        if self.outcome_recorded {
             return;
         }
         // A downstream disconnect can drop the body without polling chunk() again.
-        self.capture.incomplete = true;
-        self.log_stream(Some("provider-transport"));
-        let request = Arc::clone(&self.request);
-        let status = self.response.status();
-        let sent = self.sent;
-        tokio::spawn(async move {
-            request
-                .record_response(Some(status), "provider-transport", sent)
-                .await;
-        });
+        self.record_failure("provider-transport");
     }
 }
 
@@ -438,6 +429,18 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Resu
     )
 }
 impl Stream {
+    fn record_failure(&mut self, reason: &'static str) -> tokio::task::JoinHandle<()> {
+        self.capture.incomplete |= reason != "provider-stream-error";
+        self.log_stream(Some(reason));
+        let request = Arc::clone(&self.request);
+        let status = self.response.status();
+        let sent = self.sent;
+        self.outcome_recorded = true;
+        tokio::spawn(async move {
+            request.record_response(Some(status), reason, sent).await;
+        })
+    }
+
     fn message(&mut self, data: &str) -> Result<()> {
         if self.done && data == "[DONE]" {
             return Ok(());
@@ -585,6 +588,7 @@ impl Stream {
             self.request
                 .record(usage, terminal, self.response.status(), self.sent)
                 .await?;
+            self.outcome_recorded = true;
             if tracing::enabled!(target:"hive",tracing::Level::DEBUG) {
                 self.log_stream(None);
             }
@@ -628,19 +632,13 @@ async fn handle(
         start: None,
         receipt: None,
         done: false,
+        outcome_recorded: false,
     };
     let chunks = futures_util::stream::try_unfold(stream, |mut s| async move {
         match s.chunk().await {
             Ok(chunk) => Ok(chunk.map(|b| (b, s))),
             Err(e) => {
-                s.done = true;
-                if e.0 != "provider-stream-error" {
-                    s.capture.incomplete = true;
-                }
-                s.log_stream(Some(e.0));
-                s.request
-                    .record_response(Some(s.response.status()), e.0, s.sent)
-                    .await;
+                s.record_failure(e.0).await.map_err(std::io::Error::other)?;
                 s.request.error(e);
                 Err(std::io::Error::other("incomplete-stream"))
             }

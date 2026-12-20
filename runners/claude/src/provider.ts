@@ -76,6 +76,9 @@ export class ResponseCapture {
     if (text.includes('\\u') || text.includes('\\/')) {
       try {
         text = JSON.stringify(JSON.parse(text));
+        if (text.includes('\\\\u') || text.includes('\\\\/')) {
+          return { responseBody: '[REDACTED]', truncated: this.truncated };
+        }
       } catch {
         return { responseBody: '[REDACTED]', truncated: this.truncated };
       }

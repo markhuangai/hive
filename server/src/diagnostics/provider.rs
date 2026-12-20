@@ -86,6 +86,9 @@ pub(crate) fn mask<'a>(
             return "[REDACTED]".to_owned();
         };
         canonical = value.to_string();
+        if canonical.contains(r"\\u") || canonical.contains(r"\\/") {
+            return "[REDACTED]".to_owned();
+        }
         &canonical
     } else {
         text
@@ -126,6 +129,8 @@ mod tests {
     #[test]
     fn redaction_does_not_reprocess_markers_or_leave_partial_keys() {
         assert!(mask(r#"{"message":"ab\u0063\/def"}"#, ["abc/def"], false).contains("[REDACTED]"));
+        let nested = serde_json::json!({"message": r#"{"example":"ab\u0063\/def"}"#}).to_string();
+        assert_eq!(mask(&nested, ["abc/def"], false), "[REDACTED]");
         assert_eq!(mask("EEEE", ["E"; 32], false), "[REDACTED]");
         assert_eq!(mask("start-abc", ["abcd"], true), "start-[REDACTED]");
         assert_eq!(mask("a\\\"b", ["a\"b"], false), "[REDACTED]");
