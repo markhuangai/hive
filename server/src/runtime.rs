@@ -78,6 +78,7 @@ struct Summary {
     output_tokens: Option<i64>,
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
+    provider_exchanges: Json<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +131,8 @@ pub async fn read(
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
+         (SELECT json_group_array(json(e.detail) ORDER BY e.id) FROM runtime_events e
+          WHERE e.attempt_id=r.id AND e.kind='provider.response') provider_exchanges,
          (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
          (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
          CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
@@ -812,6 +815,68 @@ pub(crate) async fn authenticate(
 struct UsageReceipt {
     request_id: Uuid,
     usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelayFailure {
+    request_id: Uuid,
+    status: Option<u16>,
+    duration_ms: u32,
+    reason: RelayReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RelayReason {
+    ToolsWithReasoning,
+    InvalidModel,
+    InvalidTools,
+    InvalidThinking,
+    ProviderUnavailable,
+    ProviderAuthentication,
+    ProviderRedirect,
+    ProviderRejected,
+    ProviderRateLimit,
+    ProviderTransport,
+    ProviderStreamError,
+    InvalidEventStream,
+    MissingUsage,
+    InvalidUsage,
+    UnexpectedProviderResponse,
+    ProviderResponseTooLarge,
+}
+
+async fn relay_failure(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Body(failure): Body<RelayFailure>,
+) -> std::result::Result<StatusCode, StatusCode> {
+    if failure.status.is_some_and(|s| !(100..=999).contains(&s)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut tx = app
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let scope = Scope::authenticate(&mut tx, &headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if scope.status != "running" || scope.runner_id.is_none() || app.portable.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    event(&mut tx, &scope.id, "provider.response", json!(failure))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 async fn record_usage(
     State(app): State<AppState>,
@@ -819,9 +884,12 @@ async fn record_usage(
     Body(receipt): Body<UsageReceipt>,
 ) -> std::result::Result<StatusCode, StatusCode> {
     if receipt
-        .usage
-        .cost_usd
-        .is_none_or(|v| v < 0.0 || !v.is_finite())
+        .status
+        .is_some_and(|status| !(200..300).contains(&status))
+        || receipt
+            .usage
+            .cost_usd
+            .is_none_or(|v| v < 0.0 || !v.is_finite())
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -843,6 +911,9 @@ async fn record_usage(
             return Err(StatusCode::CONFLICT);
         }
     } else {
+        if let (Some(duration), Some(status)) = (receipt.duration_ms, receipt.status) {
+            event(&mut tx,&scope.id,"provider.response",json!({"requestId":receipt.request_id,"status":status,"reason":"confirmed","durationMs":duration})).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
         event(&mut tx, &scope.id, "provider.usage", json!(receipt))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -906,6 +977,7 @@ pub fn callbacks(
         routes
             .route("/v1/authorize", post(admit))
             .route("/v1/usage", post(record_usage))
+            .route("/v1/provider-failure", post(relay_failure))
     }
 }
 fn serve_socket(path: std::path::PathBuf, router: Router) -> crate::RuntimeResult {

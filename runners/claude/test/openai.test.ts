@@ -10,7 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment } from '../src/contract.ts';
 import { nativeStream } from '../src/native-stream.ts';
-import { send } from '../src/provider.ts';
+import { send, ResponseCapture, ProviderFailure } from '../src/provider.ts';
 import { estimate, priceSchema, pricingLookupEvidence } from '../src/pricing.ts';
 
 const price = priceSchema.parse({
@@ -198,16 +198,54 @@ test('Responses keeps the HTTPS prefix and records usage only after completion',
   await provider.script([{ status: 307, location: provider.origin + '/other' }]);
   await assert.rejects(call(), /provider-redirect/);
   assert.equal((await provider.calls()).length, 2);
+  await provider.script([{ page: { error: 'unexpected JSON ' + provider.key } }]);
+  await assert.rejects(
+    call(),
+    (e) =>
+      e instanceof ProviderFailure &&
+      e.status === 200 &&
+      e.diagnostic?.responseBody.includes('unexpected JSON [REDACTED]') === true,
+  );
+});
+
+test('a complete key at the capture boundary is masked before a partial match', () => {
+  const capture = new ResponseCapture();
+  const key = 'x-synthetic-credential-x';
+  const prefix = '.'.repeat(8192 - key.length);
+  capture.push(Buffer.from(prefix + key + 'extra'));
+  const fields = capture.fields(key);
+  assert.ok(fields.truncated);
+  assert.equal(fields.responseBody.slice(prefix.length), '[REDACTED]');
+});
+
+test('a late SSE failure retains the provider explanation and masks the key', async () => {
+  const capture = new ResponseCapture();
+  async function* interrupted() {
+    yield Buffer.from('data: {"type":"response.created","text":"' + 'x'.repeat(9000) + '"}\n\n');
+    yield Buffer.from(
+      'data: {"type":"response.failed","error":{"message":"route denied fixture-secret"}}\n\n',
+    );
+  }
+  await assert.rejects(
+    buffer(nativeStream(interrupted(), job, () => assert.fail('unexpected receipt'), capture)),
+    /provider-stream-error/,
+  );
+  const detail = capture.fields('fixture-secret');
+  assert.equal(detail.truncated, false);
+  assert.ok(detail.responseBody.includes('route denied [REDACTED]'));
 });
 
 test('interrupted Responses stream never records successful usage', async () => {
+  const capture = new ResponseCapture();
   async function* incomplete() {
-    yield Buffer.from('data: {"type":"response.created"}\n\n');
+    yield Buffer.from('data: {"type":"response.created"}\n\npartial-cred');
   }
   await assert.rejects(
-    buffer(nativeStream(incomplete(), job, () => assert.fail('unexpected receipt'))),
+    buffer(nativeStream(incomplete(), job, () => assert.fail('unexpected receipt'), capture)),
     /missing-usage/,
   );
+  assert.ok(capture.truncated);
+  assert.ok(!capture.fields('partial-credential').responseBody.includes('partial-cred'));
 });
 
 test('terminal usage distinguishes absent from invalid counts', async () => {

@@ -9,7 +9,7 @@ import { nativeStream } from './native-stream.ts';
 import { log, RunFailure, type Start } from './contract.ts';
 import { decision, hive } from './hive.ts';
 import { json, matches, read } from './http.ts';
-import { authorization, send, ProviderFailure } from './provider.ts';
+import { authorization, send, ProviderFailure, ResponseCapture } from './provider.ts';
 import type { Vault } from './vault.ts';
 
 const toolCall = z.object({
@@ -145,6 +145,33 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
       if (!res.writableFinished) closed.abort();
     });
     const requestId = randomUUID();
+    let sent = 0;
+    const duration = () => Math.round(performance.now() - sent);
+    let streamBody: (() => ReturnType<ResponseCapture['fields']>) | undefined;
+    const reportFailure = async (status: number, reason: string) => {
+      try {
+        const receipt = await hive(
+          socket,
+          job.token,
+          AbortSignal.timeout(2000),
+          'POST',
+          '/v1/provider-failure',
+          Buffer.from(
+            JSON.stringify({ requestId, status: status || null, durationMs: duration(), reason }),
+          ),
+        );
+        receipt.resume();
+        if (receipt.statusCode === 204) return;
+      } catch {
+        // Preserve the provider failure even if the diagnostic callback is unavailable.
+      }
+      log(
+        'warn',
+        'provider.use',
+        { requestId, reason: 'diagnostic-unconfirmed', outcome: 'failed' },
+        job,
+      );
+    };
     let submitting = false;
     let toolCount = 0,
       hiveToolCount = 0,
@@ -207,6 +234,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         signal.throwIfAborted();
         calls++;
         streamStage = 'send';
+        sent = performance.now();
         let upstream;
         try {
           upstream = await send(
@@ -224,6 +252,21 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
             (error.status !== 429 && error.status < 500)
           )
             throw error;
+          log(
+            'error',
+            'provider.use',
+            {
+              ...evidence(),
+              requestId,
+              providerStatus: error.status,
+              durationMs: duration(),
+              ...error.diagnostic,
+              reason: error.message,
+              outcome: 'rejected',
+            },
+            job,
+          );
+          await reportFailure(error.status, error.category ?? error.message);
           retries--;
           retryCount++;
           log(
@@ -245,48 +288,68 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         turns++;
         providerStatus = upstream.statusCode ?? 0;
         streamStage = 'stream';
-        if (!upstream.headers['content-type']?.startsWith('text/event-stream')) {
-          upstream.destroy();
-          throw new RunFailure('unexpected-provider-response');
-        }
+        const capture = new ResponseCapture();
+        streamBody = () => {
+          capture.truncated ||= !upstream.complete;
+          return capture.fields(key);
+        };
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.flushHeaders();
         await pipeline(
-          nativeStream(upstream, job, async ({ usage, details }, done) => {
-            streamStage = 'usage';
-            const receipt = await hive(
-              socket,
-              job.token,
-              AbortSignal.timeout(4000),
-              'POST',
-              '/v1/usage',
-              Buffer.from(JSON.stringify({ requestId, usage })),
-            );
-            receipt.resume();
-            if (receipt.statusCode !== 204) throw new RunFailure('usage-unconfirmed');
-            if (usage.costUsd === null) throw new RunFailure('price-required');
-            spent += usage.costUsd;
-            confirmedInputTokens += usage.inputTokens;
-            confirmedOutputTokens += usage.outputTokens;
-            streamStage = 'confirmed';
-            terminal = done;
-            log(
-              'info',
-              'provider.use',
-              {
-                ...evidence(),
-                requestId,
-                attempt: calls,
-                ...usage,
-                ...details,
-                providerStatus: 200,
-                budget: job.budget,
-                admitted: true,
-                outcome: 'accepted',
-              },
-              job,
-            );
-          }),
+          nativeStream(
+            upstream,
+            job,
+            async ({ usage, details }, done) => {
+              streamStage = 'usage';
+              const receipt = await hive(
+                socket,
+                job.token,
+                AbortSignal.timeout(4000),
+                'POST',
+                '/v1/usage',
+                Buffer.from(
+                  JSON.stringify({
+                    requestId,
+                    usage,
+                    status: providerStatus,
+                    durationMs: duration(),
+                  }),
+                ),
+              );
+              receipt.resume();
+              if (receipt.statusCode !== 204) throw new RunFailure('usage-unconfirmed');
+              if (usage.costUsd === null) throw new RunFailure('price-required');
+              spent += usage.costUsd;
+              confirmedInputTokens += usage.inputTokens;
+              confirmedOutputTokens += usage.outputTokens;
+              streamStage = 'confirmed';
+              log(
+                'debug',
+                'provider.use',
+                { requestId, ...capture.fields(key), outcome: 'captured' },
+                job,
+              );
+              terminal = done;
+              log(
+                'info',
+                'provider.use',
+                {
+                  ...evidence(),
+                  requestId,
+                  attempt: calls,
+                  ...usage,
+                  ...details,
+                  providerStatus,
+                  durationMs: duration(),
+                  budget: job.budget,
+                  admitted: true,
+                  outcome: 'accepted',
+                },
+                job,
+              );
+            },
+            capture,
+          ),
           res,
           { signal },
         );
@@ -323,6 +386,12 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
           requestId,
           attempt: calls,
           providerStatus: status,
+          ...(error instanceof ProviderFailure
+            ? error.diagnostic
+            : streamStage === 'stream'
+              ? streamBody?.()
+              : undefined),
+          durationMs: sent ? duration() : undefined,
           outcome: 'denied',
           reason,
           effectiveEffort: job.effort ?? 'default',
@@ -333,6 +402,23 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         },
         job,
       );
+      if (streamStage === 'send' || streamStage === 'stream') {
+        await reportFailure(
+          status,
+          error instanceof ProviderFailure && status
+            ? (error.category ?? error.message)
+            : [
+                  'provider-stream-error',
+                  'invalid-event-stream',
+                  'missing-usage',
+                  'invalid-usage',
+                  'unexpected-provider-response',
+                  'provider-response-too-large',
+                ].includes(reason)
+              ? reason
+              : 'provider-transport',
+        );
+      }
       if (!res.headersSent)
         json(res, status === 401 ? 401 : 400, {
           type: 'error',

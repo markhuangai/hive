@@ -360,6 +360,21 @@ impl Host {
         self.verified_document(|doc| doc.permits_model_log(name, proof, model))
             .unwrap_or(false)
     }
+    pub(crate) fn mask_response(
+        &self,
+        text: &str,
+        upstream: &Upstream,
+        incomplete: bool,
+    ) -> Option<String> {
+        self.verified_document(|doc| {
+            let keys = doc
+                .providers
+                .iter()
+                .map(|p| p.api_key.as_str())
+                .chain([doc.portal.secret.as_str(), upstream.api_key.as_str()]);
+            crate::diagnostics::provider::mask(text, keys, incomplete)
+        })
+    }
     pub(crate) fn diagnostic_text<'a>(
         &self,
         text: &'a str,
@@ -1516,55 +1531,71 @@ impl Host {
                 parentOperationId=run.op.parent_id.as_deref(),connectionId=run.id.as_deref(),mode=run.mode(),method="GET",
                 page,protocol=?p.protocol,status=status.as_u16(),durationMs=sent.elapsed().as_millis() as u64,
                 stage=run.stage,outcome="received",dispatched=true,committed=false);
-            listing_status(status)?;
+            if let Err(error) = listing_status(status) {
+                let capture = crate::diagnostics::provider::Capture::read(response).await;
+                runtime_event!(run.op,tracing::Level::ERROR,event="provider.discovery",operationId=%run.op.id,
+                    page,protocol=?p.protocol,status=status.as_u16(),reason=error.0,
+                    responseBody=capture.body(self,p),truncated=capture.incomplete,stage="body",outcome="failed");
+                return Err(error);
+            }
             run.stage = "body";
             let reading = Instant::now();
             let mut raw = Zeroizing::new(Vec::new());
-            while let Some(bytes) = response.chunk().await.map_err(listing_transport)? {
-                if raw.len() + bytes.len() > PAGE_BYTES {
-                    return Err(Error("model-page-limit"));
-                }
-                raw.extend_from_slice(&bytes);
-            }
-            runtime_event!(run.op,tracing::Level::TRACE,event="provider.discovery",operationId=%run.op.id,
-                parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,status=status.as_u16(),
-                byteCount=raw.len(),durationMs=reading.elapsed().as_millis() as u64,stage=run.stage,outcome="read");
-            run.stage = "page-validation";
-            let data: Page =
-                serde_json::from_slice(&raw).map_err(|_| Error("invalid-model-page"))?;
-            if p.protocol == Protocol::Messages && data.has_more.is_none() {
-                return Err(Error("invalid-model-page"));
-            }
-            if data.has_more == Some(true)
-                && (data.data.is_empty()
-                    || data.last_id.as_ref() != data.data.last().map(|m| &m.id))
-            {
-                return Err(Error("invalid-model-cursor"));
-            }
-            let count = data.data.len();
-            {
-                let live = self.settings.read().await;
-                if live.file_hash != file_hash || live.unchanged().is_err() {
-                    return Err(Error("config-changed"));
-                }
-                let secrets = live.document.known_secrets(Some(&p.api_key));
-                for model in data.data {
-                    secrets.require_no_echo(&model.id)?;
-                    providers::model_id(&model.id).map_err(|_| Error("invalid-model-list"))?;
-                    if !seen.insert(model.id.clone()) || seen.len() > 4096 {
-                        return Err(Error("invalid-model-list"));
+            let mut capture = crate::diagnostics::provider::Capture::default();
+            let parsed = async {
+                while let Some(bytes) = response.chunk().await.map_err(listing_transport)? {
+                    capture.push(&bytes);
+                    if raw.len() + bytes.len() > PAGE_BYTES {
+                        return Err(Error("model-page-limit"));
                     }
-                    models.push(Observation::from_provider(model.id, model.capabilities));
+                    raw.extend_from_slice(&bytes);
                 }
-            }
+                runtime_event!(run.op,tracing::Level::TRACE,event="provider.discovery",operationId=%run.op.id,
+                    parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,status=status.as_u16(),
+                    byteCount=raw.len(),durationMs=reading.elapsed().as_millis() as u64,stage=run.stage,outcome="read");
+                run.stage = "page-validation";
+                let data = serde_json::from_slice::<Page>(&raw)
+                    .map_err(|_| Error("invalid-model-page"))?;
+                if p.protocol == Protocol::Messages && data.has_more.is_none() {
+                    return Err(Error("invalid-model-page"));
+                }
+                if data.has_more == Some(true)
+                    && (data.data.is_empty() || data.last_id.as_ref() != data.data.last().map(|m| &m.id)) {
+                    return Err(Error("invalid-model-cursor"));
+                }
+                let count = data.data.len();
+                {
+                    let live = self.settings.read().await;
+                    if live.file_hash != file_hash || live.unchanged().is_err() {
+                        return Err(Error("config-changed"));
+                    }
+                    let secrets = live.document.known_secrets(Some(&p.api_key));
+                    for model in data.data {
+                        secrets.require_no_echo(&model.id)?;
+                        providers::model_id(&model.id).map_err(|_| Error("invalid-model-list"))?;
+                        if !seen.insert(model.id.clone()) || seen.len() > 4096 {
+                            return Err(Error("invalid-model-list"));
+                        }
+                        models.push(Observation::from_provider(model.id, model.capabilities));
+                    }
+                }
+                Ok((count, data.has_more, data.last_id))
+            }.await;
+            let (count, has_more, last_id) = parsed.inspect_err(|error| {
+                capture.incomplete |= run.stage == "body";
+                runtime_event!(run.op,tracing::Level::ERROR,event="provider.discovery",operationId=%run.op.id,
+                    page,status=status.as_u16(),reason=error.0,responseBody=capture.body(self,p),truncated=capture.incomplete,stage=run.stage,outcome="failed");
+            })?;
+            runtime_event!(run.op,tracing::Level::DEBUG,event="provider.discovery",operationId=%run.op.id,
+                page,status=status.as_u16(),responseBody=capture.body(self,p),truncated=capture.incomplete,stage="body",outcome="captured");
             runtime_event!(run.op,tracing::Level::DEBUG,event="provider.discovery",operationId=%run.op.id,
                 parentOperationId=run.op.parent_id.as_deref(),mode=run.mode(),page,cursorPosition=page-1,
                 byteCount=raw.len(),limitBytes=PAGE_BYTES,modelCount=count,
                 durationMs=sent.elapsed().as_millis() as u64,stage=run.stage,outcome="validated");
-            if data.has_more != Some(true) {
+            if has_more != Some(true) {
                 return Ok(models);
             }
-            cursor = data.last_id;
+            cursor = last_id;
         }
         Err(Error("model-page-limit"))
     }

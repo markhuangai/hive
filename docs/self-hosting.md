@@ -452,3 +452,17 @@ For Claude Code export `HIVE_CLAUDE_BINARY` and `HIVE_CLAUDE_SHA256` from the ve
 **Interrupted work.** Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
 
 **Verification.** With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
+
+## Provider diagnostics
+
+Open Run history on the ticket and copy the trace UUID. In the Compose directory, replace TRACE with that UUID and run the following command locally.
+
+```sh
+docker compose logs --no-log-prefix --no-color hive-server | jq -R 'fromjson? | select(.operationId == "TRACE")'
+```
+
+For a legacy installation match the trace to `requestId` in the relay log. Check the destination, status, retry count and `responseBody`. A gateway can map Messages to a route that rejects function tools with reasoning. Configure a route that supports both and verify with a tool request before retrying work. Check for an existing committed action first. A greeting can end a turn while Root keeps the conversation slot.
+
+The portable server logs errors at ERROR. Successful response bodies require `logging.level: debug` or trace. The first 8 KiB can include model output or echoed user data. `truncated` marks a partial capture. Access Docker logs only on a trusted host. Use [the collector](../scripts/collect-logs.py) for exports. It removes raw bodies before writing files. The default Compose file rotates five 10 MiB files per service. Set `HIVE_LOG_MAX_SIZE` and `HIVE_LOG_MAX_FILES` before recreating containers to adjust retention. Existing Compose copies keep their own limits.
+
+See [the diagnostics decision](adr/0016-provider-diagnostics.md) for the fields retained across retries and restarts.

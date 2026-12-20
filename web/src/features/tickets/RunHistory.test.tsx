@@ -80,7 +80,12 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
         runnerAvailable: true,
         toolCalls: [],
         attempts: [
-          base,
+          {
+            ...base,
+            providerExchanges: [
+              { status: 400, durationMs: 710, requestId: oldId, reason: 'tools-with-reasoning' },
+            ],
+          },
           {
             ...base,
             id: newer,
@@ -114,6 +119,9 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
     );
     const article = page.getByRole('article');
     await expect.element(article).toMatchTextContent(`Attempt ${oldId} · Generation 1 ·`);
+    await expect.element(article).toMatchTextContent('HTTP 400 · 710 ms');
+    await expect.element(article).toMatchTextContent('function tools with reasoning');
+    await expect.element(article).toMatchTextContent('Trace ' + oldId);
     await expect.element(article).toMatchTextContent('timed out');
     await expect.element(article).toMatchTextContent('no longer the current retryable work');
     await expect.element(article.getByRole('button', { name: /^retry work$/i })).toBeDisabled();

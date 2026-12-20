@@ -31,7 +31,7 @@ runtimeTest(
     await button('Save custom price').click();
     await expect(page.getByText(/custom-model · manual/)).toBeVisible();
     await runner.script([
-      { tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
+      { status: 201, tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
       {
         tool: 'ticket_submit',
         input: {
@@ -81,6 +81,8 @@ runtimeTest(
     await expect(restored).toContainText('completed');
     await expect(restored).toContainText('ticket_submit');
     await expect(restored).toContainText('OpenAI-compatible · custom-model');
+    await expect(restored).toContainText('30 input tokens · 16 output tokens');
+    await expect(restored).toContainText('HTTP 201');
     await expect(restored).toContainText('Estimated spend · $0.000062 · manual');
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     expect(await runner.calls()).toHaveLength(2);

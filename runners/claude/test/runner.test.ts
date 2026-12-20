@@ -34,6 +34,7 @@ async function setup(t: TestContext, withProvider = false, noRetries = false) {
     const child = spawn(process.execPath, ['src/main.ts'], {
       env: {
         PATH: process.env.PATH,
+        HIVE_LOG: 'debug',
         ...(noRetries ? { HIVE_PROVIDER_RETRIES: '0' } : {}),
         ...(provider ? { NODE_EXTRA_CA_CERTS: join(dir, 'ca.pem') } : {}),
         HIVE_SOCKET_DIR: dir,
@@ -183,11 +184,15 @@ test('private runner authenticates and binds proof to the installation, operatio
 });
 
 test('a model lookup sends one HTTPS request with the approved prefix, rejects redirects and never follows them', async (t) => {
-  const { call, context, key, seal, baseUrl, dir } = await setup(t, true);
+  const { call, context, key, seal, baseUrl, dir, logs } = await setup(t, true);
   const script = join(dir, 'script.json');
   writeFileSync(
     script,
-    JSON.stringify([{}, { status: 307, location: baseUrl + '/other' }, { status: 503 }]),
+    JSON.stringify([
+      {},
+      { status: 307, location: baseUrl + '/other' },
+      { status: 503, text: 'upstream detail ' + key },
+    ]),
   );
   const input = {
     baseUrl: baseUrl + '/prefix/',
@@ -205,6 +210,22 @@ test('a model lookup sends one HTTPS request with the approved prefix, rejects r
   assert.deepEqual(res.data, { levels: ['low', 'medium', 'high', 'xhigh', 'max'] });
   assert.equal((await lookup()).status, 502);
   assert.equal((await lookup()).status, 502);
+  assert.ok(logs().includes('upstream detail [REDACTED]'));
+  const exchanges = logs()
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .filter((e) => e.responseBody);
+  assert.deepEqual(
+    exchanges.map((e) => e.level),
+    ['DEBUG', 'ERROR', 'ERROR'],
+  );
+  assert.ok(exchanges[0].responseBody.includes('capabilities'));
+  assert.deepEqual(
+    exchanges.map((e) => e.providerStatus),
+    [200, 307, 503],
+  );
+  assert.ok(exchanges.every((e) => Number.isInteger(e.durationMs) && e.durationMs >= 0));
   for (const url of [
     baseUrl + '?',
     baseUrl + '#fragment',

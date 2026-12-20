@@ -1,6 +1,6 @@
 use crate::{
     api::AppState,
-    diagnostics::{Operation, runtime_event},
+    diagnostics::{Operation, provider::Capture, runtime_event},
     providers::{Error, Protocol},
     runtime::{self, Scope},
     workers::Harness,
@@ -15,7 +15,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sse_core::{SseDecoder, SseEvent};
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -202,12 +205,28 @@ impl Exchange {
             }
         }
     }
+    fn diagnostic(&self, status: Option<StatusCode>, reason: &str, sent: Instant) -> Value {
+        json!({"requestId":self.id,"status":status.map(|s|s.as_u16()),"reason":reason,
+               "durationMs":sent.elapsed().as_millis() as u64})
+    }
+
+    async fn failure(&self, status: Option<StatusCode>, reason: &str, sent: Instant) -> Result<()> {
+        let mut db = self.app.pool.acquire().await?;
+        runtime::event(
+            &mut db,
+            &self.scope.id,
+            "provider.response",
+            self.diagnostic(status, reason, sent),
+        )
+        .await?;
+        Ok(())
+    }
     async fn send(
         &self,
         protocol: Protocol,
         body: Bytes,
         headers: HeaderMap,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<(reqwest::Response, crate::portable::Upstream, Instant)> {
         let host = self
             .app
             .portable
@@ -243,8 +262,15 @@ impl Exchange {
                 method="POST",providerScheme=target.scheme,providerHost=target.host.as_deref(),providerPort=target.port,
                 routeSuffix=target.suffix,prefixSegments=target.prefix_segments,omittedSegments=target.prefix_segments,
                 omissionReason=target.omitted,stage="dispatch",dispatched=true,outcome="dispatched");
+            let sent = Instant::now();
             let response = tokio::select! {
-                response=request.send()=>response.map_err(|_|Error("provider-transport"))?,
+                response=request.send()=>match response {
+                    Ok(response) => response,
+                    Err(_) => {
+                        self.failure(None,"provider-transport",sent).await?;
+                        return Err(Error("provider-transport"));
+                    }
+                },
                 e=self.cancelled()=>return Err(e),
             };
             let status = response.status();
@@ -259,13 +285,7 @@ impl Exchange {
                             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
                 })
                 .and_then(|id| host.diagnostic_text(id, Some(&upstream)));
-            runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),upstreamRequestId=upstream_id,stage="headers",outcome="received");
-            if !retry && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) {
-                runtime_event!(self.op,tracing::Level::WARN,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),outcome="retryable");
-                drop(response);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
+            runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),upstreamRequestId=upstream_id,durationMs=sent.elapsed().as_millis() as u64,stage="headers",outcome="received");
             if !status.is_success()
                 || !response
                     .headers()
@@ -274,7 +294,22 @@ impl Exchange {
                     .and_then(|v| v.split(';').next())
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
             {
-                runtime_event!(self.op,tracing::Level::ERROR,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),outcome="rejected");
+                let retryable =
+                    !retry && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
+                let capture = tokio::select! {
+                    c=Capture::read(response)=>c,
+                    e=self.cancelled()=>return Err(e),
+                };
+                let reason = capture.reason(status.as_u16());
+                runtime_event!(self.op,tracing::Level::ERROR,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,
+                    providerStatus=status.as_u16(),protocol=?protocol,retryCount=u8::from(retry),durationMs=sent.elapsed().as_millis() as u64,
+                    reason,responseBody=capture.body(host,&upstream),truncated=capture.incomplete,outcome="rejected");
+                self.failure(Some(status), reason, sent).await?;
+                if retryable {
+                    runtime_event!(self.op,tracing::Level::WARN,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,providerStatus=status.as_u16(),outcome="retryable");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 return Err(Error(match status.as_u16() {
                     401 | 403 => "provider-authentication",
                     300..=399 => "provider-redirect",
@@ -283,11 +318,17 @@ impl Exchange {
                     _ => "provider-rejected",
                 }));
             }
-            return Ok(response);
+            return Ok((response, upstream, sent));
         }
         Err(Error("provider-rejected"))
     }
-    async fn record(&self, usage: Value, terminal: bool) -> Result<()> {
+    async fn record(
+        &self,
+        usage: Value,
+        terminal: bool,
+        status: StatusCode,
+        sent: Instant,
+    ) -> Result<()> {
         let mut tx = self.app.pool.begin_with("BEGIN IMMEDIATE").await?;
         self.scope.check(&mut tx).await?;
         let receipt = json!({"requestId":self.id,"usage":usage,"terminal":terminal});
@@ -298,10 +339,17 @@ impl Exchange {
                 return Err(Error("usage-conflict"));
             }
         } else {
+            runtime::event(
+                &mut tx,
+                &self.scope.id,
+                "provider.response",
+                self.diagnostic(Some(status), "confirmed", sent),
+            )
+            .await?;
             runtime::event(&mut tx, &self.scope.id, "provider.usage", receipt).await?
         }
         tx.commit().await?;
-        runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,inputTokens=usage["inputTokens"].as_u64(),outputTokens=usage["outputTokens"].as_u64(),outcome="confirmed",committed=true);
+        runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,executionAttemptId=%self.scope.id,durationMs=sent.elapsed().as_millis() as u64,inputTokens=usage["inputTokens"].as_u64(),outputTokens=usage["outputTokens"].as_u64(),outcome="confirmed",committed=true);
         Ok(())
     }
     fn error(&self, e: Error) -> Response {
@@ -342,6 +390,9 @@ impl Drop for Exchange {
 struct Stream {
     request: Exchange,
     response: reqwest::Response,
+    upstream: crate::portable::Upstream,
+    capture: Capture,
+    sent: Instant,
     next_check: tokio::time::Instant,
     protocol: Protocol,
     decoder: SseDecoder,
@@ -378,7 +429,11 @@ impl Stream {
         let v: Value = serde_json::from_str(data).map_err(|_| Error("invalid-event-stream"))?;
         let kind = v["type"].as_str().ok_or(Error("invalid-event-stream"))?;
         match (self.protocol, kind) {
-            (_, "error" | "response.failed") => return Err(Error("provider-stream-error")),
+            (_, "error" | "response.failed") => {
+                self.capture = Capture::default();
+                self.capture.push(data.as_bytes());
+                return Err(Error("provider-stream-error"));
+            }
             (Protocol::Messages, "message_start") => {
                 if self.start.is_some() {
                     return Err(Error("invalid-event-stream"));
@@ -441,6 +496,35 @@ impl Stream {
         }
         Ok(())
     }
+    fn log_stream(&self, error: Option<&str>) {
+        let Some(host) = &self.request.app.portable else {
+            return;
+        };
+        let body = if error.is_none()
+            || matches!(
+                error,
+                Some(
+                    "provider-stream-error"
+                        | "provider-transport"
+                        | "provider-response-too-large"
+                        | "invalid-utf8"
+                        | "invalid-event-stream"
+                        | "missing-usage"
+                        | "invalid-usage"
+                )
+            ) {
+            self.capture.body(host, &self.upstream)
+        } else {
+            None
+        };
+        if let Some(reason) = error {
+            runtime_event!(self.request.op,tracing::Level::ERROR,event="provider.use",operationId=%self.request.id,
+                executionAttemptId=%self.request.scope.id,reason,responseBody=body,truncated=self.capture.incomplete,stage="stream",outcome="failed");
+        } else {
+            runtime_event!(self.request.op,tracing::Level::DEBUG,event="provider.use",operationId=%self.request.id,
+                executionAttemptId=%self.request.scope.id,responseBody=body,truncated=self.capture.incomplete,stage="stream",outcome="captured");
+        }
+    }
     async fn chunk(&mut self) -> Result<Option<Bytes>> {
         if self.done {
             return Ok(None);
@@ -455,6 +539,7 @@ impl Stream {
                 v = self.response.chunk() => break v.map_err(|_|Error("provider-transport"))?.ok_or(Error("missing-usage"))?,
             }
         };
+        self.capture.push(&bytes);
         self.total += bytes.len();
         runtime_event!(self.request.op,tracing::Level::TRACE,event="provider.use",operationId=%self.request.id,executionAttemptId=%self.request.scope.id,byteCount=self.total,stage="stream",outcome="received");
         if self.total > LIMIT {
@@ -478,7 +563,12 @@ impl Stream {
                 return Err(Error("invalid-utf8"));
             }
             let (usage, terminal) = self.receipt.take().ok_or(Error("missing-usage"))?;
-            self.request.record(usage, terminal).await?;
+            self.request
+                .record(usage, terminal, self.response.status(), self.sent)
+                .await?;
+            if tracing::enabled!(target:"hive",tracing::Level::DEBUG) {
+                self.log_stream(None);
+            }
         }
         Ok(Some(bytes))
     }
@@ -501,13 +591,16 @@ async fn handle(
         runtime_event!(request.op,tracing::Level::WARN,event="provider.use",executionAttemptId=%request.scope.id,reason=e.0,outcome="denied");
         request.error(e)
     })?;
-    let response = request
+    let (response, upstream, sent) = request
         .send(protocol, body, headers)
         .await
         .map_err(|e| request.error(e))?;
     let stream = Stream {
         request,
         response,
+        upstream,
+        capture: Capture::default(),
+        sent,
         protocol,
         next_check: tokio::time::Instant::now() + Duration::from_millis(350),
         decoder: SseDecoder::with_limit(NonZeroUsize::new(1024 * 1024).unwrap()),
@@ -521,6 +614,17 @@ async fn handle(
         match s.chunk().await {
             Ok(chunk) => Ok(chunk.map(|b| (b, s))),
             Err(e) => {
+                if e.0 != "provider-stream-error" {
+                    s.capture.incomplete = true;
+                }
+                s.log_stream(Some(e.0));
+                if let Err(write) = s
+                    .request
+                    .failure(Some(s.response.status()), e.0, s.sent)
+                    .await
+                {
+                    s.request.error(write);
+                }
                 s.request.error(e);
                 Err(std::io::Error::other("incomplete-stream"))
             }

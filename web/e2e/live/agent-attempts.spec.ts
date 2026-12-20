@@ -71,6 +71,10 @@ runtimeTest(
     await runner.script([
       { stall: true },
       {
+        status: 400,
+        text: 'Function tools with reasoning_effort are not supported for this route',
+      },
+      {
         tool: 'ticket_message_append',
         input: { operationId: '$operationId', ticketKey: '$ticketKey', body: 'Which currency?' },
       },
@@ -123,10 +127,24 @@ runtimeTest(
     await button('Retry work').click();
     await expect
       .poll(attempts, { timeout: 20_000 })
-      .toMatchObject([{ status: 'completed', tool: 'ticket_message_append' }, { status: 'retry' }]);
+      .toMatchObject([{ status: 'failed' }, { status: 'retry' }]);
+    await button('Refresh runs').click();
+    const rejection = history.getByText(/HTTP 400 .*function tools with reasoning/);
+    await expect(rejection).toBeVisible();
+    const trace = await rejection.locator('code').innerText();
+    await button('Retry work').filter({ visible: true }).and(page.locator(':enabled')).click();
+    await expect
+      .poll(attempts, { timeout: 20_000 })
+      .toMatchObject([
+        { status: 'completed', tool: 'ticket_message_append' },
+        { status: 'retry' },
+        { status: 'retry' },
+      ]);
     await page.goto(live.url + '/owner/tickets/NS-1');
     await expect(history).toContainText('ticket_message_append');
-    await expect(history.getByRole('article')).toHaveCount(2);
+    await expect(history).toContainText(/HTTP 200 · \d+ ms · Usage confirmed Trace [a-f0-9-]{36}/);
+    await expect(history.getByRole('article')).toHaveCount(3);
+    await expect(history.getByRole('article').nth(1)).toContainText(trace);
     await expect(history.getByRole('article').first()).toContainText('ticket_message_append');
     await expect(history.getByRole('article').last()).toContainText('retry');
     await expect(history.getByText(/Tool activity/)).toHaveCount(0);
@@ -140,12 +158,13 @@ runtimeTest(
         { status: 'completed', tool: 'ticket_submit' },
         { status: 'completed', tool: 'ticket_message_append' },
         { status: 'retry' },
+        { status: 'retry' },
       ]);
     await page.reload();
     await expect(history).toContainText('ticket_submit');
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     const calls = await runner.calls();
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     // The pinned Claude CLI owns the API effort when Hive does not override it
     // (the same finite default contract as runners/claude/test/native.mjs).
     const vendorDefault = z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max']).nullable();
@@ -167,7 +186,9 @@ runtimeTest(
     }
 
     const ordered = (await attempts()).toSorted((a, b) => a.generation - b.generation);
-    expect(ordered.map(({ generation }) => generation)).toEqual([1, 2, 3]);
+    expect(ordered.map(({ generation }) => generation)).toEqual([1, 2, 3, 4]);
+    expect(new Set(ordered.map((run) => run.id)).size).toBe(4);
+    await expect(rejection).toContainText(trace);
     const ids = new Set(ordered.map(({ id }) => id));
     const entry = z.record(z.string(), z.unknown());
     await expect

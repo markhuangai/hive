@@ -60,6 +60,16 @@ const Runtime = z.object({
         'retry',
       ]),
       reason: z.string(),
+      providerExchanges: z
+        .array(
+          z.object({
+            requestId: z.uuid(),
+            status: z.int().min(100).max(999).nullable(),
+            durationMs: z.int().nonnegative(),
+            reason: z.string(),
+          }),
+        )
+        .optional(),
       model: z.string(),
       provider: z.enum(['claude', 'openai']),
       connectionId: z.uuid(),
@@ -210,6 +220,14 @@ export function RunHistory(props: Props) {
               </span>
             </div>
             {run.reason && <p className="muted-note">{explain(run.reason)}</p>}
+            {run.providerExchanges?.map((exchange, index) => (
+              <p className="muted-note" key={exchange.requestId + '-' + String(index)}>
+                {exchange.status === null ? 'No response' : 'HTTP ' + String(exchange.status)} ·{' '}
+                {exchange.durationMs} ms ·{' '}
+                {exchange.reason === 'confirmed' ? 'Usage confirmed' : explain(exchange.reason)}{' '}
+                <code>Trace {exchange.requestId}</code>
+              </p>
+            ))}
             <small className="detail-meta-note">
               Attempt {run.id}
               {run.generation !== undefined && ' · Generation ' + String(run.generation)} · Slot{' '}
@@ -229,10 +247,10 @@ export function RunHistory(props: Props) {
                 Total spend unknown. Reconcile provider charges before retrying.
               </p>
             )}
-            {runtime?.portable && run.inputTokens != null && (
+            {run.inputTokens != null && run.outputTokens != null && (
               <p className="muted-note">
-                {run.inputTokens} input tokens · {run.outputTokens} output tokens · Check your
-                provider for charges.
+                {run.inputTokens} input tokens · {run.outputTokens} output tokens
+                {runtime?.portable && ' · Check your provider for charges.'}
               </p>
             )}
             {run.costUsd !== null && (

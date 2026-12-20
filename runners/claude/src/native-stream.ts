@@ -1,4 +1,5 @@
 import { createParser } from 'eventsource-parser';
+import type { ResponseCapture } from './provider.ts';
 import { z } from 'zod';
 import { estimate } from './pricing.ts';
 import { RunFailure, type Start } from './contract.ts';
@@ -28,6 +29,7 @@ export async function* nativeStream(
   source: AsyncIterable<Buffer>,
   job: Start,
   record: (cost: ReturnType<typeof estimate>, terminal: boolean) => void | Promise<void>,
+  capture?: ResponseCapture,
 ) {
   if (!job.price && !job.direct) throw new RunFailure('price-required');
   const price = job.price;
@@ -44,9 +46,17 @@ export async function* nativeStream(
     onEvent(event) {
       if (event.data === '[DONE]' && complete) return;
       if (complete) throw new RunFailure('invalid-event-stream');
-      const data = JSON.parse(event.data);
-      if (data.type === 'error' || data.type === 'response.failed')
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        capture?.event(event.data);
+        throw new RunFailure('invalid-event-stream');
+      }
+      if (data.type === 'error' || data.type === 'response.failed') {
+        capture?.event(event.data);
         throw new RunFailure('provider-stream-error');
+      }
       if (job.harness === 'codex') {
         if (data.type !== 'response.completed' && data.type !== 'response.incomplete') return;
         const v = parseUsage(responses, data.response?.usage);
@@ -90,6 +100,7 @@ export async function* nativeStream(
   });
   const decoder = new TextDecoder('utf-8', { fatal: true });
   for await (const chunk of source) {
+    capture?.push(chunk);
     bytes += chunk.length;
     if (bytes > 16 * 1024 * 1024) throw new RunFailure('provider-response-too-large');
     parser.feed(decoder.decode(chunk, { stream: true }));
@@ -101,5 +112,8 @@ export async function* nativeStream(
   }
   parser.feed(decoder.decode());
   if (complete && usage) await record(usage, terminal);
-  if (!complete) throw new RunFailure('missing-usage');
+  if (!complete) {
+    if (capture) capture.truncated = true;
+    throw new RunFailure('missing-usage');
+  }
 }

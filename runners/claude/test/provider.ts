@@ -316,7 +316,7 @@ const server = createServer(
     }
     if (current.delayMs) await delay(current.delayMs);
     const status = current.status ?? 200;
-    if (status !== 200) {
+    if (status < 200 || status >= 300) {
       if (current.location) res.setHeader('location', current.location);
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(
@@ -338,7 +338,7 @@ const server = createServer(
       );
       return;
     }
-    if (listing) {
+    if (listing || current.page !== undefined) {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(current.page));
       return;
     }
@@ -379,7 +379,7 @@ const server = createServer(
             role: 'assistant',
             content: [{ type: 'output_text', text: 'OK' }],
           };
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.writeHead(status, { 'content-type': 'text/event-stream' });
       const event = (type: string, extra: object) =>
         res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
       event('response.created', { response: { id, status: 'in_progress', output: [] } });
@@ -467,7 +467,7 @@ const server = createServer(
       );
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    res.writeHead(status, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     function event(type: string, content: object = {}) {
       res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...content }) + '\n\n');
     }

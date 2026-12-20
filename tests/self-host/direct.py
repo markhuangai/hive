@@ -47,6 +47,8 @@ class Provider(BaseHTTPRequestHandler):
         calls.append((self.path, valid and version == ("2023-06-01" if messages else None)))
         more = "?" not in self.path
         model = "exact.A" if more or scenario == "duplicate" else "exact.B"
+        if mode == "tool-default" and model == "exact.A":
+            model = "auto"
         self.send_response(200)
         raw = json.dumps({"data": [{"id": model}], "last_id": model, "has_more": more}).encode()
         self.send_header("Content-Length", str(len(raw)))
@@ -60,7 +62,37 @@ class Provider(BaseHTTPRequestHandler):
                  if messages else self.headers.get("Authorization") == "Bearer " + key)
         if mode in ("gateway","gateway-responses"):
             valid=(self.headers.get("Authorization")=="Bearer "+key if messages else self.headers.get("x-api-key")==key)
-        calls.append((self.path, valid and data["model"] == "exact.A" and data["stream"] is True))
+        calls.append((self.path, valid and data["model"] == selected and data["stream"] is True))
+        if scenario in ("json-success", "broken-stream", "oversize-stream"):
+            self.send_response(200)
+            stream = scenario != "json-success"
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            raw = b": partial response\n\n" if stream else b'{"error":"unexpected JSON"}'
+            if scenario == "oversize-stream":
+                raw += (b":" + b"x"*8190 + b"\n") * 2048
+            self.send_header("Content-Length", str(len(raw) + int(scenario == "broken-stream")))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if scenario in ("oversize-error", "stalled-error"):
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"<html>unfamiliar error\n" + b"." * (9000 if scenario == "oversize-error" else 1))
+            if scenario == "stalled-error":
+                time.sleep(5)
+            return
+        if scenario in ("tool-effort", "tool-default"):
+            assert data["tools"]
+            if scenario == "tool-default":
+                assert data["model"] == "auto" and "output_config" not in data
+            else:
+                assert data["output_config"]["effort"] == "high"
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"type": "invalid_request_error",
+                "message": "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+                "context": "private-echo " + key}}).encode())
+            return
         if scenario == "redirect":
             self.send_response(307)
             self.send_header("Location", "/other")
@@ -98,8 +130,11 @@ class Provider(BaseHTTPRequestHandler):
                 "input_tokens": 4, "output_tokens": 2, "total_tokens": 6,
                 "output_tokens_details": {"reasoning_tokens": 1}}}}]
         events[0]["text"] = "文"
+        if scenario == "late-error":
+            events = [{"type":"content_block_delta", "text":"prior-output" * 900},
+                      {"type":"error", "error":{"message":"final stream failure"}}]
         if scenario == "bad":
-            events = [{"type": "message_stop"}]
+            events = [{"type": "message_stop", "text":"missing receipt"}]
         raw = b"".join(b"data: " + json.dumps(e, ensure_ascii=False).encode() + b"\n\n" for e in events)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -238,7 +273,7 @@ def listing_source(tls, credential, protocol, header, body_marker):
             elif mode == "oversized":
                 raw = b" " * (1024 * 1024 + 1)
             elif mode == "bad-second-page":
-                raw = (b"" if "?" in self.path else
+                raw = (b"<html>invalid listing" if "?" in self.path else
                        json.dumps({"data": [{"id": server.cursor}], "has_more": True, "last_id": server.cursor}).encode())
             self.send_response(status)
             if mode == "redirect":
@@ -486,7 +521,8 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
     capture = root / ("capture-" + level)
     collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"
     raw = log.read_bytes()
-    assert all(value.encode() not in raw for value in hidden)
+    assert all(value.encode() not in raw for value in hidden if not value.startswith("private-error-body-"))
+    assert any(value.encode() in raw for value in hidden if value.startswith("private-error-body-"))
     subprocess.run([sys.executable, collector, capture], input=raw, capture_output=True, check=True, timeout=10)
     assert capture.stat().st_mode & 0o777 == 0o700
     assert all(file.stat().st_mode & 0o777 == 0o600 for file in capture.glob("service.jsonl*"))
@@ -513,6 +549,9 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
     summary = json.loads(result.stderr)
     assert "incompleteModelCaptures" not in summary
     if effort_case is not None:
+        assert any(e.get("responseBody") == "<html>invalid listing" and e["level"] == "ERROR"
+                   for e in map(json.loads, raw.splitlines()))
+        assert b"invalid listing" not in result.stdout
         assert level == "info"
         assert (capture / "service.jsonl.1").exists()  # The existing large listing rotates the strict collector.
         check_effort_capture(all_events, summary, effort_case)
@@ -922,16 +961,16 @@ def setup(harness):
     scenario = "ok"
     page = {"id": provider, "expectedRevision": rev + 1}
     models = call("/api/providers/discover", page)
-    assert models["models"] == ["exact.A", "exact.B"]
+    assert models["models"] == [selected, "exact.B"]
     models_path, cursor_param = (("/prefix/v1/models", "after_id") if harness == "claude"
                                  else ("/prefix/models", "after"))
-    assert calls == [(models_path, True), (models_path + "?" + cursor_param + "=exact.A", True)]
+    assert calls == [(models_path, True), (models_path + "?" + cursor_param + "=" + selected, True)]
     scenario = "duplicate"
     call("/api/providers/discover", dict(page, expectedRevision=rev + 2), 409)
     assert call("/api/providers")["configured"][0]["models"] == models["models"]
-    edit.update(expectedRevision=rev + 2, allowedModels=["exact.A"])
+    edit.update(expectedRevision=rev + 2, allowedModels=[selected])
     call("/api/providers/file", edit)
-    binding = {"kind": "direct", "agentId": agent, "connectionId": provider, "model": "exact.A",
+    binding = {"kind": "direct", "agentId": agent, "connectionId": provider, "model": selected,
                "enabled": True, "seconds": 60, "maxTurns": 2, "operationId": uid(),
                "expectedRevision": call("/api/providers")["revision"]}
     call("/api/providers", dict(binding, effort="high"), 422)
@@ -1026,8 +1065,9 @@ with tempfile.TemporaryDirectory() as tmp:
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=http_server.serve_forever,daemon=True).start()
     legacy_https_only(http_server.server_port)
-    for mode in ["continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
+    for mode in ["broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
                  "gateway-responses","remove","http-messages","http-responses"]:
+        selected = "auto" if mode == "tool-default" else "exact.A"
         endpoint = (f"http://127.0.0.1:{http_server.server_port}/prefix" if mode.startswith("http-")
                     else f"https://127.0.0.1:{server.server_port}/prefix")
         data = root / mode
@@ -1035,10 +1075,58 @@ with tempfile.TemporaryDirectory() as tmp:
         config.write_text(f'portal:\n  secret: "{password}"\n')
         calls.clear()
         started.clear()
-        with serve():
+        if mode == "debug":
+            config.write_text(config.read_text() + "logging:\n  level: debug\n")
+        with serve() as log:
             runner, registration, agent, body, route = setup("codex" if mode.endswith("responses") else "claude")
             scenario = mode
-            if mode == "pending":
+            if mode in ("broken-stream", "oversize-stream", "json-success"):
+                if mode == "json-success":
+                    assert call(route,body,400,runner)["error"]["message"] == "unexpected-provider-response"
+                else:
+                    try:
+                        call(route,body,runner=runner)
+                        raise AssertionError("expected interrupted stream")
+                    except (OSError, http.client.HTTPException):
+                        pass
+                exchange, = call("/api/runtime")["attempts"][0]["providerExchanges"]
+                assert exchange["reason"] == {"json-success":"unexpected-provider-response",
+                    "broken-stream":"provider-transport", "oversize-stream":"provider-response-too-large"}[mode]
+                event, = [e for e in map(json.loads, log.read_text().splitlines())
+                          if e.get("operationId") == exchange["requestId"] and "responseBody" in e]
+                assert event["level"] == "ERROR"
+                if mode == "json-success":
+                    assert "unexpected JSON" in event["responseBody"]
+                else:
+                    assert event["truncated"] and event["responseBody"].startswith(": partial response")
+            elif mode in ("oversize-error", "stalled-error"):
+                before = time.monotonic()
+                assert call(route, body, 400, runner)["error"]["message"] == "provider-rejected"
+                assert time.monotonic() - before < 4
+                event, = [e for e in map(json.loads, log.read_text().splitlines()) if e["event"] == "provider.use" and "responseBody" in e]
+                assert event["truncated"] and event["responseBody"].startswith("<html>unfamiliar error")
+                assert len(event["responseBody"]) <= 8192
+            elif mode in ("tool-effort", "tool-default"):
+                if mode == "tool-effort":
+                    body.update(output_config={"effort":"high"}, thinking={"type":"adaptive"})
+                assert call(route, body, 400, runner)["error"]["message"] == "provider-rejected"
+                history = call("/api/runtime")
+                attempt = history["attempts"][0]
+                failure, = attempt["providerExchanges"]
+                assert failure["durationMs"] >= 0
+                assert failure["status"] == 400 and failure["reason"] == "tools-with-reasoning"
+                assert "private-echo" not in json.dumps(history)
+                event, = [e for e in map(json.loads, log.read_text().splitlines())
+                          if e.get("operationId") == failure["requestId"] and "responseBody" in e]
+                assert event["level"] == "ERROR" and event["executionAttemptId"] == attempt["id"]
+                assert "Function tools with reasoning_effort" in event["responseBody"]
+                assert "[REDACTED]" in event["responseBody"]
+                collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"
+                capture = root / ("provider-capture-" + mode)
+                subprocess.run([sys.executable, collector, capture], input=log.read_bytes(), check=True)
+                saved = (capture / "service.jsonl").read_text()
+                assert failure["requestId"] in saved and "private-echo" not in saved
+            elif mode == "pending":
                 op = uid()
                 with sqlite3.connect(data/"hive.sqlite3") as db:
                     attempt = db.execute("SELECT id FROM runtime_attempts").fetchone()[0]
@@ -1083,20 +1171,43 @@ with tempfile.TemporaryDirectory() as tmp:
             elif mode=="redirect":
                 assert call(route,body,400,runner)["error"]["message"]=="provider-redirect"
                 assert len(calls)==1
-            elif mode=="bad":
+            elif mode in ("bad", "late-error"):
                 try:
                     call(route,body,runner=runner)
-                    raise AssertionError("missing usage")
+                    raise AssertionError("expected stream failure")
                 except (OSError,http.client.HTTPException):
                     pass
+                if mode == "bad":
+                    assert "missing receipt" in log.read_text()
+                if mode == "late-error":
+                    assert "final stream failure" in log.read_text() and "prior-output" not in log.read_text()
+                    assert call("/api/runtime")["attempts"][0]["providerExchanges"][0]["reason"] == "provider-stream-error"
             else:
                 assert b"data:" in call(route,body,runner=runner)
                 assert call(route,body,400,runner)["error"]["message"]=="unexpected-retry"
+                events = [e for e in map(json.loads, log.read_text().splitlines()) if e["event"] == "provider.use"]
+                assert any(e["level"] == "INFO" and e["outcome"] == "confirmed" for e in events)
+                captured = [e for e in events if e["outcome"] == "captured"]
+                if mode == "debug":
+                    assert captured[0]["level"] == "DEBUG" and "message_stop" in captured[0]["responseBody"]
+                else:
+                    assert not captured
+                if mode == "retry":
+                    assert any(e["level"] == "WARN" and e["outcome"] == "retryable" for e in events)
+                exchanges = call("/api/runtime")["attempts"][0]["providerExchanges"]
+                assert [e["status"] for e in exchanges] == ([429, 200] if mode == "retry" else [200])
+                assert exchanges[-1]["reason"] == "confirmed" and exchanges[-1]["durationMs"] >= 0
                 assert len(calls)==(2 if mode=="retry" else 1)
                 assert all(valid and path==("/prefix/responses" if mode.endswith("responses") else "/prefix/v1/messages") for path,valid in calls)
                 with sqlite3.connect(data/"hive.sqlite3") as db:
                     assert db.execute("SELECT json_extract(detail,'$.usage.inputTokens'),json_extract(detail,'$.usage.costUsd') FROM runtime_events WHERE kind='provider.usage'").fetchall()==[(4,None)]
+        if mode == "tool-effort":
+            with serve():
+                call("/api/sign-in", {"password": password})
+                assert call("/api/runtime")["attempts"][0]["providerExchanges"] == [failure]
         if mode == "retry":
+            with sqlite3.connect(data/"hive.sqlite3") as db:
+                assert db.execute("SELECT json_extract(detail,'$.status') FROM runtime_events WHERE kind='provider.response' AND detail->>'$.reason'!='confirmed'").fetchall() == [(429,)]
             cli("backup", "--output", root/"unpriced-valid")
             with sqlite3.connect(data/"hive.sqlite3") as db:
                 assert db.execute("UPDATE runtime_attempts SET config=json_set(config,'$.revision',(SELECT revision+1 FROM hive_runtime))").rowcount

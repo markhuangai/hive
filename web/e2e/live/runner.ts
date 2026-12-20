@@ -45,7 +45,7 @@ type Step =
   | { capabilities: null }
   | { tool: string; input: Record<string, unknown> }
   | { text: string }
-  | { status: number; location?: string }
+  | { status: number; location?: string; text?: string }
   | { stall: true };
 
 export async function startListingProvider(path: string, auth: 'bearer' | 'x-api-key') {

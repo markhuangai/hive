@@ -28,6 +28,17 @@ const messages: Readonly<Record<string, string>> = {
   'no-catalog-price':
     'No catalog price for this provider and model. Check the IDs or enter custom prices.',
   'catalog-unavailable': 'The pricing catalog is unavailable. Try again or enter custom prices.',
+  'tools-with-reasoning':
+    'This provider route cannot combine function tools with reasoning. Configure a compatible gateway route or model.',
+  'invalid-thinking': 'The provider rejected the thinking setting. Check supported effort levels.',
+  'invalid-tools': 'The provider rejected the tool definitions. Check model tool support.',
+  'invalid-model': 'The provider rejected the model ID. Check the selected model.',
+  'unexpected-provider-response':
+    'Expected a streaming response. Check the provider protocol and route.',
+  'provider-response-too-large':
+    'The provider stream exceeded the size limit. Check the trace before retrying.',
+  'provider-stream-error': 'The provider interrupted the stream. Check the trace before retrying.',
+  'provider-rejected': 'The provider rejected the request. Check the server logs for details.',
   'provider-authentication':
     'The provider rejected the selected key. Check its access or rotate it.',
   'authorize-denied': 'Provider access changed. Check the grant, selected key and connection.',

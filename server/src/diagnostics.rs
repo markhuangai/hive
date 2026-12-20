@@ -1,3 +1,4 @@
+pub(crate) mod provider;
 use std::{
     cell::RefCell,
     future::Future,

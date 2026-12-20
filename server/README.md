@@ -105,6 +105,8 @@ Use cargo-llvm-cov 0.9.4 with the pinned toolchain and `llvm-tools-preview`. Roo
 
 ## Diagnose an operation
 
+For a failed portable exchange, match the Run history trace to `provider.use` by `operationId`. Keep raw stderr private. The [provider diagnostics decision](../docs/adr/0016-provider-diagnostics.md) describes capture limits and the separation between Docker, owner history and collected artifacts.
+
 The default `HIVE_LOG=info` writes JSON to stderr. Hive filters dependency logging so HTTP headers and MCP session IDs cannot enter the capture. Each request has an operation ID and request ID. Startup records the actual address, schema, app version and embedded UI identity. WARN identifies code replay, expiry, missing access, revocation and invalid origin. ERROR identifies a failed required operation, its safe cause and commit status. Passwords, codes, tokens, cookies and credential digests are excluded.
 
 Session failures retain the store operation and numeric SQLite error code in `reason`. For example, `session-create-sqlite-1811` identifies a rejected insert, while `session-delete-sqlite-1` identifies a SQLite statement or schema error during session rotation. Inspect the session schema and constraints offline before retrying; raw database messages and session values stay out of logs. Store encoding, decoding and other backend failures retain their category.
