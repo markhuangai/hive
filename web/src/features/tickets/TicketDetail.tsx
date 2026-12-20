@@ -8,10 +8,12 @@ import {
   type MouseEvent,
 } from 'react';
 import type { Organization } from '../organization/reporting';
+import { WorkspaceLink } from '../organization/WorkspaceLink';
 import type { BoardContext } from './board';
 import { formatRoute } from '../../routing';
 import type { AttemptTarget, WorkspaceKind } from '../../routing';
 import { LinkedHandoff } from './LinkedHandoff';
+import type { TicketClarification } from './handoffs';
 import type { Workspace } from '../../workspace/store';
 import {
   formatActorName,
@@ -51,7 +53,7 @@ interface TicketDetailBaseProps {
   composer: ReactElement;
 }
 type DetailContent = TicketDetailBaseProps &
-  Pick<ReviewControlsProps, 'onStartReview' | 'onDecideReview'>;
+  Pick<ReviewControlsProps, 'reviewBusy' | 'onStartReview' | 'onDecideReview'>;
 type TicketDetailProps =
   | (DetailContent & {
       variant: 'page';
@@ -112,9 +114,9 @@ function describeActivity(
     case 'ticket-clarification-opened':
       return `${actor} opened a ${activity.routeKind} clarification for ${formatActorName(activity.respondent, organization.agents)}`;
     case 'ticket-clarification-advanced':
-      return `${actor} routed clarification to ${formatActorName(activity.toRespondent, organization.agents)}${activity.ownerThreadTicketKey ? ` (${activity.ownerThreadTicketKey})` : ''}`;
+      return `${actor} ${activity.action === 'forward-brief' ? 'forwarded' : 'escalated'} the clarification to ${formatActorName(activity.toRespondent, organization.agents)}${activity.ownerThreadTicketKey ? ` (${activity.ownerThreadTicketKey})` : ''}`;
     case 'ticket-clarification-resolved':
-      return `${actor} recorded clarification direction (${String(activity.remainingBlockers)} blockers remaining)`;
+      return `${actor} resolved the clarification (${String(activity.remainingBlockers)} blockers remaining)`;
   }
 }
 
@@ -130,6 +132,10 @@ export function TicketDetail(props: TicketDetailProps) {
     actionError,
   } = props;
   const { ticket, messages, activities } = detail;
+  const children = detail.children ?? [];
+  const clarifications = detail.clarifications ?? [];
+  const byClarificationId = new Map(clarifications.map((c) => [c.id, c]));
+  const openQuestions = clarifications.filter((c) => c.status === 'open' && !c.blocking);
   const origin = activities[0]?.kind === 'ticket-created' ? activities[0].origin : undefined;
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
@@ -159,6 +165,61 @@ export function TicketDetail(props: TicketDetailProps) {
   );
   function selectTab(tab: DetailTab) {
     setActiveTab(tab);
+  }
+
+  function ownerThread(key: TicketKey) {
+    return (
+      <WorkspaceLink
+        to={{ kind: 'ticket', workspace: workspaceKind, ticketKey: key }}
+        navigate={() => {
+          props.onOpenLinkedTicket(key);
+        }}
+      >
+        Owner thread {key}
+      </WorkspaceLink>
+    );
+  }
+
+  function awaiting(c: TicketClarification) {
+    return (
+      <p className="review-inbox-meta">
+        Awaiting {formatActorName(c.currentRespondent, organization.agents)}
+        {c.ownerThreadTicketKey && <> · {ownerThread(c.ownerThreadTicketKey)}</>}
+      </p>
+    );
+  }
+
+  function clarificationDetails(activity: TicketActivity) {
+    if (activity.kind === 'ticket-clarification-opened') {
+      const c = byClarificationId.get(activity.clarificationId);
+      if (!c) return null;
+      return (
+        <div className="history-detail">
+          <p className="overview-body">{c.question}</p>
+          {c.ownerThreadTicketKey && ownerThread(c.ownerThreadTicketKey)}
+          {c.status === 'cancelled' && (
+            <small className="detail-meta-note">
+              Cancelled after a reporting change ·{' '}
+              <time dateTime={c.updatedAt}>{formatDateTime(c.updatedAt)}</time>
+            </small>
+          )}
+        </div>
+      );
+    }
+    if (activity.kind === 'ticket-clarification-resolved') {
+      const resolution = byClarificationId.get(activity.clarificationId)?.resolution;
+      if (!resolution) return null;
+      return (
+        <div className="history-detail">
+          <p className="overview-body">{resolution.decision}</p>
+          <small className="detail-meta-note">
+            {formatActorName(resolution.decidedBy, organization.agents)} ·{' '}
+            {resolution.sourceDecision}
+          </small>
+        </div>
+      );
+    }
+    return null;
   }
 
   useEffect(() => {
@@ -236,7 +297,7 @@ export function TicketDetail(props: TicketDetailProps) {
           id={`${idPrefix}-panel-overview`}
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-overview`}
-          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel detail-overview-grid'}
+          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
         >
           <div className="overview-main">
             <h2>Original request</h2>
@@ -285,7 +346,7 @@ export function TicketDetail(props: TicketDetailProps) {
               companyId={organization.companyId}
               ticketKey={ticket.key}
             />
-            {ticket.kind === 'work' && <HandoffFiles key={ticket.key} ticketKey={ticket.key} />}
+            {ticket.kind === 'work' && <HandoffFiles ticket={ticket} />}
             {ticket.escalationLink && activeActor.kind === 'owner' && (
               <LinkedHandoff
                 link={ticket.escalationLink}
@@ -318,7 +379,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 )}
               </dl>
             )}
-            {(detail.parent || detail.children?.length) && (
+            {(detail.parent || children.length > 0) && (
               <section className="detail-subsection" aria-label="Related tickets">
                 {detail.parent && (
                   <>
@@ -341,11 +402,11 @@ export function TicketDetail(props: TicketDetailProps) {
                     </a>
                   </>
                 )}
-                {detail.children && (
+                {children.length > 0 && (
                   <>
                     <h2>Child tickets</h2>
                     <ul className="related-ticket-list">
-                      {detail.children.map(({ ticket: child, origin: childOrigin }) => (
+                      {children.map(({ ticket: child, origin: childOrigin }) => (
                         <li key={child.id} className="related-ticket-item">
                           <a
                             className="ticket-key-link"
@@ -392,17 +453,6 @@ export function TicketDetail(props: TicketDetailProps) {
                 )}
               </section>
             )}
-            {origin && (
-              <p className="muted-note">
-                First recipient ·{' '}
-                {formatActorName(
-                  { kind: 'agent', agentId: origin.firstManagerId },
-                  organization.agents,
-                )}{' '}
-                ·{' '}
-                {organization.boards.find((item) => item.id === origin.receivingBoardId)?.teamName}
-              </p>
-            )}
             {ticket.escalationLink && (
               <button
                 className="btn"
@@ -414,39 +464,19 @@ export function TicketDetail(props: TicketDetailProps) {
                 Return to {ticket.escalationLink.ticketKey}
               </button>
             )}
-            {detail.clarifications?.map((c) => (
-              <section key={c.id} className="handoff-section">
-                <h2>{c.question}</h2>
-                {c.status === 'open' && (
-                  <p>Awaiting {formatActorName(c.currentRespondent, organization.agents)}</p>
-                )}
-                {c.status === 'cancelled' && <p>Cancelled after a reporting change</p>}
-                {c.hops.map((hop, i) => (
-                  <p key={i}>
-                    {formatActorName(hop.actor, organization.agents)} · {hop.action} · {hop.at}
-                  </p>
-                ))}
-                {c.ownerThreadTicketKey && (
-                  <button
-                    className="btn"
-                    onClick={() => {
-                      if (c.ownerThreadTicketKey) props.onOpenLinkedTicket(c.ownerThreadTicketKey);
-                    }}
-                  >
-                    Owner thread {c.ownerThreadTicketKey}
-                  </button>
-                )}
-                {c.resolution && (
-                  <>
-                    <p>{c.resolution.decision}</p>
-                    <small>
-                      {formatActorName(c.resolution.decidedBy, organization.agents)} ·{' '}
-                      {c.resolution.sourceDecision} · {c.resolution.decidedAt}
-                    </small>
-                  </>
-                )}
+            {openQuestions.length > 0 && (
+              <section className="detail-subsection" aria-label="Open clarifications">
+                <h2>Open clarifications</h2>
+                <ul className="clarification-list">
+                  {openQuestions.map((c) => (
+                    <li key={c.id} className="clarification-card">
+                      <p className="revision-result">{c.question}</p>
+                      {awaiting(c)}
+                    </li>
+                  ))}
+                </ul>
               </section>
-            ))}
+            )}
             {openBlockers.length > 0 && (
               <section className="handoff-section" aria-label="Waiting on blockers">
                 <h2>Waiting on ({openBlockers.length})</h2>
@@ -497,9 +527,7 @@ export function TicketDetail(props: TicketDetailProps) {
                         </li>
                       );
                     }
-                    const clar = (detail.clarifications ?? []).find(
-                      (item) => item.id === blocker.clarificationId,
-                    );
+                    const clar = byClarificationId.get(blocker.clarificationId);
                     return (
                       <li key={blocker.id} className="blocker-card">
                         <strong>
@@ -507,31 +535,7 @@ export function TicketDetail(props: TicketDetailProps) {
                           {clar?.routeKind === 'escalation' ? 'escalation' : 'clarification'}
                         </strong>
                         {clar && <p className="revision-result">{clar.question}</p>}
-                        {clar && (
-                          <p className="review-inbox-meta">
-                            Awaiting {formatActorName(clar.currentRespondent, organization.agents)}
-                            {clar.ownerThreadTicketKey && (
-                              <>
-                                {' · '}
-                                <a
-                                  href={formatRoute({
-                                    kind: 'ticket',
-                                    workspace: workspaceKind,
-                                    ticketKey: clar.ownerThreadTicketKey,
-                                  })}
-                                  onClick={(event) => {
-                                    if (clar.ownerThreadTicketKey && isPlainLeftClick(event)) {
-                                      event.preventDefault();
-                                      props.onOpenLinkedTicket(clar.ownerThreadTicketKey);
-                                    }
-                                  }}
-                                >
-                                  Owner thread {clar.ownerThreadTicketKey}
-                                </a>
-                              </>
-                            )}
-                          </p>
-                        )}
+                        {clar && awaiting(clar)}
                       </li>
                     );
                   })}
@@ -601,26 +605,11 @@ export function TicketDetail(props: TicketDetailProps) {
               organization={organization}
               activeActor={activeActor}
               idPrefix={idPrefix}
+              reviewBusy={props.reviewBusy}
               onStartReview={props.onStartReview}
               onDecideReview={props.onDecideReview}
             />
           </div>
-          {variant === 'page' && (
-            <aside className="overview-side" aria-label="Activity summary">
-              <h3>Activity &amp; route</h3>
-              <p className="route-address">
-                Address <code>{ticketHref}</code>
-              </p>
-              <ol className="history-list compact">
-                {activities.map((activity) => (
-                  <li key={activity.id} className="history-item">
-                    <span>{describeActivity(activity, ticket.key, organization)}</span>
-                    <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
-                  </li>
-                ))}
-              </ol>
-            </aside>
-          )}
         </div>
       )}
 
@@ -673,12 +662,26 @@ export function TicketDetail(props: TicketDetailProps) {
           aria-labelledby={`${idPrefix}-tab-history`}
           className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
         >
-          {variant === 'page' && <h2>History</h2>}
+          <h2>Activity &amp; route</h2>
+          <p className="route-address">
+            Address <code>{ticketHref}</code>
+          </p>
+          {origin && (
+            <p className="muted-note">
+              First recipient ·{' '}
+              {formatActorName(
+                { kind: 'agent', agentId: origin.firstManagerId },
+                organization.agents,
+              )}{' '}
+              · {organization.boards.find((item) => item.id === origin.receivingBoardId)?.teamName}
+            </p>
+          )}
           <ol className="history-list">
             {activities.map((activity) => (
               <li key={activity.id} className="history-item">
                 <span>{describeActivity(activity, ticket.key, organization)}</span>
                 <time dateTime={activity.at}>{formatDateTime(activity.at)}</time>
+                {clarificationDetails(activity)}
               </li>
             ))}
           </ol>

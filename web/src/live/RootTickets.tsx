@@ -59,6 +59,7 @@ export function RootTickets({
     savedRevision,
     refreshId,
     refresh,
+    refreshAfterSave,
     deliver,
   } = delivery;
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -78,7 +79,20 @@ export function RootTickets({
       ? organization.boards.find((b) => b.id === active.ticket.boardId)
       : selectedBoard;
   const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
-  const review = useReview(organization.companyId, key, refresh);
+  const review = useReview(organization.companyId, key, (saved) => {
+    if (!saved) {
+      refresh();
+      return;
+    }
+    setDetail((current) =>
+      current?.ticket.id === saved.ticket.id &&
+      current.ticket.activityCount <= saved.ticket.activityCount &&
+      current.ticket.messageCount <= saved.ticket.messageCount
+        ? saved
+        : current,
+    );
+    refreshAfterSave();
+  });
   const [rootItems, setRootItems] = useState<Detail['ticket'][]>([]);
   const close = useCallback(() => {
     view.current++;
@@ -422,6 +436,7 @@ export function RootTickets({
   };
   const detailProps = {
     ...shared,
+    reviewBusy: review.busy,
     onStartReview: review.save,
     onDecideReview: review.save,
     organization,

@@ -70,69 +70,13 @@ async function loadOrganizationStatus() {
       organization,
       agents: new Map(
         agents.map((row) => {
-          const manual = row.manual ?? [];
-          // Manual rows describe the current occurrence, not the old claim or a free runner.
-          // An exact selection is still pending until it is consumed by a real pickup.
-          const selected = manual.filter(({ start }) => start.selected);
-          const held = manual.filter(
-            ({ start }) => !start.selected && start.selectable && (start.waitingForStart ?? true),
+          // A slot can stay occupied between turns, and several actions can share a ticket.
+          const running = new Set(row.workingActionIds);
+          for (const item of row.manual ?? []) running.delete(item.actionId);
+          const tickets = new Set(
+            row.now.filter((item) => running.has(item.actionId)).map((item) => item.id),
           );
-          const blocked = manual.filter(({ start }) => !start.selected && !start.selectable);
-          const manualIds = new Set(manual.map((item) => item.actionId));
-          const workingIds = new Set(row.workingActionIds);
-          const now = row.now.filter(
-            (item) => workingIds.has(item.actionId) && !manualIds.has(item.actionId),
-          );
-          const retained = row.now.filter(
-            (item) => !workingIds.has(item.actionId) && !manualIds.has(item.actionId),
-          );
-          // A retained Automatic follow-up or Retry stays in the existing slot. Only
-          // exact, finalized per-action readiness can say it is queued for pickup.
-          const queuedRetained = retained.filter(
-            (item) =>
-              row.startMode === 'automatic' &&
-              item.readiness?.status === 'queued' &&
-              item.readiness.actionId === item.actionId &&
-              item.readiness.ticketKey === item.key,
-          );
-          const queuedIds = new Set(queuedRetained.map((item) => item.actionId));
-          const waitingRetained = retained.filter((item) => !queuedIds.has(item.actionId));
-          const worklist = [
-            ...queuedRetained,
-            ...row.queue.filter((item) => !manualIds.has(item.actionId)),
-          ];
-          return [
-            row.agentId,
-            {
-              ...row,
-              now,
-              selected,
-              held,
-              blocked,
-              queuedRetained,
-              waitingRetained,
-              status: now.length
-                ? ('Working' as const)
-                : selected.length
-                  ? ('Selected for Start' as const)
-                  : worklist.length
-                    ? ('Ready' as const)
-                    : held.length
-                      ? ('Waiting for Start' as const)
-                      : row.waiting.length || blocked.length || waitingRetained.length
-                        ? ('Waiting' as const)
-                        : ('Idle' as const),
-              latest: row.latest,
-              worklist,
-              waits: row.waiting.map((ticket) => ({
-                ticket,
-                kind: ticket.waitKind,
-                key: ticket.waitKey,
-                actor: ticket.nextActor,
-                blockers: { length: ticket.blockerCount },
-              })),
-            },
-          ] as const;
+          return [row.agentId, tickets.size] as const;
         }),
       ),
     };
@@ -141,8 +85,6 @@ async function loadOrganizationStatus() {
   }
 }
 export type TeamRead = Awaited<ReturnType<typeof loadOrganizationStatus>>;
-export type TeamWork =
-  Extract<TeamRead, { status: 'loaded' }>['agents'] extends Map<unknown, infer Work> ? Work : never;
 
 // Native/remote work does not emit the browser's cross-tab events. Observe the same
 // owner-only aggregate while Teams is visible; keep at most one snapshot read in flight.

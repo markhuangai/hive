@@ -1,12 +1,22 @@
 import { test, expect } from './service';
 import { company } from './workflow';
 
-test('the owner sees handoff files on Work tickets', async ({ page, live }) => {
+test('an empty handoff stays hidden and a failed file lookup can be retried', async ({
+  page,
+  live,
+}) => {
   await company(page, live);
+  const url = '**/api/tickets/NS-1/attachments';
+  await page.route(url, (route) => route.abort('connectionreset'), { times: 1 });
   await page.goto(live.url + '/owner/tickets/NS-1');
-  await expect(page.getByRole('region', { name: 'Handoff files' })).toContainText(
-    'No files attached',
-  );
+  const files = page.getByRole('region', { name: 'Handoff files' });
+  await expect(files.getByRole('alert')).toHaveText('Could not load handoff files.');
+  const [response] = await Promise.all([
+    page.waitForResponse(url),
+    files.getByRole('button', { name: 'Refresh files' }).click(),
+  ]);
+  expect(response.ok()).toBe(true);
+  await expect(files).toHaveCount(0);
 });
 
 import { randomUUID } from 'node:crypto';

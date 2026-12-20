@@ -34,6 +34,11 @@ test('an authority decision follows the reporting line and the stored owner repl
   await expect(advance('escalate-owner')).rejects.toThrow(/root-required/);
   await advance('escalate-manager');
   await direction('Rowan', 'escalate-owner');
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const overview = page.getByRole('tabpanel', { name: 'Overview' });
+  await expect(overview.getByRole('link', { name: 'Owner thread NS-2' })).toBeVisible();
+  await expect(overview.getByText('Approve the discount?', { exact: true })).toHaveCount(1);
+  await expect(overview).toContainText('Awaiting Owner');
   await page.goto(live.url);
   await page.getByRole('button', { name: 'Talk to Rowan' }).click();
   await page.getByRole('button', { name: /NS-2/ }).click();
@@ -43,8 +48,16 @@ test('an authority decision follows the reporting line and the stored owner repl
   await direction('Rowan', 'resolve');
   await page.goto(live.url + '/owner/tickets/NS-1');
   await page.reload();
-  await expect(page.getByText('Approved up to 20%.', { exact: true })).toBeVisible();
   await expect(page.getByTestId('ticket-state')).toHaveText('To Do');
+  await expect(overview).not.toContainText('Approve the discount?');
+  await expect(overview).not.toContainText('Approved up to 20%.');
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
+  const history = page.getByRole('tabpanel', { name: 'History', exact: true });
+  await expect(history.getByText('Approve the discount?', { exact: true })).toBeVisible();
+  await expect(history.getByText('Approved up to 20%.', { exact: true })).toBeVisible();
+  await expect(history).toContainText('Owner reply via NS-2');
+  await expect(history.getByRole('link', { name: 'Owner thread NS-2' })).toBeVisible();
+  await expect(history).not.toContainText(/\d{4}-\d{2}-\d{2}T\d{2}:/);
   const read = await c.tool('Ben', 'ticket_read', { ticketKey: key });
   expect(
     z

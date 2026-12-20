@@ -985,10 +985,11 @@ button.primary:hover:not(:disabled),
 }
 
 .org-person {
+  position: relative;
   display: flex;
   gap: 0.35rem 1.1rem;
   align-items: center;
-  padding: 0.9rem 0;
+  padding: 0.9rem 2.75rem 0.9rem 0;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--rule);
   font-size: 13px;
@@ -1034,43 +1035,41 @@ button.primary:hover:not(:disabled),
   text-align: center;
 }
 
-.org-work {
+.org-activity {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
   display: grid;
-  gap: 0.3rem;
-  min-width: 0;
-  flex: 1 1 17rem;
-  text-align: left;
-  overflow-wrap: anywhere;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  text-decoration: none;
+  border-radius: 50%;
 }
 
-.org-chart .org-work {
-  flex: none;
-  width: 100%;
-  margin: 0.2rem 0;
-  padding: 0.7rem;
-  border-radius: var(--radius-control);
-  background: var(--raised);
-}
-
-.org-status {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  flex-wrap: wrap;
-  padding-left: 0.25rem;
-}
-
-.org-status strong,
-.org-current {
-  color: var(--ink);
-}
-
-.org-latest {
+.org-activity span {
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 999px;
   font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
-.org-work .ticket-key-link {
-  font-size: inherit;
+.org-activity .active {
+  color: white;
+  background: #c52636;
+}
+
+.org-activity .idle {
+  color: #563d00;
+  background: #ffda57;
+  font-size: 12px;
+  letter-spacing: -0.04em;
+  transform: rotate(-12deg);
 }
 
 .org-toggle {
@@ -1084,7 +1083,8 @@ button.primary:hover:not(:disabled),
 .org-chart .agent-name {
   justify-content: center;
   min-width: 0;
-  max-width: 100%;
+  max-width: calc(100% - 3rem);
+  overflow-wrap: anywhere;
 }
 
 .org-chart .org-kind {
@@ -2147,12 +2147,8 @@ button.primary:hover:not(:disabled),
   gap: 1rem;
 }
 
-.detail-overview-grid {
-  grid-template-columns: minmax(0, 1.4fr) minmax(15rem, 0.85fr);
-  align-items: start;
-}
-
 .overview-main {
+  min-width: 0;
   display: grid;
   gap: 0.85rem;
 }
@@ -2218,15 +2214,6 @@ button.primary:hover:not(:disabled),
   border-top: 1px solid var(--rule);
 }
 
-.overview-side {
-  padding: 0.9rem 1rem;
-  border-radius: 8px;
-  background: var(--raised);
-  border: 1px solid var(--border);
-  display: grid;
-  gap: 0.65rem;
-}
-
 .route-address {
   margin: 0;
   font-size: 13px;
@@ -2247,10 +2234,13 @@ button.primary:hover:not(:disabled),
   font-size: 13px;
 }
 
-.history-list.compact .history-item {
-  padding: 0.45rem 0.6rem;
-  font-size: 13px;
-  background: var(--sheet);
+.history-detail {
+  flex-basis: 100%;
+  display: grid;
+  gap: 0.3rem;
+  justify-items: start;
+  padding-top: 0.25rem;
+  overflow-wrap: anywhere;
 }
 
 .unavailable {
@@ -2308,10 +2298,6 @@ button.primary:hover:not(:disabled),
 
   .app-body.has-sidebar .sheet-wrap {
     padding-left: 0.7rem;
-  }
-
-  .detail-overview-grid {
-    grid-template-columns: 1fr;
   }
 }
 

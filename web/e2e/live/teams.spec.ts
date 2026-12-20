@@ -1,25 +1,48 @@
 import { test, expect } from './service';
 import { company, ticketResult } from './workflow';
 
-test('Teams and the agent board show the same queue and activity across clients', async ({
+test('Teams counts only tickets being handled and clears the badge on owner review', async ({
   page,
   live,
 }) => {
   const c = await company(page, live);
   await page.goto(live.url + '/owner/teams');
+  const root = page.getByRole('group', { name: 'Rowan', exact: true });
+  const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+  await expect(badge).toHaveText('zzz');
+  const claim = await c.act('Rowan', 'claim', 'NS-1');
+  await expect(badge).toHaveText('1', { timeout: 10_000 });
+  await expect(badge).toHaveAccessibleName(/1 active ticket$/);
+  const card = await root.boundingBox();
+  const dot = await badge.boundingBox();
+  if (!card || !dot) throw new Error('Missing agent card or badge');
+  expect(dot.y - card.y).toBeLessThan(16);
+  expect(card.x + card.width - dot.x - dot.width).toBeLessThan(16);
+  await c.act('Rowan', 'submit', 'NS-1', {
+    expectedAttemptId: claim.executionAttemptId,
+    result: 'Estimate ready',
+    evidence: [{ kind: 'note', body: 'Estimate checked' }],
+  });
+  await expect(badge).toHaveText('zzz', { timeout: 10_000 });
+  await expect(root).not.toContainText(/NS-1|Owner next|Submitted for review/);
+  await expect(root.locator('.org-work')).toHaveCount(0);
+});
+
+test('Teams and the agent board agree on active work across clients', async ({ page, live }) => {
+  const c = await company(page, live);
+  await page.goto(live.url + '/owner/teams');
   const rowan = page.getByRole('group', { name: 'Rowan', exact: true });
-  await expect(rowan).toContainText('Ready');
-  await expect(rowan).toContainText('1 queued');
-  await expect(page.getByRole('group', { name: 'Maya', exact: true })).toContainText('Idle');
+  await expect(rowan.getByRole('link', { name: /No active tickets/ })).toHaveText('zzz');
+  await expect(page.getByRole('group', { name: 'Maya', exact: true })).toContainText('zzz');
   await c.handoff('Rowan', 'Maya');
   await c.handoff('Maya', 'Ben');
   await c.act('Ben', 'claim', 'NS-1');
-  await expect(rowan).toContainText('Delegated NS-1', { timeout: 10_000 });
   await page.getByRole('button', { name: 'Reporting lines' }).click();
   const ben = page.getByRole('group', { name: 'Ben', exact: true });
-  await expect(ben).toContainText('Working');
-  await expect(ben).toContainText('1 of 2 working');
-  await expect(ben).toContainText('Claimed NS-1');
+  await expect(ben.getByRole('link', { name: /1 active ticket$/ })).toHaveText('1', {
+    timeout: 10_000,
+  });
+  await expect(ben).not.toContainText('NS-1');
   const link = ben.getByRole('link', { name: 'Ben', exact: true });
   await link.press('Enter');
   await page.getByRole('link', { name: 'View work on board' }).click();
@@ -33,7 +56,7 @@ test('Teams and the agent board show the same queue and activity across clients'
   await expect(page.getByRole('combobox', { name: /acting as/i })).toHaveCount(0);
 });
 
-test('Teams shows held Manual actions separately and links to the exact selection in the agent board', async ({
+test('Teams links to Manual actions without counting pending selections as active', async ({
   page,
   live,
 }) => {
@@ -42,16 +65,11 @@ test('Teams shows held Manual actions separately and links to the exact selectio
   await c.post('tickets', { body: 'A second Manual action' });
   await page.goto(live.url + '/owner/teams');
   const root = page.getByRole('group', { name: 'Rowan', exact: true });
-  const held = root.getByRole('list', { name: 'Waiting for Start' });
-  await expect(root.getByText('Waiting for Start', { exact: true })).toBeVisible();
-  await expect(root).toContainText('2 actions waiting for Start');
-  await expect(held.getByRole('link', { name: 'NS-1', exact: true })).toHaveAttribute(
-    'href',
-    '/owner/tickets/NS-1',
-  );
-  await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
-  await expect(root.getByText(/^(Ready|Working|Idle)$/u)).toHaveCount(0);
-  await root.getByRole('link', { name: /open Rowan’s board/i }).click();
+  const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+  await expect(badge).toHaveText('zzz');
+  await expect(root).not.toContainText(/NS-1|NS-2|Waiting for Start/);
+  await badge.click();
+  await expect(page.getByRole('button', { name: 'Start NS-1', exact: true })).toBeVisible();
   const [selected] = await Promise.all([
     page.waitForResponse(
       (r) => r.url().endsWith('/api/tickets/NS-2/start') && r.request().method() === 'POST',
@@ -60,12 +78,12 @@ test('Teams shows held Manual actions separately and links to the exact selectio
   ]);
   expect(selected.status()).toBe(200);
   await page.goto(live.url + '/owner/teams');
-  await expect(root).toContainText('1 action waiting for Start');
-  await expect(root.getByText('Selected for Start', { exact: true })).toBeVisible();
-  const queued = root.getByRole('list', { name: 'Selected for Start', exact: true });
-  await expect(queued.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
-  await expect(held.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
-  await expect(held.getByRole('link', { name: 'NS-2', exact: true })).toHaveCount(0);
+  await expect(badge).toHaveText('zzz');
+  await badge.click();
+  await expect(page.getByRole('button', { name: 'Start NS-1', exact: true })).toBeVisible();
+  await expect(page.getByRole('article').filter({ hasText: 'NS-2' })).toContainText(
+    'Selected · queued',
+  );
 });
 
 test('a crowded agent board keeps later actions reachable and clears them on filter change', async ({
@@ -159,23 +177,41 @@ test('Teams refreshes after a browser write and reports failures without inventi
   live,
   context,
 }) => {
-  await company(page, live);
+  const c = await company(page, live);
+  const url = '**/api/teams/status';
+  const refresh = page.getByRole('button', { name: 'Refresh status' });
+  const warning = page.getByRole('alert').filter({ hasText: 'Status unavailable' });
+  await page.route(url, (route) => route.abort());
   await page.goto(live.url + '/owner/teams');
   const root = page.getByRole('group', { name: 'Rowan', exact: true });
-  await expect(root).toContainText('1 queued');
+  const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+  await expect(warning).toBeVisible();
+  await expect(page.locator('.org-activity')).toHaveCount(0);
+  await page.unroute(url);
+  await refresh.click();
+  await expect(badge).toHaveText('zzz');
   const other = await context.newPage();
   await other.goto(live.url);
   await other.getByRole('button', { name: 'Talk to Rowan' }).click();
   await other.getByLabel('Message to Rowan').fill('Second request');
+  const update = page.waitForResponse('**/api/teams/status');
   await other.getByRole('button', { name: 'Send request' }).click();
   await page.bringToFront();
-  await expect(root).toContainText('2 queued', { timeout: 10_000 });
-  await page.route('**/api/teams/status', (route) => route.abort());
-  await page.getByRole('button', { name: 'Refresh status' }).click();
-  await expect(root).toContainText('Status unavailable');
-  await page.unroute('**/api/teams/status');
-  await page.getByRole('button', { name: 'Refresh status' }).click();
-  await expect(root).toContainText('2 queued');
+  expect((await update).ok()).toBe(true);
+  await expect(badge).toHaveText('zzz');
+  await c.act('Rowan', 'claim', 'NS-1');
+  await refresh.click();
+  await expect(badge).toHaveText('1');
+  await page.route(url, (route) => route.abort());
+  await refresh.click();
+  await expect(warning).toContainText('Showing the last confirmed counts.');
+  await expect(badge).toHaveText('1');
+  const maya = page.getByRole('group', { name: 'Maya', exact: true });
+  await expect(maya.getByRole('link', { name: /Open Maya’s board/ })).toHaveText('zzz');
+  await page.unroute(url);
+  await refresh.click();
+  await expect(warning).toHaveCount(0);
+  await expect(badge).toHaveText('1');
 });
 
 test('Scale drains racing claims and preserves ready order', async ({ page, live }) => {
@@ -203,11 +239,10 @@ test('Scale drains racing claims and preserves ready order', async ({ page, live
   await expect(c.act('Ben', 'claim', 'NS-3')).rejects.toThrow(/active-slot-occupied/);
   await page.goto(live.url + '/owner/teams');
   await page.getByRole('button', { name: 'Reporting lines' }).click();
-  await expect(page.getByRole('group', { name: 'Ben', exact: true })).toContainText(
-    '2 of 1 working · draining',
-  );
-  await page.getByRole('link', { name: 'Ben', exact: true }).click();
-  await page.getByRole('link', { name: 'View work on board' }).click();
+  const badge = page.getByRole('link', { name: 'Open Ben’s board · 2 active tickets' });
+  await expect(badge).toHaveText('2');
+  await badge.click();
+  await expect(page.getByText(/Scale 1 · 2 active · draining/)).toBeVisible();
   await expect(page.getByRole('article').filter({ hasText: 'NS-3' })).toContainText('Next ·');
 });
 

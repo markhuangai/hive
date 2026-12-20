@@ -1,5 +1,71 @@
 import { test, expect } from './service';
 import { company } from './workflow';
+
+test('review updates in place without a recovery warning or waiting for a ticket refresh', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  const claim = await c.act('Rowan', 'claim', 'NS-1');
+  await c.act('Rowan', 'submit', 'NS-1', {
+    expectedAttemptId: claim.executionAttemptId,
+    result: 'Forecast completed',
+    evidence: [{ kind: 'note', body: '17' }],
+  });
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const header = await page.getByTestId('ticket-header').evaluateHandle((element) => element);
+  const headerTop = () =>
+    header.evaluate((element) =>
+      element instanceof HTMLElement && element.isConnected ? element.offsetTop : null,
+    );
+  const top = await headerTop();
+  let refresh!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    refresh = resolve;
+  });
+  await page.route('**/api/tickets/NS-1', async (route) => {
+    await waiting;
+    await route.continue();
+  });
+  try {
+    for (const [name, path] of [
+      ['Start review', 'review_start'],
+      ['Approve', 'review_decide'],
+    ] as const) {
+      const button = page.getByRole('button', { name, exact: true });
+      await expect(button).toBeEnabled();
+      const url = '**/api/tickets/NS-1/' + path;
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await page.route(url, async (route) => {
+        await hold;
+        await route.continue();
+      });
+      try {
+        await Promise.all([page.waitForRequest(url), button.click()]);
+        await expect(button).toBeDisabled();
+        expect.soft(await page.getByText(/Unconfirmed review decision/).count()).toBe(0);
+        expect.soft(await headerTop()).toBe(top);
+        await page.getByRole('tab', { name: 'History', exact: true }).click();
+        await page.getByRole('tab', { name: 'Overview' }).click();
+        await expect(button).toBeDisabled();
+      } finally {
+        release();
+      }
+    }
+    await expect(page.getByTestId('ticket-state')).toHaveText('Done');
+    expect(await headerTop()).toBe(top);
+    await expect(page.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+  } finally {
+    refresh();
+  }
+});
+
 test('owner reviews a persisted root submission', async ({ page, live }) => {
   const c = await company(page, live);
   const a = await c.act('Rowan', 'claim', 'NS-1');

@@ -51,6 +51,13 @@ test('peer Work has independent links and brief questions return to the author',
       blocking,
     });
     expect(q.ticket).toMatchObject({ state: { status: blocking ? 'waiting' : 'in-progress' } });
+    await page.goto(live.url + '/owner/tickets/FIN-1');
+    const overview = page.getByRole('tabpanel', { name: 'Overview' });
+    const section = blocking ? 'Waiting on blockers' : 'Open clarifications';
+    await expect(overview.getByRole('region', { name: section })).toContainText('Awaiting Avery');
+    await expect(overview.getByText('Currency?', { exact: true })).toHaveCount(1);
+    await expect(overview).not.toContainText('EUR');
+    await expect(overview.getByRole('heading', { name: 'Child tickets' })).toHaveCount(0);
     const d = await c.act('Avery', 'clarification_claim', 'FIN-1', {
       clarificationId: q.clarificationId,
     });

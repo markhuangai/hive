@@ -1261,6 +1261,20 @@ test('Hive #87 the owner answers a direct Root brief in its original conversatio
   expect(requests[1]).toEqual(original);
   // The pending send may restore the board rather than leave the drawer open on reload.
   await page.goto(live.url + '/owner/tickets/' + originKey);
+  const overview = page.getByRole('tabpanel', { name: 'Overview' });
+  await expect(overview).toBeVisible();
+  expect((await overview.innerText()).split('\n')).not.toContain('0');
+  await expect(overview).not.toContainText(question);
+  await expect(overview).not.toContainText('Use the third quarter.');
+  await expect(overview).not.toContainText('Activity & route');
+  await expect(overview).not.toContainText('Owner opened NS-1');
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
+  const history = page.getByRole('tabpanel', { name: 'History', exact: true });
+  await expect(history).toContainText('/owner/tickets/NS-1');
+  await expect(history.getByText(/Owner opened NS-1/)).toHaveCount(1);
+  await expect(history.getByText(question, { exact: true })).toBeVisible();
+  await expect(history.getByText('Use the third quarter.', { exact: true })).toBeVisible();
+  await expect(history).toContainText('Direct owner reply');
   await page.getByRole('tab', { name: 'Conversation' }).click();
   await expect(page.locator('ol.message-list')).toContainText('Use the third quarter.');
   await page.reload();
