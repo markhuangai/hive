@@ -8,8 +8,8 @@ x-defaults: &defaults
   logging:
     driver: json-file
     options:
-      max-size: 1m
-      max-file: "4"
+      max-size: "${HIVE_LOG_MAX_SIZE:-10m}"
+      max-file: "${HIVE_LOG_MAX_FILES:-5}"
 
 services:
   hive-server:

@@ -161,8 +161,8 @@ test('the owner and authenticated root share one conversation across restart', a
       await expect(items.nth(i)).toContainText(m.body);
       await expect(items.nth(i).locator('time')).toHaveAttribute('datetime', m.createdAt);
     }
-    await fresh.getByRole('tab', { name: 'History' }).click();
-    await expect(fresh.getByRole('tabpanel', { name: 'History' })).toContainText(
+    await fresh.getByRole('tab', { name: 'History', exact: true }).click();
+    await expect(fresh.getByRole('tabpanel', { name: 'History', exact: true })).toContainText(
       'Rowan claimed NS-1',
     );
     expect(await fresh.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(

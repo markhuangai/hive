@@ -252,7 +252,7 @@ async function readBinding(site: Site) {
 
 async function openTicket(page: Page, site: Site, key: string) {
   await page.goto(site.url + '/owner/tickets/' + key);
-  await page.getByRole('tab', { name: 'Overview' }).click();
+  await page.getByRole('tab', { name: 'Run history' }).click();
   const history = page.getByRole('region', { name: 'Run history', exact: true });
   await expect(history).toBeVisible();
   return history;

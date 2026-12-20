@@ -28,12 +28,13 @@ import { WorkReadiness } from '../../live/WorkReadiness';
 import { HandoffFiles } from './HandoffFiles';
 import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
 
-type DetailTab = 'overview' | 'conversation' | 'history';
+type DetailTab = 'overview' | 'conversation' | 'history' | 'runs';
 
 const TABS: readonly { id: DetailTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'conversation', label: 'Conversation' },
   { id: 'history', label: 'History' },
+  { id: 'runs', label: 'Run history' },
 ];
 
 interface TicketDetailBaseProps {
@@ -293,7 +294,6 @@ export function TicketDetail(props: TicketDetailProps) {
                 }}
               />
             )}
-            <RunHistory ticketKey={ticket.key} organization={organization} />
             {ticket.brief && (
               <dl className="overview-facts">
                 <div>
@@ -652,6 +652,17 @@ export function TicketDetail(props: TicketDetailProps) {
           </ol>
 
           {props.composer}
+        </div>
+      )}
+
+      {activeTab === 'runs' && (
+        <div
+          id={`${idPrefix}-panel-runs`}
+          role="tabpanel"
+          aria-labelledby={`${idPrefix}-tab-runs`}
+          className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
+        >
+          <RunHistory ticketKey={ticket.key} organization={organization} />
         </div>
       )}
 

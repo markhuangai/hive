@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { z } from 'zod';
 import type { AttemptTarget } from '../../routing';
 import { Readiness } from '../../live/start';
@@ -60,6 +60,16 @@ const Runtime = z.object({
         'retry',
       ]),
       reason: z.string(),
+      providerExchanges: z
+        .array(
+          z.object({
+            requestId: z.uuid(),
+            status: z.int().min(100).max(999).nullable(),
+            durationMs: z.int().nonnegative(),
+            reason: z.string(),
+          }),
+        )
+        .optional(),
       model: z.string(),
       provider: z.enum(['claude', 'openai']),
       connectionId: z.uuid(),
@@ -86,12 +96,37 @@ type Props = { organization: Organization } & (
 
 const unknownSpend = new Set(['missing-usage', 'usage-unconfirmed', 'invalid-usage']);
 
+function RunEntry({
+  heading,
+  children,
+  collapsed,
+}: {
+  heading: ReactNode;
+  children: ReactNode;
+  collapsed: boolean;
+}) {
+  if (!collapsed)
+    return (
+      <>
+        {heading}
+        {children}
+      </>
+    );
+  return (
+    <details className="run-entry">
+      <summary>{heading}</summary>
+      <div className="run-details">{children}</div>
+    </details>
+  );
+}
+
 export function RunHistory(props: Props) {
   const { organization } = props;
   const query = new URLSearchParams(
     'agentId' in props ? { agentId: props.agentId } : { ticketKey: props.ticketKey },
   );
   const inTicket = 'ticketKey' in props;
+  const collapsible = inTicket && props.attempt === undefined;
   const selection = inTicket ? props.attempt : undefined;
   const controls = useControls(organization.companyId, '/api/runtime', Runtime, query.toString(), {
     observe: true,
@@ -190,128 +225,151 @@ export function RunHistory(props: Props) {
         )}
         {(selection === undefined ? attempts : matched ? [matched] : [])?.map((run) => (
           <article
-            className="agent-work-panel"
+            className={collapsible ? 'agent-work-panel run-card' : 'agent-work-panel'}
             key={run.id}
             ref={matched ? exact : undefined}
             tabIndex={matched ? -1 : undefined}
           >
-            <div className="agent-work-heading">
-              <h3>
-                {run.ticketKey} ·{' '}
-                {organization.agents.find((agent) => agent.id === run.agentId)?.name ?? run.agentId}{' '}
-                · {run.actionKind}
-              </h3>
-              <span
-                className={
-                  run.status === 'running' || run.status === 'starting' ? 'chip chip-live' : 'chip'
-                }
-              >
-                {run.status}
-              </span>
-            </div>
-            {run.reason && <p className="muted-note">{explain(run.reason)}</p>}
-            <small className="detail-meta-note">
-              Attempt {run.id}
-              {run.generation !== undefined && ' · Generation ' + String(run.generation)} · Slot{' '}
-              {run.slot} · {new Date(run.startedAt * 1000).toLocaleString()}
-            </small>
-            <p>
-              {run.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} · {run.model} ·{' '}
-              {run.effort ?? 'Provider default'}
-              {run.tool ? ' · Tool ' + run.tool : ''}
-            </p>
-            <small className="detail-meta-note">
-              Connection {run.connectionId} ·{' '}
-              {run.runnerId ? 'Runner ' + run.runnerId : 'Local runner'}
-            </small>
-            {unknownSpend.has(run.reason) && (
-              <p className="notice">
-                Total spend unknown. Reconcile provider charges before retrying.
-              </p>
-            )}
-            {runtime?.portable && run.inputTokens != null && (
-              <p className="muted-note">
-                {run.inputTokens} input tokens · {run.outputTokens} output tokens · Check your
-                provider for charges.
-              </p>
-            )}
-            {run.costUsd !== null && (
-              <p className="muted-note">
-                {unknownSpend.has(run.reason) ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
-                {run.costUsd.toLocaleString('en-US', {
-                  style: 'currency',
-                  currency: 'USD',
-                  maximumFractionDigits: 10,
-                })}
-                {run.price
-                  ? ' · ' + run.price.source + ' · revision ' + String(run.price.revision)
-                  : ' · Claude SDK'}
-              </p>
-            )}
-            <ToolHistory calls={runtime?.toolCalls.get(run.id) ?? []} />
-            {(run.status === 'running' || run.status === 'starting') && (
-              <div className="provider-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={controls.locked}
-                  onClick={() => {
-                    act(run, 'cancel');
-                  }}
-                >
-                  Cancel attempt
-                </button>
-              </div>
-            )}
-            {run.status === 'uncertain' && (
-              <form
-                className="agent-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const note = z
-                    .string()
-                    .trim()
-                    .parse(new FormData(event.currentTarget).get('note'));
-                  if (note) act(run, 'resolve', note);
-                }}
-              >
-                <p className="muted-note">
-                  Verify what happened before retrying. Record any changes that already took effect.
+            <RunEntry
+              collapsed={collapsible}
+              heading={
+                <span className="agent-work-heading">
+                  <strong>
+                    {run.ticketKey} ·{' '}
+                    {organization.agents.find((agent) => agent.id === run.agentId)?.name ??
+                      run.agentId}{' '}
+                    · {run.actionKind}
+                  </strong>
+                  {collapsible && (
+                    <time dateTime={new Date(run.startedAt * 1000).toISOString()}>
+                      {new Date(run.startedAt * 1000).toLocaleString()}
+                    </time>
+                  )}
+                  <span
+                    className={
+                      run.status === 'running' || run.status === 'starting'
+                        ? 'chip chip-live'
+                        : 'chip'
+                    }
+                  >
+                    {run.status}
+                  </span>
+                </span>
+              }
+            >
+              {run.reason && <p className="muted-note">{explain(run.reason)}</p>}
+              {run.providerExchanges?.map((exchange, index) => (
+                <p className="muted-note" key={exchange.requestId + '-' + String(index)}>
+                  {exchange.status === null ? 'No response' : 'HTTP ' + String(exchange.status)} ·{' '}
+                  {exchange.durationMs} ms ·{' '}
+                  {exchange.reason === 'confirmed' ? 'Usage confirmed' : explain(exchange.reason)}{' '}
+                  <code>Trace {exchange.requestId}</code>
                 </p>
-                <label className="field">
-                  Reconciliation note
-                  <textarea name="note" required maxLength={2048} />
-                </label>
+              ))}
+              <small className="detail-meta-note">
+                Attempt {run.id}
+                {run.generation !== undefined && ' · Generation ' + String(run.generation)} · Slot{' '}
+                {run.slot} · {new Date(run.startedAt * 1000).toLocaleString()}
+              </small>
+              <p>
+                {run.provider === 'claude' ? 'Claude' : 'OpenAI-compatible'} · {run.model} ·{' '}
+                {run.effort ?? 'Provider default'}
+                {run.tool ? ' · Tool ' + run.tool : ''}
+              </p>
+              <small className="detail-meta-note">
+                Connection {run.connectionId} ·{' '}
+                {run.runnerId ? 'Runner ' + run.runnerId : 'Local runner'}
+              </small>
+              {unknownSpend.has(run.reason) && (
+                <p className="notice">
+                  Total spend unknown. Reconcile provider charges before retrying.
+                </p>
+              )}
+              {run.inputTokens != null && run.outputTokens != null && (
+                <p className="muted-note">
+                  {run.inputTokens} input tokens · {run.outputTokens} output tokens
+                  {runtime?.portable && ' · Check your provider for charges.'}
+                </p>
+              )}
+              {run.costUsd !== null && (
+                <p className="muted-note">
+                  {unknownSpend.has(run.reason) ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
+                  {run.costUsd.toLocaleString('en-US', {
+                    style: 'currency',
+                    currency: 'USD',
+                    maximumFractionDigits: 10,
+                  })}
+                  {run.price
+                    ? ' · ' + run.price.source + ' · revision ' + String(run.price.revision)
+                    : ' · Claude SDK'}
+                </p>
+              )}
+              <ToolHistory calls={runtime?.toolCalls.get(run.id) ?? []} />
+              {(run.status === 'running' || run.status === 'starting') && (
                 <div className="provider-actions">
-                  <button className="btn btn-primary" disabled={controls.locked}>
-                    Record resolution
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={controls.locked}
+                    onClick={() => {
+                      act(run, 'cancel');
+                    }}
+                  >
+                    Cancel attempt
                   </button>
                 </div>
-              </form>
-            )}
-            {['failed', 'cancelled', 'resolved'].includes(run.status) && (
-              <div className="provider-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={
-                    controls.locked ||
-                    runtime?.paused ||
-                    run.canRetry !== true ||
-                    !!run.retryBlockedReason ||
-                    !run.generation
-                  }
-                  onClick={() => {
-                    act(run, 'retry');
+              )}
+              {run.status === 'uncertain' && (
+                <form
+                  className="agent-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const note = z
+                      .string()
+                      .trim()
+                      .parse(new FormData(event.currentTarget).get('note'));
+                    if (note) act(run, 'resolve', note);
                   }}
                 >
-                  Retry work
-                </button>
-                {run.retryBlockedReason && (
-                  <span className="muted-note">{retryHelp[run.retryBlockedReason]}</span>
-                )}
-              </div>
-            )}
+                  <p className="muted-note">
+                    Verify what happened before retrying. Record any changes that already took
+                    effect.
+                  </p>
+                  <label className="field">
+                    Reconciliation note
+                    <textarea name="note" required maxLength={2048} />
+                  </label>
+                  <div className="provider-actions">
+                    <button className="btn btn-primary" disabled={controls.locked}>
+                      Record resolution
+                    </button>
+                  </div>
+                </form>
+              )}
+              {['failed', 'cancelled', 'resolved'].includes(run.status) && (
+                <div className="provider-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={
+                      controls.locked ||
+                      runtime?.paused ||
+                      run.canRetry !== true ||
+                      !!run.retryBlockedReason ||
+                      !run.generation
+                    }
+                    onClick={() => {
+                      act(run, 'retry');
+                    }}
+                  >
+                    Retry work
+                  </button>
+                  {run.retryBlockedReason && (
+                    <span className="muted-note">{retryHelp[run.retryBlockedReason]}</span>
+                  )}
+                </div>
+              )}
+            </RunEntry>
           </article>
         ))}
       </div>

@@ -130,28 +130,36 @@ async function listen() {
                 expectedRevision: z.int().nonnegative(),
               })
               .parse(data);
-            const fields = {
+            const started = performance.now();
+            let providerStatus = 0;
+            const fields = () => ({
+              providerStatus,
+              durationMs: Math.round(performance.now() - started),
               ...metadata,
               requestId,
               agentId: input.agentId,
               protocol: input.protocol,
               keyId: input.context.secretId,
               keyVersion: input.context.version,
-            };
+            });
             try {
-              const result = await listModels(vault, input);
+              const result = await listModels(vault, input, (body, status) => {
+                providerStatus = status;
+                log('debug', 'provider.discovery', { ...fields(), ...body, outcome: 'captured' });
+              });
               log('info', 'provider.discovery', {
-                ...fields,
+                ...fields(),
                 modelCount: result.models.length,
                 outcome: 'accepted',
               });
               return json(res, 200, result);
             } catch (error) {
-              log('warn', 'provider.discovery', {
-                ...fields,
+              log(error instanceof ProviderFailure ? 'error' : 'warn', 'provider.discovery', {
+                ...fields(),
                 modelCount: 0,
                 outcome: 'denied',
                 reason: error instanceof ProviderFailure ? error.message : 'invalid-catalog',
+                ...(error instanceof ProviderFailure ? error.diagnostic : undefined),
                 providerStatus: error instanceof ProviderFailure ? error.status : 0,
               });
               return json(res, 502);
@@ -160,7 +168,11 @@ async function listen() {
           case '/v1/model': {
             const input = lookup.parse(data);
             const { operationId, agentId, connectionId, destinationRevision, context } = input;
-            const fields = {
+            const started = performance.now();
+            let providerStatus = 0;
+            const fields = () => ({
+              providerStatus,
+              durationMs: Math.round(performance.now() - started),
               requestId,
               operationId,
               agentId,
@@ -170,17 +182,21 @@ async function listen() {
               companyId: context.companyId,
               keyId: context.secretId,
               keyVersion: context.version,
-            };
+            });
             try {
-              const levels = await capabilities(vault, input);
-              log('info', 'provider.discovery', { ...fields, outcome: 'accepted' });
+              const levels = await capabilities(vault, input, (body, status) => {
+                providerStatus = status;
+                log('debug', 'provider.discovery', { ...fields(), ...body, outcome: 'captured' });
+              });
+              log('info', 'provider.discovery', { ...fields(), outcome: 'accepted' });
               return json(res, 200, { levels });
             } catch (error) {
               const failed = error instanceof ProviderFailure;
               log(failed ? 'error' : 'warn', 'provider.discovery', {
-                ...fields,
+                ...fields(),
                 outcome: 'denied',
                 reason: failed ? error.message : 'invalid-envelope',
+                ...(failed ? error.diagnostic : undefined),
                 providerStatus: failed ? error.status : 0,
               });
               return json(res, failed ? 502 : 422);

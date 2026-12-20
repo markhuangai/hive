@@ -78,6 +78,7 @@ struct Summary {
     output_tokens: Option<i64>,
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
+    provider_exchanges: Json<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +131,10 @@ pub async fn read(
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
+         (SELECT json_group_array(json(CASE WHEN e.kind='provider.usage' THEN e.detail->'$.response'
+                                             ELSE e.detail END) ORDER BY e.id)
+          FROM runtime_events e WHERE e.attempt_id=r.id AND
+            (e.kind='provider.response' OR (e.kind='provider.usage' AND e.detail->'$.response' IS NOT NULL))) provider_exchanges,
          (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
          (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
          CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
@@ -812,16 +817,172 @@ pub(crate) async fn authenticate(
 struct UsageReceipt {
     request_id: Uuid,
     usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelayFailure {
+    request_id: Uuid,
+    status: Option<u16>,
+    duration_ms: u32,
+    reason: RelayReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum RelayReason {
+    ToolsWithReasoning,
+    InvalidModel,
+    InvalidTools,
+    InvalidThinking,
+    ProviderUnavailable,
+    ProviderAuthentication,
+    ProviderRedirect,
+    ProviderRejected,
+    ProviderRateLimit,
+    ProviderTransport,
+    ProviderStreamError,
+    InvalidEventStream,
+    MissingUsage,
+    InvalidUsage,
+    UnexpectedProviderResponse,
+    ProviderResponseTooLarge,
+}
+
+async fn relay_failure(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Body(failure): Body<RelayFailure>,
+) -> std::result::Result<StatusCode, StatusCode> {
+    if failure.status.is_some_and(|s| !(100..=999).contains(&s)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut tx = app
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let scope = Scope::authenticate(&mut tx, &headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if scope.status != "running" || scope.runner_id.is_none() || app.portable.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    event(&mut tx, &scope.id, "provider.response", json!(failure))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+// A history insert must never roll back usage or replace the provider outcome.
+pub(crate) async fn record_response(
+    app: &AppState,
+    attempt_id: &str,
+    request_id: Uuid,
+    status: Option<u16>,
+    reason: &str,
+    duration_ms: u64,
+) {
+    let write = async {
+        let mut db = app.pool.acquire().await?;
+        event(&mut db, attempt_id, "provider.response",
+            json!({"requestId":request_id,"status":status,"reason":reason,"durationMs":duration_ms})).await
+    };
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), write).await,
+        Ok(Ok(()))
+    ) {
+        let op = Operation::new(
+            app.instance_id.clone(),
+            Some(&request_id.to_string()),
+            "runtime",
+            "provider",
+        );
+        runtime_event!(op,tracing::Level::WARN,event="provider.use",operationId=%request_id,
+            executionAttemptId=attempt_id,reason="storage-failed",outcome="diagnostic-unconfirmed");
+    }
+}
+
+// Store the summary with usage so acknowledgements require only the mandatory commit.
+pub(crate) async fn store_usage(
+    db: &mut SqliteConnection,
+    attempt_id: &str,
+    request_id: Uuid,
+    mut receipt: Value,
+    timing: Option<(u16, u64)>,
+) -> std::result::Result<bool, sqlx::Error> {
+    let prior = sqlx::query_scalar::<_,Json<Value>>(
+        "SELECT detail FROM runtime_events WHERE attempt_id=? AND kind='provider.usage' AND detail->>'$.requestId'=?"
+    ).bind(attempt_id).bind(request_id.to_string()).fetch_optional(&mut *db).await?;
+    if let Some(Json(mut existing)) = prior {
+        if let Some(fields) = existing.as_object_mut() {
+            fields.remove("response");
+        }
+        return Ok(existing == receipt);
+    }
+    if let Some((status, duration_ms)) = timing {
+        receipt["response"] = json!({"requestId":request_id,"status":status,"reason":"confirmed","durationMs":duration_ms});
+    }
+    event(db, attempt_id, "provider.usage", receipt).await?;
+    Ok(true)
+}
+
+#[tokio::test]
+async fn usage_replays_ignore_only_the_generated_summary() {
+    use sqlx::Connection;
+    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE runtime_events(attempt_id TEXT, kind TEXT, at TEXT, detail TEXT)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let receipt = json!({"requestId":id,"usage":{"inputTokens":3},"status":200,"durationMs":10});
+    event(&mut db, "legacy", "provider.usage", receipt.clone())
+        .await
+        .unwrap();
+    for attempt in ["legacy", "new"] {
+        for elapsed in [10, 20] {
+            assert!(
+                store_usage(&mut db, attempt, id, receipt.clone(), Some((200, elapsed)))
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut conflict = receipt.clone();
+        conflict["usage"]["inputTokens"] = json!(4);
+        assert!(
+            !store_usage(&mut db, attempt, id, conflict, Some((200, 10)))
+                .await
+                .unwrap()
+        );
+    }
+    let rows = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT detail->>'$.response.durationMs' FROM runtime_events ORDER BY attempt_id",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rows, [None, Some(10)]);
+}
+
 async fn record_usage(
     State(app): State<AppState>,
     headers: HeaderMap,
     Body(receipt): Body<UsageReceipt>,
 ) -> std::result::Result<StatusCode, StatusCode> {
     if receipt
-        .usage
-        .cost_usd
-        .is_none_or(|v| v < 0.0 || !v.is_finite())
+        .status
+        .is_some_and(|status| !(200..300).contains(&status))
+        || receipt
+            .usage
+            .cost_usd
+            .is_none_or(|v| v < 0.0 || !v.is_finite())
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -836,16 +997,21 @@ async fn record_usage(
     if scope.status != "running" || scope.runner_id.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let prior=sqlx::query_scalar::<_,Json<Value>>("SELECT detail FROM runtime_events WHERE attempt_id=? AND kind='provider.usage' AND detail->>'$.requestId'=?")
-        .bind(&scope.id).bind(receipt.request_id.to_string()).fetch_optional(&mut *tx).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(value) = prior {
-        if value.0 != json!(receipt) {
-            return Err(StatusCode::CONFLICT);
-        }
-    } else {
-        event(&mut tx, &scope.id, "provider.usage", json!(receipt))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let timing = receipt
+        .status
+        .zip(receipt.duration_ms)
+        .map(|(status, ms)| (status, u64::from(ms)));
+    if !store_usage(
+        &mut tx,
+        &scope.id,
+        receipt.request_id,
+        json!(receipt),
+        timing,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
     }
     tx.commit()
         .await
@@ -906,6 +1072,7 @@ pub fn callbacks(
         routes
             .route("/v1/authorize", post(admit))
             .route("/v1/usage", post(record_usage))
+            .route("/v1/provider-failure", post(relay_failure))
     }
 }
 fn serve_socket(path: std::path::PathBuf, router: Router) -> crate::RuntimeResult {

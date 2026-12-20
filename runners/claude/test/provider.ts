@@ -30,6 +30,9 @@ type Step = {
   usage?: unknown;
   location?: string;
   keepOpen?: boolean;
+  extraEvent?: 'event' | 'utf8';
+  partialStream?: boolean;
+  nullEvent?: boolean;
   oversizedStream?: boolean;
   stall?: boolean;
   hold?: boolean;
@@ -316,9 +319,13 @@ const server = createServer(
     }
     if (current.delayMs) await delay(current.delayMs);
     const status = current.status ?? 200;
-    if (status !== 200) {
+    if (status < 200 || status >= 300) {
       if (current.location) res.setHeader('location', current.location);
       res.writeHead(status, { 'content-type': 'application/json' });
+      if (current.keepOpen) {
+        res.write('incomplete rejection');
+        return;
+      }
       res.end(
         JSON.stringify({
           type: 'error',
@@ -338,7 +345,7 @@ const server = createServer(
       );
       return;
     }
-    if (listing) {
+    if (listing || current.page !== undefined) {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(current.page));
       return;
     }
@@ -379,10 +386,15 @@ const server = createServer(
             role: 'assistant',
             content: [{ type: 'output_text', text: 'OK' }],
           };
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.writeHead(status, { 'content-type': 'text/event-stream' });
       const event = (type: string, extra: object) =>
         res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
       event('response.created', { response: { id, status: 'in_progress', output: [] } });
+      if (current.partialStream) return;
+      if (current.nullEvent) {
+        res.end('data: null\n\n');
+        return;
+      }
       event('response.output_item.done', { output_index: 0, item });
       event('response.completed', {
         response: {
@@ -395,6 +407,11 @@ const server = createServer(
               : { input_tokens: 15, output_tokens: 8, total_tokens: 23 },
         },
       });
+      if (current.extraEvent) {
+        await delay(100);
+        if (current.extraEvent === 'utf8') res.write(Buffer.from([0xff]));
+        else event('response.created', {});
+      }
       if (current.keepOpen) {
         const timer = setInterval(() => res.write(': keepalive\n\n'), 20);
         res.on('close', () => clearInterval(timer));
@@ -467,7 +484,7 @@ const server = createServer(
       );
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    res.writeHead(status, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     function event(type: string, content: object = {}) {
       res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...content }) + '\n\n');
     }

@@ -3068,6 +3068,38 @@ button.primary:hover:not(:disabled),
   gap: 0.75rem;
 }
 
+.run-card {
+  padding: 0;
+}
+
+.run-entry > summary {
+  cursor: pointer;
+  padding: 0.8rem 1rem;
+}
+
+.run-entry > summary:hover {
+  background: var(--raised);
+}
+
+.run-entry .agent-work-heading {
+  display: inline-flex;
+  width: calc(100% - 1.5rem);
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+}
+
+.run-entry time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.run-details {
+  padding: 0.85rem 1rem;
+  border-top: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+
 .tool-history {
   border: 1px solid var(--rule);
   border-radius: var(--radius-control);

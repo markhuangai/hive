@@ -85,7 +85,7 @@ test(
     await page.getByLabelText('Reply as Owner').fill('Use last quarter.');
     await page.getByRole('button', { name: 'Send reply' }).click();
     await expect.element(page.getByText('Use last quarter.', { exact: true })).toBeVisible();
-    await page.getByRole('tab', { name: 'History' }).click();
+    await page.getByRole('tab', { name: 'History', exact: true }).click();
     await expect.element(page.getByText('Owner opened NS-1 in To Do')).toBeVisible();
     await page.getByRole('link', { name: 'Back to Rowan’s board' }).click();
     const preview = page.getByRole('link', { name: /Preview NS-1/ });
@@ -444,9 +444,9 @@ async function ownerWorkflow(authorization: string) {
   const tab = (name: string) => page.getByRole('tab', { name, exact: true });
   await tab('Overview').click();
   for (const [key, name] of [
-    ['ArrowLeft', 'History'],
+    ['ArrowLeft', 'Run history'],
     ['ArrowRight', 'Overview'],
-    ['End', 'History'],
+    ['End', 'Run history'],
     ['Home', 'Overview'],
     ['ArrowRight', 'Conversation'],
     ['ArrowRight', 'History'],

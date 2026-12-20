@@ -465,6 +465,15 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
             {
                 let ended = rows.iter().find(|r| r["ticketKey"] == first).unwrap();
                 assert_eq!(ended["status"], expected, "{}", ended["reason"]);
+                if outcome == "fail" {
+                    let responses = ended["providerExchanges"].as_array().unwrap();
+                    let rejected = responses.last().unwrap();
+                    assert_eq!(rejected["status"], 400);
+                    assert_eq!(rejected["reason"], "provider-rejected");
+                    assert!(rejected["durationMs"].is_u64());
+                    assert!(Uuid::parse_str(rejected["requestId"].as_str().unwrap()).is_ok());
+                    assert!(rejected.get("responseBody").is_none());
+                }
                 if outcome == "timeout" {
                     assert_eq!(ended["reason"], "timeout");
                 }

@@ -12,6 +12,7 @@ import sys
 from uuid import UUID
 
 FIELDS = {
+    "truncated",
     "upstreamRequestId", "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
     "compatible", "toolCount", "hiveToolCount", "streamStage", "reapedCount",
     "bindingId", "bindingVersion", "grantRevision", "modelCount", "page", "protocol",
@@ -241,6 +242,7 @@ def main():
     logger.setLevel(logging.INFO)
     for line in sys.stdin:
         event = json.loads(line)
+        event.pop("responseBody", None)
         unknown = set(event) - FIELDS
         if unknown:
             raise ValueError(f"Unsupported diagnostic fields {sorted(unknown)}")
