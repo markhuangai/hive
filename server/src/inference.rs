@@ -62,7 +62,7 @@ struct InferenceRequest {
     stream: bool,
     output_config: Option<Thinking>,
     reasoning: Option<Thinking>,
-    tools: Vec<Tool>,
+    tools: Vec<WireTool>,
     #[serde(default, deserialize_with = "present")]
     mcp_servers: bool,
 }
@@ -129,8 +129,10 @@ struct SearchTool {
 }
 
 #[derive(serde::Deserialize)]
-struct SearchRequest {
-    tools: [SearchTool; 1],
+#[serde(untagged)]
+enum WireTool {
+    Search(SearchTool),
+    Standard(Tool),
 }
 
 fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<(Protocol, Inventory)> {
@@ -161,12 +163,9 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<(Protocol, Invent
         // This is only a candidate. Authorization requires an unused WebFetch receipt.
         return Ok((protocol, Inventory::FetchSummary));
     }
-    if protocol == Protocol::Messages && data.tools.len() == 1 && data.tools[0].name == "web_search"
-    {
-        let [search] = serde_json::from_slice::<SearchRequest>(body)
-            .map_err(|_| Error("unexpected-tools"))?
-            .tools;
-        if search.name != "web_search"
+    if let [WireTool::Search(search)] = data.tools.as_slice() {
+        if protocol != Protocol::Messages
+            || search.name != "web_search"
             || search.kind != "web_search_20250305"
             || search.max_uses != 8
             || (search.allowed_domains.is_some() && search.blocked_domains.is_some())
@@ -177,7 +176,10 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<(Protocol, Invent
     }
     let mut names = vec![];
     let (mut fetch, mut search) = (false, false);
-    for tool in &data.tools {
+    for entry in &data.tools {
+        let WireTool::Standard(tool) = entry else {
+            return Err(bad);
+        };
         let name = tool.name.as_str();
         if protocol == Protocol::Messages {
             if name == "web_search" || tool.kind.starts_with("web_search_") {
