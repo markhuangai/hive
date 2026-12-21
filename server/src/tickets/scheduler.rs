@@ -351,6 +351,13 @@ pub async fn reserve(
                 instructions.push_str(Question::GUIDANCE);
             }
             if tools.contains(&"ticket_progress") {
+                if tools.contains(&"attachment_copy")
+                    && prompt["ticket"]["returnedWork"]["attachmentIds"]
+                        .as_array()
+                        .is_some_and(|ids| !ids.is_empty())
+                {
+                    instructions.push_str(" For revision work use ticket.latestReviewFeedback and ticket.returnedWork.attachmentIds matched by id to ticket.attachments, never filename alone. This workspace is fresh. Use attachment_copy with the submitted ID and a new relative path. Inspect, edit and check that local file with workspace tools. attachment_read only reads stored bytes, never local edits. Publish the revised file with attachment_publish before ticket_submit. Use the new submissionFields, never prior IDs.");
+                }
                 instructions.push_str(" maxTurns limits provider requests for this attempt. Each model continuation after a tool costs another turn. Validate files before publishing and reserve separate turns for attachment_publish and ticket_submit. A complete current brief or approved answer does not require a redundant read or progress update.");
                 if binding.budget.is_none() {
                     instructions.push_str(" Nested web requests also consume turns. ticket_read and ticket_progress report remainingTurns at the time of the call.");

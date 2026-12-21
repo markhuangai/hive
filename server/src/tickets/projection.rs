@@ -637,6 +637,21 @@ pub(super) fn history(detail: &mut Value, page: u32) {
     }) {
         detail["latestDelegation"] = handoff.clone();
     }
+    // A later upload with the same name need not be part of the returned revision.
+    if detail["ticket"]["kind"] == "work"
+        && let Some(revision) = detail["revisions"]
+            .as_array()
+            .and_then(|items| items.last())
+        && revision["reviewStatus"] == "changes-requested"
+        && let Some(ids) = detail["activities"].as_array().and_then(|items| {
+            items.iter().rev().find(|event| {
+                event["kind"] == "ticket-submitted" && event["revisionId"] == revision["id"]
+            })?["attachmentIds"]
+                .as_array()
+        })
+    {
+        detail["returnedWork"] = json!({"revision":revision["revision"],"attachmentIds":ids});
+    }
     if let Some(feedback) = detail["revisions"].as_array().and_then(|items| {
         items
             .iter()
@@ -688,4 +703,26 @@ pub(super) fn history(detail: &mut Value, page: u32) {
     if more {
         detail["nextHistoryPage"] = json!(page.saturating_add(1));
     }
+}
+
+#[test]
+fn returned_work_uses_only_submitted_ids_before_history_paging() {
+    let mut detail = json!({
+        "ticket":{"kind":"work"},
+        "revisions":[{"id":"second","revision":2,"reviewStatus":"changes-requested"}],
+        "attachments":[{"id":"a","name":"report.md"},{"id":"b","name":"report.md"},{"id":"c","name":"report.md"}],
+        "activities":[
+            {"kind":"ticket-submitted","revisionId":"first","attachmentIds":["a"]},
+            {"kind":"ticket-submitted","revisionId":"second","attachmentIds":["b"]}
+        ]
+    });
+    detail["activities"]
+        .as_array_mut()
+        .unwrap()
+        .extend(vec![json!({"kind":"other"}); 9]);
+    history(&mut detail, 0);
+    assert_eq!(
+        detail["returnedWork"],
+        json!({"revision":2,"attachmentIds":["b"]})
+    );
 }

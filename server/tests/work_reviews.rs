@@ -264,6 +264,21 @@ async fn blocking_child_releases_only_on_approval_and_returns_the_approved_revis
     c.handoff("Maya", "FIN-1", "Ben").await;
     for n in 1..=2 {
         let claim = c.claim("Ben", "FIN-1").await;
+        let detail = c
+            .mcp(
+                "Ben",
+                "ticket_read",
+                json!({"ticketKey":"FIN-1","historyPage":0}),
+            )
+            .await;
+        if n == 1 {
+            assert!(detail.get("returnedWork").is_none());
+        } else {
+            assert_eq!(
+                detail["returnedWork"],
+                json!({"revision":1,"attachmentIds":[]})
+            );
+        }
         let mut args = submission(&claim);
         args["result"] = json!(format!("Report {n}"));
         let rev = c.act("Ben", "FIN-1", "submit", args).await;
