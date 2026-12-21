@@ -122,6 +122,8 @@ struct SearchTool {
     #[serde(rename = "type")]
     kind: String,
     max_uses: u8,
+    allowed_domains: Option<Vec<String>>,
+    blocked_domains: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -165,6 +167,7 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<(Protocol, Invent
         if search.name != "web_search"
             || search.kind != "web_search_20250305"
             || search.max_uses != 8
+            || (search.allowed_domains.is_some() && search.blocked_domains.is_some())
         {
             return Err(bad);
         }

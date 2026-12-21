@@ -63,6 +63,9 @@ class Provider(BaseHTTPRequestHandler):
         if mode in ("gateway","gateway-responses"):
             valid=(self.headers.get("Authorization")=="Bearer "+key if messages else self.headers.get("x-api-key")==key)
         calls.append((self.path, valid and data["model"] == selected and data["stream"] is True))
+        if len(calls) == 2 and mode in ("search-overlap", "search-both"):
+            field = "allowed_domains" if mode == "search-overlap" else "blocked_domains"
+            assert data["tools"][0][field] == ["example.org"]
         if scenario in ("json-success", "broken-stream", "oversize-stream"):
             self.send_response(200)
             stream = scenario != "json-success"
@@ -1120,6 +1123,10 @@ def check_web(body, route, runner):
     tools.extend({"name": f"Native{i}"} for i in range(27 - len(tools)))
     main = dict(body, tools=tools)
     search = {"name": "web_search", "type": "web_search_20250305", "max_uses": 8}
+    if mode == "search-overlap":
+        search["allowed_domains"] = ["example.org"]
+    if mode == "search-both":
+        search["blocked_domains"] = ["example.org"]
     fetching = dict(body, tools=[])
     searching = dict(body, tools=[search], tool_choice={"type": "auto"})
     summary = searching if mode.startswith("search-") else fetching
@@ -1148,6 +1155,8 @@ def check_web(body, route, runner):
         if mode == "search-sequential":
             for inventory in [[], [dict(search, max_uses=9)], [dict(search, type="function")],
                               [dict(search, name="other")], [dict(search, extra=True)], [search, search],
+                              [dict(search, allowed_domains="example.org")], [dict(search, blocked_domains=[1])],
+                              [dict(search, allowed_domains=["one.example"], blocked_domains=["two.example"])],
                               [search, {"name": "Bash"}], tools + [search]]:
                 assert call(route, dict(body, tools=inventory), 400, runner)["error"]["message"] == "unexpected-tools"
             assert len(calls) == 1
