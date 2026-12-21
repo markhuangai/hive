@@ -147,6 +147,16 @@ class Provider(BaseHTTPRequestHandler):
                     events[1:1] = tool_events("WebFetch", {})
             if (mode == "search-invalid" and len(calls) == 2) or (mode == "fetch-invalid" and not data["tools"]):
                 events[1:1] = tool_events("mcp__hive__ticket_read", {})
+            if mode in ("search-client", "search-mixed", "search-partial", "search-hosted") and len(calls) == 2:
+                events[1]["delta"]["stop_reason"] = "tool_use"
+                events[1:1] = tool_events("web_search", {"query": "never-execute"})
+                if mode == "search-mixed":
+                    events[4:4] = tool_events("Bash", {})
+                if mode == "search-partial":
+                    del events[-2]
+                if mode == "search-hosted":
+                    events[1]["content_block"]["type"] = "server_tool_use"
+                    events[-2]["delta"]["stop_reason"] = "end_turn"
             if mode.startswith("commit-") and (mode != "commit-partial" or len(calls) == 2):
                 events[1]["delta"]["stop_reason"] = "tool_use"
                 events[1:1] = tool_events("mcp__hive__ticket_message_append", reply)
@@ -1021,7 +1031,7 @@ def setup(harness):
     edit.update(expectedRevision=rev + 2, allowedModels=[selected])
     call("/api/providers/file", edit)
     binding = {"kind": "direct", "agentId": agent, "connectionId": provider, "model": selected,
-               "enabled": True, "seconds": 60, "maxTurns": 4 if mode == "search-both" else 3 if mode in ("fetch-overlap", "fetch-sequential", "search-overlap", "search-sequential") else 2,
+               "enabled": True, "seconds": 60, "maxTurns": 4 if mode == "search-both" else 3 if mode in ("fetch-overlap", "fetch-sequential", "search-overlap", "search-sequential", "search-client", "search-hosted") else 2,
                "operationId": uid(),
                "expectedRevision": call("/api/providers")["revision"]}
     call("/api/providers", dict(binding, effort="high"), 422)
@@ -1164,7 +1174,7 @@ def check_web(body, route, runner):
             assert len(calls) == 1
         if mode == "fetch-sequential":
             assert call(route, searching, 400, runner)["error"]["message"] == "unexpected-tools"
-        if mode in ("fetch-invalid", "search-invalid"):
+        if mode in ("fetch-invalid", "search-invalid", "search-mixed", "search-partial"):
             try:
                 call(route, summary, runner=runner)
                 raise AssertionError("client tool call accepted in auxiliary request")
@@ -1172,7 +1182,13 @@ def check_web(body, route, runner):
                 pass
             assert call("/api/runtime")["attempts"][0]["usageIncomplete"]
             return
-        call(route, summary, runner=runner)
+        result = call(route, summary, runner=runner)
+        if mode == "search-client":
+            assert b"web_search_tool_result_error" in result and b"unavailable" in result
+            assert b"never-execute" not in result and b'"tool_use"' not in result
+            assert b"end_turn" in result and b"message_stop" in result
+        if mode == "search-hosted":
+            assert b"server_tool_use" in result and b"unavailable" not in result
         if mode == "search-both":
             call(route, fetching, runner=runner)
         if mode in ("fetch-limit", "search-limit"):
@@ -1267,6 +1283,7 @@ with tempfile.TemporaryDirectory() as tmp:
     legacy_https_only(http_server.server_port)
     for mode in ["fetch-overlap", "fetch-sequential", "fetch-unrelated", "fetch-invalid", "fetch-limit",
                  "search-overlap", "search-sequential", "search-invalid", "search-limit", "search-both",
+                 "search-client", "search-hosted", "search-mixed", "search-partial",
                  "inventory", "inventory-responses",
                  "commit-after", "commit-before", "commit-partial", "commit-missing", "commit-revoke", "commit-cancel",
                  "disconnect-terminal","locked-rejection","disconnect-rejection","disconnect","cancel-rejection","retry-write-failure","broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",

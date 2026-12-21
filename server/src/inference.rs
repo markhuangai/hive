@@ -529,6 +529,7 @@ struct Stream {
     turn: Option<OwnedMutexGuard<()>>,
     inventory: Inventory,
     web_calls: WebCalls,
+    search: SearchReply,
     response: reqwest::Response,
     upstream: crate::portable::Upstream,
     capture: Capture,
@@ -569,6 +570,95 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Resu
         json!({"inputTokens":input,"outputTokens":output,"cacheRead":read,"cacheWrite":write,"reasoningTokens":reasoning,"costUsd":null}),
     )
 }
+// A compatibility gateway may ask the client to run the provider-only search.
+// Never forward or execute that call. A complete, metered response can report
+// the unavailable tool to Claude, which decides how to continue the main turn.
+#[derive(Default)]
+struct SearchReply {
+    start: Option<Value>,
+    blocks: usize,
+    client_id: Option<String>,
+    closed: bool,
+    delta: Option<Value>,
+}
+
+impl SearchReply {
+    fn observe(&mut self, kind: &str, event: &Value) -> Result<()> {
+        let invalid = Error("invalid-event-stream");
+        match kind {
+            "message_start" => self.start = Some(event.clone()),
+            "content_block_start" => {
+                self.blocks += 1;
+                let block = &event["content_block"];
+                if self.client_id.is_some() {
+                    return Err(invalid);
+                }
+                if block["type"] == "tool_use" {
+                    if self.blocks != 1
+                        || block["name"] != "web_search"
+                        || event["index"] != 0
+                        || self.start.is_none()
+                        || self.delta.is_some()
+                    {
+                        return Err(invalid);
+                    }
+                    let id = block["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or(invalid)?;
+                    self.client_id = Some(id.to_owned());
+                }
+            }
+            "content_block_delta" if self.client_id.is_some() => {
+                if self.closed
+                    || event["index"] != 0
+                    || event["delta"]["type"] != "input_json_delta"
+                {
+                    return Err(invalid);
+                }
+            }
+            "content_block_stop" if self.client_id.is_some() => {
+                if self.closed || event["index"] != 0 {
+                    return Err(invalid);
+                }
+                self.closed = true;
+            }
+            "message_delta" if event["delta"]["stop_reason"].is_string() => {
+                if self.client_id.is_some()
+                    && (!self.closed || event["delta"]["stop_reason"] != "tool_use")
+                {
+                    return Err(invalid);
+                }
+                self.delta = Some(event.clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn unavailable(&mut self) -> Result<Bytes> {
+        let start = self.start.take().ok_or(Error("invalid-event-stream"))?;
+        let mut delta = self.delta.take().ok_or(Error("invalid-event-stream"))?;
+        delta["delta"]["stop_reason"] = json!("end_turn");
+        let block = json!({"type":"web_search_tool_result","tool_use_id":self.client_id,
+            "content":{"type":"web_search_tool_result_error","error_code":"unavailable"}});
+        let mut body = String::new();
+        for event in [
+            start,
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+            json!({"type":"content_block_stop","index":0}),
+            delta,
+            json!({"type":"message_stop"}),
+        ] {
+            let kind = event["type"]
+                .as_str()
+                .ok_or(Error("invalid-event-stream"))?;
+            body.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+        }
+        Ok(Bytes::from(body))
+    }
+}
+
 impl Stream {
     async fn open(
         request: Arc<Exchange>,
@@ -595,6 +685,7 @@ impl Stream {
             turn: Some(turn),
             inventory,
             web_calls,
+            search: SearchReply::default(),
             response,
             upstream,
             capture: Capture::default(),
@@ -632,6 +723,9 @@ impl Stream {
         }
         let v: Value = serde_json::from_str(data).map_err(|_| Error("invalid-event-stream"))?;
         let kind = v["type"].as_str().ok_or(Error("invalid-event-stream"))?;
+        if self.inventory == Inventory::Search {
+            self.search.observe(kind, &v)?;
+        }
         match (self.protocol, kind) {
             (_, "error" | "response.failed") => {
                 self.capture = Capture::default();
@@ -651,7 +745,7 @@ impl Stream {
             (Protocol::Messages, "content_block_start") => {
                 let block = &v["content_block"];
                 if block["type"] == "tool_use" {
-                    if self.inventory.auxiliary() {
+                    if self.inventory == Inventory::FetchSummary {
                         return Err(Error("invalid-event-stream"));
                     }
                     match (self.inventory, block["name"].as_str()) {
@@ -682,7 +776,7 @@ impl Stream {
                     return Err(Error("invalid-event-stream"));
                 }
                 let tool_use = v["delta"]["stop_reason"] == "tool_use";
-                if tool_use && self.inventory.auxiliary() {
+                if tool_use && self.inventory.auxiliary() && self.search.client_id.is_none() {
                     return Err(Error("invalid-event-stream"));
                 }
                 self.receipt = Some((
@@ -751,6 +845,25 @@ impl Stream {
         }
     }
     async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        if self.inventory != Inventory::Search || self.done {
+            return self.next_chunk().await;
+        }
+        // Keep only this bounded helper response private until its usage is confirmed.
+        let mut raw = Vec::new();
+        while let Some(bytes) = self.next_chunk().await? {
+            if self.search.client_id.is_none() {
+                raw.extend_from_slice(&bytes);
+            }
+        }
+        if self.search.client_id.is_some() {
+            runtime_event!(self.request.op,tracing::Level::WARN,event="provider.use",operationId=%self.request.id,
+                executionAttemptId=%self.request.scope.id,stage="stream",outcome="unavailable",reason="client-web-search");
+            return self.search.unavailable().map(Some);
+        }
+        Ok(Some(Bytes::from(raw)))
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
         if self.done {
             return Ok(None);
         }
