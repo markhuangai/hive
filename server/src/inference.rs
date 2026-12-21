@@ -122,7 +122,9 @@ struct SearchTool {
     #[serde(rename = "type")]
     kind: String,
     max_uses: u8,
+    #[serde(default, deserialize_with = "crate::providers::present_value")]
     allowed_domains: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::providers::present_value")]
     blocked_domains: Option<Vec<String>>,
 }
 

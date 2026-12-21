@@ -1156,6 +1156,8 @@ def check_web(body, route, runner):
             for inventory in [[], [dict(search, max_uses=9)], [dict(search, type="function")],
                               [dict(search, name="other")], [dict(search, extra=True)], [search, search],
                               [dict(search, allowed_domains="example.org")], [dict(search, blocked_domains=[1])],
+                              [dict(search, allowed_domains=None)], [dict(search, blocked_domains=None)],
+                              [dict(search, allowed_domains=["one.example"], blocked_domains=None)],
                               [dict(search, allowed_domains=["one.example"], blocked_domains=["two.example"])],
                               [search, {"name": "Bash"}], tools + [search]]:
                 assert call(route, dict(body, tools=inventory), 400, runner)["error"]["message"] == "unexpected-tools"
