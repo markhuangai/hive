@@ -112,15 +112,30 @@ test('owner reads Work progress and can restrict a single ticket', async ({ page
     completed: 'Checked sources',
     next: 'Calculate quote',
   });
+  const permissions = page.getByRole('region', { name: 'Ticket permissions' });
+  await page.route(
+    '**/api/tool-policy',
+    async (route) => {
+      await expect(permissions).toContainText('Loading permissions');
+      await route.abort('connectionreset');
+    },
+    { times: 1 },
+  );
   await page.goto(live.url + '/owner/tickets/NS-1');
   const progress = page.getByRole('region', { name: 'Work progress' });
   await expect(progress).toContainText('Checked sources');
   await expect(progress).toContainText('Calculate quote');
+  await expect(permissions).toContainText('Restriction unknown');
+  await expect(permissions).not.toContainText('No ticket restriction');
+  await permissions.getByRole('button', { name: 'Refresh permissions' }).click();
+  await expect(permissions).toContainText('No ticket restriction');
   await page.getByRole('button', { name: 'Block native execution on this ticket' }).click();
   const allow = page.getByRole('button', { name: 'Remove ticket restriction' });
   await expect(allow).toBeVisible();
   await page.reload();
+  await expect(permissions.getByText('Blocked', { exact: true })).toBeVisible();
   await allow.click();
+  await expect(permissions).toContainText('No ticket restriction');
   await expect(
     page.getByRole('button', { name: 'Block native execution on this ticket' }),
   ).toBeVisible();

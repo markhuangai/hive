@@ -28,7 +28,21 @@ import { TicketPermission } from '../agents/ToolPermissions';
 import { RunHistory } from './RunHistory';
 import { WorkReadiness } from '../../live/WorkReadiness';
 import { HandoffFiles } from './HandoffFiles';
-import { EvidenceList, ReviewControls, type ReviewControlsProps } from './ReviewControls';
+import {
+  EvidenceList,
+  ReviewControls,
+  StartReview,
+  type StartReviewProps,
+  type ReviewControlsProps,
+} from './ReviewControls';
+import {
+  deriveTicketHeadline,
+  buildRelaySteps,
+  shouldCollapseOpeningRequest,
+  formatElapsedDuration,
+  formatByteCount,
+  shortenDigest,
+} from './ticketPresentation';
 
 type DetailTab = 'overview' | 'conversation' | 'history' | 'runs';
 
@@ -53,7 +67,8 @@ interface TicketDetailBaseProps {
   composer: ReactElement;
 }
 type DetailContent = TicketDetailBaseProps &
-  Pick<ReviewControlsProps, 'reviewBusy' | 'onStartReview' | 'onDecideReview'>;
+  Pick<ReviewControlsProps, 'onDecideReview'> &
+  Pick<StartReviewProps, 'onStartReview' | 'reviewBusy'> & { startedAttempt?: string | undefined };
 type TicketDetailProps =
   | (DetailContent & {
       variant: 'page';
@@ -151,7 +166,10 @@ export function TicketDetail(props: TicketDetailProps) {
   const isRoot = board.id === workspace.board.id;
   const openBlockers = (detail.blockers ?? []).filter((b) => b.status === 'open');
   const requests = detail.assistanceRequests ?? [];
-  const pendingRequests = requests.filter((req) => req.status === 'pending-dispatch');
+  const pendingRequests = requests.filter(
+    (req) => req.status === 'pending-dispatch' && !req.blocking,
+  );
+  const progress = ticket.kind === 'work' ? detail.progress : undefined;
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
   const reviewer = organization.agents.find((agent) => agent.id === assignee?.managerId);
   const boardHref = formatRoute(
@@ -169,12 +187,94 @@ export function TicketDetail(props: TicketDetailProps) {
   const drawerKeyLinkRef = useRef<HTMLAnchorElement>(null);
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
 
-  const [activeTab, setActiveTab] = useState<DetailTab>(
-    variant === 'drawer' ? 'conversation' : 'overview',
+  const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
+  const reviewerName =
+    ticket.state.status === 'in-review'
+      ? formatActorName(ticket.state.reviewer, organization.agents)
+      : reviewer?.name;
+  const dates = (
+    <dl className="overview-facts">
+      <div>
+        <dt>Opened</dt>
+        <dd>
+          <time dateTime={ticket.createdAt}>{formatDateTime(ticket.createdAt)}</time>
+        </dd>
+      </div>
+      <div>
+        <dt>Last updated</dt>
+        <dd>
+          <time dateTime={ticket.updatedAt}>{formatDateTime(ticket.updatedAt)}</time>
+        </dd>
+      </div>
+      <div>
+        <dt>Elapsed</dt>
+        <dd>
+          {formatElapsedDuration(
+            ticket.createdAt,
+            ticket.state.status === 'done' ? ticket.state.completedAt : ticket.updatedAt,
+          )}
+        </dd>
+      </div>
+      {reviewerName && (
+        <div>
+          <dt>Direct reviewer</dt>
+          <dd>{reviewerName}</dd>
+        </div>
+      )}
+    </dl>
   );
+  const headline = deriveTicketHeadline(ticket);
+  const [expanded, setExpanded] = useState(false);
+  const hasContext = Boolean(
+    detail.publicReview ||
+    detail.revisions?.length ||
+    openBlockers.length ||
+    openQuestions.length ||
+    pendingRequests.length ||
+    progress ||
+    ticket.escalationLink ||
+    detail.deliveries?.length ||
+    detail.parent ||
+    children.length,
+  );
+  const collapsible = shouldCollapseOpeningRequest(ticket.openingMessage, hasContext);
+  const startAction = (
+    <StartReview
+      ticket={ticket}
+      activeActor={activeActor}
+      reviewBusy={props.reviewBusy}
+      onStartReview={props.onStartReview}
+    />
+  );
+  const permissions = (
+    <TicketPermission
+      key={'permissions-' + ticket.key}
+      companyId={organization.companyId}
+      ticketKey={ticket.key}
+    />
+  );
+  // Only a confirmed local start (including a retry) can change tabs.
+  // A failed request or a background refresh must leave the draft in place.
+  const attempt =
+    ticket.state.status === 'in-review' &&
+    ticket.state.reviewPhase === 'active' &&
+    ticket.state.reviewAttemptId === props.startedAttempt
+      ? props.startedAttempt
+      : undefined;
+  const [selectionTab, setSelectionTab] = useState<{ tab: DetailTab; attempt: string | undefined }>(
+    { tab: variant === 'drawer' ? 'conversation' : 'overview', attempt },
+  );
+  if (attempt && attempt !== selectionTab.attempt) setSelectionTab({ tab: 'overview', attempt });
+  const activeTab = selectionTab.tab;
   function selectTab(tab: DetailTab) {
-    setActiveTab(tab);
+    setSelectionTab({ tab, attempt });
   }
+  const previousStart = useRef(props.startedAttempt);
+  useEffect(() => {
+    if (attempt && previousStart.current !== attempt)
+      document.getElementById(idPrefix + '-review-feedback')?.focus();
+    previousStart.current = props.startedAttempt;
+  }, [attempt, props.startedAttempt, idPrefix]);
 
   function ownerThread(key: TicketKey) {
     return (
@@ -270,7 +370,6 @@ export function TicketDetail(props: TicketDetailProps) {
     (ticket.state.status === 'in-review' && ticket.state.reviewPhase === 'active')
       ? 'chip chip-live'
       : 'chip';
-  const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
 
   const tabBar = (
     <div className="detail-tabs" role="tablist" aria-label="Ticket views">
@@ -297,6 +396,11 @@ export function TicketDetail(props: TicketDetailProps) {
             }}
           >
             {tab.label}
+            {(tab.id === 'conversation' || tab.id === 'history') && (
+              <span className="ticket-count" aria-hidden="true">
+                {tab.id === 'conversation' ? messages.length : activities.length}
+              </span>
+            )}
           </button>
         );
       })}
@@ -313,183 +417,20 @@ export function TicketDetail(props: TicketDetailProps) {
           className={variant === 'drawer' ? 'drawer-panel' : 'detail-panel'}
         >
           <div className="overview-main">
-            <h2>Original request</h2>
-            <p className="overview-body">{ticket.openingMessage}</p>
             {activeActor.kind === 'owner' && detail.readiness && (
               <WorkReadiness readiness={detail.readiness} />
             )}
-            <dl className="overview-facts">
-              <div>
-                <dt>Opened</dt>
-                <dd>
-                  <time dateTime={ticket.createdAt}>{formatDateTime(ticket.createdAt)}</time>
-                </dd>
-              </div>
-              <div>
-                <dt>Last updated</dt>
-                <dd>
-                  <time dateTime={ticket.updatedAt}>{formatDateTime(ticket.updatedAt)}</time>
-                </dd>
-              </div>
-              <div>
-                <dt>Messages</dt>
-                <dd>{messages.length}</dd>
-              </div>
-              {reviewer && (
-                <div>
-                  <dt>Direct reviewer</dt>
-                  <dd>{reviewer.name}</dd>
-                </div>
-              )}
-            </dl>
-            {ticket.kind === 'work' && detail.progress && (
-              <section className="detail-subsection" aria-label="Work progress">
-                <h3>Work progress</h3>
-                <small className="detail-meta-note">
-                  {organization.agents.find((a) => a.id === detail.progress?.agentId)?.name} ·{' '}
-                  {formatDateTime(detail.progress.at)}
-                </small>
-                <p className="overview-body">{detail.progress.completed}</p>
-                <h4 className="detail-subheading">Next step or blocker</h4>
-                <p className="overview-body">{detail.progress.next}</p>
-              </section>
-            )}
-            <TicketPermission
-              key={'permissions-' + ticket.key}
-              companyId={organization.companyId}
-              ticketKey={ticket.key}
+            <ReviewControls
+              ticket={ticket}
+              {...(detail.revisions ? { revisions: detail.revisions } : {})}
+              {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
+              organization={organization}
+              activeActor={activeActor}
+              idPrefix={idPrefix}
+              reviewBusy={props.reviewBusy}
+              startAction={variant === 'drawer' ? startAction : null}
+              onDecideReview={props.onDecideReview}
             />
-            {ticket.kind === 'work' && <HandoffFiles ticket={ticket} />}
-            {ticket.escalationLink && activeActor.kind === 'owner' && (
-              <LinkedHandoff
-                link={ticket.escalationLink}
-                open={(key, attempt) => {
-                  props.onOpenLinkedTicket(key, attempt);
-                }}
-              />
-            )}
-            {ticket.brief && (
-              <dl className="overview-facts">
-                <div>
-                  <dt>Work title</dt>
-                  <dd>{ticket.brief.title}</dd>
-                </div>
-                <div>
-                  <dt>Desired outcome</dt>
-                  <dd>{ticket.brief.outcome}</dd>
-                </div>
-                {ticket.brief.requiredFiles?.length ? (
-                  <div>
-                    <dt>Required files</dt>
-                    <dd>{ticket.brief.requiredFiles.join(', ')}</dd>
-                  </div>
-                ) : null}
-                {ticket.brief.criteria && (
-                  <div>
-                    <dt>Acceptance criteria</dt>
-                    <dd>{ticket.brief.criteria}</dd>
-                  </div>
-                )}
-              </dl>
-            )}
-            {(detail.parent || children.length > 0) && (
-              <section className="detail-subsection" aria-label="Related tickets">
-                {detail.parent && (
-                  <>
-                    <h2>Parent</h2>
-                    <a
-                      className="ticket-key-link"
-                      href={formatRoute({
-                        kind: 'ticket',
-                        workspace: workspaceKind,
-                        ticketKey: detail.parent.key,
-                      })}
-                      onClick={(event) => {
-                        if (detail.parent && isPlainLeftClick(event)) {
-                          event.preventDefault();
-                          props.onOpenLinkedTicket(detail.parent.key);
-                        }
-                      }}
-                    >
-                      Parent {detail.parent.key}
-                    </a>
-                  </>
-                )}
-                {children.length > 0 && (
-                  <>
-                    <h2>Child tickets</h2>
-                    <ul className="related-ticket-list">
-                      {children.map(({ ticket: child, origin: childOrigin }) => (
-                        <li key={child.id} className="related-ticket-item">
-                          <a
-                            className="ticket-key-link"
-                            href={formatRoute({
-                              kind: 'ticket',
-                              workspace: workspaceKind,
-                              ticketKey: child.key,
-                            })}
-                            onClick={(event) => {
-                              if (isPlainLeftClick(event)) {
-                                event.preventDefault();
-                                props.onOpenLinkedTicket(child.key);
-                              }
-                            }}
-                          >
-                            {child.kind === 'question'
-                              ? `Question ${child.key}`
-                              : `Child deliverable ${child.key}`}
-                          </a>
-                          <span className="muted-note">
-                            {' '}
-                            · {child.brief?.title} · First recipient{' '}
-                            {formatActorName(
-                              { kind: 'agent', agentId: childOrigin.firstManagerId },
-                              organization.agents,
-                            )}
-                            {childOrigin.requestedTargetAgentId &&
-                              ` (for ${formatActorName({ kind: 'agent', agentId: childOrigin.requestedTargetAgentId }, organization.agents)})`}{' '}
-                            · Now{' '}
-                            {formatActorName(
-                              { kind: 'agent', agentId: child.assigneeAgentId },
-                              organization.agents,
-                            )}{' '}
-                            on{' '}
-                            {
-                              organization.boards.find((item) => item.id === child.boardId)
-                                ?.teamName
-                            }
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                )}
-              </section>
-            )}
-            {ticket.escalationLink && (
-              <button
-                className="btn"
-                onClick={() => {
-                  if (ticket.escalationLink)
-                    props.onOpenLinkedTicket(ticket.escalationLink.ticketKey);
-                }}
-              >
-                Return to {ticket.escalationLink.ticketKey}
-              </button>
-            )}
-            {openQuestions.length > 0 && (
-              <section className="detail-subsection" aria-label="Open clarifications">
-                <h2>Open clarifications</h2>
-                <ul className="clarification-list">
-                  {openQuestions.map((c) => (
-                    <li key={c.id} className="clarification-card">
-                      <p className="revision-result">{c.question}</p>
-                      {awaiting(c)}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
             {openBlockers.length > 0 && (
               <section className="handoff-section" aria-label="Waiting on blockers">
                 <h2>Waiting on ({openBlockers.length})</h2>
@@ -582,32 +523,75 @@ export function TicketDetail(props: TicketDetailProps) {
                 </ul>
               </section>
             )}
-            {pendingRequests.some((req) => !req.blocking) && (
-              <section className="handoff-section" aria-label="Pending Question requests">
-                <h2>Pending Question requests</h2>
-                <ul className="blocker-list">
-                  {pendingRequests
-                    .filter((req) => !req.blocking)
-                    .map((req) => (
-                      <li key={req.id} className="blocker-card">
-                        <div className="review-inbox-head">
-                          <strong>
-                            Nonblocking request for{' '}
-                            {formatActorName(
-                              { kind: 'agent', agentId: req.targetAgentId },
-                              organization.agents,
-                            )}
-                          </strong>
-                        </div>
-                        <p className="review-inbox-meta">
-                          Pending dispatch #{requests.indexOf(req) + 1}
-                        </p>
-                        <p className="revision-result">{req.questionPrompt}</p>
-                      </li>
-                    ))}
+            {openQuestions.length > 0 && (
+              <section className="detail-subsection" aria-label="Open clarifications">
+                <h2>Open clarifications</h2>
+                <ul className="clarification-list">
+                  {openQuestions.map((c) => (
+                    <li key={c.id} className="clarification-card">
+                      <p className="revision-result">{c.question}</p>
+                      {awaiting(c)}
+                    </li>
+                  ))}
                 </ul>
               </section>
             )}
+            {pendingRequests.length > 0 && (
+              <section className="handoff-section" aria-label="Pending Question requests">
+                <h2>Pending Question requests</h2>
+                <ul className="blocker-list">
+                  {pendingRequests.map((req) => (
+                    <li key={req.id} className="blocker-card">
+                      <div className="review-inbox-head">
+                        <strong>
+                          Nonblocking request for{' '}
+                          {formatActorName(
+                            { kind: 'agent', agentId: req.targetAgentId },
+                            organization.agents,
+                          )}
+                        </strong>
+                      </div>
+                      <p className="review-inbox-meta">
+                        Pending dispatch #{requests.indexOf(req) + 1}
+                      </p>
+                      <p className="revision-result">{req.questionPrompt}</p>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {progress && (
+              <section className="detail-subsection" aria-label="Work progress">
+                <h3>Work progress</h3>
+                <small className="detail-meta-note">
+                  {organization.agents.find((a) => a.id === progress.agentId)?.name} ·{' '}
+                  {formatDateTime(progress.at)}
+                </small>
+                <p className="overview-body">{progress.completed}</p>
+                <h4 className="detail-subheading">Next step or blocker</h4>
+                <p className="overview-body">{progress.next}</p>
+              </section>
+            )}
+            {ticket.escalationLink && activeActor.kind === 'owner' && (
+              <LinkedHandoff
+                link={ticket.escalationLink}
+                open={(key, attempt) => {
+                  props.onOpenLinkedTicket(key, attempt);
+                }}
+              />
+            )}
+            {ticket.escalationLink && (
+              <button
+                className="btn"
+                onClick={() => {
+                  if (ticket.escalationLink)
+                    props.onOpenLinkedTicket(ticket.escalationLink.ticketKey);
+                }}
+              >
+                Return to {ticket.escalationLink.ticketKey}
+              </button>
+            )}
+            {ticket.kind === 'work' && <HandoffFiles ticket={ticket} />}
             {detail.deliveries && detail.deliveries.length > 0 && (
               <section className="handoff-section" aria-label="Delivered answers">
                 <h2>Delivered answers</h2>
@@ -641,17 +625,171 @@ export function TicketDetail(props: TicketDetailProps) {
                 </ul>
               </section>
             )}
-            <ReviewControls
-              ticket={ticket}
-              {...(detail.revisions ? { revisions: detail.revisions } : {})}
-              {...(detail.publicReview ? { publicReview: detail.publicReview } : {})}
-              organization={organization}
-              activeActor={activeActor}
-              idPrefix={idPrefix}
-              reviewBusy={props.reviewBusy}
-              onStartReview={props.onStartReview}
-              onDecideReview={props.onDecideReview}
-            />
+            {(detail.parent || children.length > 0) && (
+              <section className="detail-subsection" aria-label="Related tickets">
+                {detail.parent && (
+                  <>
+                    <h2>Parent</h2>
+                    <a
+                      className="ticket-key-link"
+                      href={formatRoute({
+                        kind: 'ticket',
+                        workspace: workspaceKind,
+                        ticketKey: detail.parent.key,
+                      })}
+                      onClick={(event) => {
+                        if (detail.parent && isPlainLeftClick(event)) {
+                          event.preventDefault();
+                          props.onOpenLinkedTicket(detail.parent.key);
+                        }
+                      }}
+                    >
+                      Parent {detail.parent.key}
+                    </a>
+                  </>
+                )}
+                {children.length > 0 && (
+                  <>
+                    <h2>Child tickets</h2>
+                    <ul className="related-ticket-list">
+                      {children.map(({ ticket: child, origin: childOrigin, approvedWork }) => (
+                        <li className="ticket-child" key={child.id}>
+                          <div className="ticket-child-title">
+                            <a
+                              className="ticket-key-link"
+                              href={formatRoute({
+                                kind: 'ticket',
+                                workspace: workspaceKind,
+                                ticketKey: child.key,
+                              })}
+                              onClick={(event) => {
+                                if (isPlainLeftClick(event)) {
+                                  event.preventDefault();
+                                  props.onOpenLinkedTicket(child.key);
+                                }
+                              }}
+                            >
+                              {child.kind === 'question'
+                                ? `Question ${child.key}`
+                                : `Child deliverable ${child.key}`}
+                            </a>
+
+                            {child.brief && <strong>{child.brief.title}</strong>}
+                            <span
+                              className={
+                                child.state.status === 'done' ? 'chip ticket-completed' : 'chip'
+                              }
+                            >
+                              {formatTicketStatus(child.state.status)}
+                              {child.state.status === 'done' &&
+                                child.state.approvedRevisionNumber &&
+                                ' · Revision ' + String(child.state.approvedRevisionNumber)}
+                            </span>
+                          </div>
+                          <span className="muted-note">
+                            First recipient{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: childOrigin.firstManagerId },
+                              organization.agents,
+                            )}
+                            {childOrigin.requestedTargetAgentId &&
+                              childOrigin.requestedTargetAgentId !== childOrigin.firstManagerId &&
+                              ` (for ${formatActorName({ kind: 'agent', agentId: childOrigin.requestedTargetAgentId }, organization.agents)})`}{' '}
+                            · Now{' '}
+                            {formatActorName(
+                              { kind: 'agent', agentId: child.assigneeAgentId },
+                              organization.agents,
+                            )}{' '}
+                            on{' '}
+                            {
+                              organization.boards.find((item) => item.id === child.boardId)
+                                ?.teamName
+                            }
+                            {child.state.status === 'in-review' &&
+                              ' · Reviewer ' +
+                                formatActorName(child.state.reviewer, organization.agents)}
+                            {child.state.status === 'done' &&
+                              ' · Approved by ' +
+                                formatActorName(child.state.approvedBy, organization.agents)}
+                          </span>
+                          {child.kind === 'work' &&
+                            child.state.status === 'done' &&
+                            approvedWork?.attachments.map((file) => (
+                              <div className="ticket-receipt" key={file.id}>
+                                <strong>{file.name}</strong>
+                                <span>
+                                  {formatByteCount(file.size)} · SHA-256{' '}
+                                  <code title={file.digest}>{shortenDigest(file.digest)}</code>
+                                </span>
+                              </div>
+                            ))}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </section>
+            )}
+
+            <section aria-label="Original request" className="ticket-request">
+              <div className="ticket-request-head">
+                <h2>Original request</h2>
+                {collapsible && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-expanded={expanded}
+                    aria-controls={idPrefix + '-request'}
+                    onClick={() => {
+                      setExpanded(!expanded);
+                    }}
+                  >
+                    {expanded ? 'Hide full request' : 'Show full request'}
+                  </button>
+                )}
+              </div>
+              {ticket.brief && (
+                <dl className="overview-facts">
+                  <div>
+                    <dt>Work title</dt>
+                    <dd>{ticket.brief.title}</dd>
+                  </div>
+                  <div>
+                    <dt>Desired outcome</dt>
+                    <dd>{ticket.brief.outcome}</dd>
+                  </div>
+                  {ticket.brief.requiredFiles?.length ? (
+                    <div>
+                      <dt>Required files</dt>
+                      <dd>{ticket.brief.requiredFiles.join(', ')}</dd>
+                    </div>
+                  ) : null}
+                  {ticket.brief.criteria && (
+                    <div>
+                      <dt>Acceptance criteria</dt>
+                      <dd>{ticket.brief.criteria}</dd>
+                    </div>
+                  )}
+                </dl>
+              )}
+
+              <p id={idPrefix + '-request'} className="overview-body">
+                {collapsible && !expanded
+                  ? ticket.openingMessage
+                      .slice(0, 280)
+                      .split('\n')
+                      .slice(0, 4)
+                      .join('\n')
+                      .trimEnd() + '…'
+                  : ticket.openingMessage}
+              </p>
+            </section>
+            {variant === 'drawer' && (
+              <>
+                {dates}
+                {permissions}
+              </>
+            )}
           </div>
         </div>
       )}
@@ -786,7 +924,7 @@ export function TicketDetail(props: TicketDetailProps) {
 
           <div className="drawer-title-block">
             <div className="drawer-title-row">
-              <h2 className="drawer-title">{ticket.openingMessage}</h2>
+              <h2 className="drawer-title">{headline}</h2>
             </div>
 
             <dl className="compact-meta">
@@ -837,77 +975,124 @@ export function TicketDetail(props: TicketDetailProps) {
 
   return (
     <section className="ticket-detail" aria-labelledby="ticket-detail-heading">
-      <div className="ticket-detail-nav">
-        <a
-          className="back-link"
-          href={boardHref}
-          onClick={(event) => {
-            if (isPlainLeftClick(event)) {
-              event.preventDefault();
-              onBackToBoard(ticket.key);
-            }
-          }}
-        >
-          <span aria-hidden="true">←</span>Back to {manager.name}’s board
-        </a>
-        <div className="header-actions">
-          <span className={statusChipClass}>{formatTicketStatus(ticket.state.status)}</span>
+      <header className="ticket-header" data-testid="ticket-header">
+        <div className="ticket-detail-nav">
+          <div className="ticket-crumb">
+            {' '}
+            <a
+              className="back-link"
+              aria-label={`Back to ${manager.name}’s board`}
+              href={boardHref}
+              onClick={(event) => {
+                if (isPlainLeftClick(event)) {
+                  event.preventDefault();
+                  onBackToBoard(ticket.key);
+                }
+              }}
+            >
+              <span aria-hidden="true">←</span> {manager.name}’s board
+            </a>
+            <span aria-hidden="true">/</span>
+            <code data-testid="ticket-id">{ticket.key}</code>{' '}
+            <span
+              className={ticket.state.status === 'in-review' ? 'chip chip-live' : statusChipClass}
+            >
+              {formatTicketStatus(ticket.state.status)}
+            </span>
+          </div>{' '}
           {props.headerAction}
         </div>
-      </div>
 
-      {props.alerts}
-
-      <header className="ticket-header" data-testid="ticket-header">
-        <div className="ticket-header-top">
+        <div className="ticket-heading">
           <div>
-            <h1 id="ticket-detail-heading" ref={headingRef} tabIndex={-1} data-testid="ticket-id">
-              {ticket.key}
+            <h1 id="ticket-detail-heading" ref={headingRef} tabIndex={-1}>
+              {headline}
             </h1>
-            <p className="ticket-opening-title">{ticket.openingMessage}</p>
+            <p className="muted-note">
+              {formatTicketKind(ticket.kind)} · Assigned to {assignee?.name ?? 'Unknown agent'} ·
+              Updated <time dateTime={ticket.updatedAt}>{formatDateTime(ticket.updatedAt)}</time>
+            </p>
           </div>
+          {startAction}
         </div>
-
-        <dl className="ticket-meta-grid">
-          <div className="meta-cell">
-            <dt>Kind</dt>
-            <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
-          </div>
-          <div className="meta-cell">
-            <dt>State</dt>
-            <dd data-testid="ticket-state">{formatTicketStatus(ticket.state.status)}</dd>
-          </div>
-          <div className="meta-cell">
-            <dt>Requester</dt>
-            <dd data-testid="ticket-requester">
-              {formatActorName(ticket.requester, organization.agents)}
-            </dd>
-          </div>
-          <div className="meta-cell">
-            <dt>Assignee</dt>
-            <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
-          </div>
-          <div className="meta-cell">
-            <dt>Current board</dt>
-            <dd data-testid="ticket-board">{manager.name}’s board</dd>
-          </div>
-          <div className="meta-cell">
-            <dt>Next actor</dt>
-            <dd data-testid="ticket-next-actor">
-              {formatActorName(ticket.nextActor, organization.agents)}
-            </dd>
-          </div>
-        </dl>
+        <ol className="ticket-relay" aria-label="Ticket handoff relay">
+          {buildRelaySteps(detail, organization.agents).map((step) => (
+            <li key={step.label}>
+              <div>
+                <strong>{step.label}</strong>
+                {step.at && (
+                  <time dateTime={step.at}>
+                    {new Date(step.at).toLocaleTimeString(undefined, {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </time>
+                )}
+              </div>
+              <span>{step.detail}</span>
+            </li>
+          ))}
+        </ol>
       </header>
-
+      {props.alerts}
       {actionError && (
         <div className="failure" role="alert">
           {actionError}
         </div>
       )}
-
-      {tabBar}
-      {tabContent}
+      <div className="ticket-workspace">
+        <div className="ticket-main">
+          {tabBar}
+          {tabContent}
+        </div>
+        <aside className="ticket-inspector" aria-label="Ticket inspector">
+          <section aria-label="Ticket details">
+            <h2>Ticket details</h2>
+            <dl className="ticket-facts">
+              <div>
+                <dt>State</dt>
+                <dd data-testid="ticket-state">{formatTicketStatus(ticket.state.status)}</dd>
+              </div>
+              <div>
+                <dt>Next actor</dt>
+                <dd data-testid="ticket-next-actor">
+                  {formatActorName(ticket.nextActor, organization.agents)}
+                </dd>
+              </div>
+              <div>
+                <dt>Assignee</dt>
+                <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
+              </div>
+              <div>
+                <dt>Requester</dt>
+                <dd data-testid="ticket-requester">
+                  {formatActorName(ticket.requester, organization.agents)}
+                </dd>
+              </div>
+              <div>
+                <dt>Kind</dt>
+                <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
+              </div>
+              <div>
+                <dt>Current board</dt>
+                <dd data-testid="ticket-board">{manager.name}’s board</dd>
+              </div>
+            </dl>
+            {dates}
+            <button
+              className="btn btn-sm"
+              type="button"
+              onClick={() => {
+                selectTab('runs');
+                tabRefs.current.runs?.focus();
+              }}
+            >
+              View run history
+            </button>
+          </section>
+          {permissions}
+        </aside>
+      </div>
     </section>
   );
 }

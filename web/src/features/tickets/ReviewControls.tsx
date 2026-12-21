@@ -22,7 +22,7 @@ export interface ReviewControlsProps {
   activeActor: Actor;
   idPrefix: string;
   reviewBusy: boolean;
-  onStartReview: (input: StartReviewInput) => Promise<LiveResult>;
+  startAction: React.ReactNode;
   onDecideReview: (input: ReviewDecisionInput) => Promise<LiveResult>;
 }
 
@@ -50,22 +50,21 @@ export function EvidenceList({ evidence }: { evidence: readonly EvidenceItem[] }
   );
 }
 
-export function ReviewControls({
+export interface StartReviewProps {
+  ticket: Ticket;
+  activeActor: Actor;
+  reviewBusy: boolean;
+  onStartReview: (input: StartReviewInput) => Promise<LiveResult>;
+}
+
+export function StartReview({
   ticket,
-  revisions,
-  publicReview,
-  organization,
   activeActor,
-  idPrefix,
   reviewBusy: busy,
   onStartReview,
-  onDecideReview,
-}: ReviewControlsProps) {
-  const [feedback, setFeedback] = useState('');
-
+}: StartReviewProps) {
   const inReview = ticket.state.status === 'in-review' ? ticket.state : null;
-  const isAuthorizedReviewer = inReview !== null && sameActor(activeActor, inReview.reviewer);
-
+  if (inReview?.reviewPhase !== 'queued' || !sameActor(activeActor, inReview.reviewer)) return null;
   async function handleStart() {
     if (!inReview || busy) return;
     await onStartReview({
@@ -76,6 +75,34 @@ export function ReviewControls({
       expectedRevisionNumber: inReview.revisionNumber,
     });
   }
+
+  return (
+    <button
+      className="btn btn-primary"
+      type="button"
+      disabled={busy}
+      onClick={() => void handleStart()}
+    >
+      Start review
+    </button>
+  );
+}
+
+export function ReviewControls({
+  ticket,
+  revisions,
+  publicReview,
+  organization,
+  activeActor,
+  idPrefix,
+  reviewBusy: busy,
+  startAction,
+  onDecideReview,
+}: ReviewControlsProps) {
+  const [feedback, setFeedback] = useState('');
+
+  const inReview = ticket.state.status === 'in-review' ? ticket.state : null;
+  const isAuthorizedReviewer = inReview !== null && sameActor(activeActor, inReview.reviewer);
 
   async function handleDecision(decision: 'approve' | 'request-changes') {
     if (!inReview || !inReview.reviewAttemptId || busy) return;
@@ -98,31 +125,23 @@ export function ReviewControls({
 
   return (
     <section className="review-section" aria-label="Submissions and review" aria-busy={busy}>
-      <h2>Submissions &amp; review</h2>
-      {publicReview && (
-        <p className="review-summary-line" data-testid="review-summary">
-          <strong>
-            {formatReviewStatusLabel(publicReview.reviewStatus, publicReview.queuePosition)}
-          </strong>
-          {' · '}Reviewer {formatActorName(publicReview.reviewer, organization.agents)}
-          {' · '}Revision {publicReview.revisionNumber}
-        </p>
-      )}
-
-      {isAuthorizedReviewer && inReview.reviewPhase === 'queued' && (
-        <div className="review-action-bar">
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={() => {
-              void handleStart();
-            }}
-          >
-            Start review
-          </button>
-        </div>
-      )}
+      <div className="ticket-review-heading">
+        <h2>
+          {isAuthorizedReviewer && inReview.reviewPhase === 'queued'
+            ? 'Revision ' + String(inReview.revisionNumber) + ' awaiting your review'
+            : 'Submissions & review'}
+        </h2>
+        {publicReview && (
+          <p className="review-summary-line" data-testid="review-summary">
+            <strong>
+              {formatReviewStatusLabel(publicReview.reviewStatus, publicReview.queuePosition)}
+            </strong>
+            {' · '}Reviewer {formatActorName(publicReview.reviewer, organization.agents)}
+            {' · '}Revision {publicReview.revisionNumber}
+          </p>
+        )}
+      </div>
+      {startAction}
 
       {isAuthorizedReviewer && inReview.reviewPhase === 'active' && (
         <div className="composer review-decision-box">
@@ -169,18 +188,35 @@ export function ReviewControls({
           {revisions.toReversed().map((rev) => (
             <li key={rev.id} className="revision-card">
               <div className="revision-card-head">
-                <strong>Revision {rev.revision}</strong>
-                <span className={rev.reviewStatus === 'active' ? 'chip chip-live' : 'chip'}>
-                  {formatReviewStatusLabel(
-                    rev.reviewStatus,
-                    rev.revision === publicReview?.revisionNumber
-                      ? publicReview.queuePosition
-                      : undefined,
-                  )}
-                </span>
+                <strong>
+                  Submitted by{' '}
+                  {formatActorName(
+                    { kind: 'agent', agentId: rev.submittedByAgentId },
+                    organization.agents,
+                  )}{' '}
+                  ·{' '}
+                  <time dateTime={rev.submittedAt}>
+                    {new Date(rev.submittedAt).toLocaleString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: 'numeric',
+                      minute: '2-digit',
+                    })}
+                  </time>
+                </strong>
+                {rev.revision !== publicReview?.revisionNumber && (
+                  <span className="chip">
+                    Revision {rev.revision} · {formatReviewStatusLabel(rev.reviewStatus)}
+                  </span>
+                )}
               </div>
               <p className="revision-result">{rev.result}</p>
-              <EvidenceList evidence={rev.evidence} />
+              {rev.evidence.length > 0 && (
+                <div className="ticket-evidence">
+                  <h4>Evidence</h4>
+                  <EvidenceList evidence={rev.evidence} />
+                </div>
+              )}
               {rev.decision?.feedback && (
                 <p className="revision-feedback">
                   <strong>

@@ -197,6 +197,15 @@ export function TicketPermission({
         <h3>Ticket permissions</h3>
         <ControlFeedback controls={controls} label="permissions" />
       </div>
+      {controls.error || controls.pending ? (
+        <p className="muted-note">Restriction unknown</p>
+      ) : !settings ? (
+        <p className="muted-note">Loading permissions…</p>
+      ) : (
+        <span className={blocked ? 'chip ticket-blocked' : 'chip'}>
+          {blocked ? 'Blocked' : 'No ticket restriction'}
+        </span>
+      )}
       {settings && (
         <>
           <div className="provider-actions">

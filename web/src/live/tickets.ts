@@ -13,10 +13,12 @@ import {
   TicketClarificationSchema,
   TicketKeySchema,
   TicketOriginSchema,
+  ChildApprovedWorkSchema,
   TicketMessageSchema,
   TicketSchema,
   WorkProgressSchema,
 } from '../features/tickets/ticket';
+import { ActivityIdSchema } from '../features/tickets/handoffs';
 import { request, AccessFailure, unconfirmedWrite } from './api';
 import { Readiness } from './start';
 
@@ -41,7 +43,13 @@ const detail = z
     blockers: z.array(TicketBlockerSchema),
     clarifications: z.array(TicketClarificationSchema),
     parent: TicketSchema.exactOptional(),
-    children: z.array(z.object({ ticket: TicketSchema, origin: TicketOriginSchema })),
+    children: z.array(
+      z.object({
+        ticket: TicketSchema,
+        origin: TicketOriginSchema,
+        approvedWork: ChildApprovedWorkSchema.exactOptional(),
+      }),
+    ),
     messages: z.array(TicketMessageSchema),
     activities: z.array(TicketActivitySchema),
   })
@@ -239,6 +247,8 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   };
 }
 
+// A retry returns the original operation receipt alongside the latest ticket.
+const reviewReceipt = detail.safeExtend({ executionAttemptId: ActivityIdSchema.exactOptional() });
 const reviewInput = z.union([StartReviewInputSchema, ReviewDecisionInputSchema]);
 type ReviewInput = z.infer<typeof reviewInput>;
 export function useReview(
@@ -250,6 +260,7 @@ export function useReview(
   const [failure, setFailure] = useState<{ storage: string; message: string }>();
   const [running, setRunning] = useState<string[]>([]);
   const busy = running.includes(storage);
+  const [startedAttempt, setStartedAttempt] = useState<string>();
   function load() {
     try {
       const raw = sessionStorage.getItem(storage);
@@ -292,10 +303,11 @@ export function useReview(
       };
       const saved = await request(
         '/api/tickets/' + key + ('decision' in input ? '/review_decide' : '/review_start'),
-        detail.refine((d) => d.ticket.key === key && d.ticket.id === input.ticketId),
+        reviewReceipt.refine((d) => d.ticket.key === key && d.ticket.id === input.ticketId),
         body,
       );
       clear();
+      if (!('decision' in input)) setStartedAttempt(saved.executionAttemptId);
       refresh(saved);
       return { status: 'saved' };
     } catch (error) {
@@ -317,6 +329,7 @@ export function useReview(
   }
   return {
     busy,
+    startedAttempt,
     pending: busy ? null : load(),
     save,
     error: failure?.storage === storage ? failure.message : null,

@@ -1,17 +1,8 @@
 import { z } from 'zod';
 import { useOwnerRead } from '../../live/ownerControls';
-import type { Ticket } from './ticket';
+import { AttachmentSchema, type Ticket } from './ticket';
 
-const Files = z.object({
-  attachments: z.array(
-    z.object({
-      id: z.uuid(),
-      name: z.string(),
-      size: z.int().nonnegative(),
-      digest: z.string().regex(/^[a-f0-9]{64}$/u),
-    }),
-  ),
-});
+const Files = z.object({ attachments: z.array(AttachmentSchema) });
 
 export function HandoffFiles({ ticket }: { ticket: Ticket }) {
   const path = '/api/tickets/' + ticket.key + '/attachments';

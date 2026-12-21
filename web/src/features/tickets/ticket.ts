@@ -458,6 +458,17 @@ export const WorkProgressSchema = z.object({
   attachmentIds: z.array(z.uuid()).max(32),
 });
 
+export const AttachmentSchema = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  size: z.int().nonnegative(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/u),
+});
+export const ChildApprovedWorkSchema = z.object({
+  result: z.string(),
+  attachments: z.array(AttachmentSchema),
+});
+
 export interface TicketDetail {
   readiness?: Readiness | null | undefined;
   progress?: z.infer<typeof WorkProgressSchema>;
@@ -474,6 +485,7 @@ export interface TicketDetail {
   children?: {
     ticket: Ticket;
     origin: TicketOrigin;
+    approvedWork?: z.infer<typeof ChildApprovedWorkSchema>;
   }[];
   escalationSource?: {
     ticket: Ticket;

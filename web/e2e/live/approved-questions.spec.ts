@@ -164,6 +164,13 @@ test('a paused review routes to the current manager and requires a new claim', a
     },
   });
   await page.goto(live.url + '/owner/tickets/NS-2');
+  await expect(page.getByRole('region', { name: 'Submissions and review' })).toContainText(
+    'Use plan A',
+  );
+  await expect(page.getByTestId('ticket-header')).not.toContainText('Use plan A');
+  await expect(page.getByRole('complementary', { name: 'Ticket inspector' })).not.toContainText(
+    'Use plan A',
+  );
   await page.getByRole('button', { name: 'Start review' }).click();
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(page.getByTestId('ticket-state')).toHaveText('Done');
