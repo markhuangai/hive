@@ -285,7 +285,7 @@ impl ServerHandler for Identity {
             });
             tools.push(tool(
                 "attachment_publish",
-                "Attach a regular file to this Work ticket using its workspace-relative path, e.g. report.md. Publish before handing off or waiting. Unattached files expire with the attempt.",
+                "Attach a regular file to this Work ticket using its workspace-relative path, e.g. report.md. Publish before handing off or waiting. Unattached files expire with the attempt. For ticket_submit copy the fields inside submissionFields to the top level, include any other required IDs in attachmentIds and add a fresh operationId UUID, result and evidence. Never submit the entire receipt.",
                 serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"path":path},"required":["operationId","path"],"additionalProperties":false}),
             ));
             tools.push(tool(
@@ -456,25 +456,37 @@ impl ServerHandler for Identity {
         .into();
         if tool_operation.route.starts_with("ticket_") {
             use crate::tickets::{self, Command, Error};
-            let command: Command = serde_json::from_value(serde_json::json!({
+            let payload = serde_json::json!({
                 (tool_operation.route.clone()): request.arguments.unwrap_or_default()
-            }))
-            .map_err(|_| {
+            });
+            let command: Command = serde_path_to_error::deserialize(&payload).map_err(|error| {
                 if tool_operation.route != "ticket_submit" {
                     return ErrorData::invalid_params("invalid-input", None);
                 }
-                // Serde errors can contain caller-provided values and field names.
+                // Only expose known top-level fields. The path and error may include private input.
+                let field = match error.path().iter().nth(1) {
+                    Some(serde_path_to_error::Segment::Map { key }) => match key.as_str() {
+                        "operationId" | "ticketKey" | "expectedAttemptId" | "result"
+                        | "evidence" | "attachmentIds" => key.as_str(),
+                        _ => "arguments",
+                    },
+                    _ => ["operationId", "ticketKey", "expectedAttemptId", "result"]
+                        .into_iter()
+                        .find(|field| payload["ticket_submit"].get(*field).is_none())
+                        .unwrap_or("arguments"),
+                };
                 crate::diagnostics::runtime_event!(
                     tool_operation,
                     tracing::Level::WARN,
                     event = "mcp.tool",
                     tool = "ticket_submit",
                     stage = "decode",
+                    subtype = field,
                     executionAttemptId = scope.map(|s| s.id.as_str()),
                     outcome = "rejected",
                     reason = "invalid-submit-input"
                 );
-                ErrorData::invalid_params(format!("invalid-input. {SUBMIT_HELP}"), None)
+                ErrorData::invalid_params(format!("invalid-input: {field}. {SUBMIT_HELP}"), None)
             })?;
             if let Some(id) = command.operation() {
                 tool_operation.parent_id = Some(tool_operation.id.clone());

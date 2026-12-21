@@ -361,10 +361,18 @@ test(
           const { attachments } = await api('tickets/NS-1/attachments');
           const receipt = attachments.find((a: { name: string }) => a.name === 'verified.txt');
           assert.ok(receipt && output.includes(receipt.id), 'required file receipt');
+          const raw = results.at(-1).output;
+          const text = typeof raw === 'string' ? raw : raw[0].text;
+          const published = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+          assert.deepEqual(published.submissionFields, {
+            ticketKey,
+            expectedAttemptId: claimId,
+            attachmentIds: [receipt.id],
+          });
           name = 'ticket_submit';
           input = {
-            ...write,
-            attachmentIds: [receipt.id],
+            ...published.submissionFields,
+            operationId: randomUUID(),
             result: 'Checked',
             evidence: [{ kind: 'note', body: 'Verified' }],
           };

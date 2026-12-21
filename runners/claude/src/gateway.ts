@@ -550,6 +550,9 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
             nativeStream(response, job, ({ usage }, terminal, safe) => {
               readOnly &&= safe;
               ended = terminal;
+              // The CLI can exit on the terminal event, before pipeline observes EOF.
+              // Count confirmed exchanges before yielding that event to the client.
+              pending--;
               confirmed = true;
               if (totals.costUsd !== null && usage.costUsd !== null)
                 totals.costUsd += usage.costUsd;
@@ -559,7 +562,6 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
             res,
             { signal },
           );
-          pending--;
         } catch (error) {
           const disconnected =
             error instanceof Error &&

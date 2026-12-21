@@ -688,3 +688,64 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
   }
   assert.deepEqual(paths, ['/v1/messages', '/v1/messages', '/v1/responses', '/v1/responses']);
 });
+
+test('clarification eligibility follows confirmed events even before transport EOF', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-clarify-'));
+  const path = join(dir.path, 'worker.sock');
+  const relay = createServer(async (req, res) => {
+    const { output } = JSON.parse((await buffer(req)).toString());
+    const event = output
+      ? {
+          type: 'response.completed',
+          response: {
+            status: 'completed',
+            usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+            output,
+          },
+        }
+      : { type: 'response.created' };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    // The native client can finish reading an event before Hive closes the HTTP response.
+    res.write('data: ' + JSON.stringify(event) + '\n\n');
+  });
+  relay.listen(path);
+  await once(relay, 'listening');
+  try {
+    for (const first of ['unconfirmed', 'exec_command', 'ticket_read']) {
+      const bridge = await gateway(
+        path,
+        { ...job, actionKind: 'clarification' },
+        new AbortController().signal,
+      );
+      try {
+        const turn = async (output?: object[]) => {
+          const response = await fetch(bridge.url + '/responses', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + bridge.apiKey },
+            body: JSON.stringify({ tools: [], output }),
+          });
+          assert.equal(response.status, 200);
+          const reader = response.body!.getReader();
+          assert.equal((await reader.read()).done, false);
+          await reader.cancel();
+        };
+        await turn(
+          first === 'unconfirmed'
+            ? undefined
+            : [{ type: 'function_call', namespace: 'mcp__hive', name: first }],
+        );
+        assert.equal(bridge.canFollowUp(), false);
+        if (first === 'unconfirmed') continue;
+        await turn([{ type: 'message' }]);
+        assert.equal(bridge.canFollowUp(), first === 'ticket_read', first);
+      } finally {
+        bridge.close();
+      }
+    }
+  } finally {
+    relay.closeAllConnections();
+    relay.close();
+  }
+});

@@ -72,6 +72,7 @@ async fn malformed_submit_explains_the_contract_without_echoing_inputs() {
     args["ticketKey"] = json!("NS-1");
     args["operationId"] = json!(Uuid::new_v4());
     for (field, value) in [
+        ("private-property", json!("private-input")),
         ("operationId", json!("private-operation")),
         ("attachmentIds", json!(["private-file"])),
         ("evidence", json!([{"kind":"link","url":"private-url"}])),
@@ -83,17 +84,39 @@ async fn malformed_submit_explains_the_contract_without_echoing_inputs() {
             .await
             .unwrap_err()
             .to_string();
+        let expected = if field == "private-property" {
+            "arguments"
+        } else {
+            field
+        };
         assert!(
-            error.contains("invalid-input") && error.contains(field),
+            error.contains(&format!("invalid-input: {expected}")),
             "{error}"
         );
         assert!(!error.contains("private-"));
+    }
+    for field in ["operationId", "ticketKey", "expectedAttemptId", "result"] {
+        let mut bad = args.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        let error = c
+            .try_mcp("Rowan", "ticket_submit", bad)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("invalid-input: {field}")),
+            "{error}"
+        );
     }
     let saved = c.mcp("Rowan", "ticket_submit", args).await;
     assert_eq!(saved["revisionNumber"], 1);
     c.service.stop();
     let logs = c.service.logs();
-    assert_eq!(logs.matches("invalid-submit-input").count(), 3);
+    assert_eq!(logs.matches("invalid-submit-input").count(), 8);
+    for field in ["arguments", "operationId", "attachmentIds", "evidence"] {
+        assert!(logs.contains(&format!(r#""subtype":"{field}""#)));
+    }
+    assert!(!logs.contains("private-property"));
     for marker in ["private-operation", "private-file", "private-url"] {
         assert!(!logs.contains(marker));
     }

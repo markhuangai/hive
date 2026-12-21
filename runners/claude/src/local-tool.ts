@@ -78,9 +78,20 @@ export async function localTool(
         result.digest !== createHash('sha256').update(data).digest('hex')
       )
         throw new RunFailure('tool-unconfirmed');
+      const published =
+        job.actionKind === 'assignment' && job.tools.includes('ticket_submit')
+          ? {
+              ...result,
+              submissionFields: {
+                ticketKey: job.ticketKey,
+                expectedAttemptId: job.claimId,
+                attachmentIds: [result.id],
+              },
+            }
+          : result;
       return {
-        content: [{ type: 'text', text: JSON.stringify(result) }],
-        structuredContent: result,
+        content: [{ type: 'text', text: JSON.stringify(published) }],
+        structuredContent: published,
       };
     }
     if (name === 'attachment_copy') {
