@@ -1064,6 +1064,10 @@ def setup(harness):
         assert after["connections"][0]["destinationRevision"] == before["connections"][0]["destinationRevision"]
         assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
+    if mode == "fetch-sequential":
+        prompt = json.loads(job["prompt"])
+        assert prompt["maxTurns"] == job["maxTurns"] == 3
+        assert "remainingTurns" in prompt["instructions"] and "ticket_submit" in prompt["instructions"]
     assert job["direct"] and job["budget"] is None and job["price"] is None
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
     worker["Authorization"] = "Bearer " + job["token"]
@@ -1095,7 +1099,7 @@ def setup(harness):
     return worker, registration, agent, body, route
 
 
-def append_once(worker, arguments):
+def worker_tool(worker, name, arguments):
     # Use the worker's actual MCP transport while the inference response is in flight.
     auth = {**headers, **worker, "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json"}
@@ -1124,8 +1128,7 @@ def append_once(worker, arguments):
                              "clientInfo": {"name": "usage-fixture", "version": "1"}}, 1)
     auth["mcp-protocol-version"] = init["protocolVersion"]
     rpc("notifications/initialized", {})
-    result = rpc("tools/call", {"name": "ticket_message_append", "arguments": arguments}, 2)
-    assert result["structuredContent"]["attemptFinished"]
+    return rpc("tools/call", {"name": name, "arguments": arguments}, 2)["structuredContent"]
 
 
 def check_web(body, route, runner):
@@ -1173,6 +1176,13 @@ def check_web(body, route, runner):
                 assert call(route, dict(body, tools=inventory), 400, runner)["error"]["message"] == "unexpected-tools"
             assert len(calls) == 1
         if mode == "fetch-sequential":
+            read = worker_tool(runner, "ticket_read", {"ticketKey": "NS-1"})
+            assert read["remainingTurns"] == 2
+            progress = {"operationId": uid(), "ticketKey": "NS-1",
+                        "expectedAttemptId": read["ticket"]["state"]["executionAttemptId"],
+                        "completed": "Gathered evidence", "next": "Write file"}
+            saved = worker_tool(runner, "ticket_progress", progress)
+            assert saved["remainingTurns"] == 2 and not saved["attemptFinished"]
             assert call(route, searching, 400, runner)["error"]["message"] == "unexpected-tools"
         if mode in ("fetch-invalid", "search-invalid", "search-mixed", "search-partial"):
             try:
@@ -1183,6 +1193,10 @@ def check_web(body, route, runner):
             assert call("/api/runtime")["attempts"][0]["usageIncomplete"]
             return
         result = call(route, summary, runner=runner)
+        if mode == "fetch-sequential":
+            replay = worker_tool(runner, "ticket_progress", progress)
+            assert replay["remainingTurns"] == 1 and replay["progress"] == saved["progress"]
+            assert worker_tool(runner, "ticket_read", {"ticketKey": "NS-1"})["remainingTurns"] == 1
         if mode == "search-client":
             assert b"web_search_tool_result_error" in result and b"unavailable" in result
             assert b"never-execute" not in result and b'"tool_use"' not in result
@@ -1223,7 +1237,7 @@ def check_commit(body, route, runner, agent, registration):
         else:
             assert started.wait(4)
         try:
-            append_once(runner, reply)
+            assert worker_tool(runner, "ticket_message_append", reply)["attemptFinished"]
             call(route, body, 401, runner)
             call("/runner/mcp", {}, 401, runner)
             if mode == "commit-revoke":
