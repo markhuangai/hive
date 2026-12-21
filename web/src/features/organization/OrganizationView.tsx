@@ -147,7 +147,7 @@ export function OrganizationView(props: OrganizationViewProps) {
     return agent.managerId ? agents.get(agent.managerId)?.name : 'Owner';
   }
   function openAgent(next: Route) {
-    if (next.kind === 'agent') {
+    if (next.kind === 'agent' || (next.kind === 'board' && next.agentId)) {
       window.history.replaceState({ focus: next.agentId, showList, expanded: [...expanded] }, '');
     }
     navigate(next);
@@ -162,7 +162,7 @@ export function OrganizationView(props: OrganizationViewProps) {
       <WorkspaceLink
         className="org-activity"
         to={{ kind: 'board', workspace, agentId: agent.id }}
-        navigate={navigate}
+        navigate={openAgent}
         title={label}
       >
         <span role="img" aria-label={label} className={count ? 'active' : 'idle'}>

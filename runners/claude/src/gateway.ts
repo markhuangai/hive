@@ -472,6 +472,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
     return !failure;
   };
   const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
+    let outstanding = false;
     try {
       if (job.harness)
         log(
@@ -522,6 +523,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         );
       }
       pending++;
+      outstanding = true;
       const response = await hive(
         socket,
         job.token,
@@ -553,6 +555,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
               // The CLI can exit on the terminal event, before pipeline observes EOF.
               // Count confirmed exchanges before yielding that event to the client.
               pending--;
+              outstanding = false;
               confirmed = true;
               if (totals.costUsd !== null && usage.costUsd !== null)
                 totals.costUsd += usage.costUsd;
@@ -643,11 +646,21 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
           return;
         }
       }
+      // A rate rejection is definitive. A transport failure may have lost a receipt.
+      if (response.statusCode === 429) {
+        pending--;
+        outstanding = false;
+      }
       res.writeHead(response.statusCode!, headers(response, ['content-type', 'retry-after']));
       await pipeline(response, res);
     } catch {
       if (!res.headersSent) json(res, 502, { reason: 'relay-unavailable' });
       else res.destroy();
+    } finally {
+      if (outstanding) {
+        pending--;
+        readOnly = false;
+      }
     }
   });
   server.listen(0, '127.0.0.1');

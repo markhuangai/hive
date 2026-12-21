@@ -200,11 +200,17 @@ export function TicketDetail(props: TicketDetailProps) {
   }
 
   function clarificationDetails(activity: TicketActivity) {
+    if (!('clarificationId' in activity)) return null;
+    const c = byClarificationId.get(activity.clarificationId);
+    if (!c) return null;
+    const label = (
+      <small className="detail-meta-note">Clarification #{clarifications.indexOf(c) + 1}</small>
+    );
+    if (activity.kind === 'ticket-clarification-advanced') return label;
     if (activity.kind === 'ticket-clarification-opened') {
-      const c = byClarificationId.get(activity.clarificationId);
-      if (!c) return null;
       return (
         <div className="history-detail">
+          {label}
           <p className="overview-body">{c.question}</p>
           {c.ownerThreadTicketKey && ownerThread(c.ownerThreadTicketKey)}
           {c.status === 'cancelled' && (
@@ -216,20 +222,17 @@ export function TicketDetail(props: TicketDetailProps) {
         </div>
       );
     }
-    if (activity.kind === 'ticket-clarification-resolved') {
-      const resolution = byClarificationId.get(activity.clarificationId)?.resolution;
-      if (!resolution) return null;
-      return (
-        <div className="history-detail">
-          <p className="overview-body">{resolution.decision}</p>
-          <small className="detail-meta-note">
-            {formatActorName(resolution.decidedBy, organization.agents)} ·{' '}
-            {resolution.sourceDecision}
-          </small>
-        </div>
-      );
-    }
-    return null;
+    const resolution = c.resolution;
+    if (!resolution) return null;
+    return (
+      <div className="history-detail">
+        {label}
+        <p className="overview-body">{resolution.decision}</p>
+        <small className="detail-meta-note">
+          {formatActorName(resolution.decidedBy, organization.agents)} · {resolution.sourceDecision}
+        </small>
+      </div>
+    );
   }
 
   useEffect(() => {

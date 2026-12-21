@@ -515,7 +515,7 @@ impl Scope {
         self.check_state(db, None).await
     }
 
-    // Only an already dispatched portable exchange can finish accounting after its
+    // Only an already admitted portable exchange can finish accounting after its
     // ticket action released the claim. The attempt token stays invalid for all APIs.
     pub(crate) async fn check_receipt(
         &self,

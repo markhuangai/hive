@@ -65,3 +65,45 @@ test('an authority decision follows the reporting line and the stored owner repl
       .parse(read.clarifications)[0],
   ).toMatchObject({ id: clarificationId, resolution: { sourceDecision: 'Owner reply via NS-2' } });
 });
+
+test('History connects answers to clarifications resolved out of order', async ({ page, live }) => {
+  const c = await company(page, live);
+  await c.handoff('Rowan', 'Maya');
+  await c.handoff('Maya', 'Ben');
+  const key = 'NS-1';
+  const { executionAttemptId } = await c.act('Ben', 'claim', key);
+  const ask = (routeKind: string, question: string) =>
+    c.act('Ben', 'clarify', key, {
+      expectedAttemptId: executionAttemptId,
+      routeKind,
+      blocking: false,
+      question,
+    });
+  const discount = await ask('escalation', 'Allow discount?');
+  const prepay = await ask('brief', 'Require prepayment?');
+  const direct = async (who: 'Rowan' | 'Maya', clarificationId: unknown, decision?: string) => {
+    const claim = await c.act(who, 'clarification_claim', key, { clarificationId });
+    await c.act(who, 'direction', key, {
+      clarificationId,
+      expectedAttemptId: claim.executionAttemptId,
+      ...(decision ? { action: 'resolve', decision } : { action: 'escalate-manager' }),
+    });
+  };
+  await direct('Maya', discount.clarificationId);
+  await direct('Maya', prepay.clarificationId, 'No');
+  await direct('Rowan', discount.clarificationId, 'Yes');
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
+  const events = page.locator('.history-item');
+  for (const text of ['Allow discount?', 'Yes']) {
+    await expect(events.filter({ has: page.getByText(text, { exact: true }) })).toContainText(
+      'Clarification #1',
+    );
+  }
+  await expect(events.filter({ hasText: 'escalated' })).toContainText('Clarification #1');
+  for (const text of ['Require prepayment?', 'No']) {
+    await expect(events.filter({ has: page.getByText(text, { exact: true }) })).toContainText(
+      'Clarification #2',
+    );
+  }
+});

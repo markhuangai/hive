@@ -695,7 +695,12 @@ test('clarification eligibility follows confirmed events even before transport E
   await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-clarify-'));
   const path = join(dir.path, 'worker.sock');
   const relay = createServer(async (req, res) => {
-    const { output } = JSON.parse((await buffer(req)).toString());
+    const { output, refusal } = JSON.parse((await buffer(req)).toString());
+    if (refusal === 'disconnect') return req.socket.destroy();
+    if (refusal === 'rate-limit') {
+      res.writeHead(429, { 'retry-after': '1' }).end();
+      return;
+    }
     const event = output
       ? {
           type: 'response.completed',
@@ -713,7 +718,13 @@ test('clarification eligibility follows confirmed events even before transport E
   relay.listen(path);
   await once(relay, 'listening');
   try {
-    for (const first of ['unconfirmed', 'exec_command', 'ticket_read']) {
+    for (const first of [
+      'unconfirmed',
+      'exec_command',
+      'ticket_read',
+      'disconnect',
+      'rate-limit',
+    ]) {
       const bridge = await gateway(
         path,
         { ...job, actionKind: 'clarification' },
@@ -731,6 +742,19 @@ test('clarification eligibility follows confirmed events even before transport E
           assert.equal((await reader.read()).done, false);
           await reader.cancel();
         };
+        if (first === 'disconnect' || first === 'rate-limit') {
+          const response = await fetch(bridge.url + '/responses', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + bridge.apiKey },
+            body: JSON.stringify({ tools: [], refusal: first }),
+          });
+          await response.text();
+          assert.equal(response.status, first === 'disconnect' ? 502 : 429);
+          assert.equal(bridge.canFollowUp(), false);
+          await turn([{ type: 'message' }]);
+          assert.equal(bridge.canFollowUp(), first === 'rate-limit', first);
+          continue;
+        }
         await turn(
           first === 'unconfirmed'
             ? undefined

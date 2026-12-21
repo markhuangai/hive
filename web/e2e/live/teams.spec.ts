@@ -307,6 +307,12 @@ test('Scale drains racing claims and preserves ready order', async ({ page, live
   await badge.click();
   await expect(page.getByText(/Scale 1 · 2 occupied slots · draining/)).toBeVisible();
   await expect(page.getByRole('article').filter({ hasText: 'NS-3' })).toContainText('Next ·');
+  await page.goBack();
+  await expect(page.getByRole('button', { name: 'Reporting lines' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(badge).toBeVisible();
 });
 
 test('phone and keyboard can reach all five columns, preview, full ticket and return to chat', async ({
