@@ -21,7 +21,7 @@ type Step = {
   delayMs?: number;
   tool?: string;
   resolveLinkedReply?: LinkedReplyFixture;
-  questionRoute?: { recipientId: string | null; followUp?: boolean };
+  questionRoute?: { recipientId: string | null; followUp?: boolean; resolvedBy?: string };
   input?: unknown;
   text?: string;
   status?: number;
@@ -326,8 +326,14 @@ const server = createServer(
             'expectedMessageCount',
             'context',
           ].every((term) => instructions.includes(term))) &&
+        (!expected.resolvedBy ||
+          (job.ticket.latestResolution?.decidedBy?.kind === 'agent' &&
+            job.ticket.latestResolution.decidedBy.agentId === expected.resolvedBy &&
+            instructions.includes('latestResolution.decidedBy') &&
+            instructions.includes('owner'))) &&
         (job.actionKind !== 'clarification' ||
           (instructions.includes('ticket_direction') &&
+            instructions.includes('releases this blocker') &&
             hiveTools.sort().join(',') === 'ticket_direction,ticket_read')) &&
         Boolean(job.clarificationFollowUp) === !!expected.followUp;
       if (!valid) current = { status: 422 };

@@ -1060,7 +1060,10 @@ remoteTest(
       expect.arrayContaining([
         expect.objectContaining({
           id: clarificationId,
-          resolution: expect.objectContaining({ sourceMessageId: firstSource }),
+          resolution: expect.objectContaining({
+            sourceMessageId: firstSource,
+            decidedBy: { kind: 'owner' },
+          }),
         }),
       ]),
     );

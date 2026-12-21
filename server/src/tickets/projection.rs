@@ -646,10 +646,22 @@ pub(super) fn history(detail: &mut Value, page: u32) {
         detail["latestReviewFeedback"] = feedback.clone();
     }
     if let Some(clarifications) = detail["clarifications"].as_array() {
-        detail["latestResolution"] = clarifications
-            .iter()
-            .rev()
-            .find_map(|item| item.get("resolution"))
+        // Questions can be answered out of order. Activity position orders decisions
+        // even when their timestamps coincide or they fall outside this page.
+        detail["latestResolution"] = detail["activities"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item["kind"] == "ticket-clarification-resolved")
+            })
+            .and_then(|event| {
+                clarifications
+                    .iter()
+                    .find(|c| c["id"] == event["clarificationId"])
+            })
+            .and_then(|item| item.get("resolution"))
             .cloned()
             .unwrap_or(Value::Null);
     }

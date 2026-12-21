@@ -522,7 +522,18 @@ async fn clarification_route_survives_paging_and_a_silent_turn_with_one_delivery
 #[tokio::test]
 async fn clarification_route_names_the_current_report_for_the_manager() {
     let mut c = finance_question().await;
-    let steps = json!([{"questionRoute":{"recipientId":c.ids["Ben"]},
+    let question = escalate_route(&c).await;
+    let id = &question["clarificationId"];
+    let step = c
+        .act(
+            "Rowan",
+            "FIN-1",
+            "clarification_claim",
+            json!({"clarificationId":id}),
+        )
+        .await;
+    c.act("Rowan","FIN-1","direction",json!({"clarificationId":id,"expectedAttemptId":step["executionAttemptId"],"action":"resolve","decision":"Delegate to the requested reporter."})).await;
+    let steps = json!([{"questionRoute":{"recipientId":c.ids["Ben"],"resolvedBy":c.ids["Rowan"]},
       "tool":"ticket_delegate","input":{"ticketKey":"$ticketKey","recipientId":"$questionRecipientId",
        "operationId":"$operationId","expectedAttemptId":"$claimId","expectedRevision":"$orgRevision",
        "expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount",

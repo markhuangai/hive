@@ -343,6 +343,9 @@ pub async fn reserve(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
+            if prompt["ticket"]["latestResolution"].is_object() {
+                instructions.push_str(" Attribute the last direction using ticket.latestResolution.decidedBy. Only kind owner records an owner decision. An agent decision, including one from Root, is not an owner reply. Check the current open blockers separately.");
+            }
             if tools.contains(&"ticket_progress") {
                 instructions.push_str(" maxTurns limits provider requests for this attempt. Each model continuation after a tool costs another turn. Validate files before publishing and reserve separate turns for attachment_publish and ticket_submit. A complete current brief or approved answer does not require a redundant read or progress update.");
                 if binding.budget.is_none() {
@@ -351,7 +354,7 @@ pub async fn reserve(
                 instructions.push_str(" A hold is not completed Work. ticket_progress records a blocker but does not end the turn. If a manager decision is needed, ask on this ticket with ticket_clarify, routeKind escalation, blocking true and expectedAttemptId from claimId. Stop after the blocking request commits. ticket_submit needs confirmed files for all requiredFiles on the current claim, including after resumption. An attachment-unconfirmed rejection leaves the claim active.");
             }
             if action.kind == "clarification" {
-                instructions.push_str(" Decide the direction on the existing ticket with ticket_direction using actionId as clarificationId. Resolve within your authority with a nonblank decision or escalate when needed. Text alone cannot release the wait. You advise the assignee and cannot make their handoff.");
+                instructions.push_str(" Decide the direction on the existing ticket with ticket_direction using actionId as clarificationId. Resolving a blocking clarification releases this blocker and can immediately resume work. Resolve with an actionable nonblank decision within your authority. If work must stay blocked pending a higher decision, escalate instead. Text alone cannot release the wait. You advise the assignee and cannot make their handoff.");
             }
             if matches!(action.kind.as_str(), "assignment" | "clarification")
                 && let Some(agent) = recipient
