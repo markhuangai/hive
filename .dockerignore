@@ -6,6 +6,10 @@ web/**
 !web/*.config.ts
 !web/tsconfig*.json
 !web/index.html
+!web/review/
+!web/review/*.tsx
+!web/review/*.ts
+!web/review/*.css
 !web/src/
 !web/src/**
 !web/e2e/

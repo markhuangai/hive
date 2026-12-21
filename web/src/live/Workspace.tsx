@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, type RefObject } from 'react';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { ProviderSettings } from '../features/organization/ProviderSettings';
@@ -23,10 +23,13 @@ import { AgentAccess } from './AgentAccess';
 import { ToolPermissions } from '../features/agents/ToolPermissions';
 import { useRunnerInventory } from './runners';
 
+const RoomPreview =
+  import.meta.env.MODE === 'rooms' ? lazy(() => import('../../review/EmbeddedRooms')) : null;
 const destinations = [
   ['board', 'Board', 'M3 4h18v16H3zM9 4v16m6-16v16'],
   ['teams', 'Teams', 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4'],
   ['agents', 'Agents', 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 6 0 0 1 16 0'],
+  ...(RoomPreview ? [['rooms', 'Rooms', 'M4 4h16v12H10l-5 4v-4H4zM8 9h8M8 12h5'] as const] : []),
   ['reviews', 'Reviews', 'M8 5H4v16h16V5h-4M8 3h8v4H8zm0 11 3 3 5-6'],
   ['settings', 'Settings', 'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zm6 10h4v4h-4z'],
 ] as const;
@@ -49,7 +52,7 @@ export function LiveWorkspace({
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [route, setRoute] = useState<Route>(() =>
-    parseRoute(window.location.pathname, window.location.search),
+    parseRoute(window.location.pathname, window.location.search, !!RoomPreview),
   );
   const workers = useRunnerInventory(route.kind === 'agent' && !!company);
 
@@ -84,7 +87,7 @@ export function LiveWorkspace({
   useEffect(() => {
     const pop = () => {
       setFocus(null);
-      setRoute(parseRoute(window.location.pathname, window.location.search));
+      setRoute(parseRoute(window.location.pathname, window.location.search, !!RoomPreview));
     };
     window.addEventListener('popstate', pop);
     return () => {
@@ -221,73 +224,79 @@ export function LiveWorkspace({
         {navigation}
       </dialog>
       <div className="sheet-wrap">
-        <main className="sheet main-detail">
-          {route.kind === 'settings' ? (
-            <>
-              <ProviderSettings organization={organization} />
-              <RemoteRunners />
-            </>
-          ) : route.kind === 'reviews' ? (
-            <section>
-              <div className="sheet-header">
-                <h1>Reviews</h1>
-              </div>
-              <OwnerReviews navigate={navigate} />
-            </section>
-          ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
-            <OrganizationView
-              key={formatRoute(route)}
-              store={store}
-              route={route}
-              organization={organization}
-              agentPanel={(agent) => (
-                <>
-                  <ProviderSettings
-                    organization={organization}
-                    agent={agent}
-                    protocolAvailability={workers.data?.protocolAvailability}
-                    inventoryFailed={workers.failed}
-                  />
-                  <ToolPermissions
-                    companyId={organization.companyId}
-                    agentId={agent.id}
-                    runners={workers.data?.runners}
-                    inventoryFailed={workers.failed}
-                  />
-                  <AgentAccess agentId={agent.id} />
-                </>
-              )}
-              actor={{ kind: 'owner' }}
-              navigate={navigate}
-              onSaved={(updated) => {
-                setSnapshot((current) =>
-                  current &&
-                  current.organization.companyId === updated.companyId &&
-                  current.organization.orgRevision <= updated.orgRevision
-                    ? { ...current, organization: updated }
-                    : current,
-                );
-              }}
-            />
-          ) : board && manager ? (
-            <RootTickets
-              key={
-                ownerId +
-                company.id +
-                board.id +
-                (route.kind === 'board' ? (route.agentId ?? '') : '')
-              }
-              selectedBoard={board}
-              delivery={delivery}
-              workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
-              organization={organization}
-              route={route}
-              navigate={navigate}
-            />
-          ) : (
-            <h1>The selected board is unavailable.</h1>
-          )}
-        </main>
+        {route.kind === 'rooms' && RoomPreview ? (
+          <Suspense fallback={<p role="status">Loading rooms…</p>}>
+            <RoomPreview key={company.id} companyId={company.id} />
+          </Suspense>
+        ) : (
+          <main className="sheet main-detail">
+            {route.kind === 'settings' ? (
+              <>
+                <ProviderSettings organization={organization} />
+                <RemoteRunners />
+              </>
+            ) : route.kind === 'reviews' ? (
+              <section>
+                <div className="sheet-header">
+                  <h1>Reviews</h1>
+                </div>
+                <OwnerReviews navigate={navigate} />
+              </section>
+            ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
+              <OrganizationView
+                key={formatRoute(route)}
+                store={store}
+                route={route}
+                organization={organization}
+                agentPanel={(agent) => (
+                  <>
+                    <ProviderSettings
+                      organization={organization}
+                      agent={agent}
+                      protocolAvailability={workers.data?.protocolAvailability}
+                      inventoryFailed={workers.failed}
+                    />
+                    <ToolPermissions
+                      companyId={organization.companyId}
+                      agentId={agent.id}
+                      runners={workers.data?.runners}
+                      inventoryFailed={workers.failed}
+                    />
+                    <AgentAccess agentId={agent.id} />
+                  </>
+                )}
+                actor={{ kind: 'owner' }}
+                navigate={navigate}
+                onSaved={(updated) => {
+                  setSnapshot((current) =>
+                    current &&
+                    current.organization.companyId === updated.companyId &&
+                    current.organization.orgRevision <= updated.orgRevision
+                      ? { ...current, organization: updated }
+                      : current,
+                  );
+                }}
+              />
+            ) : board && manager ? (
+              <RootTickets
+                key={
+                  ownerId +
+                  company.id +
+                  board.id +
+                  (route.kind === 'board' ? (route.agentId ?? '') : '')
+                }
+                selectedBoard={board}
+                delivery={delivery}
+                workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
+                organization={organization}
+                route={route}
+                navigate={navigate}
+              />
+            ) : (
+              <h1>The selected board is unavailable.</h1>
+            )}
+          </main>
+        )}
       </div>
     </div>
   );

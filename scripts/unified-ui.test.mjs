@@ -13,6 +13,7 @@ test('the release contains only the embedded owner entry and no simulator', () =
   assert.doesNotMatch(read('web/playwright.config.ts'), /npm run preview/);
   const modules = JSON.parse(read('web/.vite/modules.json'));
   assert.ok(modules.some((id) => id.endsWith('/src/live/main.tsx')));
+  assert.ok(!modules.some((id) => id.includes('/web/review/')), 'local room rehearsal leaked into the owner build');
   assert.doesNotMatch(modules.join('\n'), /\/(?:idb|fake-indexeddb)\/|ActorSwitcher|\/src\/(?:App\.tsx|workspace\/(?:database|sample|store)\.ts)/);
   const dist = new URL('../web/dist/', import.meta.url);
   assert.deepEqual(readdirSync(dist).filter((name) => name.endsWith('.html')), ['index.html']);

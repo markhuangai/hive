@@ -18,6 +18,7 @@ function attemptTarget(search: string) {
 
 export type Route =
   | { kind: 'board'; workspace: WorkspaceKind; agentId?: string }
+  | { kind: 'rooms'; workspace: WorkspaceKind }
   | { kind: 'reviews'; workspace: WorkspaceKind }
   | { kind: 'settings'; workspace: WorkspaceKind }
   | { kind: 'teams'; workspace: WorkspaceKind }
@@ -34,7 +35,7 @@ function decodeSegment(segment: string): string {
   }
 }
 
-export function parseRoute(pathname: string, search = ''): Route {
+export function parseRoute(pathname: string, search = '', roomsEnabled = false): Route {
   let end = pathname.length;
   while (end > 0 && pathname[end - 1] === '/') end -= 1;
   const normalized = pathname.slice(0, end) || '/';
@@ -67,11 +68,14 @@ export function parseRoute(pathname: string, search = ''): Route {
       ...(attempt === undefined ? {} : { attempt }),
     };
   }
+  if (roomsEnabled && normalized === '/' && new URLSearchParams(search).get('view') === 'rooms')
+    return { kind: 'rooms', workspace: 'owner' };
   const agentId = normalized === '/' ? new URLSearchParams(search).get('agentId') : null;
   return { kind: 'board', workspace: 'owner', ...(agentId ? { agentId } : {}) };
 }
 
 export function formatRoute(route: Route): string {
+  if (route.kind === 'rooms') return '/?view=rooms';
   if (route.kind === 'board') {
     return route.agentId ? '/?agentId=' + encodeURIComponent(route.agentId) : '/';
   }
