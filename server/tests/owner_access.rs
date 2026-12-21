@@ -1006,6 +1006,23 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
                 .is_some_and(|d| d.contains("orgRevision"))
         );
     }
+    let submit = tools.iter().find(|t| t.name == "ticket_submit").unwrap();
+    let help = submit.description.as_deref().unwrap();
+    for field in [
+        "requiredFiles",
+        "current claim",
+        "attachmentIds",
+        "attachment-unconfirmed",
+        "ticket_progress",
+        "ticket_clarify",
+        "escalation",
+        "blocking",
+    ] {
+        assert!(
+            help.contains(field),
+            "Missing blocked work guidance for {field}"
+        );
+    }
     let direction = tools.iter().find(|t| t.name == "ticket_direction").unwrap();
     let help = direction.description.as_deref().unwrap();
     for field in ["actionId", "claimId", "decision", "linkedOwnerReply"] {

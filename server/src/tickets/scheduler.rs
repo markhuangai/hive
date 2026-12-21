@@ -342,6 +342,9 @@ pub async fn reserve(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
+            if tools.contains(&"ticket_progress") {
+                instructions.push_str(" A hold is not completed Work. ticket_progress records a blocker but does not end the turn. If a manager decision is needed, ask on this ticket with ticket_clarify, routeKind escalation, blocking true and expectedAttemptId from claimId. Stop after the blocking request commits. ticket_submit needs confirmed files for all requiredFiles on the current claim, including after resumption. An attachment-unconfirmed rejection leaves the claim active.");
+            }
             if action.kind == "clarification" {
                 instructions.push_str(" Decide the direction on the existing ticket with ticket_direction using actionId as clarificationId. Resolve within your authority with a nonblank decision or escalate when needed. Text alone cannot release the wait. You advise the assignee and cannot make their handoff.");
             }

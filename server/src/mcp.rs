@@ -115,7 +115,7 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Submit>(
                 "ticket_submit",
-                "Submit the active result with supporting evidence",
+                "Submit completed work or an answer with supporting evidence. For Work, include in attachmentIds a confirmed attachment_publish receipt for each requiredFiles name from the current claim, even after a wait. A hold is not a submission. After attachment-unconfirmed the claim stays active. Check the files before submitting. Save progress with ticket_progress or request a manager decision with ticket_clarify (routeKind escalation, blocking true) when needed.",
             ),
             typed_tool::<crate::tickets::Direction>(
                 "ticket_direction",

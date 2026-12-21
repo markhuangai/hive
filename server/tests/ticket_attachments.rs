@@ -402,6 +402,28 @@ async fn delegated_output_requires_a_confirmed_file_before_review() {
         c.get("Owner", "NS-1").await["ticket"]["state"],
         claim["ticket"]["state"]
     );
+    let request = c
+        .act(
+            "Maya",
+            "NS-1",
+            "clarify",
+            json!({
+                "expectedAttemptId":claim["executionAttemptId"], "routeKind":"escalation",
+                "question":"The quote cannot be verified. How should we proceed?", "blocking":true
+            }),
+        )
+        .await;
+    let manager = c
+        .act(
+            "Rowan",
+            "NS-1",
+            "clarification_claim",
+            json!({
+                "clarificationId":request["clarificationId"]
+            }),
+        )
+        .await;
+    assert!(manager["executionAttemptId"].is_string());
 }
 
 #[tokio::test]
