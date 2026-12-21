@@ -773,3 +773,30 @@ test('clarification eligibility follows confirmed events even before transport E
     relay.close();
   }
 });
+
+test('optional clarification refusal preserves the first turn while mandatory decisions fail', async () => {
+  const { createServer } = await import('node:http');
+  const { decision } = await import('../src/hive.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-admit-'));
+  const path = join(dir.path, 'worker.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(403).end();
+  });
+  const signal = new AbortController().signal;
+  relay.listen(path);
+  await once(relay, 'listening');
+  try {
+    await assert.rejects(decision(path, job, signal, 'launch'), /launch-denied/);
+    assert.deepEqual(await decision(path, job, signal, 'clarification'), { ok: false });
+  } finally {
+    relay.close();
+    await once(relay, 'close');
+  }
+  await assert.rejects(decision(path, job, signal, 'authorize'), /authorize-unconfirmed/);
+  assert.deepEqual(await decision(path, job, signal, 'clarification'), { ok: false });
+  await assert.rejects(
+    decision(path, job, AbortSignal.abort(), 'clarification'),
+    /clarification-unconfirmed/,
+  );
+});

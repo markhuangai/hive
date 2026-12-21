@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { decision } from '../src/hive.ts';
 import { createSession, probe, runCli } from '../src/session.ts';
 import { readFile } from 'node:fs/promises';
 const completed = new Set();
@@ -141,6 +142,14 @@ try {
         });
         // A grant withdrawn while replacing scratch must prevent a second process.
         const previous = { kind: 'result', reason: 'cli-completed' };
+        const socket = fresh.root + '/decision.sock';
+        const relay = createServer((req, res) => {
+          req.resume();
+          if (harness === 'claude') req.socket.destroy();
+          else res.writeHead(403).end();
+        });
+        relay.listen(socket);
+        await once(relay, 'listening');
         let checks = 0;
         try {
           const outcome = await runCli(
@@ -160,13 +169,20 @@ try {
                 const config = harness === 'codex' ? 'config.toml' : 'mcp.json';
                 await readFile(fresh.root + '/config/' + config);
                 checks++;
-                return false;
+                const response = await decision(
+                  socket,
+                  { token: randomUUID(), attemptId: randomUUID() },
+                  AbortSignal.timeout(5000),
+                  'clarification',
+                );
+                return response.ok === true;
               },
             },
           );
           assert.equal(checks, 1, 'check the grant after preparing fresh CLI configuration');
           assert.equal(outcome, previous);
         } finally {
+          relay.close();
           await fresh.cleanup();
           assert.equal(fresh.reapedCount, 0, 'denial must prevent process launch');
         }

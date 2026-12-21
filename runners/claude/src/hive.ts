@@ -44,9 +44,9 @@ export async function decision(
   action: 'launch' | 'authorize' | 'clarification',
   followUp?: boolean,
 ) {
-  let response;
+  let failure = action + '-denied';
   try {
-    response = await hive(
+    const response = await hive(
       socket,
       job.token,
       AbortSignal.any([signal, AbortSignal.timeout(5000)]),
@@ -63,7 +63,9 @@ export async function decision(
     if (response.statusCode === 200) return await parse(response);
     response.destroy();
   } catch {
-    throw new RunFailure(action + '-unconfirmed');
+    failure = action + '-unconfirmed';
   }
-  throw new RunFailure(action + '-denied');
+  // Only the reminder is optional. Keep the first turn and its confirmed usage.
+  if (action === 'clarification' && !signal.aborted) return { ok: false };
+  throw new RunFailure(failure);
 }
