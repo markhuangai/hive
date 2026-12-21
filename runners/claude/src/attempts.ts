@@ -59,7 +59,10 @@ export function attempts(socket: string, capacity: number) {
   }
   function status(attemptId: string, after = 0) {
     const job = jobs.get(attemptId);
-    return { status: job?.status ?? 'unknown', events: job?.events.slice(after) ?? [] };
+    return {
+      status: job?.status ?? 'unknown',
+      events: job?.events.slice(after) ?? [],
+    };
   }
   async function run(
     input: Start,
@@ -98,7 +101,7 @@ export function attempts(socket: string, capacity: number) {
       if (!admission.success) throw new RunFailure('launch-unconfirmed');
       signal.throwIfAborted();
       if (!session) throw new RunFailure('invalid-assignment');
-      const bridge = await gateway(socket, input, signal, session);
+      let bridge = await gateway(socket, input, signal, session);
       try {
         const client = new Client({ name: 'hive', version: '1' });
         try {
@@ -122,7 +125,42 @@ export function attempts(socket: string, capacity: number) {
           await client.close();
         }
         log('info', 'runner.mcp', { outcome: 'ready', activeCount: input.tools.length }, input);
-        const outcome = await runCli(session, input, bridge, signal, admission.data.environment);
+        let outcome = await runCli(session, input, bridge, signal, admission.data.environment);
+        if (bridge.canFollowUp()) {
+          const prompt = JSON.parse(input.prompt);
+          if (!prompt.linkedOwnerReply) {
+            // The first process and descendants have exited cleanly. Never reuse
+            // writable CLI state. The attempt, timer, slot and provider ledger stay live.
+            const totals = bridge.totals;
+            bridge.close();
+            quarantine = 'cleanup-failed';
+            await session.cleanup();
+            quarantine = 'scratch-unverified';
+            session = await createSession(physicalSlot);
+            quarantine = undefined;
+            signal.throwIfAborted();
+            bridge = await gateway(socket, input, signal, session);
+            Object.assign(bridge.totals, totals);
+            prompt.clarificationFollowUp =
+              'Your previous turn ended without a committed direction. Finish this same clarification with ticket_direction. Decide whether to resolve or escalate within your authority. Do not repeat external work or invent an owner decision.';
+            outcome = await runCli(
+              session,
+              { ...input, prompt: JSON.stringify(prompt) },
+              bridge,
+              signal,
+              admission.data.environment,
+              {
+                previous: outcome,
+                admit: async () => {
+                  const response = await decision(socket, input, signal, 'clarification');
+                  if (!z.object({ ok: z.literal(true) }).safeParse(response).success) return false;
+                  log('info', 'runner.followup', { outcome: 'admitted' }, input);
+                  return true;
+                },
+              },
+            );
+          }
+        }
         const failure = bridge.failure();
         result = failure
           ? { kind: 'failure', reason: failure, usage: bridge.totals }

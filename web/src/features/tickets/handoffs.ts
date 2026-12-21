@@ -249,6 +249,16 @@ export type TicketClarification = z.infer<typeof TicketClarificationSchema>;
 export const TicketBlockerSchema = z.discriminatedUnion('kind', [
   z.object({
     id: BlockerIdSchema,
+    kind: z.literal('child'),
+    companyId: CompanyIdSchema,
+    ticketId: TicketIdSchema,
+    childTicketKey: TicketKeySchema,
+    status: z.enum(['open', 'resolved']),
+    createdAt: z.iso.datetime(),
+    resolvedAt: z.iso.datetime().optional(),
+  }),
+  z.object({
+    id: BlockerIdSchema,
     kind: z.literal('question'),
     companyId: CompanyIdSchema,
     ticketId: TicketIdSchema,

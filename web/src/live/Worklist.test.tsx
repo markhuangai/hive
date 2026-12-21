@@ -4,7 +4,8 @@ import { render } from 'vitest-browser-react';
 import { newAgentId } from '../features/agents/agent';
 import { newCompanyId } from '../features/organization/company';
 import { newBoardId } from '../features/tickets/board';
-import { Worklist } from './Worklist';
+import { TicketCard } from '../features/tickets/TicketCard';
+import { useAgentWork } from './agentWork';
 
 test('show the authoritative next action and diagnose it without duplicate Manual controls', async () => {
   const agentId = newAgentId(),
@@ -81,20 +82,37 @@ test('show the authoritative next action and diagnose it without duplicate Manua
       : Promise.reject(new Error('Unexpected request')),
   );
   try {
-    const view = await render(<Worklist agentId={agentId} navigate={() => {}} />);
-    const next = page.getByRole('region', { name: 'Next', exact: true });
-    const manual = page.getByRole('region', { name: 'Manual starts', exact: true });
-    await expect.element(next.getByRole('link', { name: 'NS-2', exact: true })).toBeVisible();
+    function BoardCards() {
+      const work = useAgentWork(agentId);
+      return (
+        <>
+          {work.tickets.map((ticket) => (
+            <TicketCard
+              key={ticket.id}
+              ticket={ticket}
+              agents={[]}
+              workspaceKind="owner"
+              selected={false}
+              onOpenTicket={() => {}}
+              onSelectTicket={() => {}}
+            >
+              {work.actions(ticket)}
+            </TicketCard>
+          ))}
+        </>
+      );
+    }
+    const view = await render(<BoardCards />);
+    const next = page.getByRole('article').filter({ hasText: 'NS-2' });
+    await expect.element(next.getByText('Next ·')).toBeVisible();
     await expect
       .element(next.getByText(/Connect the runner assigned to this agent/u))
       .toBeVisible();
     await expect.element(next.getByRole('button', { name: /^Start/u })).not.toBeInTheDocument();
     await expect
-      .element(manual.getByRole('link', { name: 'NS-2', exact: true }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(manual.getByRole('button', { name: 'Start NS-1', exact: true }))
+      .element(page.getByRole('button', { name: 'Start NS-1', exact: true }))
       .toBeEnabled();
+    expect(page.getByRole('article').elements()).toHaveLength(2);
     await view.unmount();
   } finally {
     fetch.mockRestore();

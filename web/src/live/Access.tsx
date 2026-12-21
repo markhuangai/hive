@@ -67,6 +67,7 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
   const menu = useRef<HTMLDialogElement>(null);
   const account = useRef<HTMLDetailsElement>(null);
   const revision = useRef(0);
+  const setupRevision = useRef(0);
   const [, updatePending] = useState(0);
 
   useEffect(() => {
@@ -81,12 +82,23 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
 
   const refresh = useCallback(async (settle = false) => {
     const current = ++revision.current;
+    const setupAtStart = setupRevision.current;
     const pending = unconfirmedWrite();
     try {
       const next = await readSession();
       let active = next.status === 'authenticated' ? await readCredential() : null;
       if (revision.current !== current) return;
-      setSession(next);
+      // Setup can finish while the credential read is in flight. Keep its newer company.
+      const setupCompleted = setupAtStart !== setupRevision.current;
+      setSession((previous) =>
+        setupCompleted &&
+        next.status === 'authenticated' &&
+        !next.company &&
+        previous?.status === 'authenticated' &&
+        previous.ownerId === next.ownerId
+          ? previous
+          : next,
+      );
       if (settle && pending && pendingMintOperation() === pending) {
         if (next.status !== 'authenticated')
           throw new AccessFailure('reconciliation-sign-in-required', true);
@@ -405,8 +417,11 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
               ownerId={owner.ownerId}
               company={owner.company}
               onCompany={(company) => {
+                setupRevision.current += 1;
                 setSession((current) =>
-                  current?.status === 'authenticated' ? { ...current, company } : current,
+                  current?.status === 'authenticated' && current.ownerId === owner.ownerId
+                    ? { ...current, company }
+                    : current,
                 );
               }}
             />

@@ -74,7 +74,13 @@ test('two independent waits release in order and only the approved answer resume
   await page.goto(live.url + '/owner/teams');
   await page.getByRole('button', { name: 'Reporting lines' }).click();
   const ada = page.getByRole('group', { name: 'Ada', exact: true });
-  await expect(ada).toContainText('Avery next · +1 more');
+  const badge = ada.getByRole('link', { name: /No active tickets/ });
+  await expect(badge).toHaveText('zzz');
+  await badge.click();
+  await page.getByRole('link', { name: 'NS-1', exact: true }).click();
+  await expect(
+    page.getByRole('region', { name: 'Waiting on blockers' }).getByRole('listitem'),
+  ).toHaveCount(2);
   const claim = await c.act('Avery', 'clarification_claim', 'NS-1', {
     clarificationId: ask.clarificationId,
   });
@@ -88,9 +94,11 @@ test('two independent waits release in order and only the approved answer resume
     decision: 'Today',
   });
   await c.act('Avery', 'dispatch', 'NS-1', { assistanceRequestId: q.assistanceRequestId });
-  await page.getByRole('button', { name: 'Refresh status' }).click();
-  await expect(ada).toContainText('Question FIN-1');
-  await expect(ada).toContainText('Maya next');
+  await page.getByRole('button', { name: 'Refresh tickets' }).click();
+  const waits = page.getByRole('region', { name: 'Waiting on blockers' });
+  await expect(waits.getByRole('listitem')).toHaveCount(1);
+  await expect(waits.getByRole('link', { name: 'Blocking Question FIN-1' })).toBeVisible();
+  await expect(waits).toContainText('Receiving manager: Maya');
   await c.post('tickets', { body: 'Later request' });
   await c.handoff('Rowan', 'Avery', 'NS-2');
   await c.handoff('Avery', 'Ada', 'NS-2');

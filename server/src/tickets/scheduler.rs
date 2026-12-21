@@ -241,6 +241,9 @@ pub async fn reserve(
             tools.push("ticket_progress");
         }
         let mut config = json!(binding);
+        if action.kind == "clarification" && choice.mode == start::Mode::Automatic {
+            config["automaticClarificationRevision"] = json!(choice.mode_revision);
+        }
         config["environment"] =
             json!(providers::environment_refs(&mut pickup, agent_id, &worker.id).await?);
         config["toolPolicy"] = json!(policy);
@@ -295,6 +298,17 @@ pub async fn reserve(
         )
         .await
         .map_err(|e| providers::Error(e.code()))?;
+        // The creation event can be on an older page by the time an escalation arrives.
+        let target = detail["activities"][0]["origin"]["requestedTargetAgentId"].as_str();
+        let ticket = &detail["ticket"];
+        let recipient = snapshot.organization.agents.iter().find(|a| {
+            ticket["kind"] == "question"
+                && Some(a.id.0.as_str()) == target
+                && ticket["requester"]["agentId"] != a.id.0
+                && a.manager_id
+                    .as_ref()
+                    .is_some_and(|m| ticket["assigneeAgentId"] == m.0)
+        });
         let approved = detail["deliveries"].clone();
         projection::history(&mut detail, 0);
         detail["deliveries"] = approved;
@@ -307,6 +321,7 @@ pub async fn reserve(
         let mut prompt = json!({
             "ticketKey":action.ticket_key,
             "claimId":claim,
+            "maxTurns":binding.max_turns,
             "agentId":agent_id,
             "actionId":action.id,
             "actionKind":action.kind,
@@ -323,6 +338,42 @@ pub async fn reserve(
                 "{} Import the latest saved owner reply using the trusted linkedOwnerReply ticket_direction arguments on this existing claim. Supply a fresh UUID operationId. No linked-ticket read or invented decision is needed.",
                 prompt["instructions"].as_str().unwrap_or_default(),
             ));
+        } else {
+            let mut instructions = prompt["instructions"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if prompt["ticket"]["latestResolution"].is_object() {
+                instructions.push_str(" Attribute the last direction using ticket.latestResolution.decidedBy. Only kind owner records an owner decision. An agent decision, including one from Root, is not an owner reply. Check the current open blockers separately.");
+            }
+            if tools.contains(&"ticket_question") {
+                instructions.push(' ');
+                instructions.push_str(Question::GUIDANCE);
+            }
+            if tools.contains(&"ticket_progress") {
+                if tools.contains(&"attachment_copy")
+                    && prompt["ticket"]["returnedWork"]["attachmentIds"]
+                        .as_array()
+                        .is_some_and(|ids| !ids.is_empty())
+                {
+                    instructions.push_str(" For revision work use ticket.latestReviewFeedback and ticket.returnedWork.attachmentIds matched by id to ticket.attachments, never filename alone. This workspace is fresh. Use attachment_copy with the submitted ID and a new relative path. Inspect, edit and check that local file with workspace tools. attachment_read only reads stored bytes, never local edits. Publish the revised file with attachment_publish before ticket_submit. Use the new submissionFields, never prior IDs.");
+                }
+                instructions.push_str(" maxTurns limits provider requests for this attempt. Each model continuation after a tool costs another turn. Validate files before publishing and reserve separate turns for attachment_publish and ticket_submit. A complete current brief or approved answer does not require a redundant read or progress update.");
+                if binding.budget.is_none() {
+                    instructions.push_str(" Nested web requests also consume turns. ticket_read and ticket_progress report remainingTurns at the time of the call.");
+                }
+                instructions.push_str(" A hold is not completed Work. ticket_progress records a blocker but does not end the turn. If a manager decision is needed, ask on this ticket with ticket_clarify, routeKind escalation, blocking true and expectedAttemptId from claimId. Stop after the blocking request commits. ticket_submit needs confirmed files for all requiredFiles on the current claim, including after resumption. An attachment-unconfirmed rejection leaves the claim active.");
+            }
+            if action.kind == "clarification" {
+                instructions.push_str(" Decide the direction on the existing ticket with ticket_direction using actionId as clarificationId. Resolving a blocking clarification releases this blocker and can immediately resume work. Resolve with an actionable nonblank decision within your authority. If work must stay blocked pending a higher decision, escalate instead. Text alone cannot release the wait. You advise the assignee and cannot make their handoff. If the requester needs a reviewed answer from a sibling team, you can resolve with instructions for the requester to use ticket_question on resumption. A clarification does not dispatch a Question.");
+            }
+            if matches!(action.kind.as_str(), "assignment" | "clarification")
+                && let Some(agent) = recipient
+            {
+                prompt["questionRecipientId"] = json!(agent.id);
+                instructions.push_str(" The supplied colleagues list is the Hive directory. The requested Question target questionRecipientId is a direct report of the assignee. A CLI messaging directory cannot determine Hive routing. For a handoff use ticket_delegate on this same key, never a duplicate Question or separate message. Only the assignee on a live assignment can do this. After resuming or a stale rejection, read ticket_read again. Use expectedAttemptId from the current claimId matching ticket.state.executionAttemptId, expectedRevision from top-level orgRevision, expectedActivityCount from ticket.activityCount, expectedMessageCount from ticket.messageCount, recipientId from questionRecipientId, and nonblank title, outcome and context. Verify the reporting line before acting.");
+            }
+            prompt["instructions"] = json!(instructions);
         }
         let prompt = prompt.to_string();
         if prompt.len() > 12 * 1024 * 1024 {

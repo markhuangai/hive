@@ -7,9 +7,13 @@ pub struct Handoff {
     #[schemars(with = "String")]
     pub operation_id: Uuid,
     pub ticket_key: String,
+    /// Use the top-level orgRevision from ticket_read, even before the first submission.
     expected_revision: i64,
+    /// Use ticket.activityCount from the same read.
     expected_activity_count: i64,
+    /// Use ticket.messageCount from the same read.
     expected_message_count: i64,
+    /// Use your current assignment claimId, matching ticket.state.executionAttemptId.
     expected_attempt_id: String,
     #[schemars(with = "String")]
     recipient_id: AgentId,
@@ -24,6 +28,9 @@ pub struct Handoff {
     attachment_ids: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_files: Vec<String>,
+    /// For child Work only. True releases your slot and waits for approval on this child.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blocking: bool,
 }
 
 pub(super) struct NewTicket<'a> {
@@ -363,6 +370,9 @@ impl Context<'_> {
         }
         self.confirmed_files(&row.ticket_key, &i.attachment_ids)
             .await?;
+        if i.blocking && !child {
+            return Err(Error::Invalid("invalid-input"));
+        }
         let sender = self.agent(self.actor())?;
         let recipient = self.agent(&i.recipient_id.0)?;
         let direct = recipient.manager_id.as_ref() == Some(&sender.id);
@@ -404,6 +414,19 @@ impl Context<'_> {
                     ms,
                 )
                 .await?;
+            if i.blocking {
+                let work = self.find(&key).await?;
+                self.block(&row, &work.id.0, "child", ms).await?;
+                self.activity(
+                    &row.id,
+                    &id("activity"),
+                    ms,
+                    json!({
+                        "kind":"ticket-child-requested","childTicketKey":key,"toStatus":"waiting"
+                    }),
+                )
+                .await?;
+            }
             return Ok((key, json!({"messageId":message})));
         }
         if let Some(saved) = &row.brief {

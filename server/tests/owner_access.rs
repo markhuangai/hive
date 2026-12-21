@@ -980,6 +980,86 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .await
         .expect("real SDK initialization must succeed");
     let tools = client.list_all_tools().await.unwrap();
+    for name in ["ticket_delegate", "ticket_child"] {
+        let handoff = tools.iter().find(|t| t.name == name).unwrap();
+        let schema = &handoff.input_schema;
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(
+            required.contains(&json!("context")),
+            name == "ticket_delegate",
+            "{name} must describe its own context requirement"
+        );
+        if name == "ticket_delegate" {
+            let context = &schema["properties"]["context"];
+            assert_eq!(context["minLength"], 1);
+            assert!(context.get("default").is_none());
+            assert!(
+                context["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("nonblank"))
+            );
+        }
+        let revision = &handoff.input_schema["properties"]["expectedRevision"];
+        assert!(
+            revision["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("orgRevision"))
+        );
+    }
+    for (name, terms) in [
+        (
+            "ticket_question",
+            ["targetAgentId", "questionPrompt", "blocking", "sibling"],
+        ),
+        (
+            "ticket_clarify",
+            ["brief", "escalation", "author", "ticket_question"],
+        ),
+    ] {
+        let help = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        for term in terms {
+            assert!(help.contains(term), "{name} missing {term}");
+        }
+    }
+    let submit = tools.iter().find(|t| t.name == "ticket_submit").unwrap();
+    let properties = &submit.input_schema["properties"];
+    assert_eq!(properties["operationId"]["format"], "uuid");
+    assert_eq!(properties["attachmentIds"]["items"]["format"], "uuid");
+    let help = submit.description.as_deref().unwrap();
+    for field in [
+        "requiredFiles",
+        "current claim",
+        "attachmentIds",
+        "attachment-unconfirmed",
+        "expectedAttemptId",
+        "claimId",
+        "evidence",
+        r#""kind":"note""#,
+        r#""kind":"link""#,
+        "ticket_progress",
+        "ticket_clarify",
+        "escalation",
+        "blocking",
+    ] {
+        assert!(
+            help.contains(field),
+            "Missing blocked work guidance for {field}"
+        );
+    }
+    let direction = tools.iter().find(|t| t.name == "ticket_direction").unwrap();
+    let help = direction.description.as_deref().unwrap();
+    for field in ["actionId", "claimId", "decision", "linkedOwnerReply"] {
+        assert!(
+            help.contains(field),
+            "Missing clarification guidance for {field}"
+        );
+    }
     let edit = tools
         .iter()
         .find(|tool| tool.name == "organization_edit")
@@ -1136,7 +1216,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .unwrap();
     assert_eq!(start["requestId"], rejected["requestId"]);
     assert_eq!(start["instanceId"], rejected["instanceId"]);
-    assert_eq!(rejected["schemaVersion"], 11);
+    assert_eq!(rejected["schemaVersion"], 12);
     assert_eq!(rejected["uiBuild"].as_str().unwrap().len(), 64);
     assert!(rejected["timestamp"].as_str().unwrap().contains('T'));
     assert!(events.iter().any(|event| event["event"] == "identity"

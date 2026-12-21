@@ -17,7 +17,7 @@ function attemptTarget(search: string) {
 }
 
 export type Route =
-  | { kind: 'board'; workspace: WorkspaceKind }
+  | { kind: 'board'; workspace: WorkspaceKind; agentId?: string }
   | { kind: 'reviews'; workspace: WorkspaceKind }
   | { kind: 'settings'; workspace: WorkspaceKind }
   | { kind: 'teams'; workspace: WorkspaceKind }
@@ -67,12 +67,13 @@ export function parseRoute(pathname: string, search = ''): Route {
       ...(attempt === undefined ? {} : { attempt }),
     };
   }
-  return { kind: 'board', workspace: 'owner' };
+  const agentId = normalized === '/' ? new URLSearchParams(search).get('agentId') : null;
+  return { kind: 'board', workspace: 'owner', ...(agentId ? { agentId } : {}) };
 }
 
 export function formatRoute(route: Route): string {
   if (route.kind === 'board') {
-    return '/';
+    return route.agentId ? '/?agentId=' + encodeURIComponent(route.agentId) : '/';
   }
   if (route.kind === 'reviews') return `/${route.workspace}/reviews`;
   if (route.kind === 'settings' || route.kind === 'agents' || route.kind === 'teams')

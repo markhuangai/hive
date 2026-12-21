@@ -76,6 +76,7 @@ struct Summary {
     runner_id: Option<String>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
+    usage_incomplete: bool,
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
     provider_exchanges: Json<Vec<Value>>,
@@ -84,12 +85,32 @@ struct Summary {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryFilter {
+    before: Option<Uuid>,
+    status: Option<RunStatus>,
     agent_id: Option<String>,
     ticket_key: Option<String>,
 }
 
+#[derive(Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+enum RunStatus {
+    Starting,
+    Running,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+    Uncertain,
+    Resolved,
+    Retry,
+}
+
 impl HistoryFilter {
     fn rule(&self) -> Result<Option<&'static str>> {
+        if self.agent_id.is_none() && (self.before.is_some() || self.status.is_some()) {
+            return Err(Error("invalid-input"));
+        }
         match (self.agent_id.as_deref(), self.ticket_key.as_deref()) {
             (None, None) => Ok(None),
             (Some(id), None) if crate::organization::valid_id(id, "agent-") => Ok(Some("agent")),
@@ -122,12 +143,32 @@ pub async fn read(
     )
     .fetch_one(&mut *tx)
     .await?;
+    const PAGE_SIZE: usize = 25;
+    let cursor: Option<(i64, i64)> = if let Some(id) = filter.before {
+        Some(
+            sqlx::query_as(
+                "SELECT started_at,rowid FROM runtime_attempts WHERE id=? AND agent_id=?",
+            )
+            .bind(id.to_string())
+            .bind(&filter.agent_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error("invalid-input"))?,
+        )
+    } else {
+        None
+    };
     let history_query = concat!(
-        "WITH focused AS (
-           SELECT r.*,r.rowid source_rowid,",
-        retry_denial_sql!(),
-        " AS retry_denial FROM runtime_attempts r
+        "WITH page AS (
+           SELECT r.*,r.rowid source_rowid FROM runtime_attempts r
            WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
+             AND (?3 IS NULL OR r.status=?3)
+             AND (?4 IS NULL OR (r.started_at,r.rowid)<(?4,?5))
+           ORDER BY r.started_at DESC,r.rowid DESC LIMIT ?6
+         ), focused AS (
+           SELECT r.*,",
+        retry_denial_sql!(),
+        " AS retry_denial FROM page r
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
@@ -137,6 +178,8 @@ pub async fn read(
             (e.kind='provider.response' OR (e.kind='provider.usage' AND e.detail->'$.response' IS NOT NULL))) provider_exchanges,
          (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
          (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
+         EXISTS(SELECT detail->>'$.requestId' FROM runtime_events WHERE attempt_id=r.id AND kind='provider.send'
+                EXCEPT SELECT detail->>'$.requestId' FROM runtime_events WHERE attempt_id=r.id AND kind='provider.usage') usage_incomplete,
          CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
             (SELECT SUM(e.detail->>'$.usage.costUsd') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage')
          ELSE (SELECT CAST(e.detail->>'$.usage.costUsd' AS REAL) FROM runtime_events e WHERE e.attempt_id=r.id
@@ -144,11 +187,25 @@ pub async fn read(
          (r.retry_denial IS NULL) can_retry,NULLIF(r.retry_denial,'invalid-transition') AS retry_blocked_reason
          FROM focused r ORDER BY started_at DESC,source_rowid DESC",
     );
-    let attempts = sqlx::query_as::<_, Summary>(history_query)
+    let mut attempts = sqlx::query_as::<_, Summary>(history_query)
         .bind(&filter.agent_id)
         .bind(&filter.ticket_key)
+        .bind(&filter.status)
+        .bind(cursor.map(|c| c.0))
+        .bind(cursor.map(|c| c.1))
+        .bind(if filter.agent_id.is_some() {
+            PAGE_SIZE as i64 + 1
+        } else {
+            -1
+        })
         .fetch_all(&mut *tx)
         .await?;
+    let next_cursor = if filter.agent_id.is_some() && attempts.len() > PAGE_SIZE {
+        attempts.truncate(PAGE_SIZE);
+        attempts.last().map(|run| &run.id)
+    } else {
+        None
+    };
     let ids = rule.map(|_| attempts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
     let calls = crate::tool_policy::history(&mut tx, ids.as_deref()).await?;
     let portable = crate::portable::active(&mut tx).await?;
@@ -203,7 +260,7 @@ pub async fn read(
             stage="selection",outcome="selected");
     }
     Ok(
-        json!({"portable":portable,"paused":paused,"attempts":attempts,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
+        json!({"portable":portable,"paused":paused,"attempts":attempts,"nextCursor":next_cursor,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
     )
 }
 #[derive(Deserialize, Serialize)]
@@ -369,6 +426,7 @@ struct AttemptConfig {
     runtime_authority: Option<crate::tool_policy::RuntimeAuthority>,
     #[serde(default)]
     environment: Vec<providers::EnvironmentRef>,
+    automatic_clarification_revision: Option<i64>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -454,14 +512,33 @@ impl Scope {
             .ok_or(Error("unknown-attempt"))
     }
     pub async fn check_active(&self, db: &mut SqliteConnection) -> Result<()> {
+        self.check_state(db, None).await
+    }
+
+    // Only an already admitted portable exchange can finish accounting after its
+    // ticket action released the claim. The attempt token stays invalid for all APIs.
+    pub(crate) async fn check_receipt(
+        &self,
+        db: &mut SqliteConnection,
+        request: Uuid,
+    ) -> Result<()> {
+        self.check_state(db, Some(request)).await?;
+        self.check_provider(db).await?;
+        Ok(())
+    }
+
+    async fn check_state(&self, db: &mut SqliteConnection, receipt: Option<Uuid>) -> Result<()> {
         let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM runtime_attempts r JOIN ticket_actions a ON
-             a.id=r.action_id AND a.attempt_id=r.claim_id AND a.actor=r.agent_id AND a.slot=r.slot
-             AND a.kind=r.action_kind JOIN tickets t ON t.id=a.ticket_id AND
-             t.ticket_key=r.ticket_key JOIN hive_runtime h ON h.installation_id=r.installation_id
+            "SELECT EXISTS(SELECT 1 FROM runtime_attempts r JOIN hive_runtime h ON h.installation_id=r.installation_id
              WHERE r.id=? AND r.generation=? AND r.status=? AND r.status IN ('starting','running')
-             AND r.cancel_generation=0 AND r.lease_until>? AND r.token_digest IS NOT NULL AND r.tool
-             IS NULL AND h.paused=0 AND a.paused=0
+             AND r.cancel_generation=0 AND r.lease_until>? AND h.paused=0
+             AND ((r.token_digest IS NOT NULL AND r.tool IS NULL AND EXISTS(
+                SELECT 1 FROM ticket_actions a JOIN tickets t ON t.id=a.ticket_id
+                WHERE a.id=r.action_id AND a.attempt_id=r.claim_id AND a.actor=r.agent_id AND a.slot=r.slot
+                AND a.kind=r.action_kind AND t.ticket_key=r.ticket_key AND a.paused=0))
+              OR (r.token_digest IS NULL AND r.tool IS NOT NULL AND r.reason='tool-committed' AND EXISTS(
+                SELECT 1 FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.send'
+                AND e.detail->>'$.requestId'=?)))
              AND EXISTS(SELECT 1 FROM remote_runners w WHERE w.id=r.runner_id
                 AND w.epoch=r.runner_epoch AND w.instance=(r.config->>'$.instance')
                 AND w.compatible AND w.token_digest IS NOT NULL AND w.lease_until>unixepoch()))",
@@ -470,6 +547,7 @@ impl Scope {
         .bind(self.generation)
         .bind(&self.status)
         .bind(db::now())
+        .bind(receipt.map(|id| id.to_string()))
         .fetch_one(&mut *db)
         .await?;
         if !valid {
@@ -500,6 +578,10 @@ impl Scope {
     }
     pub async fn check(&self, db: &mut SqliteConnection) -> Result<Value> {
         self.check_active(db).await?;
+        self.check_provider(db).await
+    }
+
+    async fn check_provider(&self, db: &mut SqliteConnection) -> Result<Value> {
         // Ordinary edits are pinned, but switching automation off withdraws live access.
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM effective_bindings WHERE agent_id=? AND enabled)",
@@ -569,6 +651,8 @@ pub(crate) async fn event(
 struct Admission {
     attempt_id: String,
     instance_id: String,
+    #[serde(default)]
+    follow_up: bool,
 }
 pub fn log_withdrawal(op: &Operation, s: &Scope, id: &str) {
     let outcome = if s.status == "starting" {
@@ -645,6 +729,21 @@ async fn admit(
         runtime_event!(op,tracing::Level::WARN,event=kind,adapter=s.adapter(),runnerId=s.runner_id.as_deref(),leaseUntil=s.lease_until,runnerEpoch=s.runner_epoch,operationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,outcome="denied",reason=error.0,admitted=false);
         StatusCode::FORBIDDEN
     })?;
+    if input.follow_up {
+        // Only the trusted relay can request a send past its terminal latch.
+        if launch
+            || !sqlx::query_scalar::<_, bool>(
+                "SELECT coalesce((SELECT kind='runtime.followup' FROM runtime_events
+                WHERE attempt_id=? ORDER BY id DESC LIMIT 1),0)",
+            )
+            .bind(&s.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let mut bindings = json!({});
     if launch {
         let runner = s.runner_id.as_deref().ok_or(StatusCode::FORBIDDEN)?;
@@ -817,6 +916,8 @@ pub(crate) async fn authenticate(
 struct UsageReceipt {
     request_id: Uuid,
     usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1019,6 +1120,64 @@ async fn record_usage(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The worker requests this only after a clean, read-only CLI exit. A new generation
+// would replenish both limits. Keep this receipt on the original live attempt.
+async fn follow_up(
+    State(app): State<AppState>,
+    Extension(s): Extension<Scope>,
+    Extension(op): Extension<Operation>,
+) -> std::result::Result<Body<Value>, StatusCode> {
+    admit_follow_up(&app, &s, &op).await.map_err(|e| e.status())
+}
+
+async fn admit_follow_up(app: &AppState, s: &Scope, op: &Operation) -> Result<Body<Value>> {
+    let mut tx = app.pool.begin_with("BEGIN IMMEDIATE").await?;
+    s.check(&mut tx).await?;
+    let mode = crate::tickets::start::get_mode(&mut tx, &s.agent_id).await?;
+    let runner = s.runner_id.as_deref().ok_or(Error("attempt-fenced"))?;
+    if mode.mode != crate::tickets::start::Mode::Automatic
+        || s.config.automatic_clarification_revision != Some(mode.revision)
+        || providers::environment_refs(&mut tx, &s.agent_id, runner).await? != s.config.environment
+        || !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM clarifications WHERE id=? AND respondent=?
+             AND owner_key IS NULL AND resolution IS NULL)",
+        )
+        .bind(&s.action_id)
+        .bind(&s.agent_id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Ok(Body(json!({"ok":false})));
+    }
+    let binding = &s.config.binding;
+    let eligible = sqlx::query_scalar::<_, bool>(
+        "SELECT count(*) FILTER(WHERE kind='provider.usage') BETWEEN 1 AND ?2-1
+            AND count(*) FILTER(WHERE kind='provider.usage' AND detail->>'$.terminal'=1)=1
+            AND count(*) FILTER(WHERE kind IN ('runtime.followup','tool'))=0
+            AND (?3 IS NULL OR sum(detail->>'$.usage.costUsd') < ?3)
+            AND (?3 IS NOT NULL OR count(*) FILTER(WHERE kind='provider.send') =
+                                   count(*) FILTER(WHERE kind='provider.usage'))
+         FROM runtime_events WHERE attempt_id=?1",
+    )
+    .bind(&s.id)
+    .bind(binding.max_turns)
+    .bind(binding.budget)
+    .fetch_one(&mut *tx)
+    .await?;
+    if eligible {
+        event(
+            &mut tx,
+            &s.id,
+            "runtime.followup",
+            json!({"operationId":op.id}),
+        )
+        .await?;
+        tx.commit().await?;
+        runtime_event!(op,tracing::Level::INFO,event="runtime.followup",operationId=%op.id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,generation=s.generation,committed=true);
+    }
+    Ok(Body(json!({"ok":eligible})))
+}
+
 pub fn callbacks(
     app: &AppState,
     config: Option<rmcp::transport::streamable_http_server::StreamableHttpServerConfig>,
@@ -1049,6 +1208,7 @@ pub fn callbacks(
     );
     let routes = Router::new()
         .route_service("/mcp", mcp)
+        .route("/v1/clarification", post(follow_up))
         .merge(crate::tool_policy::attempt_routes())
         .merge(crate::attachments::attempt_routes());
     let routes = if app.portable.is_some() {

@@ -218,7 +218,7 @@ enum Change {
         agent_id: String,
     },
 }
-fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)

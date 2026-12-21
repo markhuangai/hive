@@ -650,6 +650,40 @@ async fn hive_87_owner_can_answer_the_original_nonblocking_brief_after_a_work_ha
             .iter()
             .any(|b| b["clarificationId"] == blocked["clarificationId"] && b["status"] == "open")
     );
+
+    // The manager answers the newest question before the owner answers the older one.
+    let id = &blocked["clarificationId"];
+    let step = c
+        .act(
+            "Rowan",
+            key,
+            "clarification_claim",
+            json!({"clarificationId":id}),
+        )
+        .await;
+    c.act("Rowan",key,"direction",json!({"clarificationId":id,"expectedAttemptId":step["executionAttemptId"],"action":"resolve","decision":"Use minutes."})).await;
+    let read = |page| json!({"ticketKey":key,"historyPage":page});
+    let before = c.mcp("Maya", "ticket_read", read(0)).await;
+    assert_eq!(
+        before["latestResolution"]["decidedBy"]["agentId"],
+        c.ids["Rowan"]
+    );
+    let last = c
+        .act(
+            "Owner",
+            key,
+            "clarification_answer",
+            json!({"clarificationId":second["clarificationId"],"body":"Friday."}),
+        )
+        .await;
+    for page in [0, 1] {
+        let detail = c.mcp("Maya", "ticket_read", read(page)).await;
+        assert_eq!(detail["latestResolution"]["decidedBy"]["kind"], "owner");
+        assert_eq!(
+            detail["latestResolution"]["sourceMessageId"],
+            last["messageId"]
+        );
+    }
 }
 
 #[tokio::test]

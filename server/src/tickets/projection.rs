@@ -326,6 +326,29 @@ impl Context<'_> {
             let mut item = self.summary(&row).await?;
             item["actionKind"] = json!(a.kind);
             item["actionId"] = json!(a.id);
+            // Match the full ticket detail order, including resolved requests. A
+            // manager's filtered queue can contain only a subset in a different order.
+            if self.owner() && !teams {
+                let numbering = match a.kind.as_str() {
+                    "clarification" => Some(
+                        "SELECT n FROM (SELECT id,row_number() OVER (ORDER BY created_ms,tie_order) n
+                         FROM clarifications WHERE ticket_id=?) WHERE id=?",
+                    ),
+                    "dispatch" => Some(
+                        "SELECT n FROM (SELECT id,row_number() OVER (ORDER BY created_ms,tie_order) n
+                         FROM assistance WHERE origin=?) WHERE id=?",
+                    ),
+                    _ => None,
+                };
+                if let Some(query) = numbering {
+                    let number: i64 = sqlx::query_scalar(query)
+                        .bind(&row.id)
+                        .bind(&a.id)
+                        .fetch_one(&mut *self.db)
+                        .await?;
+                    item["actionNumber"] = json!(number);
+                }
+            }
             item["readyAt"] = json!(utc(a.ready_ms)?);
             if let Some(attempt) = &a.attempt_id {
                 item["attemptId"] = json!(attempt);
@@ -341,8 +364,9 @@ impl Context<'_> {
             }
             if a.paused {
                 let blockers: Vec<(String, Option<String>)> = sqlx::query_as(
-                    "SELECT b.kind,r.question_key FROM ticket_blockers b
+                    "SELECT b.kind,coalesce(r.question_key,c.ticket_key) FROM ticket_blockers b
                      LEFT JOIN assistance r ON r.id=b.subject
+                     LEFT JOIN tickets c ON b.kind='child' AND c.id=b.subject
                      WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.tie_order",
                 )
                 .bind(&row.id)
@@ -545,14 +569,47 @@ impl Context<'_> {
                 .bind(&link.id)
                 .fetch_one(&mut *self.db)
                 .await?;
-                children.push(
-                    json!({"ticket":self.summary(&link).await?,"origin":parse(&detail)?["origin"]}),
-                );
+                let mut child =
+                    json!({"ticket":self.summary(&link).await?,"origin":parse(&detail)?["origin"]});
+                if link.kind == "work"
+                    && link.status == Status::Done
+                    && (self.owner() || self.actor() == link.requester_id)
+                {
+                    let revision = &child["ticket"]["state"]["approvedRevisionId"];
+                    let (result,files):(String,String)=sqlx::query_as(
+                        "SELECT r.result, (SELECT json_group_array(json_object(
+                            'id',f.id,'name',f.name,'size',f.size,'digest',f.digest))
+                            FROM json_each(a.detail,'$.attachmentIds') x JOIN ticket_attachments f
+                            ON f.id=x.value AND f.ticket_key=?)
+                         FROM revisions r JOIN ticket_activity a ON a.ticket_id=r.ticket_id
+                            AND a.detail->>'$.kind'='ticket-submitted' AND a.detail->>'$.revisionId'=r.id
+                         WHERE r.ticket_id=? AND r.id=?")
+                        .bind(&link.ticket_key).bind(&link.id).bind(revision.as_str().ok_or(Error::Corrupt)?)
+                        .fetch_one(&mut *self.db).await?;
+                    child["approvedWork"] = json!({"result":result,"attachments":parse(&files)?});
+                }
+                children.push(child);
             }
         }
         self.revisions(row, &mut data, None).await?;
         self.directions(row, &mut data).await?;
         self.assistance(row, &mut data).await?;
+        let waits = sqlx::query_as::<_,(String,String,i64,Option<i64>)>(
+            "SELECT b.id,c.ticket_key,b.created_ms,b.resolved_ms FROM ticket_blockers b
+             JOIN tickets c ON c.id=b.subject WHERE b.ticket_id=? AND b.kind='child' ORDER BY b.tie_order")
+            .bind(&row.id).fetch_all(&mut *self.db).await?;
+        for (id, key, created, resolved) in waits {
+            let mut blocker = json!({"kind":"child","id":id,"childTicketKey":key,
+                "ticketId":row.id,"companyId":self.org.company_id,"createdAt":utc(created)?,
+                "status":if resolved.is_some() {"resolved"} else {"open"}});
+            if let Some(at) = resolved {
+                blocker["resolvedAt"] = json!(utc(at)?);
+            }
+            data["blockers"]
+                .as_array_mut()
+                .ok_or(Error::Corrupt)?
+                .push(blocker);
+        }
         data["children"] = json!(children);
         Ok(data)
     }
@@ -580,6 +637,21 @@ pub(super) fn history(detail: &mut Value, page: u32) {
     }) {
         detail["latestDelegation"] = handoff.clone();
     }
+    // A later upload with the same name need not be part of the returned revision.
+    if detail["ticket"]["kind"] == "work"
+        && let Some(revision) = detail["revisions"]
+            .as_array()
+            .and_then(|items| items.last())
+        && revision["reviewStatus"] == "changes-requested"
+        && let Some(ids) = detail["activities"].as_array().and_then(|items| {
+            items.iter().rev().find(|event| {
+                event["kind"] == "ticket-submitted" && event["revisionId"] == revision["id"]
+            })?["attachmentIds"]
+                .as_array()
+        })
+    {
+        detail["returnedWork"] = json!({"revision":revision["revision"],"attachmentIds":ids});
+    }
     if let Some(feedback) = detail["revisions"].as_array().and_then(|items| {
         items
             .iter()
@@ -589,10 +661,22 @@ pub(super) fn history(detail: &mut Value, page: u32) {
         detail["latestReviewFeedback"] = feedback.clone();
     }
     if let Some(clarifications) = detail["clarifications"].as_array() {
-        detail["latestResolution"] = clarifications
-            .iter()
-            .rev()
-            .find_map(|item| item.get("resolution"))
+        // Questions can be answered out of order. Activity position orders decisions
+        // even when their timestamps coincide or they fall outside this page.
+        detail["latestResolution"] = detail["activities"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item["kind"] == "ticket-clarification-resolved")
+            })
+            .and_then(|event| {
+                clarifications
+                    .iter()
+                    .find(|c| c["id"] == event["clarificationId"])
+            })
+            .and_then(|item| item.get("resolution"))
             .cloned()
             .unwrap_or(Value::Null);
     }
@@ -619,4 +703,26 @@ pub(super) fn history(detail: &mut Value, page: u32) {
     if more {
         detail["nextHistoryPage"] = json!(page.saturating_add(1));
     }
+}
+
+#[test]
+fn returned_work_uses_only_submitted_ids_before_history_paging() {
+    let mut detail = json!({
+        "ticket":{"kind":"work"},
+        "revisions":[{"id":"second","revision":2,"reviewStatus":"changes-requested"}],
+        "attachments":[{"id":"a","name":"report.md"},{"id":"b","name":"report.md"},{"id":"c","name":"report.md"}],
+        "activities":[
+            {"kind":"ticket-submitted","revisionId":"first","attachmentIds":["a"]},
+            {"kind":"ticket-submitted","revisionId":"second","attachmentIds":["b"]}
+        ]
+    });
+    detail["activities"]
+        .as_array_mut()
+        .unwrap()
+        .extend(vec![json!({"kind":"other"}); 9]);
+    history(&mut detail, 0);
+    assert_eq!(
+        detail["returnedWork"],
+        json!({"revision":2,"attachmentIds":["b"]})
+    );
 }

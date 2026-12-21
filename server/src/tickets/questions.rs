@@ -14,6 +14,16 @@ pub struct Question {
     question_prompt: String,
     blocking: bool,
 }
+
+impl Question {
+    pub(crate) const GUIDANCE: &'static str = concat!(
+        "Use ticket_question during assignment or review for a reviewed answer from your manager or a sibling team. ",
+        "Set targetAgentId to the intended colleague's id from colleagues, questionPrompt to the self-contained request, ",
+        "and expectedAttemptId to claimId. Hive routes a specialist's cross-team request through their manager for dispatch. ",
+        "Set blocking true when the answer is required, then stop after commit. The approved answer returns to this ticket. ",
+        "Use ticket_clarify for direction on the brief or an escalation."
+    );
+}
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

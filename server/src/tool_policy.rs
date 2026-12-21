@@ -182,6 +182,44 @@ pub struct RuntimeAuthority {
     mode: RuntimeMode,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeApproval {
+    pub runner_id: Uuid,
+    pub harness: Harness,
+    pub mode: RuntimeMode,
+    pub expected_epoch: i64,
+}
+
+pub(crate) async fn grant_runtime(
+    db: &mut SqliteConnection,
+    owner: &str,
+    agent_id: &str,
+    runner_id: Uuid,
+    harness: Harness,
+    mode: RuntimeMode,
+    expected_epoch: Option<i64>,
+) -> std::result::Result<bool, sqlx::Error> {
+    let granted = sqlx::query(
+        "INSERT INTO runtime_authorizations(runner_id,agent_id,installation_id,owner_id,enrollment_digest,harness,mode,version,approved)
+         SELECT id,?1,(SELECT installation_id FROM hive_runtime),?2,token_digest,harness,?3,1,1 FROM remote_runners
+         WHERE id=?4 AND harness=?5 AND token_digest IS NOT NULL AND compatible AND workspace AND shell
+           AND instance IS NOT NULL AND epoch>0 AND (?6 IS NULL OR epoch=?6) AND lease_until>unixepoch()
+         ON CONFLICT(runner_id,agent_id) DO UPDATE SET installation_id=excluded.installation_id,
+            owner_id=excluded.owner_id,enrollment_digest=excluded.enrollment_digest,harness=excluded.harness,
+            mode=excluded.mode,version=runtime_authorizations.version+1,approved=1",
+    )
+    .bind(agent_id)
+    .bind(owner)
+    .bind(mode)
+    .bind(runner_id.to_string())
+    .bind(harness)
+    .bind(expected_epoch)
+    .execute(db)
+    .await?;
+    Ok(granted.rows_affected() == 1)
+}
+
 #[derive(Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizationRow {
@@ -416,25 +454,7 @@ pub async fn write(
             {
                 return Err(Error("not-found"));
             }
-            let updated = sqlx::query(
-                "INSERT INTO runtime_authorizations(runner_id,agent_id,installation_id,owner_id,enrollment_digest,harness,mode,version,approved)
-                 SELECT id,?1,?2,?3,token_digest,harness,?4,1,1 FROM remote_runners
-                 WHERE id=?5 AND harness=?6 AND token_digest IS NOT NULL AND compatible AND workspace AND shell
-                   AND instance IS NOT NULL AND epoch>0 AND lease_until>unixepoch()
-                 ON CONFLICT(runner_id,agent_id) DO UPDATE SET installation_id=excluded.installation_id,
-                    owner_id=excluded.owner_id,enrollment_digest=excluded.enrollment_digest,harness=excluded.harness,
-                    mode=excluded.mode,version=runtime_authorizations.version+1,approved=1",
-            )
-            .bind(&agent_id)
-            .bind(&state.installation_id)
-            .bind(owner)
-            .bind(mode)
-            .bind(&runner)
-            .bind(harness)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if updated != 1 {
+            if !grant_runtime(&mut tx, owner, &agent_id, runner_id, harness, mode, None).await? {
                 return Err(Error("runtime-worker-not-ready"));
             }
             (

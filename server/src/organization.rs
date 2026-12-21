@@ -1,6 +1,7 @@
 use crate::{
     api::Principal,
     diagnostics::{Event, Operation, OrganizationFields},
+    tool_policy::{RuntimeApproval, grant_runtime},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -217,6 +218,8 @@ pub struct Directory {
 )]
 pub enum Change {
     Team {
+        #[serde(default)]
+        runtime_approvals: Vec<RuntimeApproval>,
         agent_id: AgentId,
         manager_id: AgentId,
         team_name: String,
@@ -226,6 +229,8 @@ pub enum Change {
         responsibilities: String,
     },
     Sme {
+        #[serde(default)]
+        runtime_approvals: Vec<RuntimeApproval>,
         agent_id: AgentId,
         manager_id: AgentId,
         name: String,
@@ -464,9 +469,10 @@ pub async fn edit(
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| Error::Invalid("invalid-time"))?;
     let mut new_board: Option<(Board, Prefix)> = None;
-    let (agent, is_new) = match input.change {
+    let (agent, approvals) = match input.change {
         Change::Team {
             agent_id,
+            runtime_approvals,
             manager_id,
             team_name,
             prefix,
@@ -518,11 +524,12 @@ pub async fn edit(
                     scale: None,
                     created_at: now.clone(),
                 },
-                true,
+                Some(runtime_approvals),
             )
         }
         Change::Sme {
             agent_id,
+            runtime_approvals,
             manager_id,
             name,
             role,
@@ -550,7 +557,7 @@ pub async fn edit(
                     scale: Some(scale.unwrap_or(1)),
                     created_at: now.clone(),
                 },
-                true,
+                Some(runtime_approvals),
             )
         }
         Change::Profile {
@@ -578,9 +585,10 @@ pub async fn edit(
             agent.role = role.trim().into();
             agent.responsibilities = responsibilities.trim().into();
             agent.scale = scale;
-            (agent, false)
+            (agent, None)
         }
     };
+    let is_new = approvals.is_some();
     if is_new {
         organization.agents.push(agent.clone());
     } else {
@@ -626,10 +634,29 @@ pub async fn edit(
         }
         return Err(error);
     }
-    if is_new {
+    if let Some(approvals) = &approvals {
         sqlx::query("INSERT INTO agents(id,company_id,kind,name,manager_id,role,responsibilities,scale,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(&agent.id.0).bind(&agent.company_id.0).bind(match agent.kind { AgentKind::Manager => "manager", AgentKind::Sme => "sme" })
             .bind(&agent.name).bind(agent.manager_id.as_ref().map(|value| &value.0)).bind(&agent.role).bind(&agent.responsibilities).bind(agent.scale).bind(&agent.created_at).execute(&mut *tx).await?;
+        let mut seen = HashSet::new();
+        for approval in approvals {
+            if !seen.insert(approval.runner_id) {
+                return Err(Error::Invalid("invalid-input"));
+            }
+            if !grant_runtime(
+                &mut tx,
+                principal.owner_id(),
+                &agent.id.0,
+                approval.runner_id,
+                approval.harness,
+                approval.mode,
+                Some(approval.expected_epoch),
+            )
+            .await?
+            {
+                return Err(Error::Conflict("runtime-worker-not-ready"));
+            }
+        }
     } else {
         sqlx::query("UPDATE agents SET manager_id=?,role=?,responsibilities=?,scale=? WHERE id=?")
             .bind(agent.manager_id.as_ref().map(|value| &value.0))
@@ -670,6 +697,12 @@ pub async fn edit(
         })?;
     }
     tx.commit().await?;
+    for approval in approvals.iter().flatten() {
+        crate::diagnostics::runtime_event!(operation,tracing::Level::INFO,event="tool.policy",
+            operationId=%operation.id,ownerId=principal.owner_id(),companyId=%snapshot.company.id.0,
+            runnerId=%approval.runner_id,agentId=%agent.id.0,policyMode="native_networked",
+            grant=true,reason="agent-created",outcome="committed",committed=true);
+    }
     let mut details = fields(principal);
     details.company_id = &snapshot.company.id.0;
     details.agent_id = &agent.id.0;

@@ -56,7 +56,10 @@ UNION ALL SELECT 1 FROM tickets t JOIN boards b ON b.id=t.issuer_id
        OR NOT EXISTS(SELECT 1 FROM ticket_activity a WHERE a.ticket_id=t.id)
 UNION ALL SELECT 1 FROM ticket_counters c WHERE c.last_number<>(SELECT count(*) FROM tickets t WHERE t.issuer_id=c.board_id)
 UNION ALL SELECT 1 FROM ticket_blockers b
-    WHERE (b.kind='question' AND NOT EXISTS(SELECT 1 FROM assistance a WHERE a.id=b.subject AND a.origin=b.ticket_id))
+    WHERE (b.kind='child' AND NOT EXISTS(
+            SELECT 1 FROM tickets t WHERE t.id=b.subject AND t.parent_id=b.ticket_id
+            AND t.kind='work' AND (t.status='done')=(b.resolved_ms IS NOT NULL)))
+       OR (b.kind='question' AND NOT EXISTS(SELECT 1 FROM assistance a WHERE a.id=b.subject AND a.origin=b.ticket_id))
        OR (b.kind='clarification' AND NOT EXISTS(SELECT 1 FROM clarifications c WHERE c.id=b.subject AND c.ticket_id=b.ticket_id))
 UNION ALL SELECT 1 FROM assistance a JOIN tickets q ON q.ticket_key=a.question_key
     WHERE q.kind<>'question' OR q.parent_id IS NOT a.origin OR json_extract(a.metadata,'$.questionTicketId') IS NOT q.id

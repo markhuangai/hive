@@ -78,9 +78,10 @@ test(
     await request.fill('Forecast revenue.');
     await page.getByRole('button', { name: 'Send request' }).click();
     await page.getByRole('link', { name: 'Open NS-1' }).click();
-    const files = page.getByRole('region', { name: 'Handoff files' });
-    await expect.element(files.getByText('No files attached.')).toBeVisible();
-    await files.getByRole('button', { name: 'Refresh files' }).click();
+    await expect.element(page.getByRole('tabpanel', { name: 'Overview' })).toBeVisible();
+    await expect
+      .element(page.getByRole('region', { name: 'Handoff files' }))
+      .not.toBeInTheDocument();
     await page.getByRole('tab', { name: 'Conversation' }).click();
     await page.getByLabelText('Reply as Owner').fill('Use last quarter.');
     await page.getByRole('button', { name: 'Send reply' }).click();
@@ -373,7 +374,9 @@ async function exerciseRuntime(root: Agent) {
   await button('Save provider settings').click();
   await expect.element(page.getByText('Automation enabled')).toBeVisible();
   await page.getByLabelText('Model ID').fill('draft-model');
+  await page.getByRole('tab', { name: 'Run history' }).click();
   await button('Refresh runs').click();
+  await page.getByRole('tab', { name: 'Overview' }).click();
   const runtime = await api('/api/runtime', z.object({ attempts: z.array(z.unknown()) }));
   expect(runtime.attempts).toHaveLength(0);
   await expect.element(page.getByLabelText('Model ID')).toHaveValue('draft-model');
@@ -458,7 +461,11 @@ async function ownerWorkflow(authorization: string) {
   await link('Teams').click();
   await button('Refresh status').click();
   await expect
-    .element(page.getByRole('group', { name: 'Maya', exact: true }).getByText('Ready'))
+    .element(
+      page
+        .getByRole('group', { name: 'Maya', exact: true })
+        .getByRole('link', { name: /No active tickets/ }),
+    )
     .toBeVisible();
 
   const issued = await mintAgentCredential(maya.id);
@@ -480,10 +487,12 @@ async function ownerWorkflow(authorization: string) {
   }
   await direction('escalate-owner');
   await link('Maya').click();
+  await link('View work on board').click();
   await link('NS-2').click();
   await link('Owner thread NS-3').click();
   await button('Return to NS-2').click();
-  await button('Owner thread NS-3').click();
+  await tab('History').click();
+  await link('Owner thread NS-3').click();
   await tab('Conversation').click();
   await page.getByLabelText('Reply as Owner').fill('Use 2026.');
   await button('Send reply').click();
@@ -491,7 +500,9 @@ async function ownerWorkflow(authorization: string) {
   await direction('resolve');
   await tab('Overview').click();
   await button('Return to NS-2').click();
+  await tab('History').click();
   await expect.element(page.getByText(/Owner reply via NS-3/)).toBeVisible();
+  await tab('Overview').click();
   const resumed = await mayaAct('claim', { ticketKey: 'NS-2' });
   await mayaAct('NS-2/question', {
     expectedAttemptId: resumed.executionAttemptId,

@@ -14,7 +14,7 @@ async function openAccount(page: Page) {
   await page.getByText('Account', { exact: true }).click();
 }
 
-async function enrollAndSignIn(page: Page, live: LiveService) {
+async function submitSignIn(page: Page, live: LiveService) {
   await page.goto(live.url);
   await page.getByLabel('Enrollment code').fill(live.code());
   await page.getByLabel('Password', { exact: true }).fill(password);
@@ -22,9 +22,46 @@ async function enrollAndSignIn(page: Page, live: LiveService) {
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+}
+
+async function enrollAndSignIn(page: Page, live: LiveService) {
+  await submitSignIn(page, live);
   await openAccount(page);
   await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
 }
+
+test('company creation survives a delayed sign-in credential read', async ({ page, live }) => {
+  const held = page.waitForRequest('**/api/credential');
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    '**/api/credential',
+    async (route) => {
+      const response = await route.fetch();
+      await released;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await submitSignIn(page, live);
+  const board = page.getByRole('button', { name: 'Talk to Rowan' });
+  try {
+    await held;
+    await page.getByLabel('Company name').fill('Garden Studio');
+    await page.getByLabel('Root manager name').fill('Rowan');
+    await page.getByRole('button', { name: 'Create company' }).click();
+    await expect(board).toBeVisible();
+  } finally {
+    release();
+  }
+  await openAccount(page);
+  await expect(page.getByRole('button', { name: 'Create credential' })).toBeEnabled();
+  await expect(board).toBeVisible();
+  await page.reload();
+  await expect(board).toBeVisible();
+});
 
 for (const interrupted of [false, true]) {
   test(`an earlier read cannot replace ${interrupted ? 'an unconfirmed' : 'a confirmed'} credential write`, async ({

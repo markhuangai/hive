@@ -25,6 +25,12 @@ Docker creates missing bind directories as root, so they cannot identify the ope
 
 The sample tracks the server `latest` and runner `latest-claude` tags. Only a verified manual stable promotion moves them. Registries update tags individually, so retain the build revision check and use matching immutable digests during recovery. Keep older deployment files in [compat](../../compat/compose.yaml) for existing companies.
 
+## In-flight provider requests
+
+Hive records `provider.send` when it admits a portable request. This reserves a turn and identifies the exchange. It does not prove that the provider received any bytes. After resolving the destination Hive checks the live claim again before dispatch. A ticket action can commit after this final check while the HTTP client is sending the request. Cancellation can race with delivery, so operators should allow for usage on that exchange.
+
+Committing a tool action invalidates the attempt token. Only the same admitted request can finish accounting under the original attempt while its runner, lease and provider authorization remain valid. A receipt cannot authorize a new send, retry or ticket action. Missing usage remains incomplete.
+
 ## Provider discovery and permissions
 
 An owner can preview model discovery with the current connection form. The server performs only the protocol's listing GET. A preview does not write a provider file, catalog or permission, and cannot authorize inference. The existing saved refresh is revisioned and can change model eligibility. Both paths check current settings before and after the network request. A different URL or protocol requires a fresh key. Save remains a separate, explicit action and does not repeat discovery. A short-lived opaque preview receipt carries only the listing evidence that can apply to the same owner, draft or saved provider, destination revision and credentials. ID-only refresh does not erase an applicable explicit refusal; a known model can advertise only proven CLI-supported effort, and Provider default sends no override.

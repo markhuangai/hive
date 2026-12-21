@@ -214,10 +214,17 @@ test(
       const path = publish.path;
       let name: string, input: object;
       if (action.actionKind === 'review' && turn === 0) {
+        name = 'attachment_copy';
+        input = { attachmentId: action.ticket.attachments[0].id, path: './memo.txt' };
+      } else if (action.actionKind === 'review' && turn === 1) {
+        assert.ok(
+          output.includes('invalid-input') && output.includes('workspace-relative'),
+          'Copy must explain how to fix an invalid path',
+        );
         const { attachments } = await api('tickets/NS-1/attachments');
         name = 'attachment_copy';
         input = { attachmentId: attachments[0].id, path };
-      } else if (action.actionKind === 'review' && turn === 1) {
+      } else if (action.actionKind === 'review' && turn === 2) {
         name = 'exec_command';
         input = { cmd: 'cat memo.txt' };
       } else if (action.actionKind === 'review') {
@@ -236,7 +243,7 @@ test(
         if (turn === 0) {
           name = 'exec_command';
           input = { cmd: 'printf %s ' + marker + ' > memo.txt && echo hive-write-ok' };
-        } else if (turn === 1 || turn === 2) {
+        } else if (turn <= 3) {
           if (turn === 1) {
             const cause = [
               'No such file',
@@ -253,6 +260,22 @@ test(
               output.includes('hive-write-ok'),
               'Native file creation failed: ' + (cause ?? 'no acknowledgement'),
             );
+          } else if (turn === 2) {
+            assert.equal((await api('tickets/NS-1/attachments')).attachments.length, 0);
+            assert.ok(
+              output.includes('invalid-input') &&
+                output.includes('workspace-relative') &&
+                !output.includes('/scratch/'),
+              'Publish must explain how to fix an absolute path without echoing it',
+            );
+            const hive = body.tools.find((tool: { name?: string }) => tool.name === 'mcp__hive');
+            for (const tool of ['attachment_publish', 'attachment_copy']) {
+              const definition = hive?.tools.find((t: { name: string }) => t.name === tool);
+              assert.ok(
+                definition?.description.includes('workspace-relative'),
+                tool + ' must advertise the path requirement',
+              );
+            }
           } else
             assert.ok(
               output.includes('digest'),
@@ -262,8 +285,11 @@ test(
                 ) ?? 'no receipt'),
             );
           name = 'attachment_publish';
-          input = publish;
-        } else if (turn === 3 || turn === 4) {
+          input =
+            turn === 1
+              ? { operationId: randomUUID(), path: '/scratch/20000/work/memo.txt' }
+              : publish;
+        } else if (turn === 4 || turn === 5) {
           name = 'ticket_progress';
           input = {
             ...write,
@@ -335,10 +361,18 @@ test(
           const { attachments } = await api('tickets/NS-1/attachments');
           const receipt = attachments.find((a: { name: string }) => a.name === 'verified.txt');
           assert.ok(receipt && output.includes(receipt.id), 'required file receipt');
+          const raw = results.at(-1).output;
+          const text = typeof raw === 'string' ? raw : raw[0].text;
+          const published = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+          assert.deepEqual(published.submissionFields, {
+            ticketKey,
+            expectedAttemptId: claimId,
+            attachmentIds: [receipt.id],
+          });
           name = 'ticket_submit';
           input = {
-            ...write,
-            attachmentIds: [receipt.id],
+            ...published.submissionFields,
+            operationId: randomUUID(),
             result: 'Checked',
             evidence: [{ kind: 'note', body: 'Verified' }],
           };
@@ -911,6 +945,7 @@ test(
     assert.ok(replayChecked, 'replayed upload');
     assert.deepEqual(sent, [
       'exec_command',
+      'attachment_publish',
       'attachment_publish',
       'attachment_publish',
       'ticket_progress',

@@ -88,15 +88,21 @@ async function remote() {
   const base = workerSocket ? 'http://localhost' : origin;
   const poll = new URL('/runner/v1/poll', base);
   const callbacks = new Map<string, { url: URL; stream: boolean }>();
-  for (const path of ['/mcp', '/v1/launch', '/v1/tool', '/v1/attachments']) {
-    callbacks.set(path, { url: new URL('/runner' + path, base), stream: false });
+  for (const path of ['/mcp', '/v1/launch', '/v1/clarification', '/v1/tool', '/v1/attachments']) {
+    callbacks.set(path, {
+      url: new URL('/runner' + path, base),
+      stream: false,
+    });
   }
   if (direct) {
     for (const path of ['/v1/messages', '/v1/responses']) {
       callbacks.set(path, { url: new URL(path, base), stream: true });
     }
   } else {
-    callbacks.set('/v1/relay', { url: new URL('/runner/v1/relay', base), stream: true });
+    callbacks.set('/v1/relay', {
+      url: new URL('/runner/v1/relay', base),
+      stream: true,
+    });
   }
   if (pin) {
     if (harness !== 'claude' || !direct) throw new RunFailure('invalid-worker-configuration');

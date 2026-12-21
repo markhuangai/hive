@@ -44,7 +44,8 @@ const messages: Readonly<Record<string, string>> = {
   'authorize-denied': 'Provider access changed. Check the grant, selected key and connection.',
   'relay-unavailable': 'The provider relay is unavailable. Check the relay on the Hive host.',
   'provider-rate-limit': 'The provider rate limit was reached. Check capacity before retrying.',
-  'unexpected-tools': 'The provider requested a tool outside this assignment.',
+  'unexpected-tools':
+    'Hive rejected the outgoing tool list. Check the runner version and assignment permissions before retrying.',
   'invalid-provider-response':
     'The provider returned an unsupported response. Check the selected streaming protocol.',
   'provider-unavailable': 'The provider is unavailable. Check the selected service.',
@@ -65,6 +66,8 @@ const messages: Readonly<Record<string, string>> = {
   'provider-transport': 'Could not reach the provider. Check the connection and TLS.',
   'provider-redirect': 'The provider returned a redirect. Verify the saved destination.',
   'budget-limit': 'The estimated spend limit was reached.',
+  'turn-limit':
+    'The run reached its turn limit. Check saved progress and the agent’s Maximum turns setting before retrying.',
   'pending-write': 'Hive is still checking this change. Check its status again.',
   'cancelled-write': 'Hive cancelled the change. Refresh before editing again.',
   'recovery-storage': 'Allow session storage to confirm changes in this tab.',

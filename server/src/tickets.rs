@@ -339,6 +339,22 @@ pub async fn execute_scoped(
             f: &mut f,
         };
         let mut response = ctx.run(&cmd).await?;
+        let portable = crate::portable::active(&mut tx).await?;
+        if let Some(scope) = scope
+            && portable
+            && matches!(cmd, Command::Read { .. } | Command::Progress(_))
+        {
+            // Count admitted requests, including a stream still settling its usage.
+            // Keep this snapshot outside the stored progress and replay receipt.
+            let sent = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM runtime_events WHERE attempt_id=? AND kind='provider.send'",
+            )
+            .bind(&scope.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            response.data["remainingTurns"] =
+                json!((scope.request_config().0.max_turns - sent).max(0));
+        }
         if let Some(scope) = scope
             && cmd.operation().is_some()
         {
@@ -351,7 +367,6 @@ pub async fn execute_scoped(
             }
             response.data["attemptFinished"] = json!(scope.record(&mut tx, op).await?);
         }
-        let portable = crate::portable::active(&mut tx).await?;
         let pinned: Option<String> = if portable {
             None
         } else {
@@ -525,6 +540,8 @@ impl Context<'_> {
             } => {
                 let row = self.find(ticket_key).await?;
                 let mut detail = self.detail(&row).await?;
+                // A scoped handoff can refresh the ticket but cannot call directory.
+                detail["orgRevision"] = json!(self.org.org_revision);
                 if let Some(page) = history_page.or(self.scope.map(|_| 0)) {
                     projection::history(&mut detail, page);
                 }

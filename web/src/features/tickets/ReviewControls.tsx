@@ -21,6 +21,7 @@ export interface ReviewControlsProps {
   organization: Organization;
   activeActor: Actor;
   idPrefix: string;
+  reviewBusy: boolean;
   onStartReview: (input: StartReviewInput) => Promise<LiveResult>;
   onDecideReview: (input: ReviewDecisionInput) => Promise<LiveResult>;
 }
@@ -56,18 +57,17 @@ export function ReviewControls({
   organization,
   activeActor,
   idPrefix,
+  reviewBusy: busy,
   onStartReview,
   onDecideReview,
 }: ReviewControlsProps) {
   const [feedback, setFeedback] = useState('');
-  const [busy, setBusy] = useState(false);
 
   const inReview = ticket.state.status === 'in-review' ? ticket.state : null;
   const isAuthorizedReviewer = inReview !== null && sameActor(activeActor, inReview.reviewer);
 
   async function handleStart() {
     if (!inReview || busy) return;
-    setBusy(true);
     await onStartReview({
       actor: activeActor,
       operationId: newOperationId(),
@@ -75,12 +75,10 @@ export function ReviewControls({
       expectedRevisionId: inReview.revisionId,
       expectedRevisionNumber: inReview.revisionNumber,
     });
-    setBusy(false);
   }
 
   async function handleDecision(decision: 'approve' | 'request-changes') {
     if (!inReview || !inReview.reviewAttemptId || busy) return;
-    setBusy(true);
     const result = await onDecideReview({
       actor: activeActor,
       operationId: newOperationId(),
@@ -91,7 +89,6 @@ export function ReviewControls({
       decision,
       feedback: feedback.trim(),
     });
-    setBusy(false);
     if (result.status === 'saved') setFeedback('');
   }
 
@@ -100,7 +97,7 @@ export function ReviewControls({
   }
 
   return (
-    <section className="review-section" aria-label="Submissions and review">
+    <section className="review-section" aria-label="Submissions and review" aria-busy={busy}>
       <h2>Submissions &amp; review</h2>
       {publicReview && (
         <p className="review-summary-line" data-testid="review-summary">

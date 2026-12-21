@@ -5,6 +5,22 @@ use crate::{
 use axum::http::request::Parts;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 
+const SUBMIT_HELP: &str = concat!(
+    "Submit completed Work or an answer. Use ticketKey, a fresh operationId UUID, expectedAttemptId from claimId, and result as text. ",
+    r#"Work requires evidence such as [{"kind":"note","body":"What you verified"}] or [{"kind":"link","label":"Source","url":"https://example.com"}]. "#,
+    "For each requiredFiles name include the id from the current claim's attachment_publish receipt in attachmentIds as an array of UUID strings. ",
+    "After attachment-unconfirmed the claim stays active. Check the files before submitting. A hold is not a submission. ",
+    "Save progress with ticket_progress or request a manager decision with ticket_clarify (routeKind escalation, blocking true)."
+);
+
+fn submit_schema() -> serde_json::Value {
+    let mut schema = rmcp::schemars::schema_for!(crate::tickets::Submit).to_value();
+    let fields = &mut schema["properties"];
+    fields["operationId"]["format"] = serde_json::json!("uuid");
+    fields["attachmentIds"]["items"]["format"] = serde_json::json!("uuid");
+    schema
+}
+
 #[derive(Clone)]
 pub struct Identity {
     pub pool: sqlx::SqlitePool,
@@ -31,6 +47,10 @@ fn change_schema(kind: &str) -> serde_json::Value {
         properties["managerId"] = json!({"type":["string","null"]});
     } else {
         properties["name"] = json!({"type":"string","minLength":1});
+        properties["runtimeApprovals"] = json!({"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["runnerId","harness","mode","expectedEpoch"],
+            "properties":{"runnerId":{"type":"string","format":"uuid"},"harness":{"enum":["claude","codex"]},
+                "mode":{"const":"native_networked"},"expectedEpoch":{"type":"integer","minimum":1}}}});
         required.extend(["name", "managerId"]);
     }
     if kind == "team" {
@@ -95,7 +115,7 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Question>(
                 "ticket_question",
-                "Request advice from active work or review",
+                crate::tickets::Question::GUIDANCE,
             ),
             typed_tool::<crate::tickets::ReviewDecide>(
                 "ticket_review_decide",
@@ -109,13 +129,10 @@ impl ServerHandler for Identity {
                 "ticket_progress",
                 "Save completed Work, next step or blocker and confirmed attachment IDs without submitting",
             ),
-            typed_tool::<crate::tickets::Submit>(
-                "ticket_submit",
-                "Submit the active result with supporting evidence",
-            ),
+            tool("ticket_submit", SUBMIT_HELP, submit_schema()),
             typed_tool::<crate::tickets::Direction>(
                 "ticket_direction",
-                "Resolve or forward your claimed clarification on its origin. Use the expectedAttemptId and clarificationId from the trusted linkedOwnerReply instruction, with a fresh operationId. For an owner reply, resolve imports the latest saved response; do not infer a decision or read the linked ticket.",
+                "Act on the claimed clarification on its origin with a fresh operationId. For a native clarification use actionId as clarificationId and claimId as expectedAttemptId. To resolve, supply a nonblank decision. If linkedOwnerReply is present, use its trusted arguments instead. Resolve imports the latest saved owner reply without reading the linked ticket or inventing a decision.",
             ),
             typed_tool::<crate::tickets::OwnerClarificationAnswer>(
                 "ticket_clarification_answer",
@@ -143,7 +160,7 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Clarify>(
                 "ticket_clarify",
-                "Ask for direction on a claimed assignment or escalate a review",
+                "Use routeKind brief on an assignment to ask the brief author for direction, or escalation for a management decision on work or review. For another team’s reviewed answer use ticket_question.",
             ),
             tool(
                 "ticket_board",
@@ -155,13 +172,14 @@ impl ServerHandler for Identity {
                 "Read worklist and active capacity by agentId. Use owner for human reviews",
                 serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"}},"required":["agentId"],"additionalProperties":false}),
             ),
-            typed_tool::<crate::tickets::Handoff>(
+            tool(
                 "ticket_delegate",
-                "Hand the claimed ticket to a direct report, preserving its key",
+                "Hand the claimed ticket to a direct report, preserving its key. Use ticket_read.orgRevision for expectedRevision. On stale-assignment, reread the ticket and verify the claim and both counts.",
+                delegation_schema(),
             ),
             typed_tool::<crate::tickets::Handoff>(
                 "ticket_child",
-                "Open separate Work for a sibling manager or direct report",
+                "Open Work for a sibling manager or direct report. Use ticket_read.orgRevision for expectedRevision. Set blocking=true to pause this assignment until the child is approved. End your turn then. On resumption read children[].approvedWork for the approved result and file references. Omit blocking for independent work. On stale-assignment, reread the ticket and verify the claim and both counts.",
             ),
             ticket_tool(
                 "ticket_list",
@@ -171,7 +189,7 @@ impl ServerHandler for Identity {
             ),
             ticket_tool(
                 "ticket_read",
-                "Read a ticket. Use historyPage 0 for latest history and nextHistoryPage for older entries.",
+                "Read a ticket and the current organization revision (orgRevision). Use historyPage 0 for latest history and nextHistoryPage for older entries.",
                 &["ticketKey"],
                 false,
             ),
@@ -261,10 +279,20 @@ impl ServerHandler for Identity {
             .and_then(|p| p.extensions.get::<crate::runtime::Scope>())
         {
             tools.extend(crate::tool_policy::definitions());
-            tools.push(tool("attachment_publish","Attach a selected workspace file to this Work ticket before handing it off",
-                serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"path":{"type":"string"}},"required":["operationId","path"],"additionalProperties":false})));
-            tools.push(tool("attachment_copy","Save one attached file to a new workspace path",
-                serde_json::json!({"type":"object","properties":{"attachmentId":{"type":"string","format":"uuid"},"path":{"type":"string"}},"required":["attachmentId","path"],"additionalProperties":false})));
+            let path = serde_json::json!({
+                "type": "string",
+                "description": "Relative to this attempt's work directory, e.g. report.md. No leading slash, empty segments, . or .. components."
+            });
+            tools.push(tool(
+                "attachment_publish",
+                "Attach a regular file to this Work ticket using its workspace-relative path, e.g. report.md. Publish before handing off or waiting. Unattached files expire with the attempt. For ticket_submit copy the fields inside submissionFields to the top level, include any other required IDs in attachmentIds and add a fresh operationId UUID, result and evidence. Never submit the entire receipt.",
+                serde_json::json!({"type":"object","properties":{"operationId":{"type":"string","format":"uuid"},"path":path},"required":["operationId","path"],"additionalProperties":false}),
+            ));
+            tools.push(tool(
+                "attachment_copy",
+                "Copy one attachment to a new workspace-relative path, e.g. report.md. Use an existing directory and a filename that does not exist yet.",
+                serde_json::json!({"type":"object","properties":{"attachmentId":{"type":"string","format":"uuid"},"path":path},"required":["attachmentId","path"],"additionalProperties":false}),
+            ));
             tools.retain(|t| scope.permits(&t.name));
         }
         Ok(ListToolsResult {
@@ -428,8 +456,38 @@ impl ServerHandler for Identity {
         .into();
         if tool_operation.route.starts_with("ticket_") {
             use crate::tickets::{self, Command, Error};
-            let command:Command=serde_json::from_value(serde_json::json!({(tool_operation.route.clone()):request.arguments.unwrap_or_default()}))
-                .map_err(|_|ErrorData::invalid_params("invalid-input",None))?;
+            let payload = serde_json::json!({
+                (tool_operation.route.clone()): request.arguments.unwrap_or_default()
+            });
+            let command: Command = serde_path_to_error::deserialize(&payload).map_err(|error| {
+                if tool_operation.route != "ticket_submit" {
+                    return ErrorData::invalid_params("invalid-input", None);
+                }
+                // Only expose known top-level fields. The path and error may include private input.
+                let field = match error.path().iter().nth(1) {
+                    Some(serde_path_to_error::Segment::Map { key }) => match key.as_str() {
+                        "operationId" | "ticketKey" | "expectedAttemptId" | "result"
+                        | "evidence" | "attachmentIds" => key.as_str(),
+                        _ => "arguments",
+                    },
+                    _ => ["operationId", "ticketKey", "expectedAttemptId", "result"]
+                        .into_iter()
+                        .find(|field| payload["ticket_submit"].get(*field).is_none())
+                        .unwrap_or("arguments"),
+                };
+                crate::diagnostics::runtime_event!(
+                    tool_operation,
+                    tracing::Level::WARN,
+                    event = "mcp.tool",
+                    tool = "ticket_submit",
+                    stage = "decode",
+                    subtype = field,
+                    executionAttemptId = scope.map(|s| s.id.as_str()),
+                    outcome = "rejected",
+                    reason = "invalid-submit-input"
+                );
+                ErrorData::invalid_params(format!("invalid-input: {field}. {SUBMIT_HELP}"), None)
+            })?;
             if let Some(id) = command.operation() {
                 tool_operation.parent_id = Some(tool_operation.id.clone());
                 tool_operation.id = id.to_string();
@@ -653,6 +711,25 @@ fn typed_tool<T: rmcp::schemars::JsonSchema>(
 ) -> Tool {
     let schema = rmcp::schemars::schema_for!(T);
     tool(name, description, schema.to_value())
+}
+
+fn delegation_schema() -> serde_json::Value {
+    use serde_json::json;
+    // Both operations accept Handoff, but only delegation records routing context.
+    let mut schema = rmcp::schemars::schema_for!(crate::tickets::Handoff).to_value();
+    schema["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("blocking");
+    schema["required"]
+        .as_array_mut()
+        .expect("required handoff fields")
+        .push(json!("context"));
+    schema["properties"]["context"] = json!({
+        "type": "string", "minLength": 1,
+        "description": "Give a nonblank explanation of why you are handing this ticket to the recipient."
+    });
+    schema
 }
 
 fn provider_schema() -> serde_json::Value {

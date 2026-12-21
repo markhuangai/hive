@@ -36,4 +36,22 @@ Stop the service and back up the entire data directory before upgrading. If migr
 
 An agent has one revisioned **Automatic / Manual** setting, independently of a binding. The owner can select any ready Manual assignment, review, clarification or dispatch without being forced to start the oldest unselected action. A selection is an idempotent receipt for that exact occurrence, not a claim, execution slot, authorization or result. Claim or retained-turn reservation consumes it in the same transaction. Failed transactions preserve it.
 
+The owner manages open work on the board. Filtering by agent uses that agent’s actions across teams, including reviews and retained claims. Group actions by ticket so that one card can offer the correct Start for each occurrence. Keep configuration on the agent profile. Filtering or expanding a column never changes scheduler order.
+
 Before ranking in either scheduler branch or HTTP/MCP pickup, exclude unselected Manual work. No ordinary restart discards a still-current choice. Changing the mode does not interrupt active work. Reroute, blocking, denying, replacing, cancelling or recovery pause invalidates the affected choices. Explicit **Retry** targets the next generation of the already checked claim; **Resolve** and **Cancel** never start a new generation.
+
+## Waiting for child Work
+
+A manager can choose `blocking: true` when creating child Work. The requester then gives up its slot and waits for approval of that child. This avoids polling and allows the requester to handle a review or escalation while it waits. Independent children remain the default. A request for changes keeps the wait open. Approval and release of the matching wait share a transaction, including the normal check for any remaining blockers. The parent gets a fresh claim under its own start mode. It still needs its own submission and review.
+
+```mermaid
+flowchart LR
+  A[Manager commissions Work] -->|Independent| B[Parent continues]
+  A -->|Blocking| C[Parent waits]
+  C --> D[Child review]
+  D -->|Changes| E[Child revised]
+  E --> D
+  D -->|Approval clears last wait| F[Parent ready with approved result]
+```
+
+The requester and owner can see the approved Work result and the metadata of files on that exact submission through the parent. The files stay on the child. Scoped agents do not gain access to another ticket's tools, file contents or private Question drafts. Schema 12 extends the wait ledger, preserving existing IDs and ordering.

@@ -353,7 +353,8 @@ test('runner retains an exit until its report is acknowledged', async (t) => {
         '/app',
         '-e',
         'HIVE_SLOT_TEST=container',
-        'node:24-bookworm-slim',
+        // Reuse the session smoke image so a tag refresh cannot consume the slot timeout.
+        'node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530',
         'node',
         '--test',
         '--test-name-pattern',
@@ -362,7 +363,8 @@ test('runner retains an exit until its report is acknowledged', async (t) => {
       ],
       { timeout: 20000 },
     );
-    assert.equal(ran.status, 0, 'isolated slot receipt test failed');
+    const reason = (ran.error as NodeJS.ErrnoException | undefined)?.code ?? ran.signal ?? ran.status;
+    assert.equal(ran.status, 0, 'isolated slot receipt test failed (' + String(reason) + ')');
     return;
   }
   const socket = join(tmpdir(), 'hive.sock');

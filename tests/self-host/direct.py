@@ -63,6 +63,9 @@ class Provider(BaseHTTPRequestHandler):
         if mode in ("gateway","gateway-responses"):
             valid=(self.headers.get("Authorization")=="Bearer "+key if messages else self.headers.get("x-api-key")==key)
         calls.append((self.path, valid and data["model"] == selected and data["stream"] is True))
+        if len(calls) == 2 and mode in ("search-overlap", "search-both"):
+            field = "allowed_domains" if mode == "search-overlap" else "blocked_domains"
+            assert data["tools"][0][field] == ["example.org"]
         if scenario in ("json-success", "broken-stream", "oversize-stream"):
             self.send_response(200)
             stream = scenario != "json-success"
@@ -134,6 +137,33 @@ class Provider(BaseHTTPRequestHandler):
                 {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
                 {"type": "message_stop"},
             ]
+            if mode.startswith(("fetch-", "search-")) and data["tools"] and len(calls) == 1:
+                events[1]["delta"]["stop_reason"] = "tool_use"
+                name = "WebSearch" if mode.startswith("search-") else "WebFetch"
+                if mode == "fetch-unrelated":
+                    name = "Bash"
+                events[1:1] = tool_events(name, {})
+                if mode == "search-both":
+                    events[1:1] = tool_events("WebFetch", {})
+            if (mode == "search-invalid" and len(calls) == 2) or (mode == "fetch-invalid" and not data["tools"]):
+                events[1:1] = tool_events("mcp__hive__ticket_read", {})
+            if mode in ("search-client", "search-mixed", "search-partial", "search-hosted") and len(calls) == 2:
+                events[1]["delta"]["stop_reason"] = "tool_use"
+                events[1:1] = tool_events("web_search", {"query": "never-execute"})
+                if mode == "search-mixed":
+                    events[4:4] = tool_events("Bash", {})
+                if mode == "search-partial":
+                    del events[-2]
+                if mode == "search-hosted":
+                    events[1]["content_block"]["type"] = "server_tool_use"
+                    events[-2]["delta"]["stop_reason"] = "end_turn"
+            if mode.startswith("commit-") and (mode != "commit-partial" or len(calls) == 2):
+                events[1]["delta"]["stop_reason"] = "tool_use"
+                events[1:1] = tool_events("mcp__hive__ticket_message_append", reply)
+                if mode in ("commit-missing", "commit-partial"):
+                    del events[-2]
+            elif mode == "commit-partial":
+                events[1]["delta"]["stop_reason"] = "tool_use"
         else:
             events = [{"type": "response.completed", "response": {"usage": {
                 "input_tokens": 4, "output_tokens": 2, "total_tokens": 6,
@@ -148,12 +178,30 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         split = raw.find("文".encode()) + 1
+        if ((mode in ("fetch-overlap", "search-overlap") and len(calls) == 1) or
+                (mode.startswith("commit-") and mode != "commit-before" and b"content_block_stop" in raw)):
+            split = raw.index(b"\n\n", raw.index(b"content_block_stop")) + 2
+            self.wfile.write(raw[:split])
+            started.set()
+            assert release.wait(8)
+            self.wfile.write(raw[split:])
+            return
         if scenario == "disconnect-terminal":
             started.set()
             release.wait(5)
         self.wfile.write(raw[:split])
         time.sleep(.05)
         self.wfile.write(raw[split:])
+
+
+def tool_events(name, arguments):
+    return [
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_" + uid(), "name": name, "input": {}}},
+        {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": json.dumps(arguments)}},
+        {"type": "content_block_stop", "index": 0},
+    ]
 
 
 def call(path, body=None, status=200, runner=None, *, operation=None, parent=None, hidden=()):
@@ -983,7 +1031,8 @@ def setup(harness):
     edit.update(expectedRevision=rev + 2, allowedModels=[selected])
     call("/api/providers/file", edit)
     binding = {"kind": "direct", "agentId": agent, "connectionId": provider, "model": selected,
-               "enabled": True, "seconds": 60, "maxTurns": 2, "operationId": uid(),
+               "enabled": True, "seconds": 60, "maxTurns": 4 if mode == "search-both" else 3 if mode in ("fetch-overlap", "fetch-sequential", "search-overlap", "search-sequential", "search-client", "search-hosted") else 2,
+               "operationId": uid(),
                "expectedRevision": call("/api/providers")["revision"]}
     call("/api/providers", dict(binding, effort="high"), 422)
     call("/api/providers", dict(binding, model="exact.B"), 409)
@@ -1015,6 +1064,10 @@ def setup(harness):
         assert after["connections"][0]["destinationRevision"] == before["connections"][0]["destinationRevision"]
         assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
+    if mode == "fetch-sequential":
+        prompt = json.loads(job["prompt"])
+        assert prompt["maxTurns"] == job["maxTurns"] == 3
+        assert "remainingTurns" in prompt["instructions"] and "ticket_submit" in prompt["instructions"]
     assert job["direct"] and job["budget"] is None and job["price"] is None
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
     worker["Authorization"] = "Bearer " + job["token"]
@@ -1031,8 +1084,9 @@ def setup(harness):
     wrong="/v1/messages" if route.endswith("responses") else "/v1/responses"
     assert call(wrong,body,400,worker)["error"]["message"]=="authorize-denied"
     assert call(route, dict(body, model="exact.B"), 400, worker)["error"]["message"]=="unexpected-model"
-    assert call(route, dict(body, tools=[]), 400, worker)["error"]["message"]=="unexpected-tools"
-    if harness == "codex":
+    if mode.startswith("inventory"):
+        assert call(route, dict(body, tools=[]), 400, worker)["error"]["message"]=="unexpected-tools"
+    if mode == "inventory-responses":
         for child in [{"type": "mcp"}, {"type": "function", "name": "mcp__other__read"},
                       {"type": "namespace", "name": "nested", "tools": []}]:
             extra = {"type": "namespace", "name": "other", "tools": [child]}
@@ -1043,6 +1097,170 @@ def setup(harness):
     call(route, dict(body, reasoning={"effort": 1}), 400, worker)
     assert not calls
     return worker, registration, agent, body, route
+
+
+def worker_tool(worker, name, arguments):
+    # Use the worker's actual MCP transport while the inference response is in flight.
+    auth = {**headers, **worker, "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json"}
+
+    def rpc(method, params, number=None):
+        payload = {"jsonrpc": "2.0", "method": method, "params": params}
+        if number is not None:
+            payload["id"] = number
+        req = Request(base + "/runner/mcp", headers=auth, data=json.dumps(payload).encode())
+        with build_opener().open(req, timeout=4) as response:
+            if number is None:
+                assert response.status == 202
+                return
+            if session := response.headers.get("mcp-session-id"):
+                auth["mcp-session-id"] = session
+            if response.headers.get_content_type() == "text/event-stream":
+                for line in response:
+                    if line.startswith(b"data:") and line[5:].strip():
+                        message = json.loads(line[5:])
+                        if message.get("id") == number:
+                            return message["result"]
+                raise AssertionError("No MCP response")
+            return json.load(response)["result"]
+
+    init = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                             "clientInfo": {"name": "usage-fixture", "version": "1"}}, 1)
+    auth["mcp-protocol-version"] = init["protocolVersion"]
+    rpc("notifications/initialized", {})
+    return rpc("tools/call", {"name": name, "arguments": arguments}, 2)["structuredContent"]
+
+
+def check_web(body, route, runner):
+    tools = body["tools"] + [{"name": "WebFetch"}, {"name": "WebSearch"}]
+    tools.extend({"name": f"Native{i}"} for i in range(27 - len(tools)))
+    main = dict(body, tools=tools)
+    search = {"name": "web_search", "type": "web_search_20250305", "max_uses": 8}
+    if mode == "search-overlap":
+        search["allowed_domains"] = ["example.org"]
+    if mode == "search-both":
+        search["blocked_domains"] = ["example.org"]
+    fetching = dict(body, tools=[])
+    searching = dict(body, tools=[search], tool_choice={"type": "auto"})
+    summary = searching if mode.startswith("search-") else fetching
+    if mode == "search-sequential":
+        assert call(route, summary, 400, runner)["error"]["message"] == "unexpected-tools"
+        assert not calls
+    if mode in ("fetch-overlap", "search-overlap"):
+        release.clear()
+        with ThreadPoolExecutor() as executor:
+            first = executor.submit(call, route, main, 200, runner)
+            assert started.wait(4)
+            follow = executor.submit(call, route, summary, 200, runner)
+            try:
+                time.sleep(.25)
+                assert len(calls) == 1 and not follow.done(), "summary must wait for initial usage"
+            finally:
+                release.set()
+            assert (b"WebSearch" if mode.startswith("search-") else b"WebFetch") in first.result()
+            assert b"end_turn" in follow.result()
+    else:
+        call(route, main, runner=runner)
+        if mode == "fetch-unrelated":
+            assert call(route, summary, 400, runner)["error"]["message"] == "unexpected-tools"
+            assert len(calls) == 1
+            return
+        if mode == "search-sequential":
+            for inventory in [[], [dict(search, max_uses=9)], [dict(search, type="function")],
+                              [dict(search, name="other")], [dict(search, extra=True)], [search, search],
+                              [dict(search, allowed_domains="example.org")], [dict(search, blocked_domains=[1])],
+                              [dict(search, allowed_domains=None)], [dict(search, blocked_domains=None)],
+                              [dict(search, allowed_domains=["one.example"], blocked_domains=None)],
+                              [dict(search, allowed_domains=["one.example"], blocked_domains=["two.example"])],
+                              [search, {"name": "Bash"}], tools + [search]]:
+                assert call(route, dict(body, tools=inventory), 400, runner)["error"]["message"] == "unexpected-tools"
+            assert len(calls) == 1
+        if mode == "fetch-sequential":
+            read = worker_tool(runner, "ticket_read", {"ticketKey": "NS-1"})
+            assert read["remainingTurns"] == 2
+            progress = {"operationId": uid(), "ticketKey": "NS-1",
+                        "expectedAttemptId": read["ticket"]["state"]["executionAttemptId"],
+                        "completed": "Gathered evidence", "next": "Write file"}
+            saved = worker_tool(runner, "ticket_progress", progress)
+            assert saved["remainingTurns"] == 2 and not saved["attemptFinished"]
+            assert call(route, searching, 400, runner)["error"]["message"] == "unexpected-tools"
+        if mode in ("fetch-invalid", "search-invalid", "search-mixed", "search-partial"):
+            try:
+                call(route, summary, runner=runner)
+                raise AssertionError("client tool call accepted in auxiliary request")
+            except http.client.IncompleteRead:
+                pass
+            assert call("/api/runtime")["attempts"][0]["usageIncomplete"]
+            return
+        result = call(route, summary, runner=runner)
+        if mode == "fetch-sequential":
+            replay = worker_tool(runner, "ticket_progress", progress)
+            assert replay["remainingTurns"] == 1 and replay["progress"] == saved["progress"]
+            assert worker_tool(runner, "ticket_read", {"ticketKey": "NS-1"})["remainingTurns"] == 1
+        if mode == "search-client":
+            assert b"web_search_tool_result_error" in result and b"unavailable" in result
+            assert b"never-execute" not in result and b'"tool_use"' not in result
+            assert b"end_turn" in result and b"message_stop" in result
+        if mode == "search-hosted":
+            assert b"server_tool_use" in result and b"unavailable" not in result
+        if mode == "search-both":
+            call(route, fetching, runner=runner)
+        if mode in ("fetch-limit", "search-limit"):
+            assert call(route, main, 400, runner)["error"]["message"] == "turn-limit"
+            assert len(calls) == 2
+            attempt, = call("/api/runtime")["attempts"]
+            assert not attempt["usageIncomplete"]
+            assert (attempt["inputTokens"], attempt["outputTokens"]) == (8, 4)
+            failure = attempt["providerExchanges"][-1]
+            assert failure["status"] is None and failure["reason"] == "turn-limit"
+            assert any(e.get("operationId") == failure["requestId"] and e.get("stage") == "turns"
+                       and e.get("dispatched") is False for e in map(json.loads, log.read_text().splitlines()))
+            return
+    assert call(route, summary, 400, runner)["error"]["message"] == "unexpected-tools"
+    assert b"end_turn" in call(route, main, runner=runner)
+    assert call(route, main, 400, runner)["error"]["message"] == "unexpected-retry"
+    attempt, = call("/api/runtime")["attempts"]
+    count = 4 if mode == "search-both" else 3
+    assert len(calls) == count and (attempt["inputTokens"], attempt["outputTokens"]) == (4 * count, 2 * count)
+    assert not attempt["usageIncomplete"]
+
+
+def check_commit(body, route, runner, agent, registration):
+    missing = mode in ("commit-missing", "commit-partial", "commit-revoke", "commit-cancel")
+    if mode == "commit-partial":
+        call(route, body, runner=runner)
+    release.clear()
+    with ThreadPoolExecutor() as executor:
+        stream = executor.submit(call, route, body, 200, runner)
+        if mode == "commit-before":
+            assert b"message_stop" in stream.result(timeout=4)
+        else:
+            assert started.wait(4)
+        try:
+            assert worker_tool(runner, "ticket_message_append", reply)["attemptFinished"]
+            call(route, body, 401, runner)
+            call("/runner/mcp", {}, 401, runner)
+            if mode == "commit-revoke":
+                runtime_permission(registration["id"], agent)
+            elif mode == "commit-cancel":
+                attempt, = call("/api/runtime")["attempts"]
+                call("/api/runtime", {"operationId": uid(), "action": "cancel", "attemptId": attempt["id"]})
+            if mode == "commit-after":
+                time.sleep(.55)  # cross the periodic stream authorization check
+        finally:
+            release.set()
+        try:
+            assert b"message_stop" in stream.result(timeout=5)
+            assert not missing
+        except http.client.IncompleteRead:
+            assert missing
+    for query in ("ticketKey=NS-1", "agentId=" + agent):
+        attempt, = call("/api/runtime?" + query)["attempts"]
+        assert attempt["tool"] == "ticket_message_append" and attempt["usageIncomplete"] == missing
+        counts = (4, 2) if not missing or mode == "commit-partial" else (None, None)
+        assert (attempt["inputTokens"], attempt["outputTokens"]) == counts
+    messages = call("/api/tickets/NS-1")["messages"]
+    assert [m["body"] for m in messages].count(reply["body"]) == 1
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -1077,7 +1295,12 @@ with tempfile.TemporaryDirectory() as tmp:
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=http_server.serve_forever,daemon=True).start()
     legacy_https_only(http_server.server_port)
-    for mode in ["disconnect-terminal","locked-rejection","disconnect-rejection","disconnect","cancel-rejection","retry-write-failure","broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
+    for mode in ["fetch-overlap", "fetch-sequential", "fetch-unrelated", "fetch-invalid", "fetch-limit",
+                 "search-overlap", "search-sequential", "search-invalid", "search-limit", "search-both",
+                 "search-client", "search-hosted", "search-mixed", "search-partial",
+                 "inventory", "inventory-responses",
+                 "commit-after", "commit-before", "commit-partial", "commit-missing", "commit-revoke", "commit-cancel",
+                 "disconnect-terminal","locked-rejection","disconnect-rejection","disconnect","cancel-rejection","retry-write-failure","broken-stream","oversize-stream","json-success","tool-default","debug","late-error","tool-effort","oversize-error","stalled-error","continuous","pending","retry","responses","redirect","revoke","runtime-revoke","stall","bad","gateway",
                  "gateway-responses","remove","http-messages","http-responses"]:
         selected = "auto" if mode == "tool-default" else "exact.A"
         endpoint = (f"http://127.0.0.1:{http_server.server_port}/prefix" if mode.startswith("http-")
@@ -1092,7 +1315,22 @@ with tempfile.TemporaryDirectory() as tmp:
         with serve() as log:
             runner, registration, agent, body, route = setup("codex" if mode.endswith("responses") else "claude")
             scenario = mode
-            if mode == "locked-rejection":
+            if mode.startswith(("fetch-", "search-")):
+                check_web(body, route, runner)
+            elif mode.startswith("commit-"):
+                reply = {"operationId": uid(), "ticketKey": "NS-1", "body": "Reply once"}
+                check_commit(body, route, runner, agent, registration)
+            elif mode.startswith("inventory"):
+                for extra in [body["tools"][0], {"name": "mcp__hive__unknown"}, {"name": "mcp__other__read"}]:
+                    invalid = dict(body, tools=body["tools"] + [extra])
+                    assert call(route, invalid, 400, runner)["error"]["message"] == "unexpected-tools"
+                assert not calls
+                attempt, = call("/api/runtime")["attempts"]
+                failure = attempt["providerExchanges"][-1]
+                assert failure["status"] is None and failure["reason"] == "unexpected-tools"
+                assert any(e.get("operationId") == failure["requestId"] and e.get("stage") == "inventory"
+                           for e in map(json.loads, log.read_text().splitlines()))
+            elif mode == "locked-rejection":
                 release.clear()
                 with ThreadPoolExecutor() as executor, sqlite3.connect(data/"hive.sqlite3") as db:
                     pending = executor.submit(call,route,body,400,runner)

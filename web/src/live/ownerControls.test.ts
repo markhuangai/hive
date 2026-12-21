@@ -83,6 +83,7 @@ it('uses reserved-aware protocol availability, not apparently idle worker rows',
   const idleHeartbeat: Runner = {
     id: crypto.randomUUID(),
     name: 'Workshop',
+    epoch: 1,
     harness: 'claude',
     available: true,
     revoked: false,

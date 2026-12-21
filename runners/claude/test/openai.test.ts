@@ -623,9 +623,15 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
   t.after(() => directory.remove());
   const path = join(directory.path, 'worker.sock');
   const paths: string[] = [];
+  let exhausted = false;
   const socket = createServer(async (req, res) => {
     await buffer(req);
     paths.push(req.url ?? '');
+    if (exhausted) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'turn-limit' } }));
+      return;
+    }
     const usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 };
     const events =
       req.url === '/v1/messages'
@@ -658,19 +664,139 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
     });
     const bridge = await gateway(path, direct, new AbortController().signal);
     try {
-      const response = await fetch(bridge.url + (codex ? '/responses' : '/v1/messages'), {
-        method: 'POST',
-        headers: codex
-          ? { authorization: 'Bearer ' + bridge.apiKey }
-          : { 'x-api-key': bridge.apiKey },
-        body: JSON.stringify({ model: job.model, tools: [], stream: true }),
-      });
+      const turn = () =>
+        fetch(bridge.url + (codex ? '/responses' : '/v1/messages'), {
+          method: 'POST',
+          headers: codex
+            ? { authorization: 'Bearer ' + bridge.apiKey }
+            : { 'x-api-key': bridge.apiKey },
+          body: JSON.stringify({ model: job.model, tools: [], stream: true }),
+        });
+      exhausted = false;
+      const response = await turn();
       assert.equal(response.status, 200);
       await response.text();
+      exhausted = true;
+      const denied = await turn();
+      assert.equal(denied.status, 400);
+      await denied.text();
+      assert.equal(bridge.failure(), 'turn-limit');
       assert.deepEqual(bridge.totals, { inputTokens: 3, outputTokens: 4, costUsd: null });
     } finally {
       bridge.close();
     }
   }
-  assert.deepEqual(paths, ['/v1/messages', '/v1/responses']);
+  assert.deepEqual(paths, ['/v1/messages', '/v1/messages', '/v1/responses', '/v1/responses']);
+});
+
+test('clarification eligibility follows confirmed events even before transport EOF', async () => {
+  const { createServer } = await import('node:http');
+  const { gateway } = await import('../src/gateway.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-clarify-'));
+  const path = join(dir.path, 'worker.sock');
+  const relay = createServer(async (req, res) => {
+    const { output, refusal } = JSON.parse((await buffer(req)).toString());
+    if (refusal === 'disconnect') return req.socket.destroy();
+    if (refusal === 'rate-limit') {
+      res.writeHead(429, { 'retry-after': '1' }).end();
+      return;
+    }
+    const event = output
+      ? {
+          type: 'response.completed',
+          response: {
+            status: 'completed',
+            usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+            output,
+          },
+        }
+      : { type: 'response.created' };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    // The native client can finish reading an event before Hive closes the HTTP response.
+    res.write('data: ' + JSON.stringify(event) + '\n\n');
+  });
+  relay.listen(path);
+  await once(relay, 'listening');
+  try {
+    for (const first of [
+      'unconfirmed',
+      'exec_command',
+      'ticket_read',
+      'disconnect',
+      'rate-limit',
+    ]) {
+      const bridge = await gateway(
+        path,
+        { ...job, actionKind: 'clarification' },
+        new AbortController().signal,
+      );
+      try {
+        const turn = async (output?: object[]) => {
+          const response = await fetch(bridge.url + '/responses', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + bridge.apiKey },
+            body: JSON.stringify({ tools: [], output }),
+          });
+          assert.equal(response.status, 200);
+          const reader = response.body!.getReader();
+          assert.equal((await reader.read()).done, false);
+          await reader.cancel();
+        };
+        if (first === 'disconnect' || first === 'rate-limit') {
+          const response = await fetch(bridge.url + '/responses', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + bridge.apiKey },
+            body: JSON.stringify({ tools: [], refusal: first }),
+          });
+          await response.text();
+          assert.equal(response.status, first === 'disconnect' ? 502 : 429);
+          assert.equal(bridge.canFollowUp(), false);
+          await turn([{ type: 'message' }]);
+          assert.equal(bridge.canFollowUp(), first === 'rate-limit', first);
+          continue;
+        }
+        await turn(
+          first === 'unconfirmed'
+            ? undefined
+            : [{ type: 'function_call', namespace: 'mcp__hive', name: first }],
+        );
+        assert.equal(bridge.canFollowUp(), false);
+        if (first === 'unconfirmed') continue;
+        await turn([{ type: 'message' }]);
+        assert.equal(bridge.canFollowUp(), first === 'ticket_read', first);
+      } finally {
+        bridge.close();
+      }
+    }
+  } finally {
+    relay.closeAllConnections();
+    relay.close();
+  }
+});
+
+test('optional clarification refusal preserves the first turn while mandatory decisions fail', async () => {
+  const { createServer } = await import('node:http');
+  const { decision } = await import('../src/hive.ts');
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'hive-admit-'));
+  const path = join(dir.path, 'worker.sock');
+  const relay = createServer((req, res) => {
+    req.resume();
+    res.writeHead(403).end();
+  });
+  const signal = new AbortController().signal;
+  relay.listen(path);
+  await once(relay, 'listening');
+  try {
+    await assert.rejects(decision(path, job, signal, 'launch'), /launch-denied/);
+    assert.deepEqual(await decision(path, job, signal, 'clarification'), { ok: false });
+  } finally {
+    relay.close();
+    await once(relay, 'close');
+  }
+  await assert.rejects(decision(path, job, signal, 'authorize'), /authorize-unconfirmed/);
+  assert.deepEqual(await decision(path, job, signal, 'clarification'), { ok: false });
+  await assert.rejects(
+    decision(path, job, AbortSignal.abort(), 'clarification'),
+    /clarification-unconfirmed/,
+  );
 });

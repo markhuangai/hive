@@ -182,6 +182,7 @@ export async function runCli(
   bridge: Bridge,
   signal: AbortSignal,
   bindings: Record<string, string> = {},
+  followUp?: { previous: Result; admit: () => Promise<boolean> },
 ): Promise<Result> {
   const { root, uid } = session;
   const env: NodeJS.ProcessEnv = { ...bindings, ...session.env };
@@ -278,6 +279,10 @@ export async function runCli(
       '-',
     ];
   }
+  // Check the original grants after all asynchronous scratch and CLI setup.
+  // Never await another operation between admission and handing off the environment.
+  signal.throwIfAborted();
+  if (followUp && !(await followUp.admit())) return followUp.previous;
   signal.throwIfAborted();
   const child = spawn(helper, [String(uid), ...args], {
     env,

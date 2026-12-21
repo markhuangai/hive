@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CompanyIdSchema } from '../organization/company';
 
+export const Harness = z.enum(['claude', 'codex']);
 export const AgentIdSchema = z.string().startsWith('agent-').brand<'AgentId'>();
 export type AgentId = z.infer<typeof AgentIdSchema>;
 
