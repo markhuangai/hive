@@ -171,3 +171,148 @@ test('a blocking child links to Work and approval returns its parent to the boar
   await page.getByRole('tab', { name: 'History', exact: true }).click();
   await expect(page.getByText(/Maya approved FIN-1 revision 1/)).toBeVisible();
 });
+
+for (const retry of [false, true]) {
+  test(
+    'starting review from Conversation keeps the decision visible ' +
+      (retry ? 'after a retry' : 'on success'),
+    async ({ page, live }) => {
+      const c = await company(page, live);
+      const claim = await c.act('Rowan', 'claim', 'NS-1');
+      await c.act('Rowan', 'submit', 'NS-1', {
+        expectedAttemptId: claim.executionAttemptId,
+        result: 'Forecast completed',
+        evidence: [{ kind: 'note', body: 'Checked totals' }],
+      });
+      await page.goto(live.url + '/owner/tickets/NS-1');
+      const tab = (name: string) => page.getByRole('tab', { name, exact: true });
+      await tab('Conversation').click();
+      const draft = page.getByLabel('Reply as Owner');
+      await draft.fill('Check the subtotal');
+      const start = page.getByRole('button', { name: 'Start review', exact: true });
+      await expect(start).toHaveCount(1);
+      await expect(
+        page.getByTestId('ticket-header').getByRole('button', { name: 'Start review' }),
+      ).toBeVisible();
+      if (retry)
+        await page.route('**/api/tickets/NS-1/review_start', (route) => route.abort(), {
+          times: 1,
+        });
+      await start.click();
+      if (retry) {
+        await expect(tab('Conversation')).toHaveAttribute('aria-selected', 'true');
+        await expect(draft).toHaveValue('Check the subtotal');
+        await page.getByRole('button', { name: 'Retry unconfirmed review' }).click();
+      }
+      await expect(tab('Overview')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.getByLabel('Alignment feedback')).toBeFocused();
+      await expect(start).toHaveCount(0);
+      if (retry) {
+        await tab('Conversation').click();
+        await expect(draft).toHaveValue('Check the subtotal');
+        await tab('Overview').click();
+      }
+      await page.getByRole('button', { name: 'Approve', exact: true }).click();
+      await expect(page.getByTestId('ticket-state')).toHaveText('Done');
+      await expect(tab('Overview')).toHaveAttribute('aria-selected', 'true');
+    },
+  );
+}
+
+test('run history is lazy and the inspector stacks without page overflow', async ({
+  page,
+  live,
+}) => {
+  await company(page, live);
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/runtime') reads.push(url.search);
+  });
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const rail = page.getByRole('complementary', { name: 'Ticket inspector' });
+  const tabs = page.getByRole('tablist', { name: 'Ticket views' });
+  const details = rail.getByRole('region', { name: 'Ticket details' });
+  const permissions = rail.getByRole('region', { name: 'Ticket permissions' });
+  await expect(permissions).toContainText('No ticket restriction');
+  await page.clock.install();
+  await page.clock.fastForward(4500);
+  for (const width of [1440, 1041, 1040, 821, 820, 768, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const box = await rail.boundingBox();
+    const row = await tabs.boundingBox();
+    const facts = await details.boundingBox();
+    const policy = await permissions.boundingBox();
+    if (!row || !box || !facts || !policy) throw new Error('Ticket layout missing');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      width,
+    );
+    if (width > 1040) {
+      expect(box.width).toBe(312);
+      expect(box.y).toBeCloseTo(row.y, 0);
+      expect(box.x - row.x - row.width).toBeCloseTo(20, 0);
+    } else {
+      expect(box.y).toBeGreaterThan(row.y + row.height);
+      expect(policy.y === facts.y).toBe(width > 820);
+    }
+  }
+  expect(reads).toEqual([]);
+  await rail.getByRole('button', { name: 'View run history' }).click();
+  const runs = page.getByRole('tab', { name: 'Run history', exact: true });
+  await expect(runs).toBeFocused();
+  await expect(runs).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => reads.length).toBe(1);
+  await page.getByRole('tab', { name: 'History', exact: true }).click();
+  await page.clock.fastForward(5000);
+  expect(reads).toEqual(['?ticketKey=NS-1']);
+});
+
+test('replaying a lost start does not focus a later active revision', async ({ page, live }) => {
+  const c = await company(page, live);
+  async function submit(result: string) {
+    const claim = await c.act('Rowan', 'claim', 'NS-1');
+    const revision = await c.act('Rowan', 'submit', 'NS-1', {
+      expectedAttemptId: claim.executionAttemptId,
+      result,
+      evidence: [{ kind: 'note', body: 'Checked totals' }],
+    });
+    return {
+      expectedRevisionId: revision.revisionId,
+      expectedRevisionNumber: revision.revisionNumber,
+    };
+  }
+  const first = await submit('First forecast');
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const conversation = page.getByRole('tab', { name: 'Conversation', exact: true });
+  await conversation.click();
+  const starts: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/review_start')) starts.push(request.postData() ?? '');
+  });
+  let attempt: string | undefined;
+  await page.route(
+    '**/api/tickets/NS-1/review_start',
+    async (route) => {
+      const response = await route.fetch();
+      attempt = ticketResult.parse(await response.json()).ticket.state.reviewAttemptId;
+      await route.abort();
+    },
+    { times: 1 },
+  );
+  await page.getByRole('button', { name: 'Start review' }).click();
+  const retry = page.getByRole('button', { name: 'Retry unconfirmed review' });
+  await expect(retry).toBeVisible();
+  await c.post('tickets/NS-1/review_decide', {
+    ...first,
+    expectedReviewAttemptId: attempt,
+    decision: 'request-changes',
+    feedback: 'Check the total',
+  });
+  await c.post('tickets/NS-1/review_start', await submit('Updated forecast'));
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(page.locator('.ticket-relay')).toContainText('Revision 2 · Active');
+  expect(starts).toHaveLength(2);
+  expect(starts[1]).toBe(starts[0]);
+  await expect(conversation).toHaveAttribute('aria-selected', 'true');
+});

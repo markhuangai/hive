@@ -331,6 +331,7 @@ export function RootTickets({
   const boardTickets = filter ? work.tickets : rootView ? [...tickets, ...rootItems] : tickets;
   const refreshButton = (
     <button
+      aria-label="Refresh tickets"
       type="button"
       className="btn btn-sm"
       onClick={() => {
@@ -338,7 +339,9 @@ export function RootTickets({
         refresh();
       }}
     >
-      Refresh tickets
+      <span>
+        Refresh<span className="refresh-qualifier"> tickets</span>
+      </span>
     </button>
   );
   const hasAlerts = Boolean(
@@ -438,6 +441,7 @@ export function RootTickets({
   const detailProps = {
     ...shared,
     reviewBusy: review.busy,
+    startedAttempt: review.startedAttempt,
     onStartReview: review.save,
     onDecideReview: review.save,
     organization,
