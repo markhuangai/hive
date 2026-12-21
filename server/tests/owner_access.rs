@@ -1006,6 +1006,27 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
                 .is_some_and(|d| d.contains("orgRevision"))
         );
     }
+    for (name, terms) in [
+        (
+            "ticket_question",
+            ["targetAgentId", "questionPrompt", "blocking", "sibling"],
+        ),
+        (
+            "ticket_clarify",
+            ["brief", "escalation", "author", "ticket_question"],
+        ),
+    ] {
+        let help = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        for term in terms {
+            assert!(help.contains(term), "{name} missing {term}");
+        }
+    }
     let submit = tools.iter().find(|t| t.name == "ticket_submit").unwrap();
     let properties = &submit.input_schema["properties"];
     assert_eq!(properties["operationId"]["format"], "uuid");

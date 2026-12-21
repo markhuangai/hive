@@ -115,7 +115,7 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Question>(
                 "ticket_question",
-                "Request advice from active work or review",
+                crate::tickets::Question::GUIDANCE,
             ),
             typed_tool::<crate::tickets::ReviewDecide>(
                 "ticket_review_decide",
@@ -160,7 +160,7 @@ impl ServerHandler for Identity {
             ),
             typed_tool::<crate::tickets::Clarify>(
                 "ticket_clarify",
-                "Ask for direction on a claimed assignment or escalate a review",
+                "Use routeKind brief on an assignment to ask the brief author for direction, or escalation for a management decision on work or review. For another team’s reviewed answer use ticket_question.",
             ),
             tool(
                 "ticket_board",

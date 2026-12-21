@@ -547,6 +547,57 @@ async fn clarification_route_names_the_current_report_for_the_manager() {
 }
 
 #[tokio::test]
+async fn clarification_route_returns_a_misdirected_brief_to_the_requester_for_dispatch() {
+    let mut c = Company::new().await;
+    let key = c.assign("Ada").await;
+    let claim = c.claim("Ada", &key).await;
+    let ask = c.act("Ada", &key, "clarify", json!({
+        "routeKind":"brief","blocking":true,"question":"Please obtain a cost check from Ben.",
+        "expectedAttemptId":claim["executionAttemptId"]
+    })).await;
+    let id = &ask["clarificationId"];
+    let step = c
+        .act(
+            "Avery",
+            &key,
+            "clarification_claim",
+            json!({"clarificationId":id}),
+        )
+        .await;
+    let resumed = c
+        .act(
+            "Avery",
+            &key,
+            "direction",
+            json!({
+                "clarificationId":id,"expectedAttemptId":step["executionAttemptId"],
+                "action":"resolve","decision":"Ask Ben via a blocking Question on this ticket."
+            }),
+        )
+        .await;
+    assert_eq!(resumed["assistanceRequests"], json!([]));
+    let steps = json!([{"questionRoute":{"recipientId":null,"resolvedBy":c.ids["Avery"],"colleagueId":c.ids["Ben"]},
+        "tool":"ticket_question","input":{"ticketKey":"$ticketKey","expectedAttemptId":"$claimId",
+        "targetAgentId":c.ids["Ben"],"blocking":true,"questionPrompt":"Check costs.","operationId":"$operationId"}}]);
+    let (_runner, _, _) = automation(&mut c, "Ada", steps).await;
+    assert_eq!(settled(&c).await["tool"], "ticket_question");
+    let origin = c.get("Ada", &key).await;
+    let requests = origin["assistanceRequests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["routingManagerId"], c.ids["Avery"]);
+    assert_eq!(requests[0]["targetAgentId"], c.ids["Ben"]);
+    let dispatched = c
+        .act(
+            "Avery",
+            &key,
+            "dispatch",
+            json!({"assistanceRequestId":requests[0]["id"]}),
+        )
+        .await;
+    assert_eq!(dispatched["ticket"]["key"], "FIN-1");
+}
+
+#[tokio::test]
 async fn clarification_route_stops_after_two_silent_responses() {
     let mut c = finance_question().await;
     escalate_route(&c).await;
