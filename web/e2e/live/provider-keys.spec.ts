@@ -186,7 +186,9 @@ runtimeTest(
     const runtimePath = '/api/runtime?' + new URLSearchParams({ agentId: c.ids.Ben }).toString();
     const before = await settings(page, live);
     await expect(panel).toContainText('Host relay · Online');
+    await page.getByRole('tab', { name: 'Run history' }).click();
     await expect(runs).toContainText('No provider is configured.');
+    await page.getByRole('tab', { name: 'Overview' }).click();
     await button('Add private key').click();
     await page.getByLabel('Key name').fill('Private');
     await page.getByLabel('Provider key value').fill(runner.key);
@@ -196,6 +198,7 @@ runtimeTest(
     await expect(button('Check operation')).toHaveCount(0);
     await expect(page.getByLabel('Provider key value')).toHaveValue('');
 
+    await page.getByRole('tab', { name: 'Run history' }).click();
     // Suspend periodic status reads so only the owner's Reconnect can satisfy both fresh reads.
     await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
     const readOnReconnect = async (path: string) => {
@@ -227,7 +230,7 @@ runtimeTest(
         attempts: [],
       });
       await expect(page.getByText('State confirmed by Hive.', { exact: true })).toBeVisible();
-      await expect(panel).toContainText(
+      await expect(page.locator('[aria-label="Provider settings"]')).toContainText(
         runnerAvailable ? 'Host relay · Online' : 'Host relay · Offline',
       );
       await expect(runs).toContainText('No provider is configured.');
@@ -238,6 +241,7 @@ runtimeTest(
     await reconnect(false);
     await runner.start();
     await reconnect(true);
+    await page.getByRole('tab', { name: 'Overview' }).click();
     await expect(panel.getByRole('button', { name: 'Save key', exact: true })).toBeEnabled();
     await page.clock.resume();
     expect((await settings(page, live)).keys).toHaveLength(0);

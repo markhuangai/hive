@@ -82,8 +82,13 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
         attempts: [
           {
             ...base,
+            usageIncomplete: true,
+            inputTokens: 32,
+            outputTokens: 7,
             providerExchanges: [
               { status: 400, durationMs: 710, requestId: oldId, reason: 'tools-with-reasoning' },
+              { status: null, durationMs: 0, requestId: oldId, reason: 'unexpected-tools' },
+              { status: null, durationMs: 2, requestId: oldId, reason: 'turn-limit' },
             ],
           },
           {
@@ -121,6 +126,12 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
     await expect.element(article).toMatchTextContent(`Attempt ${oldId} · Generation 1 ·`);
     await expect.element(article).toMatchTextContent('HTTP 400 · 710 ms');
     await expect.element(article).toMatchTextContent('function tools with reasoning');
+    await expect.element(article).toMatchTextContent('Request validation');
+    await expect.element(article).toMatchTextContent('outgoing tool list');
+    await expect.element(article).toMatchTextContent('Turn limit · 2 ms');
+    await expect.element(article).toMatchTextContent('Maximum turns');
+    await expect.element(article).toMatchTextContent('Incomplete usage');
+    await expect.element(article).toMatchTextContent('32 input tokens · 7 output tokens');
     await expect.element(article).toMatchTextContent('Trace ' + oldId);
     await expect.element(article).toMatchTextContent('timed out');
     await expect.element(article).toMatchTextContent('no longer the current retryable work');
@@ -145,6 +156,7 @@ test('agent history shows exact action scope and refuses a ticket-restricted ret
     generation: 2,
     canRetry: false,
     retryBlockedReason: 'ticket-restricted',
+    usageIncomplete: true,
     agentId: org.rootAgentId,
     actionKind: 'assignment',
     status: 'failed',
@@ -198,9 +210,12 @@ test('agent history shows exact action scope and refuses a ticket-restricted ret
     const view = await render(<RunHistory organization={org} agentId={org.rootAgentId} />);
     const history = page.getByRole('region', { name: 'Run history' });
     const article = history.getByRole('article');
-    await expect.element(history.getByText('NS-1 · assignment', { exact: true })).toBeVisible();
+    await expect.element(article.getByText('NS-1 · assignment', { exact: true })).toBeVisible();
+    await article.getByText('NS-1 · assignment', { exact: true }).click();
     await expect.element(article.getByRole('button', { name: 'Retry work' })).toBeDisabled();
     await expect.element(article).toMatchTextContent('review this ticket’s execution restriction');
+    await expect.element(article).toMatchTextContent('Incomplete usage');
+    await expect.element(article).not.toMatchTextContent('0 input tokens');
     await expect.element(history.getByText('NS-2', { exact: false })).not.toBeInTheDocument();
     idle = true;
     await history.getByRole('button', { name: 'Refresh runs' }).click();

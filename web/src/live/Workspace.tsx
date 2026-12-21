@@ -5,10 +5,10 @@ import { ProviderSettings } from '../features/organization/ProviderSettings';
 import { OrganizationView } from '../features/organization/OrganizationView';
 import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
+import type { TicketKey } from '../features/tickets/ticket';
 import { useTicketDelivery } from './tickets';
 import { RootTickets } from './RootTickets';
-import { RunHistory } from '../features/tickets/RunHistory';
-import { Worklist } from './Worklist';
+import { OwnerReviews } from './Worklist';
 import { formatRoute, parseRoute, type Route } from '../routing';
 import type { SetupField, SetupInput, WorkspaceStore } from '../workspace/store';
 import {
@@ -43,6 +43,7 @@ export function LiveWorkspace({
   onCompany: (company: Company) => void;
 }) {
   const delivery = useTicketDelivery(ownerId, company?.id);
+  const { setFocus } = delivery;
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [fields, setFields] = useState<SetupField[]>([]);
   const [error, setError] = useState('');
@@ -60,6 +61,7 @@ export function LiveWorkspace({
         } catch (error) {
           const reason = error instanceof AccessFailure ? error.code : 'connection-failed';
           const rejections: readonly string[] = [
+            'runtime-worker-not-ready',
             'owner-required',
             'invalid-input',
             'stale-revision',
@@ -81,17 +83,19 @@ export function LiveWorkspace({
 
   useEffect(() => {
     const pop = () => {
+      setFocus(null);
       setRoute(parseRoute(window.location.pathname, window.location.search));
     };
     window.addEventListener('popstate', pop);
     return () => {
       window.removeEventListener('popstate', pop);
     };
-  }, []);
+  }, [setFocus]);
 
-  function navigate(next: Route) {
+  function navigate(next: Route, focus: TicketKey | null = null) {
     menu.current?.close();
     window.history.pushState({}, '', formatRoute(next));
+    setFocus(focus);
     setRoute(next);
   }
 
@@ -228,7 +232,7 @@ export function LiveWorkspace({
               <div className="sheet-header">
                 <h1>Reviews</h1>
               </div>
-              <Worklist agentId="owner" navigate={navigate} />
+              <OwnerReviews navigate={navigate} />
             </section>
           ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
             <OrganizationView
@@ -238,12 +242,6 @@ export function LiveWorkspace({
               organization={organization}
               agentPanel={(agent) => (
                 <>
-                  <Worklist
-                    key={agent.id + String(organization.orgRevision)}
-                    agentId={agent.id}
-                    navigate={navigate}
-                  />
-                  <RunHistory organization={organization} agentId={agent.id} />
                   <ProviderSettings
                     organization={organization}
                     agent={agent}
@@ -273,7 +271,12 @@ export function LiveWorkspace({
             />
           ) : board && manager ? (
             <RootTickets
-              key={ownerId + company.id + board.id}
+              key={
+                ownerId +
+                company.id +
+                board.id +
+                (route.kind === 'board' ? (route.agentId ?? '') : '')
+              }
               selectedBoard={board}
               delivery={delivery}
               workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}

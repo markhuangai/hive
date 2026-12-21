@@ -27,7 +27,11 @@ Claude Code uses Messages and Codex uses Responses. Keep Chat Completions settin
 
 A fresh session reads its instructions, decisions, approved feedback and deliverables from Hive. Save progress and confirm required uploads before handoff. Only a committed ticket operation establishes the outcome. Reconcile ambiguous effects before retrying. Release a slot after descendants exit and scratch removal succeeds. Quarantine it if either check fails.
 
+Claude Code can start a nested Messages request before the original stream ends. Portable installations wait for the original usage receipt. Each observed client tool call permits one matching helper request. `WebFetch` permits a summary with no tools. `WebSearch` permits only the pinned CLI's single provider-hosted `web_search_20250305` tool named `web_search` with `max_uses` set to 8. Track the two counts independently within the attempt. Both helpers consume the same turn and time budgets, cannot call client tools and cannot end the main conversation. A new main request replaces any unused allowance and requires the full assignment inventory.
+
 Publish the server and both runner variants together after eligible main builds. Promote tested digests manually. Install an official verified Claude binary at deployment and record the resolved version even when requesting latest.
+
+When creating a team manager or SME, the owner can confirm several named runners together. Preselect the compatible, online runners with workspace and shell access. Bind confirmation to the selected IDs, harnesses, worker epochs and native mode. Recheck each in the same transaction as agent creation so a replacement pairing cannot inherit a stale choice. If any selection is stale, save neither the agent nor its grants. Each grant can be revoked independently. A later enrollment requires its own approval.
 
 ## Major-version baselines
 
@@ -40,3 +44,11 @@ Refuse a v1 database on v3 before any write. Tell the operator to upgrade throug
 Take a stopped backup before upgrading. Restore snapshots with the matching application, schema and migration history. For rollback, restore the pre-upgrade backup with its original images in an isolated target. Keep automation paused during recovery, reconcile uncertain work and later denials, and require fresh enrollment and runtime authorization. Do not carry a grant across a different installation, runner identity, agent or harness. Neither broad RC.4 workflow flags nor historical launches are evidence of the exact new scope, so schema 11 requests fresh authorization. An archived retry remains visible for inspection or a new owner decision; recovery does not replay it.
 
 [Portable hosting](0015-portable-host.md) qualifies this decision for new YAML installations.
+
+## Completing a clarification
+
+A manager can advise the assignee using the Hive directory and the original Question target when that target still reports to the assignee. Delegation requires the assignee's own current claim. Only the respondent decides whether to resolve or escalate.
+
+An Automatic clarification can receive one reminder before the attempt ends. The worker must confirm a clean CLI exit and a terminal provider response with no tool activity beyond ticket reads. Hive checks the live claim, unchanged Automatic mode, grants, outstanding clarification, usage and remaining limits. The reminder uses fresh scratch space under the same attempt, slot, deadline, budget and turn count. The worker logs the continuation and Hive records a `runtime.followup` event. Only a committed direction advances the ticket.
+
+Manual actions, owner reply imports, interrupted calls and possible side effects get no reminder. If the agent still exits without committing, the attempt fails with `no-submission`. A finished failure still needs an explicit retry.

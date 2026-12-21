@@ -241,6 +241,9 @@ pub async fn reserve(
             tools.push("ticket_progress");
         }
         let mut config = json!(binding);
+        if action.kind == "clarification" && choice.mode == start::Mode::Automatic {
+            config["automaticClarificationRevision"] = json!(choice.mode_revision);
+        }
         config["environment"] =
             json!(providers::environment_refs(&mut pickup, agent_id, &worker.id).await?);
         config["toolPolicy"] = json!(policy);
@@ -295,6 +298,17 @@ pub async fn reserve(
         )
         .await
         .map_err(|e| providers::Error(e.code()))?;
+        // The creation event can be on an older page by the time an escalation arrives.
+        let target = detail["activities"][0]["origin"]["requestedTargetAgentId"].as_str();
+        let ticket = &detail["ticket"];
+        let recipient = snapshot.organization.agents.iter().find(|a| {
+            ticket["kind"] == "question"
+                && Some(a.id.0.as_str()) == target
+                && ticket["requester"]["agentId"] != a.id.0
+                && a.manager_id
+                    .as_ref()
+                    .is_some_and(|m| ticket["assigneeAgentId"] == m.0)
+        });
         let approved = detail["deliveries"].clone();
         projection::history(&mut detail, 0);
         detail["deliveries"] = approved;
@@ -323,6 +337,21 @@ pub async fn reserve(
                 "{} Import the latest saved owner reply using the trusted linkedOwnerReply ticket_direction arguments on this existing claim. Supply a fresh UUID operationId. No linked-ticket read or invented decision is needed.",
                 prompt["instructions"].as_str().unwrap_or_default(),
             ));
+        } else {
+            let mut instructions = prompt["instructions"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if action.kind == "clarification" {
+                instructions.push_str(" Decide the direction on the existing ticket with ticket_direction using actionId as clarificationId. Resolve within your authority with a nonblank decision or escalate when needed. Text alone cannot release the wait. You advise the assignee and cannot make their handoff.");
+            }
+            if matches!(action.kind.as_str(), "assignment" | "clarification")
+                && let Some(agent) = recipient
+            {
+                prompt["questionRecipientId"] = json!(agent.id);
+                instructions.push_str(" The supplied colleagues list is the Hive directory. The requested Question target questionRecipientId is a direct report of the assignee. A CLI messaging directory cannot determine Hive routing. For a handoff use ticket_delegate on this same key, never a duplicate Question or separate message. Only the assignee on a live assignment can do this. After resuming or a stale rejection, read ticket_read again. Use expectedAttemptId from the current claimId matching ticket.state.executionAttemptId, expectedRevision from top-level orgRevision, expectedActivityCount from ticket.activityCount, expectedMessageCount from ticket.messageCount, recipientId from questionRecipientId, and nonblank title, outcome and context. Verify the reporting line before acting.");
+            }
+            prompt["instructions"] = json!(instructions);
         }
         let prompt = prompt.to_string();
         if prompt.len() > 12 * 1024 * 1024 {

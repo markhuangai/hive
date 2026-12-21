@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import type { Ticket } from '../features/tickets/ticket';
+import type { Ticket, TicketDetail, TicketKey } from '../features/tickets/ticket';
 import { z } from 'zod';
 import {
   AssistanceRequestSchema,
@@ -170,11 +170,17 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [tickets, setTickets] = useState<Ticket[]>([]);
+  // Board changes remount RootTickets. Keep the return target with the ticket list.
+  const [focus, setFocus] = useState<TicketKey | null>(null);
   const savedRevision = useRef(0);
   const [refreshId, setRefreshId] = useState(0);
   const refresh = useCallback(() => {
     setRefreshId((n) => n + 1);
   }, []);
+  function refreshAfterSave() {
+    savedRevision.current++;
+    refresh();
+  }
   async function deliver(input: PendingTicket) {
     if (sending || !companyId) return;
     if (unconfirmedWrite()) {
@@ -187,7 +193,6 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
     setSendError('');
     try {
       const saved = await submitTicket(input);
-      savedRevision.current++;
       clearPendingTicket(ownerId, companyId, input.operationId);
       setPending({ input: null, temporary });
       setTickets((previous) =>
@@ -195,7 +200,7 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
           (a, b) => a.number - b.number,
         ),
       );
-      refresh();
+      refreshAfterSave();
       return saved;
     } catch (error) {
       if (error instanceof AccessFailure && error.code === 'unauthenticated') {
@@ -224,20 +229,27 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
     sendError,
     tickets,
     setTickets,
+    focus,
+    setFocus,
     savedRevision,
     refreshId,
     refresh,
+    refreshAfterSave,
     deliver,
   };
 }
 
 const reviewInput = z.union([StartReviewInputSchema, ReviewDecisionInputSchema]);
 type ReviewInput = z.infer<typeof reviewInput>;
-export function useReview(company: string, key: string | null, refresh: () => void) {
+export function useReview(
+  company: string,
+  key: string | null,
+  refresh: (saved?: TicketDetail) => void,
+) {
   const storage = 'hive.review:' + company + ':' + (key ?? '');
   const [failure, setFailure] = useState<{ storage: string; message: string }>();
-  const running = useRef(new Set<string>());
-  const [, update] = useState(0);
+  const [running, setRunning] = useState<string[]>([]);
+  const busy = running.includes(storage);
   function load() {
     try {
       const raw = sessionStorage.getItem(storage);
@@ -254,13 +266,12 @@ export function useReview(company: string, key: string | null, refresh: () => vo
       return { status: 'error' } as const;
     }
     if (!input || !key) return reject('Open the ticket to review it.');
-    if (running.current.has(storage)) return reject('Review already in progress.');
+    if (busy) return reject('Review already in progress.');
     const pending = load();
     if (pending && pending.operationId !== input.operationId)
       return reject('Retry the unconfirmed review first.');
-    running.current.add(storage);
+    setRunning((keys) => [...keys, storage]);
     setFailure(undefined);
-    update((n) => n + 1);
     function clear() {
       if (load()?.operationId === input?.operationId) sessionStorage.removeItem(storage);
     }
@@ -279,13 +290,13 @@ export function useReview(company: string, key: string | null, refresh: () => vo
             }
           : {}),
       };
-      await request(
+      const saved = await request(
         '/api/tickets/' + key + ('decision' in input ? '/review_decide' : '/review_start'),
-        detail,
+        detail.refine((d) => d.ticket.key === key && d.ticket.id === input.ticketId),
         body,
       );
       clear();
-      refresh();
+      refresh(saved);
       return { status: 'saved' };
     } catch (error) {
       if (error instanceof AccessFailure) {
@@ -301,9 +312,13 @@ export function useReview(company: string, key: string | null, refresh: () => vo
       }
       return reject('Review recovery storage unavailable.');
     } finally {
-      running.current.delete(storage);
-      update((n) => n + 1);
+      setRunning((keys) => keys.filter((entry) => entry !== storage));
     }
   }
-  return { pending: load(), save, error: failure?.storage === storage ? failure.message : null };
+  return {
+    busy,
+    pending: busy ? null : load(),
+    save,
+    error: failure?.storage === storage ? failure.message : null,
+  };
 }

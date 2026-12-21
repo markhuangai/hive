@@ -455,9 +455,9 @@ test('Hive #84 Manual holds both ready actions and the owner can select only the
   expect(saved.status()).toBe(200);
   for (const body of ['Older action', 'Selected second action'])
     await site.api('tickets', { body });
-  await page.reload();
+  await page.getByRole('link', { name: 'View work on board' }).click();
   const row = (key: string) =>
-    page.getByRole('listitem').filter({ has: page.getByRole('link', { name: key, exact: true }) });
+    page.getByRole('article').filter({ has: page.getByRole('link', { name: key, exact: true }) });
   const start = (key: string) => row(key).getByRole('button', { name: /^start\b/iu });
   await expect(start('NS-1')).toBeEnabled();
   await expect(start('NS-2')).toBeEnabled();
@@ -785,41 +785,50 @@ test.describe('retained Manual work on Teams', () => {
       const { executionAttemptId: claimId } = z
         .object({ executionAttemptId: z.string() })
         .parse(await externalAction('claim', { ticketKey: key }));
+      const initialPoll = page.waitForResponse('**/api/teams/status');
       await page.goto(site.url + '/owner/teams');
       const root = page.getByRole('group', { name: 'Rowan', exact: true });
-      const selected = root.getByRole('list', { name: 'Selected for Start', exact: true });
-      const held = root.getByRole('list', { name: 'Waiting for Start', exact: true });
-      const working = root.getByText('Working', { exact: true });
-      const workingTicket = root
-        .locator('.org-current')
-        .getByRole('link', { name: key, exact: true });
-      const waiting = root.getByText('Waiting', { exact: true });
-      await expect(working).toBeVisible();
-      await expect(workingTicket).toBeVisible();
+      const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+      await expect(badge).toHaveText('1');
+      async function checkInactive(group: 'now' | 'manual', fields: Record<string, unknown>) {
+        await expect(async () => {
+          const response = await page.waitForResponse('**/api/teams/status', { timeout: 10_000 });
+          expect(response.ok()).toBe(true);
+          const snapshot: unknown = await response.json();
+          expect(snapshot).toMatchObject({
+            agents: [{ workingActionIds: [], [group]: [{ key, ...fields }] }],
+          });
+        }).toPass({ timeout: 12_000 });
+        await expect(badge).toHaveText('zzz');
+      }
       let navigations = 0;
       page.on('framenavigated', (frame) => {
         if (frame === page.mainFrame()) navigations++;
       });
 
       // Negative and positive transitions all use this same view, with no UI refresh signal.
+      // Deliver a real pre-write snapshot late, as can happen on a slow connection.
+      const stale = await (await initialPoll).body();
+      await page.route(
+        '**/api/teams/status',
+        (route) => route.fulfill({ body: stale, contentType: 'application/json' }),
+        { times: 1 },
+      );
       await externalAction(key + '/messages', { body: 'What currency?' });
-      await expect(waiting).toBeVisible({ timeout: 10_000 });
-      await expect(root).toContainText('Continue on the original ticket');
+      await checkInactive('now', {
+        readiness: { message: expect.stringContaining('Continue on the original ticket') },
+      });
       await site.api('tickets/' + key + '/messages', { body: 'Use dollars' });
       const retained = await manualAssignment(site, key);
       expect(retained.start).toMatchObject({ expectedClaimId: claimId, expectedGeneration: 0 });
-      await expect(held.getByRole('link', { name: key, exact: true })).toBeVisible({
-        timeout: 10_000,
-      });
+      await checkInactive('manual', { start: { selected: false, selectable: true } });
 
       // Selecting the exact retained Manual turn does not create an active attempt.
       await selectAssignment(site, retained);
-      await expect(selected.getByRole('link', { name: key, exact: true })).toBeVisible({
-        timeout: 10_000,
+      await checkInactive('manual', {
+        start: { selected: true },
+        readiness: { message: expect.stringContaining('No compatible Codex runner is online') },
       });
-      await expect(selected).toContainText('No compatible Codex runner is online');
-      await expect(held).toHaveCount(0);
-      await expect(working).toHaveCount(0);
       await expect(root.getByRole('button', { name: /start/i })).toHaveCount(0);
 
       const name = 'Teams worker fixture';
@@ -886,10 +895,10 @@ test.describe('retained Manual work on Teams', () => {
         harness: 'codex',
         mode: 'native_networked',
       });
-      await expect(selected).toContainText('The matching Codex runner is busy', {
-        timeout: 10_000,
+      await checkInactive('manual', {
+        start: { selected: true },
+        readiness: { message: expect.stringContaining('The matching Codex runner is busy') },
       });
-      await expect(working).toHaveCount(0);
       const attempts = () => site.api('runtime?ticketKey=' + key);
       expect(scopedRuntime.parse(await attempts()).attempts).toHaveLength(0);
 
@@ -908,9 +917,7 @@ test.describe('retained Manual work on Teams', () => {
       );
       expect(launch.status()).toBe(200);
       expect(await launch.json()).toMatchObject({ ok: true });
-      await expect(working).toBeVisible({ timeout: 10_000 });
-      await expect(workingTicket).toBeVisible();
-      await expect(selected).toHaveCount(0);
+      await expect(badge).toHaveText('1', { timeout: 10_000 });
 
       const initial = { authorization, accept: 'application/json, text/event-stream' };
       const init = await sendMcp(
@@ -979,12 +986,11 @@ test.describe('retained Manual work on Teams', () => {
       expect(await site.api('tickets/' + key)).toMatchObject({
         ticket: { state: { status: 'in-progress', executionAttemptId: claimId } },
       });
-      await expect(waiting).toBeVisible({ timeout: 10_000 });
-      await expect(root).toContainText('Continue on the original ticket');
-      await expect(working).toHaveCount(0);
-      await expect(selected).toHaveCount(0);
+      await checkInactive('now', {
+        readiness: { message: expect.stringContaining('Continue on the original ticket') },
+      });
 
-      await test.step('Show an eligible Automatic follow-up as Ready on the same retained claim', async () => {
+      await test.step('Keep an eligible Automatic follow-up idle until pickup on the same claim', async () => {
         const mode = await site.api('agents/' + site.agent + '/start-mode', {
           mode: 'automatic',
           expectedRevision: 1,
@@ -995,15 +1001,12 @@ test.describe('retained Manual work on Teams', () => {
         expect(await poll(0)).toBeNull();
         await site.api('tickets/' + key + '/messages', { body: 'What does the total include?' });
 
-        const ready = root.getByRole('list', { name: 'Queued on existing claims', exact: true });
-        await expect(root.getByText('Ready', { exact: true })).toBeVisible({ timeout: 10_000 });
-        await expect(ready.getByRole('link', { name: key, exact: true })).toBeVisible();
-        await expect(ready).toContainText('Queued for the next eligible worker poll');
-        await expect(root).toContainText('1 queued');
-        await expect(working).toHaveCount(0);
-        await expect(waiting).toHaveCount(0);
-        await expect(held).toHaveCount(0);
-        await expect(selected).toHaveCount(0);
+        await checkInactive('now', {
+          readiness: {
+            status: 'queued',
+            message: expect.stringContaining('Queued for the next eligible worker poll'),
+          },
+        });
         expect(scopedRuntime.parse(await attempts()).attempts).toMatchObject([
           { id: job.attemptId, status: 'completed' },
         ]);
@@ -1012,6 +1015,9 @@ test.describe('retained Manual work on Teams', () => {
         });
       });
       expect(navigations).toBe(0);
+      await badge.click();
+      await expect(page.getByText(/Scale 1 · 1 occupied slot/)).toBeVisible();
+      await expect(page.getByText(/1 active/)).toHaveCount(0);
     } finally {
       await wire.dispose();
     }
@@ -1031,6 +1037,7 @@ test.describe('retained readiness diagnostic evidence', () => {
     await site.api(work);
     await saveBinding(site, 'responses', {});
     await openProfile(page);
+    await page.getByRole('tab', { name: 'Run history' }).click();
     const history = page.getByRole('region', { name: 'Run history', exact: true });
     await expect(history).toContainText(original.key);
     await expect(history).toContainText(/no compatible Codex runner/iu);

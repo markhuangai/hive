@@ -525,6 +525,8 @@ impl Context<'_> {
             } => {
                 let row = self.find(ticket_key).await?;
                 let mut detail = self.detail(&row).await?;
+                // A scoped handoff can refresh the ticket but cannot call directory.
+                detail["orgRevision"] = json!(self.org.org_revision);
                 if let Some(page) = history_page.or(self.scope.map(|_| 0)) {
                     projection::history(&mut detail, page);
                 }

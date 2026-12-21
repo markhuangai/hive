@@ -16,19 +16,40 @@ use axum::{
 use serde_json::{Value, json};
 use sse_core::{SseDecoder, SseEvent};
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Error>;
 const LIMIT: usize = 16 * 1024 * 1024;
 
+// Claude can start a nested web request before the tool-use stream ends.
+// Wait only within that attempt, without holding a database connection.
+#[derive(Default, Clone)]
+struct Turns(Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>);
+
+impl Turns {
+    fn for_attempt(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut turns = self.0.lock().unwrap();
+        turns.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = turns.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        turns.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
 pub fn routes(app: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/messages", post(handle))
         .route("/v1/responses", post(handle))
+        .layer(Extension(Turns::default()))
         .layer(DefaultBodyLimit::max(LIMIT))
         .route_layer(axum::middleware::from_fn_with_state(
             app.clone(),
@@ -75,7 +96,40 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, 
     Ok(true)
 }
 
-fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
+#[derive(PartialEq, Clone, Copy)]
+enum Inventory {
+    Main { fetch: bool, search: bool },
+    FetchSummary,
+    Search,
+}
+
+impl Inventory {
+    fn auxiliary(self) -> bool {
+        !matches!(self, Self::Main { .. })
+    }
+}
+
+#[derive(Default, sqlx::FromRow)]
+struct WebCalls {
+    fetches: i64,
+    searches: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchTool {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    max_uses: u8,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchRequest {
+    tools: [SearchTool; 1],
+}
+
+fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<(Protocol, Inventory)> {
     let (b, tools) = scope.request_config();
     let axum::Json(data) =
         axum::Json::<InferenceRequest>::from_bytes(body).map_err(|_| Error("invalid-input"))?;
@@ -99,9 +153,42 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
     if data.mcp_servers {
         return Err(bad);
     }
+    if protocol == Protocol::Messages && data.tools.is_empty() {
+        // This is only a candidate. Authorization requires an unused WebFetch receipt.
+        return Ok((protocol, Inventory::FetchSummary));
+    }
+    if protocol == Protocol::Messages && data.tools.len() == 1 && data.tools[0].name == "web_search"
+    {
+        let [search] = serde_json::from_slice::<SearchRequest>(body)
+            .map_err(|_| Error("unexpected-tools"))?
+            .tools;
+        if search.name != "web_search"
+            || search.kind != "web_search_20250305"
+            || search.max_uses != 8
+        {
+            return Err(bad);
+        }
+        return Ok((protocol, Inventory::Search));
+    }
     let mut names = vec![];
+    let (mut fetch, mut search) = (false, false);
     for tool in &data.tools {
         let name = tool.name.as_str();
+        if protocol == Protocol::Messages {
+            if name == "web_search" || tool.kind.starts_with("web_search_") {
+                return Err(bad);
+            }
+            if let Some(flag) = match name {
+                "WebFetch" => Some(&mut fetch),
+                "WebSearch" => Some(&mut search),
+                _ => None,
+            } {
+                if *flag || !tool.kind.is_empty() {
+                    return Err(bad);
+                }
+                *flag = true;
+            }
+        }
         if tool.kind == "mcp" {
             return Err(bad);
         }
@@ -136,7 +223,7 @@ fn validate(scope: &Scope, path: &str, body: &Bytes) -> Result<Protocol> {
     if names.len() != tools.len() || !tools.iter().all(|n| names.contains(&n.as_str())) {
         return Err(bad);
     }
-    Ok(protocol)
+    Ok((protocol, Inventory::Main { fetch, search }))
 }
 struct Exchange {
     app: AppState,
@@ -145,7 +232,11 @@ struct Exchange {
     id: Uuid,
 }
 impl Exchange {
-    async fn authorize(&self, retry: bool) -> Result<crate::portable::Upstream> {
+    async fn authorize(
+        &self,
+        retry: bool,
+        inventory: Inventory,
+    ) -> Result<(crate::portable::Upstream, WebCalls)> {
         let host = self
             .app
             .portable
@@ -155,13 +246,40 @@ impl Exchange {
         let s = &self.scope;
         s.check(&mut tx).await?;
         let b = s.request_config().0;
+        let remaining = match inventory {
+            Inventory::Main { .. } => WebCalls::default(),
+            Inventory::FetchSummary | Inventory::Search => {
+                let mut available = sqlx::query_as::<_, WebCalls>(
+                    "SELECT coalesce(detail->>'$.webFetches',0) AS fetches,
+                            coalesce(detail->>'$.webSearches',0) AS searches FROM runtime_events
+                     WHERE attempt_id=? AND kind='provider.usage' ORDER BY id DESC LIMIT 1",
+                )
+                .bind(&s.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or_default();
+                let count = if inventory == Inventory::Search {
+                    &mut available.searches
+                } else {
+                    &mut available.fetches
+                };
+                if *count <= 0 {
+                    return Err(Error("unexpected-tools"));
+                }
+                *count -= 1;
+                available
+            }
+        };
         let (name,proof)=sqlx::query_as::<_,(String,Vec<u8>)>("SELECT c.name,p.verifier FROM provider_connections c JOIN portable_providers p ON p.connection_id=c.id WHERE c.id=? AND c.destination_revision=? AND c.enabled").bind(&b.connection_id).bind(b.destination_revision).fetch_one(&mut *tx).await?;
-        let (sent,received,finished,retries)=sqlx::query_as::<_,(i64,i64,bool,i64)>("SELECT count(*) FILTER(WHERE kind='provider.send'), count(*) FILTER(WHERE kind='provider.usage'), coalesce(max(kind='provider.usage' AND detail->>'$.terminal'=1),0),count(*) FILTER(WHERE kind='provider.retry') FROM runtime_events WHERE attempt_id=?").bind(&s.id).fetch_one(&mut *tx).await?;
+        let (sent,received,finished,retries)=sqlx::query_as::<_,(i64,i64,bool,i64)>("SELECT count(*) FILTER(WHERE kind='provider.send'), count(*) FILTER(WHERE kind='provider.usage'), count(*) FILTER(WHERE kind='provider.usage' AND detail->>'$.terminal'=1) > count(*) FILTER(WHERE kind='runtime.followup'),count(*) FILTER(WHERE kind='provider.retry') FROM runtime_events WHERE attempt_id=?").bind(&s.id).fetch_one(&mut *tx).await?;
         if finished
-            || (!retry && (sent != received || sent >= b.max_turns))
+            || (!retry && sent != received)
             || (retry && (sent != received + 1 || retries != 0))
         {
             return Err(Error("unexpected-retry"));
+        }
+        if !retry && sent >= b.max_turns {
+            return Err(Error("turn-limit"));
         }
         runtime::event(
             &mut tx,
@@ -183,9 +301,9 @@ impl Exchange {
                 .then_some(b.model.as_str());
             runtime_event!(self.op,tracing::Level::INFO,event="provider.use",operationId=%self.id,parentOperationId=%s.operation_id,executionAttemptId=%s.id,agentId=%s.agent_id,ticketKey=%s.ticket_key,runnerId=s.runner_id.as_deref(),runnerEpoch=s.runner_epoch,connectionId=%b.connection_id,destinationRevision=b.destination_revision,model,omittedModelCount=u8::from(model.is_none()),retryCount=u8::from(retry),outcome="admitted");
         }
-        Ok(p)
+        Ok((p, remaining))
     }
-    async fn live(&self) -> Result<()> {
+    fn check_shutdown(&self) -> Result<()> {
         if self
             .app
             .portable
@@ -194,6 +312,10 @@ impl Exchange {
         {
             return Err(Error("shutdown"));
         }
+        Ok(())
+    }
+    async fn live(&self) -> Result<()> {
+        self.check_shutdown()?;
         let mut tx = self.app.pool.begin().await?;
         self.scope.check(&mut tx).await?;
         Ok(())
@@ -220,9 +342,15 @@ impl Exchange {
     async fn send(
         self: &Arc<Self>,
         protocol: Protocol,
+        inventory: Inventory,
         body: Bytes,
         headers: HeaderMap,
-    ) -> Result<(reqwest::Response, crate::portable::Upstream, Instant)> {
+    ) -> Result<(
+        reqwest::Response,
+        crate::portable::Upstream,
+        Instant,
+        WebCalls,
+    )> {
         let host = self
             .app
             .portable
@@ -241,7 +369,7 @@ impl Exchange {
             return Err(Error("invalid-input"));
         }
         for retry in [false, true] {
-            let upstream = self.authorize(retry).await?;
+            let (upstream, remaining) = self.authorize(retry, inventory).await?;
             if upstream.protocol != protocol {
                 return Err(Error("incompatible-protocol"));
             }
@@ -322,7 +450,7 @@ impl Exchange {
                     _ => "provider-rejected",
                 }));
             }
-            return Ok((response, upstream, sent));
+            return Ok((response, upstream, sent, remaining));
         }
         Err(Error("provider-rejected"))
     }
@@ -330,12 +458,14 @@ impl Exchange {
         &self,
         usage: Value,
         terminal: bool,
+        web_calls: WebCalls,
         status: StatusCode,
         sent: Instant,
     ) -> Result<()> {
         let mut tx = self.app.pool.begin_with("BEGIN IMMEDIATE").await?;
-        self.scope.check(&mut tx).await?;
-        let receipt = json!({"requestId":self.id,"usage":usage,"terminal":terminal});
+        self.check_shutdown()?;
+        self.scope.check_receipt(&mut tx, self.id).await?;
+        let receipt = json!({"requestId":self.id,"usage":usage,"terminal":terminal,"webFetches":web_calls.fetches,"webSearches":web_calls.searches});
         if !runtime::store_usage(
             &mut tx,
             &self.scope.id,
@@ -358,6 +488,7 @@ impl Exchange {
             | "unexpected-effort"
             | "unexpected-tools"
             | "unexpected-retry"
+            | "turn-limit"
             | "provider-authentication"
             | "provider-rate-limit"
             | "provider-redirect"
@@ -388,6 +519,9 @@ impl Drop for Exchange {
 }
 struct Stream {
     request: Arc<Exchange>,
+    turn: Option<OwnedMutexGuard<()>>,
+    inventory: Inventory,
+    web_calls: WebCalls,
     response: reqwest::Response,
     upstream: crate::portable::Upstream,
     capture: Capture,
@@ -429,6 +563,47 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Resu
     )
 }
 impl Stream {
+    async fn open(
+        request: Arc<Exchange>,
+        turns: &Turns,
+        path: &str,
+        body: Bytes,
+        headers: HeaderMap,
+    ) -> Result<Self> {
+        let (protocol, inventory) = validate(&request.scope, path, &body)?;
+        let lock = turns.for_attempt(&request.scope.id);
+        let turn = if inventory.auxiliary() {
+            tokio::select! {
+                turn = lock.lock_owned() => turn,
+                e = request.cancelled() => return Err(e),
+            }
+        } else {
+            lock.try_lock_owned()
+                .map_err(|_| Error("unexpected-retry"))?
+        };
+        let (response, upstream, sent, web_calls) =
+            request.send(protocol, inventory, body, headers).await?;
+        Ok(Self {
+            request,
+            turn: Some(turn),
+            inventory,
+            web_calls,
+            response,
+            upstream,
+            capture: Capture::default(),
+            sent,
+            protocol,
+            next_check: tokio::time::Instant::now() + Duration::from_millis(350),
+            decoder: SseDecoder::with_limit(NonZeroUsize::new(1024 * 1024).unwrap()),
+            tail: vec![],
+            total: 0,
+            start: None,
+            receipt: None,
+            done: false,
+            outcome_recorded: false,
+        })
+    }
+
     fn record_failure(&mut self, reason: &'static str) -> tokio::task::JoinHandle<()> {
         self.capture.incomplete |= reason != "provider-stream-error";
         self.log_stream(Some(reason));
@@ -466,6 +641,23 @@ impl Stream {
                 optional(&start["cache_creation_input_tokens"])?;
                 self.start = Some(start.clone());
             }
+            (Protocol::Messages, "content_block_start") => {
+                let block = &v["content_block"];
+                if block["type"] == "tool_use" {
+                    if self.inventory.auxiliary() {
+                        return Err(Error("invalid-event-stream"));
+                    }
+                    match (self.inventory, block["name"].as_str()) {
+                        (Inventory::Main { fetch: true, .. }, Some("WebFetch")) => {
+                            self.web_calls.fetches += 1
+                        }
+                        (Inventory::Main { search: true, .. }, Some("WebSearch")) => {
+                            self.web_calls.searches += 1
+                        }
+                        _ => {}
+                    }
+                }
+            }
             (Protocol::Messages, "message_delta") if v["delta"]["stop_reason"].is_string() => {
                 let start = self.start.as_ref().ok_or(Error("missing-usage"))?;
                 let u = &v["usage"];
@@ -482,9 +674,13 @@ impl Stream {
                 if self.receipt.is_some() {
                     return Err(Error("invalid-event-stream"));
                 }
+                let tool_use = v["delta"]["stop_reason"] == "tool_use";
+                if tool_use && self.inventory.auxiliary() {
+                    return Err(Error("invalid-event-stream"));
+                }
                 self.receipt = Some((
                     usage(input, count(&u["output_tokens"])?, read, write, 0)?,
-                    v["delta"]["stop_reason"] != "tool_use",
+                    !tool_use && !self.inventory.auxiliary(),
                 ));
             }
             (Protocol::Messages, "message_stop") => self.done = true,
@@ -555,7 +751,9 @@ impl Stream {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(self.next_check) => {
-                    self.request.live().await?;
+                    self.request.check_shutdown()?;
+                    let mut tx = self.request.app.pool.begin().await?;
+                    self.request.scope.check_receipt(&mut tx, self.request.id).await?;
                     self.next_check = tokio::time::Instant::now() + Duration::from_millis(350);
                 }
                 v = self.response.chunk() => break v.map_err(|_|Error("provider-transport"))?.ok_or(Error("missing-usage"))?,
@@ -586,8 +784,15 @@ impl Stream {
             }
             let (usage, terminal) = self.receipt.take().ok_or(Error("missing-usage"))?;
             self.request
-                .record(usage, terminal, self.response.status(), self.sent)
+                .record(
+                    usage,
+                    terminal,
+                    std::mem::take(&mut self.web_calls),
+                    self.response.status(),
+                    self.sent,
+                )
                 .await?;
+            self.turn.take();
             self.outcome_recorded = true;
             if tracing::enabled!(target:"hive",tracing::Level::DEBUG) {
                 self.log_stream(None);
@@ -600,6 +805,7 @@ async fn handle(
     State(app): State<AppState>,
     Extension(scope): Extension<Scope>,
     Extension(op): Extension<Operation>,
+    Extension(turns): Extension<Turns>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
@@ -610,29 +816,21 @@ async fn handle(
         op,
         id: Uuid::new_v4(),
     });
-    let protocol=validate(&request.scope,uri.path(),&body).map_err(|e|{
-        runtime_event!(request.op,tracing::Level::WARN,event="provider.use",executionAttemptId=%request.scope.id,reason=e.0,outcome="denied");
-        request.error(e)
-    })?;
-    let (response, upstream, sent) = request
-        .send(protocol, body, headers)
-        .await
-        .map_err(|e| request.error(e))?;
-    let stream = Stream {
-        request,
-        response,
-        upstream,
-        capture: Capture::default(),
-        sent,
-        protocol,
-        next_check: tokio::time::Instant::now() + Duration::from_millis(350),
-        decoder: SseDecoder::with_limit(NonZeroUsize::new(1024 * 1024).unwrap()),
-        tail: vec![],
-        total: 0,
-        start: None,
-        receipt: None,
-        done: false,
-        outcome_recorded: false,
+    let started = Instant::now();
+    let stream = match Stream::open(Arc::clone(&request), &turns, uri.path(), body, headers).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let stage = match e.0 {
+                "unexpected-tools" => Some("inventory"),
+                "turn-limit" => Some("turns"),
+                _ => None,
+            };
+            if let Some(stage) = stage {
+                runtime_event!(request.op,tracing::Level::WARN,event="provider.use",operationId=%request.id,executionAttemptId=%request.scope.id,stage=stage,dispatched=false,reason=e.0,outcome="denied");
+                request.record_response(None, e.0, started).await;
+            }
+            return Err(request.error(e));
+        }
     };
     let chunks = futures_util::stream::try_unfold(stream, |mut s| async move {
         match s.chunk().await {

@@ -8,8 +8,7 @@ const summary: Record<Handoff['status'], string> = {
   'awaiting-claim': 'Reply saved. Waiting for the origin agent to pick it up.',
   'external-claimed':
     'The origin agent claimed this outside a Hive runner. There is no linked native run.',
-  'manual-hold':
-    'Reply saved. Waiting for the owner to select Start on the origin agent’s worklist.',
+  'manual-hold': 'Reply saved. Waiting for the owner to select Start on the origin agent’s board.',
   queued: 'Reply saved. Origin work is queued.',
   starting: 'The origin run is starting.',
   running: 'The origin run is processing the reply.',

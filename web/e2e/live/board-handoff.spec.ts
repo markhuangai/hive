@@ -19,7 +19,32 @@ test('a delegated quote retains its brief and appears on the receiving board aft
   await page.reload();
   await page.getByRole('link', { name: 'Agents', exact: true }).click();
   await page.getByRole('link', { name: 'Ben', exact: true }).click();
+  await page.getByRole('link', { name: 'View work on board' }).click();
+  await expect(page.getByLabel('Filter by agent')).toHaveValue(c.ids.Ben);
   await expect(page.getByRole('link', { name: 'NS-1', exact: true })).toBeVisible();
+});
+
+test('returning from a full ticket reveals the later page on its receiving team board', async ({
+  live,
+  page,
+}) => {
+  const c = await company(page, live);
+  for (let i = 1; i <= 21; i++) {
+    if (i > 1) await c.post('tickets', { body: 'Quote ' + String(i) });
+    await c.handoff('Rowan', 'Maya', 'NS-' + String(i));
+  }
+  await page.goto(live.url + '/owner/teams');
+  await page
+    .getByRole('link', { name: /Finance board/ })
+    .first()
+    .click();
+  const lane = page.getByRole('region', { name: 'To Do' });
+  await lane.getByRole('button', { name: 'Show more To Do tickets' }).click();
+  const last = lane.getByRole('article').nth(20);
+  const key = await last.locator('.ticket-key-link').innerText();
+  await last.locator('.ticket-key-link').press('Enter');
+  await page.getByRole('link', { name: 'Back to Maya’s board' }).click();
+  await expect(lane.locator(`[data-ticket-card-id="${key}"]`)).toBeFocused();
 });
 
 test('peer Work has independent links and brief questions return to the author', async ({
@@ -49,6 +74,13 @@ test('peer Work has independent links and brief questions return to the author',
       blocking,
     });
     expect(q.ticket).toMatchObject({ state: { status: blocking ? 'waiting' : 'in-progress' } });
+    await page.goto(live.url + '/owner/tickets/FIN-1');
+    const overview = page.getByRole('tabpanel', { name: 'Overview' });
+    const section = blocking ? 'Waiting on blockers' : 'Open clarifications';
+    await expect(overview.getByRole('region', { name: section })).toContainText('Awaiting Avery');
+    await expect(overview.getByText('Currency?', { exact: true })).toHaveCount(1);
+    await expect(overview).not.toContainText('EUR');
+    await expect(overview.getByRole('heading', { name: 'Child tickets' })).toHaveCount(0);
     const d = await c.act('Avery', 'clarification_claim', 'FIN-1', {
       clarificationId: q.clarificationId,
     });

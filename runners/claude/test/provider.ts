@@ -21,6 +21,7 @@ type Step = {
   delayMs?: number;
   tool?: string;
   resolveLinkedReply?: LinkedReplyFixture;
+  questionRoute?: { recipientId: string | null; followUp?: boolean };
   input?: unknown;
   text?: string;
   status?: number;
@@ -109,6 +110,7 @@ function fill(input: unknown, messages: Messages): unknown {
     $agentId: action.agentId,
     $claimId: action.claimId,
     $actionId: action.actionId,
+    $questionRecipientId: action.questionRecipientId,
     $orgRevision: action.orgRevision,
     $activityCount: ticket?.activityCount,
     $messageCount: ticket?.messageCount,
@@ -208,7 +210,11 @@ const server = createServer(
             models: {
               legacy: {
                 id: 'legacy',
-                cost: { input: 1, output: 2, context_over_200k: { input: 3, output: 6 } },
+                cost: {
+                  input: 1,
+                  output: 2,
+                  context_over_200k: { input: 3, output: 6 },
+                },
               },
               'actual-model': {
                 id: 'actual-model',
@@ -217,7 +223,13 @@ const server = createServer(
                   output: 15,
                   cache_read: 0.3,
                   context_over_200k: { input: 5, output: 23 },
-                  tiers: [{ tier: { type: 'context', size: 272000 }, input: 5, output: 23 }],
+                  tiers: [
+                    {
+                      tier: { type: 'context', size: 272000 },
+                      input: 5,
+                      output: 23,
+                    },
+                  ],
                 },
               },
             },
@@ -287,6 +299,39 @@ const server = createServer(
     let current = step(
       String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
     );
+    if (current.questionRoute) {
+      const wire = userTexts(data.messages ?? data.input).find(
+        (text) => text?.trim().startsWith('{') && text.includes('"claimId"'),
+      );
+      const job = wire && JSON.parse(wire);
+      const expected = current.questionRoute;
+      const instructions = job?.instructions ?? '';
+      const hiveTools = data.tools.flatMap((tool: { name?: string; tools?: { name: string }[] }) =>
+        tool.name === 'mcp__hive'
+          ? (tool.tools?.map((t) => t.name) ?? [])
+          : tool.name?.startsWith('mcp__hive__')
+            ? [tool.name.slice('mcp__hive__'.length)]
+            : [],
+      );
+      const valid =
+        job &&
+        !job.linkedOwnerReply &&
+        (job.questionRecipientId ?? null) === expected.recipientId &&
+        (expected.recipientId === null ||
+          [
+            'colleagues',
+            'ticket_delegate',
+            'orgRevision',
+            'expectedActivityCount',
+            'expectedMessageCount',
+            'context',
+          ].every((term) => instructions.includes(term))) &&
+        (job.actionKind !== 'clarification' ||
+          (instructions.includes('ticket_direction') &&
+            hiveTools.sort().join(',') === 'ticket_direction,ticket_read')) &&
+        Boolean(job.clarificationFollowUp) === !!expected.followUp;
+      if (!valid) current = { status: 422 };
+    }
     if (current.resolveLinkedReply) {
       const input =
         keyMatched &&
@@ -297,17 +342,15 @@ const server = createServer(
           ? receivedLinkedReply(data.messages ?? [], data.tools ?? [], current.resolveLinkedReply)
           : undefined;
       if (!input) {
-        res
-          .writeHead(422, { 'content-type': 'application/json' })
-          .end(
-            JSON.stringify({
-              type: 'error',
-              error: {
-                type: 'invalid_request_error',
-                message: 'Controlled linked prompt did not match',
-              },
-            }),
-          );
+        res.writeHead(422, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'Controlled linked prompt did not match',
+            },
+          }),
+        );
         return;
       }
       current = { ...current, tool: 'ticket_direction', input };
@@ -389,7 +432,9 @@ const server = createServer(
       res.writeHead(status, { 'content-type': 'text/event-stream' });
       const event = (type: string, extra: object) =>
         res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');
-      event('response.created', { response: { id, status: 'in_progress', output: [] } });
+      event('response.created', {
+        response: { id, status: 'in_progress', output: [] },
+      });
       if (current.partialStream) return;
       if (current.nullEvent) {
         res.end('data: null\n\n');
@@ -484,7 +529,10 @@ const server = createServer(
       );
       return;
     }
-    res.writeHead(status, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    res.writeHead(status, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+    });
     function event(type: string, content: object = {}) {
       res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...content }) + '\n\n');
     }
@@ -500,7 +548,10 @@ const server = createServer(
     event('content_block_delta', {
       index: 0,
       delta: tool
-        ? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
+        ? {
+            type: 'input_json_delta',
+            partial_json: JSON.stringify(block.input),
+          }
         : { type: 'text_delta', text: block.text },
     });
     event('content_block_stop', { index: 0 });

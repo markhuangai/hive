@@ -329,6 +329,28 @@ impl Context<'_> {
             .execute(&mut *self.db)
             .await?;
         self.activity(&row.id, &id("activity"), ms, event).await?;
+        if approve
+            && row.kind == "work"
+            && let Some(parent) = &row.parent_id
+        {
+            let origin: Row = sqlx::query_as("SELECT * FROM ticket_rows WHERE id=?")
+                .bind(parent)
+                .fetch_one(&mut *self.db)
+                .await?;
+            let status = self.release(&origin, &row.id.0, ms).await?;
+            if !self.f.blocker.is_empty() {
+                self.activity(
+                    parent,
+                    &id("activity"),
+                    ms,
+                    json!({
+                        "kind":"ticket-child-approved","childTicketKey":row.ticket_key,
+                        "revisionNumber":r.number,"toStatus":status
+                    }),
+                )
+                .await?;
+            }
+        }
         Ok((row.ticket_key, extra))
     }
     async fn latest(&mut self, row: &Row) -> Result<Option<Revision>> {

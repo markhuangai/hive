@@ -378,6 +378,73 @@ async fn direct_manager_cannot_delegate_back_and_notes_are_optional() {
 }
 
 #[tokio::test]
+async fn a_fresh_question_read_supplies_the_handoff_revision_after_a_stale_delegation() {
+    let mut c = Company::new().await;
+    let key = c.assign("Ada").await;
+    let assigned = c.claim("Ada", &key).await;
+    let request = c
+        .act(
+            "Ada",
+            &key,
+            "question",
+            json!({
+                "expectedAttemptId":assigned["executionAttemptId"],
+                "targetAgentId":c.ids["Ben"],"questionPrompt":"Check the quote","blocking":true
+            }),
+        )
+        .await;
+    c.act(
+        "Avery",
+        &key,
+        "dispatch",
+        json!({
+            "assistanceRequestId":request["assistanceRequestId"]
+        }),
+    )
+    .await;
+    let claim = c.claim("Maya", "FIN-1").await;
+    let mut args = c.brief(&claim, "Ben");
+    args["ticketKey"] = json!("FIN-1");
+    args["operationId"] = json!(Uuid::new_v4());
+    c.edit_ben("Maya", 1).await;
+    let rejected = c
+        .try_mcp("Maya", "ticket_delegate", args.clone())
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("stale-assignment"));
+
+    let read = c
+        .mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"FIN-1","historyPage":0}),
+        )
+        .await;
+    assert_eq!(read["orgRevision"], c.revision);
+    assert_eq!(
+        read["ticket"]["state"]["executionAttemptId"],
+        args["expectedAttemptId"]
+    );
+    assert_eq!(
+        read["ticket"]["activityCount"],
+        args["expectedActivityCount"]
+    );
+    assert_eq!(read["ticket"]["messageCount"], args["expectedMessageCount"]);
+    args["expectedRevision"] = read["orgRevision"].clone();
+    args["operationId"] = json!(Uuid::new_v4());
+    let delegated = c.mcp("Maya", "ticket_delegate", args).await;
+    assert_eq!(delegated["ticket"]["key"], "FIN-1");
+    c.claim("Ben", "FIN-1").await;
+    assert_eq!(
+        c.get("Ada", &key).await["blockers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn hive_84_manual_dispatch_clarification_and_review_each_need_their_own_selection() {
     let c = Company::new().await;
     let key = c.assign("Ada").await;

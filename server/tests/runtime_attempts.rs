@@ -403,6 +403,219 @@ async fn settled(c: &Company) -> Value {
     .expect("attempt should settle")
 }
 
+async fn finance_question() -> Company {
+    let c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Avery").await;
+    let a = c.claim("Avery", "NS-1").await;
+    c.act(
+        "Avery",
+        "NS-1",
+        "question",
+        json!({
+            "expectedAttemptId":a["executionAttemptId"],"targetAgentId":c.ids["Ben"],
+            "questionPrompt":"Which costs should a reader check?", "blocking":true
+        }),
+    )
+    .await;
+    c
+}
+
+async fn escalate_route(c: &Company) -> Value {
+    let claim = c.claim("Maya", "FIN-1").await;
+    let mut handoff = c.brief(&claim, "Ben");
+    handoff["expectedRevision"] = json!(0);
+    assert_eq!(
+        c.call("Maya", "/FIN-1/delegate", handoff, 409).await["code"],
+        "stale-assignment"
+    );
+    c.act(
+        "Maya",
+        "FIN-1",
+        "clarify",
+        json!({
+            "expectedAttemptId":claim["executionAttemptId"],"routeKind":"escalation",
+            "question":"How can I route a stale handoff?", "blocking":true
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn clarification_route_survives_paging_and_a_silent_turn_with_one_delivery() {
+    let mut c = finance_question().await;
+    for _ in 0..2 {
+        let question = escalate_route(&c).await;
+        let id = &question["clarificationId"];
+        let step = c
+            .act(
+                "Rowan",
+                "FIN-1",
+                "clarification_claim",
+                json!({"clarificationId":id}),
+            )
+            .await;
+        c.act("Rowan","FIN-1","direction",json!({"clarificationId":id,"expectedAttemptId":step["executionAttemptId"],"action":"resolve","decision":"Check the current claim."})).await;
+    }
+    escalate_route(&c).await;
+    assert!(
+        c.get("Maya", "FIN-1").await["ticket"]["activityCount"]
+            .as_i64()
+            .unwrap()
+            > 8
+    );
+    let steps = json!([
+        {"questionRoute":{"recipientId":c.ids["Ben"]},"tool":"ticket_read","input":{"ticketKey":"$ticketKey"}},
+        {"questionRoute":{"recipientId":c.ids["Ben"]},"text":"I have inspected the Question."},
+        {"questionRoute":{"recipientId":c.ids["Ben"],"followUp":true},
+         "tool":"ticket_direction","input":{"ticketKey":"$ticketKey","action":"resolve",
+             "clarificationId":"$actionId","expectedAttemptId":"$claimId","operationId":"$operationId",
+             "decision":"Use the same key with a fresh read and orgRevision."}}
+    ]);
+    let (_runner, pool, dir) = automation(&mut c, "Rowan", steps).await;
+    let result = settled(&c).await;
+    assert_eq!(result["reason"], "tool-committed");
+    assert_eq!(result["tool"], "ticket_direction");
+    assert_eq!(result["generation"], 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let wire = std::fs::read_to_string(dir.join("requests.jsonl")).unwrap();
+    assert_eq!(wire.lines().count(), 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM runtime_events WHERE kind='provider.usage'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        3
+    );
+    c.handoff("Maya", "FIN-1", "Ben").await;
+    let claim = c.claim("Ben", "FIN-1").await;
+    let answer = c.act("Ben","FIN-1","submit",json!({"expectedAttemptId":claim["executionAttemptId"],"result":"Measure checking time."})).await;
+    assert!(
+        c.get("Avery", "NS-1").await["deliveries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let review = c
+        .act(
+            "Maya",
+            "FIN-1",
+            "review_start",
+            json!({"expectedRevisionId":answer["revisionId"],"expectedRevisionNumber":1}),
+        )
+        .await;
+    c.act("Maya","FIN-1","review_decide",json!({"expectedReviewAttemptId":review["executionAttemptId"],"expectedRevisionId":answer["revisionId"],"expectedRevisionNumber":1,"decision":"approve"})).await;
+    let origin = c.get("Avery", "NS-1").await;
+    assert_eq!(origin["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(origin["deliveries"][0]["answer"], "Measure checking time.");
+    assert_eq!(origin["ticket"]["state"]["status"], "todo");
+}
+
+#[tokio::test]
+async fn clarification_route_names_the_current_report_for_the_manager() {
+    let mut c = finance_question().await;
+    let steps = json!([{"questionRoute":{"recipientId":c.ids["Ben"]},
+      "tool":"ticket_delegate","input":{"ticketKey":"$ticketKey","recipientId":"$questionRecipientId",
+       "operationId":"$operationId","expectedAttemptId":"$claimId","expectedRevision":"$orgRevision",
+       "expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount",
+       "title":"Reader check","outcome":"Check costs","context":"Independent opinion"}}]);
+    let (_runner, _, _) = automation(&mut c, "Maya", steps).await;
+    assert_eq!(settled(&c).await["tool"], "ticket_delegate");
+    assert_eq!(
+        c.get("Maya", "FIN-1").await["ticket"]["assigneeAgentId"],
+        c.ids["Ben"]
+    );
+}
+
+#[tokio::test]
+async fn clarification_route_stops_after_two_silent_responses() {
+    let mut c = finance_question().await;
+    escalate_route(&c).await;
+    let (_runner, _, dir) = automation(&mut c, "Rowan", json!([{}, {}])).await;
+    let result = settled(&c).await;
+    assert_eq!(result["reason"], "no-submission");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        c.get("Maya", "FIN-1").await["ticket"]["state"]["status"],
+        "waiting"
+    );
+}
+
+#[tokio::test]
+async fn clarification_route_does_not_direct_a_former_report_or_continue_after_a_command() {
+    let mut c = finance_question().await;
+    c.edit_ben("Avery", 1).await;
+    escalate_route(&c).await;
+    let steps = json!([
+        {"questionRoute":{"recipientId":null},"tool":"exec_command","input":{"cmd":"printf done"}},
+        {"text":"No direction."}
+    ]);
+    let (_runner, _, dir) = automation(&mut c, "Rowan", steps).await;
+    let result = settled(&c).await;
+    assert_eq!(result["reason"], "no-submission");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn clarification_route_respects_manual_selection() {
+    let mut c = finance_question().await;
+    escalate_route(&c).await;
+    let agent = &c.ids["Rowan"];
+    let edit = json!({"operationId":Uuid::new_v4(),"mode":"manual","expectedRevision":0});
+    c.service
+        .client
+        .post(c.service.url(&format!("/api/agents/{agent}/start-mode")))
+        .header("Origin", &c.service.base)
+        .header("x-operation-id", edit["operationId"].as_str().unwrap())
+        .json(&edit)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let work = c.get("Owner", &format!("work/{agent}")).await;
+    let selected = &work["manual"][0];
+    let mut start = selected["start"].clone();
+    start
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| k.starts_with("expected") || k == "occurrence");
+    start["agentId"] = json!(agent);
+    start["actionId"] = selected["actionId"].clone();
+    start["actionKind"] = selected["actionKind"].clone();
+    c.act("Owner", "FIN-1", "start", start).await;
+    let (_runner, _, dir) = automation(&mut c, "Rowan", json!([{}])).await;
+    let result = settled(&c).await;
+    assert_eq!(result["reason"], "no-submission");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn intermediate_tools_preserve_the_claim_until_submission() {
     let mut c = Company::new().await;
@@ -754,8 +967,58 @@ async fn scoped_history_keeps_order_and_limits_calls_to_matching_attempts() {
             .collect();
         assert_eq!(rows, matching);
     }
+    for i in 0..25 {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO runtime_attempts
+            (id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,status,
+             reason,operation_id,started_at,lease_until,config,generation)
+             SELECT ?1,installation_id,agent_id,ticket_key,?1,action_kind,?1,slot,'completed',
+              reason,?1,3,lease_until,config,generation FROM runtime_attempts WHERE id=?2",
+        )
+        .bind(&id)
+        .bind(&attempts[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+        if i == 0 {
+            attempts.push(id);
+        }
+    }
+    let page = read(&agent)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["attempts"].as_array().unwrap().len(), 25);
+    assert_eq!(page["nextCursor"], attempts[4]);
+    assert_eq!(page["toolCalls"], json!([]));
+    let older = read(&format!("{agent}&before={}", attempts[4]))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(older["attempts"].as_array().unwrap().len(), 3);
+    assert_eq!(older["attempts"][0]["id"], attempts[1]);
+    assert_eq!(older["toolCalls"].as_array().unwrap().len(), 19);
+    assert!(older["nextCursor"].is_null());
+    let failed = read(&format!("{agent}&status=failed"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(failed["attempts"], older["attempts"]);
     let mut rejected = Vec::new();
     for query in [
+        &format!("{agent}&before={}", attempts[2]),
+        &format!("{agent}&status=unknown"),
+        "?ticketKey=NS-1&status=failed",
         "?agentId=",
         "?ticketKey=NS-01",
         "?ticketKey=NS-1&ticketKey=NS-2",
@@ -1466,4 +1729,30 @@ async fn hive_82_external_http_and_mcp_pickup_is_in_progress_until_the_ordinary_
             .unwrap();
         assert_eq!(work["workingActionIds"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn clarification_route_has_no_follow_up_at_the_turn_limit() {
+    let mut c = finance_question().await;
+    escalate_route(&c).await;
+    let mut steps = vec![json!({"tool":"ticket_read","input":{"ticketKey":"$ticketKey"}}); 5];
+    steps.push(json!({}));
+    let (_runner, pool, dir) = automation(&mut c, "Rowan", json!(steps)).await;
+    assert_eq!(settled(&c).await["reason"], "no-submission");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        6
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM runtime_events WHERE kind='runtime.followup'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
 }

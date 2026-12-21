@@ -8,7 +8,7 @@ const nextSteps: Record<Exclude<Readiness['nextAction'], 'none' | undefined>, st
   'wait-for-settings': 'Check the pending settings operation.',
   'review-binding': 'Review the provider, model and access settings.',
   'review-restriction': 'Review this ticket’s execution restriction.',
-  'select-start': 'Select Start on the intended action in the agent’s worklist.',
+  'select-start': 'Select Start on the intended action in the agent’s board.',
   'connect-runner': 'Connect a compatible runner.',
   'connect-assigned-runner': 'Connect the runner assigned to this agent.',
   'wait-for-capacity': 'Wait for a free slot.',

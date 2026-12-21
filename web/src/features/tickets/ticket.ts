@@ -230,7 +230,26 @@ export const TicketOriginSchema = z.object({
 
 export type TicketOrigin = z.infer<typeof TicketOriginSchema>;
 
+const childActivity = z.object({
+  id: ActivityIdSchema,
+  ticketId: TicketIdSchema,
+  sequence: z.number().int().positive(),
+  at: z.iso.datetime(),
+  operationId: OperationIdSchema,
+  actor: ActorSchema,
+  childTicketKey: TicketKeySchema,
+});
+
 export const TicketActivitySchema = z.discriminatedUnion('kind', [
+  childActivity.extend({
+    kind: z.literal('ticket-child-requested'),
+    toStatus: z.literal('waiting'),
+  }),
+  childActivity.extend({
+    kind: z.literal('ticket-child-approved'),
+    revisionNumber: z.number().int().positive(),
+    toStatus: z.enum(['todo', 'waiting']),
+  }),
   z.object({
     id: ActivityIdSchema,
     ticketId: TicketIdSchema,

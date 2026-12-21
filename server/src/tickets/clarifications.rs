@@ -365,7 +365,7 @@ impl Context<'_> {
                  CASE WHEN q.status='waiting' THEN q.id END
                  FROM ticket_blockers b LEFT JOIN clarifications c ON c.id=b.subject
                  LEFT JOIN assistance r ON r.id=b.subject
-                 LEFT JOIN tickets q ON q.ticket_key=r.question_key
+                 LEFT JOIN tickets q ON q.ticket_key=r.question_key OR (b.kind='child' AND q.id=b.subject)
                  LEFT JOIN ticket_actions a ON a.ticket_id=q.id AND a.kind IN ('review','assignment')
                  WHERE b.ticket_id=? AND b.resolved_ms IS NULL ORDER BY b.created_ms,b.tie_order LIMIT 1",
             ).bind(&current).fetch_optional(&mut *self.db).await?;

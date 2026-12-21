@@ -97,9 +97,16 @@ export async function localTool(
     throw new RunFailure('unexpected-tools');
   } catch (error) {
     const reason = error instanceof RunFailure ? error.message : 'tool-unconfirmed';
+    const text =
+      reason === 'invalid-input'
+        ? 'invalid-input. Use a workspace-relative path such as report.md, without a leading slash, empty segments, . or .. components. ' +
+          (name === 'attachment_publish'
+            ? 'Check the operationId UUID and that the regular file exists in this attempt.'
+            : 'Check the attachmentId UUID and choose a new file in an existing directory.')
+        : reason;
     return {
       isError: true,
-      content: [{ type: 'text', text: reason }],
+      content: [{ type: 'text', text }],
       ...(reason === 'tool-unconfirmed' ? { structuredContent: { reason } } : {}),
     };
   }

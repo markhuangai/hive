@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentIdSchema, AgentSchema, ScaleSchema, type AgentId } from '../agents/agent';
+import { AgentIdSchema, AgentSchema, Harness, ScaleSchema, type AgentId } from '../agents/agent';
 import {
   BoardIdSchema,
   BoardSchema,
@@ -27,16 +27,33 @@ const profile = {
   role: z.string().trim(),
   responsibilities: z.string().trim(),
 };
+const runtimeApprovals = z
+  .array(
+    z.strictObject({
+      runnerId: z.uuid(),
+      expectedEpoch: z.int().positive(),
+      harness: Harness,
+      mode: z.literal('native_networked'),
+    }),
+  )
+  .optional();
 const name = z.string().trim().min(1);
 export const OrganizationChangeSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('team'),
+    runtimeApprovals,
     teamName: name,
     prefix: TicketPrefixSchema,
     name,
     ...profile,
   }),
-  z.strictObject({ kind: z.literal('sme'), ...profile, name, scale: ScaleSchema.optional() }),
+  z.strictObject({
+    kind: z.literal('sme'),
+    runtimeApprovals,
+    ...profile,
+    name,
+    scale: ScaleSchema.optional(),
+  }),
   z.strictObject({
     kind: z.literal('profile'),
     ...profile,
@@ -53,6 +70,7 @@ export const OrganizationInputSchema = z.object({
 export type OrganizationInput = z.infer<typeof OrganizationInputSchema>;
 
 export type RejectionReason =
+  | 'runtime-worker-not-ready'
   | 'owner-required'
   | 'invalid-input'
   | 'stale-revision'

@@ -110,6 +110,7 @@ const relayError = z.object({
       'usage-unconfirmed',
       'envelope-mismatch',
       'budget-limit',
+      'turn-limit',
       'unexpected-retry',
       'unexpected-model',
       'unexpected-effort',
@@ -157,7 +158,12 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
           'POST',
           '/v1/provider-failure',
           Buffer.from(
-            JSON.stringify({ requestId, status: status || null, durationMs: duration(), reason }),
+            JSON.stringify({
+              requestId,
+              status: status || null,
+              durationMs: duration(),
+              reason,
+            }),
           ),
         );
         receipt.resume();
@@ -218,18 +224,22 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         if (!exactTools(hiveTools, job.tools)) throw new RunFailure('unexpected-tools');
       } else throw new RunFailure('invalid-assignment');
       if (job.budget === null || spent >= job.budget) throw new RunFailure('budget-limit');
-      if (inFlight || terminal || turns >= job.maxTurns) throw new RunFailure('unexpected-retry');
+      if (inFlight || (terminal && job.actionKind !== 'clarification') || turns >= job.maxTurns)
+        throw new RunFailure('unexpected-retry');
       inFlight = true;
       submitting = true;
       for (;;) {
         streamStage = 'authorization';
-        const access = authorization.parse(await decision(socket, job, signal, 'authorize'));
+        const access = authorization.parse(
+          await decision(socket, job, signal, 'authorize', terminal || undefined),
+        );
         if (
           access.context.secretId !== job.keyId ||
           access.context.version !== job.keyVersion ||
           (access.context.privateOwner !== null && access.context.privateOwner !== job.agentId)
         )
           throw new RunFailure('envelope-mismatch');
+        terminal = false;
         const key = await vault.open(access);
         signal.throwIfAborted();
         calls++;
@@ -312,6 +322,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
                   JSON.stringify({
                     requestId,
                     usage,
+                    ...(job.actionKind === 'clarification' ? { terminal: done } : {}),
                     status: providerStatus,
                     durationMs: duration(),
                   }),
@@ -453,7 +464,13 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
     outputTokens: 0,
     costUsd: job.direct ? null : 0,
   };
-  const approved = () => !failure;
+  let readOnly = job.actionKind === 'clarification';
+  let ended = false;
+  let pending = 0;
+  const approved = (name: string) => {
+    readOnly &&= name === 'ticket_read';
+    return !failure;
+  };
   const server = createServer({ requestTimeout: 10000, headersTimeout: 5000 }, async (req, res) => {
     try {
       if (job.harness)
@@ -504,6 +521,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
           job,
         );
       }
+      pending++;
       const response = await hive(
         socket,
         job.token,
@@ -529,7 +547,9 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         try {
           await pipeline(
-            nativeStream(response, job, ({ usage }) => {
+            nativeStream(response, job, ({ usage }, terminal, safe) => {
+              readOnly &&= safe;
+              ended = terminal;
               confirmed = true;
               if (totals.costUsd !== null && usage.costUsd !== null)
                 totals.costUsd += usage.costUsd;
@@ -539,6 +559,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
             res,
             { signal },
           );
+          pending--;
         } catch (error) {
           const disconnected =
             error instanceof Error &&
@@ -637,6 +658,7 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
     mcpToken,
     url: 'http://127.0.0.1:' + address.port,
     failure: () => failure,
+    canFollowUp: () => !failure && readOnly && ended && pending === 0 && !signal.aborted,
     close: () => {
       lifetime.abort();
       server.close();

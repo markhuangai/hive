@@ -23,7 +23,12 @@ export function hive(
         headers: {
           ...headers,
           authorization: 'Bearer ' + token,
-          ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}),
+          ...(body
+            ? {
+                'content-type': 'application/json',
+                'content-length': body.length,
+              }
+            : {}),
         },
       },
       resolve,
@@ -36,7 +41,8 @@ export async function decision(
   socket: string,
   job: Start,
   signal: AbortSignal,
-  action: 'launch' | 'authorize',
+  action: 'launch' | 'authorize' | 'clarification',
+  followUp?: boolean,
 ) {
   let response;
   try {
@@ -47,7 +53,11 @@ export async function decision(
       'POST',
       '/v1/' + action,
       Buffer.from(
-        JSON.stringify({ attemptId: job.attemptId, instanceId: job.instance ?? instanceId }),
+        JSON.stringify({
+          attemptId: job.attemptId,
+          instanceId: job.instance ?? instanceId,
+          followUp,
+        }),
       ),
     );
     if (response.statusCode === 200) return await parse(response);
