@@ -64,6 +64,42 @@ async fn only_same_ticket_delegation_requires_handoff_context() {
 }
 
 #[tokio::test]
+async fn malformed_submit_explains_the_contract_without_echoing_inputs() {
+    let mut c = Company::new().await;
+    c.create().await;
+    let claim = c.claim("Rowan", "NS-1").await;
+    let mut args = submission(&claim);
+    args["ticketKey"] = json!("NS-1");
+    args["operationId"] = json!(Uuid::new_v4());
+    for (field, value) in [
+        ("operationId", json!("private-operation")),
+        ("attachmentIds", json!(["private-file"])),
+        ("evidence", json!([{"kind":"link","url":"private-url"}])),
+    ] {
+        let mut bad = args.clone();
+        bad[field] = value;
+        let error = c
+            .try_mcp("Rowan", "ticket_submit", bad)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("invalid-input") && error.contains(field),
+            "{error}"
+        );
+        assert!(!error.contains("private-"));
+    }
+    let saved = c.mcp("Rowan", "ticket_submit", args).await;
+    assert_eq!(saved["revisionNumber"], 1);
+    c.service.stop();
+    let logs = c.service.logs();
+    assert_eq!(logs.matches("invalid-submit-input").count(), 3);
+    for marker in ["private-operation", "private-file", "private-url"] {
+        assert!(!logs.contains(marker));
+    }
+}
+
+#[tokio::test]
 async fn ordered_revisions_and_current_manager_only() {
     let mut c = Company::new().await;
     let k = c.assign("Ben").await;

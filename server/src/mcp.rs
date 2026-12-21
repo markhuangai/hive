@@ -5,6 +5,22 @@ use crate::{
 use axum::http::request::Parts;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 
+const SUBMIT_HELP: &str = concat!(
+    "Submit completed Work or an answer. Use ticketKey, a fresh operationId UUID, expectedAttemptId from claimId, and result as text. ",
+    r#"Work requires evidence such as [{"kind":"note","body":"What you verified"}] or [{"kind":"link","label":"Source","url":"https://example.com"}]. "#,
+    "For each requiredFiles name include the id from the current claim's attachment_publish receipt in attachmentIds as an array of UUID strings. ",
+    "After attachment-unconfirmed the claim stays active. Check the files before submitting. A hold is not a submission. ",
+    "Save progress with ticket_progress or request a manager decision with ticket_clarify (routeKind escalation, blocking true)."
+);
+
+fn submit_schema() -> serde_json::Value {
+    let mut schema = rmcp::schemars::schema_for!(crate::tickets::Submit).to_value();
+    let fields = &mut schema["properties"];
+    fields["operationId"]["format"] = serde_json::json!("uuid");
+    fields["attachmentIds"]["items"]["format"] = serde_json::json!("uuid");
+    schema
+}
+
 #[derive(Clone)]
 pub struct Identity {
     pub pool: sqlx::SqlitePool,
@@ -113,10 +129,7 @@ impl ServerHandler for Identity {
                 "ticket_progress",
                 "Save completed Work, next step or blocker and confirmed attachment IDs without submitting",
             ),
-            typed_tool::<crate::tickets::Submit>(
-                "ticket_submit",
-                "Submit completed work or an answer with supporting evidence. For Work, include in attachmentIds a confirmed attachment_publish receipt for each requiredFiles name from the current claim, even after a wait. A hold is not a submission. After attachment-unconfirmed the claim stays active. Check the files before submitting. Save progress with ticket_progress or request a manager decision with ticket_clarify (routeKind escalation, blocking true) when needed.",
-            ),
+            tool("ticket_submit", SUBMIT_HELP, submit_schema()),
             typed_tool::<crate::tickets::Direction>(
                 "ticket_direction",
                 "Act on the claimed clarification on its origin with a fresh operationId. For a native clarification use actionId as clarificationId and claimId as expectedAttemptId. To resolve, supply a nonblank decision. If linkedOwnerReply is present, use its trusted arguments instead. Resolve imports the latest saved owner reply without reading the linked ticket or inventing a decision.",
@@ -443,8 +456,26 @@ impl ServerHandler for Identity {
         .into();
         if tool_operation.route.starts_with("ticket_") {
             use crate::tickets::{self, Command, Error};
-            let command:Command=serde_json::from_value(serde_json::json!({(tool_operation.route.clone()):request.arguments.unwrap_or_default()}))
-                .map_err(|_|ErrorData::invalid_params("invalid-input",None))?;
+            let command: Command = serde_json::from_value(serde_json::json!({
+                (tool_operation.route.clone()): request.arguments.unwrap_or_default()
+            }))
+            .map_err(|_| {
+                if tool_operation.route != "ticket_submit" {
+                    return ErrorData::invalid_params("invalid-input", None);
+                }
+                // Serde errors can contain caller-provided values and field names.
+                crate::diagnostics::runtime_event!(
+                    tool_operation,
+                    tracing::Level::WARN,
+                    event = "mcp.tool",
+                    tool = "ticket_submit",
+                    stage = "decode",
+                    executionAttemptId = scope.map(|s| s.id.as_str()),
+                    outcome = "rejected",
+                    reason = "invalid-submit-input"
+                );
+                ErrorData::invalid_params(format!("invalid-input. {SUBMIT_HELP}"), None)
+            })?;
             if let Some(id) = command.operation() {
                 tool_operation.parent_id = Some(tool_operation.id.clone());
                 tool_operation.id = id.to_string();

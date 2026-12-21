@@ -1007,12 +1007,20 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         );
     }
     let submit = tools.iter().find(|t| t.name == "ticket_submit").unwrap();
+    let properties = &submit.input_schema["properties"];
+    assert_eq!(properties["operationId"]["format"], "uuid");
+    assert_eq!(properties["attachmentIds"]["items"]["format"], "uuid");
     let help = submit.description.as_deref().unwrap();
     for field in [
         "requiredFiles",
         "current claim",
         "attachmentIds",
         "attachment-unconfirmed",
+        "expectedAttemptId",
+        "claimId",
+        "evidence",
+        r#""kind":"note""#,
+        r#""kind":"link""#,
         "ticket_progress",
         "ticket_clarify",
         "escalation",
