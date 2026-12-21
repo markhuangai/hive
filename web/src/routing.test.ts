@@ -97,3 +97,10 @@ it('round-trips an exact owner attempt generation and never normalizes malformed
   ])
     expect(parseRoute(path, query)).toEqual({ ...ticket, attempt: null });
 });
+
+it('keeps the room review address reloadable on the existing owner entry', () => {
+  const room = { kind: 'rooms', workspace: 'owner' } as const;
+  expect(formatRoute(room)).toBe('/?view=rooms');
+  expect(parseRoute('/', '?view=rooms')).toEqual({ kind: 'board', workspace: 'owner' });
+  expect(parseRoute('/', '?view=rooms', true)).toEqual(room);
+});

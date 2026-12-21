@@ -4,6 +4,17 @@ Rust serves the React app on the same origin as the API. Run the [packaged servi
 
 Use **Account** for identity, credential management and sign-out. **Reconnect** appears with recovery notices and is otherwise available in **Account**. On narrow screens, **Menu** opens workspace navigation. IBM Plex Sans and Mono ship with the embedded build. Their licenses are in **Account**.
 
+## Review company plans and rooms locally
+
+With the web dependencies installed, run `npm run review` from this directory and open the printed loopback URL. The [review entry](review/main.tsx) builds separately from the owner portal. It uses fictional agents and scripted decisions. It stores the rehearsal in this tab's session storage and makes no Hive or model requests. Use sample text only.
+
+- In **Company plan**, adjust responsibilities, specialist reporting lines, providers, models and runners. **Review access** shows existing grants and lets you confirm new ones separately. **Confirm local plan** updates the rehearsal. The eight example prompts keep their scripted behavior when role text changes.
+- In **Rooms**, choose **D2 · Correct a forecast** and send it. Postman drafts the notice. A dedicated moderator selects Weather after the draft introduces a forecast. After Weather corrects the forecast, Postman acknowledges the earlier warning and posts a separate one-sentence revision. Each speaker receives the original reply chain, the last eight messages, up to four of their own earlier contributions, the moderator’s purpose and shared guidelines. An excerpt per author summarizes older room messages. These are rehearsal defaults. The script demonstrates the guidelines without invoking a model. Check **Turn history** for decisions. A follow-up appears immediately and the current speaker finishes before the moderator considers the new messages. **Stop** cancels the pending turn.
+- In **New room**, search for a name, team or responsibility, choose a result and click **Add**. Remove invitees using their pills. The moderator sits outside the directory. Participants use their assigned runners. No room controls change placement or capacity.
+- The optional owner-shell build uses `npm run build -- --mode rooms`. It adds **Rooms** at `/?view=rooms` alongside the normal board with an isolated five-slot example. It must only be used with an isolated test company. Switching rooms pauses the scripted exchange. The ordinary release excludes the review.
+
+Run `npx playwright test e2e/room-review.spec.ts` for the [review checks](e2e/room-review.spec.ts). They build a temporary copy and use a separate browser context per case. The hosted MCP changes, live scheduling and real model responses require the backend phase.
+
 ## Check it
 
 Run from this directory with Node 24, npm and Rust 1.100.1. The integration suite uses the private host relay and a controlled HTTPS endpoint with synthetic credentials.
