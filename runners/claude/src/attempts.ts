@@ -128,12 +128,7 @@ export function attempts(socket: string, capacity: number) {
         let outcome = await runCli(session, input, bridge, signal, admission.data.environment);
         if (bridge.canFollowUp()) {
           const prompt = JSON.parse(input.prompt);
-          if (
-            !prompt.linkedOwnerReply &&
-            z
-              .object({ ok: z.literal(true) })
-              .safeParse(await decision(socket, input, signal, 'clarification')).success
-          ) {
+          if (!prompt.linkedOwnerReply) {
             // The first process and descendants have exited cleanly. Never reuse
             // writable CLI state. The attempt, timer, slot and provider ledger stay live.
             const totals = bridge.totals;
@@ -148,13 +143,21 @@ export function attempts(socket: string, capacity: number) {
             Object.assign(bridge.totals, totals);
             prompt.clarificationFollowUp =
               'Your previous turn ended without a committed direction. Finish this same clarification with ticket_direction. Decide whether to resolve or escalate within your authority. Do not repeat external work or invent an owner decision.';
-            log('info', 'runner.followup', { outcome: 'admitted' }, input);
             outcome = await runCli(
               session,
               { ...input, prompt: JSON.stringify(prompt) },
               bridge,
               signal,
               admission.data.environment,
+              {
+                previous: outcome,
+                admit: async () => {
+                  const response = await decision(socket, input, signal, 'clarification');
+                  if (!z.object({ ok: z.literal(true) }).safeParse(response).success) return false;
+                  log('info', 'runner.followup', { outcome: 'admitted' }, input);
+                  return true;
+                },
+              },
             );
           }
         }

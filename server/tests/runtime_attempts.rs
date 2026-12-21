@@ -1818,3 +1818,49 @@ async fn clarification_route_has_no_follow_up_at_the_turn_limit() {
         0
     );
 }
+
+#[tokio::test]
+async fn clarification_route_stops_when_a_session_grant_is_withdrawn() {
+    let mut c = finance_question().await;
+    let (mut runner, pool, dir) = automation(&mut c, "Rowan", json!([{"hold":true}, {}])).await;
+    let secret = Uuid::new_v4();
+    edit(
+        &c,
+        runner._relay.environment(&state(&c).await, secret, 1),
+        200,
+    )
+    .await;
+    let grant = |enabled: bool| {
+        json!({
+            "kind":"environmentGrant","agentId":c.ids["Rowan"],"runnerId":runner.runner_id,
+            "id":secret,"variable":"PROJECT_TOKEN","grant":enabled
+        })
+    };
+    edit(&c, grant(true), 200).await;
+    escalate_route(&c).await;
+    let requests = dir.join("requests.jsonl");
+    timeout(Duration::from_secs(20), async {
+        while std::fs::metadata(&requests).unwrap().len() == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    edit(&c, grant(false), 200).await;
+    std::fs::write(dir.join("release"), "").unwrap();
+    let result = settled(&c).await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(
+        std::fs::read_to_string(requests).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM runtime_events WHERE kind='runtime.followup'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+}

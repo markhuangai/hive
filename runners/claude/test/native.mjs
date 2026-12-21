@@ -139,7 +139,37 @@ try {
         await assert.rejects(readFile(fresh.root + '/work/result'), {
           code: 'ENOENT',
         });
-        await fresh.cleanup();
+        // A grant withdrawn while replacing scratch must prevent a second process.
+        const previous = { kind: 'result', reason: 'cli-completed' };
+        let checks = 0;
+        try {
+          const outcome = await runCli(
+            fresh,
+            {
+              model,
+              prompt: 'This reminder must never launch.',
+              effort: null,
+              provider: harness === 'codex' ? 'openai' : 'claude',
+            },
+            { url, apiKey: randomUUID(), mcpToken: randomUUID() },
+            AbortSignal.timeout(25000),
+            { PROJECT_TOKEN: randomUUID() },
+            {
+              previous,
+              admit: async () => {
+                const config = harness === 'codex' ? 'config.toml' : 'mcp.json';
+                await readFile(fresh.root + '/config/' + config);
+                checks++;
+                return false;
+              },
+            },
+          );
+          assert.equal(checks, 1, 'check the grant after preparing fresh CLI configuration');
+          assert.equal(outcome, previous);
+        } finally {
+          await fresh.cleanup();
+          assert.equal(fresh.reapedCount, 0, 'denial must prevent process launch');
+        }
         const wireModel = harness === 'claude' ? 'claude-opus-4-7' : 'gpt-5.4';
         const levels =
           harness === 'claude'
