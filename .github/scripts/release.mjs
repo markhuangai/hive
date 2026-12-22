@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import {
   currentCandidate,
   verifyReservation,
   verifyPromotionRuns,
+  candidatePlan,
+  selectImageArtifact,
+  latestJobAttempt,
   history,
   candidate,
   promotion,
@@ -71,7 +74,7 @@ function complete(tag) {
   assert.deepEqual(JSON.parse(release.body.split('~~~json\n').at(-1).split('\n~~~')[0]), record);
   return record;
 }
-function checks(source, trigger) {
+function checks(source, trigger, { allowLegacyCi = false } = {}) {
   const runs = {};
   for (const workflow of ['ci', 'codeql']) {
     const path =
@@ -85,7 +88,10 @@ function checks(source, trigger) {
     )
       return null;
     const jobs = list('actions/runs/' + run.id + '/jobs?filter=all', 'jobs');
-    assert.ok(verified(run, jobs, repo, source, workflow), 'Incomplete or failed ' + workflow);
+    assert.ok(
+      verified(run, jobs, repo, source, workflow, { allowLegacyCi }),
+      'Incomplete or failed ' + workflow,
+    );
     runs[workflow] = [run.id, run.run_attempt];
   }
   return runs;
@@ -94,8 +100,13 @@ function checks(source, trigger) {
 async function select() {
   const source = event.workflow_run.head_sha;
   assert.equal(git('rev-parse', 'HEAD'), source);
-  if (!currentCandidate(main(), source)) return console.log('Skipped superseded main', source);
-  const versions = tags();
+  const all = tags();
+  const latest = all.length ? receipt(all[0]) : null;
+  const reserved = latest?.runId === runId ? latest : null;
+  if (!currentCandidate(main(), source, reserved))
+    return console.log('Skipped superseded main', source);
+  // A full rerun must not require a GitHub release for its own interrupted reservation.
+  const versions = reserved ? all.slice(1) : all;
   if (versions.length) complete(versions[0]);
   const last = versions.find((t) => t.includes('-rc.'));
   const baseline = last ? complete(last).source : null;
@@ -105,6 +116,9 @@ async function select() {
   const tag = candidate(versions, base);
   const runs = checks(source, event.workflow_run);
   if (!runs) return console.log('Waiting for current main validation', source);
+  const [ciRunId] = runs.ci;
+  const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
+  const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
   const record = {
     source,
     tag,
@@ -113,8 +127,14 @@ async function select() {
     runId,
     previous: versions[0] ?? null,
   };
-  writeFileSync(dir, JSON.stringify(record));
-  appendFileSync(output, 'tag=' + tag + '\n');
+  const plan = candidatePlan(
+    record,
+    reserved,
+    list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
+    imagesAttempt,
+    repo,
+  );
+  appendFileSync(output, 'plan=' + JSON.stringify(plan) + '\n');
 }
 
 async function publish() {
@@ -127,6 +147,7 @@ async function publish() {
   }
   const rc = stable ? complete(event.inputs.source_rc) : null;
   let record;
+  const registryOnly = !stable && !process.env.ARCHIVE_SOURCE;
   if (stable) {
     const tag = promotion(previous, rc.tag);
     const producer = api('actions/runs/' + rc.runId);
@@ -141,10 +162,35 @@ async function publish() {
     record = { ...rc, tag, baseline, from: rc.tag, runId, previous: previous[0] };
   } else {
     assert.equal(mode, 'publish');
-    record = JSON.parse(readFileSync(join(dir, 'plan.json')));
+    const plan = JSON.parse(process.env.RELEASE_PLAN);
+    assert.ok(plan.record, 'Missing release plan record');
+    record = plan.record;
     assert.equal(record.runId, runId);
     assert.equal(record.source, event.workflow_run.head_sha);
-    record.images = digests(dir);
+    if (process.env.ARCHIVE_SOURCE === 'ci') {
+      const [ciRunId] = record.runs.ci;
+      const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
+      const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+      assert.equal(imagesAttempt, plan.imagesAttempt, 'Images job attempt changed');
+      const artifact = selectImageArtifact(
+        list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
+        ciRunId,
+        imagesAttempt,
+        repo,
+        record.source,
+      );
+      assert.equal(artifact.id, plan.ciArtifactId, 'Image artifact mismatch');
+    } else if (!registryOnly) {
+      assert.equal(process.env.ARCHIVE_SOURCE, 'recovery');
+    }
+    if (!registryOnly) {
+      record.images = digests(dir);
+      assert.equal(
+        readFileSync(join(dir, 'revision'), 'utf8').trim(),
+        record.source,
+        'Image artifact revision mismatch',
+      );
+    }
   }
   const { source, tag, baseline, runs } = record;
   if (previous.length) complete(previous[0]);
@@ -156,7 +202,11 @@ async function publish() {
   }
   assert.equal(record.previous, previous[0] ?? null);
   const reserved = all.includes(tag) ? receipt(tag) : undefined;
-  const validated = checks(source);
+  if (!stable && process.env.ARCHIVE_SOURCE !== 'ci') {
+    assert.ok(reserved?.images && reserved.runId === runId, 'Missing original image reservation');
+    record.images ??= reserved.images;
+  }
+  const validated = checks(source, undefined, { allowLegacyCi: stable });
   if (stable) verifyPromotionRuns(runs, validated);
   verifyReservation(record, reserved?.source ?? source, stable ? runs : validated, reserved);
   images(prefix, record, 'preflight');
@@ -174,8 +224,9 @@ async function publish() {
     api('git/refs', { ref: 'refs/tags/' + tag, sha: annotated.sha });
   }
   assert.deepEqual(receipt(tag), record);
-  const references = images(prefix, record, stable ? 'promote' : 'import', dir);
-  images(prefix, record, 'verify');
+  const action = stable ? 'promote' : registryOnly ? 'verify' : 'import';
+  const references = images(prefix, record, action, dir);
+  if (!registryOnly) images(prefix, record, 'verify');
   assert.deepEqual(receipt(tag), record);
   if (stable) images(prefix, record, 'stable');
   const range = baseline ? baseline + '..' + source : source;

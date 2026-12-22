@@ -83,6 +83,8 @@ const compose = (...args) =>
     join(dir, 'tunnel.yaml'),
     ...args,
   );
+const up = (...args) =>
+  compose('up', ...(revision ? ['--no-build', '--pull', 'never'] : []), ...args);
 async function until(fn, reason) {
   for (let n = 0; n < 240; n++) {
     if (await fn()) return;
@@ -106,6 +108,18 @@ const requests = () =>
 const script = (steps) => writeFileSync(join(fixture, 'script.json'), JSON.stringify(steps));
 let failure;
 try {
+  if (revision) {
+    for (const variant of ['server', 'claude', 'codex']) {
+      const metadata = docker(
+        'image',
+        'inspect',
+        '--format',
+        '{{index .Config.Labels "ai.hive.variant"}} {{index .Config.Labels "org.opencontainers.image.revision"}}',
+        image(variant),
+      );
+      assert.equal(metadata, variant + ' ' + revision, 'Missing or mismatched shared image ' + image(variant));
+    }
+  }
   for (const variant of ['server', 'claude', 'codex']) {
     if (revision) continue;
     docker(
@@ -255,7 +269,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     ],
     { stdio: 'inherit' },
   );
-  compose('up', '-d', '--wait', 'hive-server', 'hive-runner');
+  up('-d', '--wait', 'hive-server', 'hive-runner');
   const port = compose('port', 'tunnel', '22').split(':').at(-1);
   const host = compose('exec', '-T', 'tunnel', 'cat', '/etc/ssh/ssh_host_ed25519_key.pub');
   writeFileSync(join(dir, 'known'), '[127.0.0.1]:' + port + ' ' + host + '\n');
@@ -404,11 +418,11 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   save();
   compose('stop', 'download');
   compose('restart', 'hive-server');
-  compose('up', '-d', '--wait', 'hive-server');
+  up('-d', '--wait', 'hive-server');
   await until(ready, 'server-only reconnect');
   assert.equal((await api('runners')).runners[0].id, local.id);
   compose('stop', 'hive-runner', 'hive-server');
-  compose('up', '-d', '--wait', 'hive-server', 'hive-runner');
+  up('-d', '--wait', 'hive-server', 'hive-runner');
   await until(ready, 'offline verified restart');
   assert.equal((await api('organization')).snapshot.organization.rootAgentId, agentId);
   assert.equal(requests().length, 0);
@@ -419,12 +433,12 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   });
   compose('stop', 'hive-runner');
   compose('restart', 'hive-server');
-  compose('up', '-d', '--wait', 'hive-server');
+  up('-d', '--wait', 'hive-server');
   assert.equal((await api('runners')).runners[0].revoked, true);
   await page.goto(url + '/owner/settings');
   await page.getByRole('button', { name: 'Replace local pairing' }).click();
   await until(async () => !(await api('runners')).runners[0].revoked, 'explicit local pairing');
-  compose('up', '-d', 'hive-runner');
+  up('-d', 'hive-runner');
   await until(ready, 'replacement registration');
   for (const [index, harness] of ['claude', 'codex'].entries()) {
     const codex = harness === 'codex';
@@ -440,7 +454,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
         },
       };
       save();
-      compose('up', '-d', 'hive-runner');
+      up('-d', 'hive-runner');
       await until(
         async () => (await ready()) && (await api('runners')).runners[0].harness === 'codex',
         'codex registration',
@@ -558,7 +572,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   own(process.getuid(), process.getgid());
   writeFileSync(config, readFileSync(config, 'utf8').replace(password, next));
   own(10001, 10001);
-  compose('up', '-d', '--wait', 'hive-server');
+  up('-d', '--wait', 'hive-server');
   assert.equal((await api('session')).status, 'sign-in-required');
   await login(next);
   assert.equal(await identity(), owner);
@@ -571,7 +585,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   );
   overrides.services['hive-server'].healthcheck.test = ['CMD', 'hive', 'health'];
   save();
-  compose('up', '-d', '--wait', 'hive-server');
+  up('-d', '--wait', 'hive-server');
   compose('exec', '-T', 'hive-server', 'hive', 'health', '--public-origin', 'https://runners.test');
   compose('exec', '-T', 'hive-server', 'sh', '-ec', 'test -S /run/workers/hive.sock');
   console.log(

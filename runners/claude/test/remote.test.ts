@@ -82,6 +82,9 @@ type Attempt = {
 };
 type Registration = { id: string; token: string };
 const mode = process.env.HIVE_WORKER_TEST_MODE === 'guest' ? 'guest' : 'compose';
+const sharedRevision =
+  mode === 'compose' ? process.env.HIVE_TEST_IMAGE_REVISION || undefined : undefined;
+const buildRevision = sharedRevision ?? 'guest-test';
 const binary = process.env.HIVE_TEST_BINARY ?? '../../server/target/release/hive';
 
 test(
@@ -443,7 +446,7 @@ test(
             JSON.stringify({
               capacity: 1,
               harness: 'codex',
-              buildRevision: 'guest-test',
+              buildRevision,
               protocolVersion: 1,
               cliVersion: '0.177.4',
               occupied: 0,
@@ -648,7 +651,7 @@ test(
       ...shared,
       LLVM_PROFILE_FILE: process.env.LLVM_PROFILE_FILE,
       HIVE_RECOVERY_KEY_ID: loadVault(recovery).keyId,
-      HIVE_BUILD_REVISION: 'guest-test',
+      HIVE_BUILD_REVISION: buildRevision,
     };
     const serve = () =>
       start(
@@ -814,11 +817,27 @@ test(
         HIVE_RUNNER_URL: origin,
         HIVE_RUNNER_FILE: file,
         HIVE_RUNNER_CAPACITY: '1',
-        HIVE_BUILD_REVISION: 'guest-test',
-        HIVE_RUNNER_IMAGE: 'hive-remote-test:' + id,
+        HIVE_BUILD_REVISION: buildRevision,
+        HIVE_RUNNER_IMAGE: sharedRevision
+          ? 'hive-check-' + sharedRevision + ':codex'
+          : 'hive-remote-test:' + id,
         BUILDX_BUILDER: 'default',
       };
       if (mode === 'compose') {
+        if (sharedRevision) {
+          const metadata = execFileSync(
+            'docker',
+            [
+              'image',
+              'inspect',
+              '--format',
+              '{{index .Config.Labels "ai.hive.variant"}} {{index .Config.Labels "org.opencontainers.image.revision"}}',
+              env.HIVE_RUNNER_IMAGE,
+            ],
+            { encoding: 'utf8' },
+          ).trim();
+          assert.equal(metadata, 'codex ' + sharedRevision);
+        }
         const project = 'hive-remote-' + randomUUID();
         async function compose(...args: string[]) {
           try {
@@ -864,9 +883,15 @@ test(
         }
         projects.push(async () => {
           await compose('down', '--volumes');
-          await promisify(execFile)('docker', ['image', 'rm', env.HIVE_RUNNER_IMAGE]);
+          if (!sharedRevision)
+            await promisify(execFile)('docker', ['image', 'rm', env.HIVE_RUNNER_IMAGE]);
         });
-        await compose('up', '--build', '-d', '--wait');
+        if (sharedRevision) {
+          await compose('pull', 'bootstrap');
+          await compose('up', '--no-build', '--pull', 'never', '-d', '--wait', 'runner');
+        } else {
+          await compose('up', '--build', '-d', '--wait');
+        }
       } else {
         await writeFile(join(folder, 'ca.pem'), cert);
         await writeFile(join(folder, 'name'), name);

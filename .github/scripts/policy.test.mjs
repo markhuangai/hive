@@ -106,23 +106,58 @@ test('require a successful push and matching analyses for the exact source', asy
     head_repository: { full_name: repo },
     repository: { full_name: repo },
   };
-  const jobs = ['Hive CI', 'Matched images'].map((name) => ({
+  const jobs = policy.ciJobs.map((name) => ({
     name,
     conclusion: 'success',
     head_sha: sha,
   }));
   assert.equal(verified(run, jobs.slice(0, 1), repo, sha, 'ci'), false);
-  for (const conclusion of ['failure', 'skipped', 'cancelled']) {
-    assert.equal(verified(run, [jobs[0], { ...jobs[1], conclusion }], repo, sha, 'ci'), false);
+  for (let i = 0; i < jobs.length; i++) {
+    const missing = jobs.filter((_, index) => index !== i);
+    assert.equal(verified(run, missing, repo, sha, 'ci'), false);
+    for (const conclusion of ['failure', 'skipped', 'cancelled']) {
+      const mutated = jobs.map((job, index) => (index === i ? { ...job, conclusion } : job));
+      assert.equal(verified(run, mutated, repo, sha, 'ci'), false);
+    }
   }
   assert.equal(verified(run, jobs, repo, sha, 'ci'), true);
+  // Pre-cutover two-job CI runs are allowed only when explicitly opted in (stable promotion).
+  const legacy = policy.legacyCiJobs.map((name) => ({
+    name,
+    conclusion: 'success',
+    head_sha: sha,
+  }));
+  assert.equal(verified(run, legacy, repo, sha, 'ci'), false);
+  assert.equal(verified(run, legacy, repo, sha, 'ci', { allowLegacyCi: true }), true);
+  assert.equal(
+    verified(run, [...legacy, { name: 'Web and E2E', conclusion: 'failure', head_sha: sha }], repo, sha, 'ci', {
+      allowLegacyCi: true,
+    }),
+    false,
+  );
+  assert.equal(
+    verified(run, [legacy[0], { ...legacy[1], conclusion: 'skipped' }], repo, sha, 'ci', {
+      allowLegacyCi: true,
+    }),
+    false,
+  );
   const retry = { ...run, run_attempt: 2 };
   const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
   const second = { ...jobs[1], run_attempt: 2 };
-  assert.equal(
-    verified(retry, [first[0], { ...first[1], conclusion: 'failure' }, second], repo, sha, 'ci'),
-    true,
+  const afterRebuild = jobs
+    .filter((job) => job.name !== 'Web and E2E')
+    .map((job) => ({ ...job, run_attempt: 2 }));
+  const failedProducer = first.map((job) =>
+    job.name === 'Matched images' ? { ...job, conclusion: 'failure' } : job,
   );
+  assert.equal(verified(retry, [...failedProducer, ...afterRebuild], repo, sha, 'ci'), true);
+  for (const name of ['Rust tests', 'Coverage', 'Infrastructure tests', 'Hive CI']) {
+    const stale = [...first, ...afterRebuild.filter((job) => job.name !== name)];
+    assert.equal(verified(retry, stale, repo, sha, 'ci'), false, name + ' predates the images');
+  }
+  // A consumer can be retried against an earlier successful producer.
+  const partial = afterRebuild.filter((job) => ['Hive CI', 'Coverage'].includes(job.name));
+  assert.equal(verified(retry, [...first, ...partial], repo, sha, 'ci'), true);
   assert.equal(
     verified(retry, [...first, { ...second, conclusion: 'failure' }], repo, sha, 'ci'),
     false,
@@ -141,4 +176,79 @@ test('require a successful push and matching analyses for the exact source', asy
     verified({ ...run, path: '.github/workflows/codeql.yml' }, jobs, repo, sha, 'codeql'),
     false,
   );
+  const artifact = {
+    id: 42,
+    name: 'tested-images-2',
+    expired: false,
+    workflow_run: {
+      id: 10,
+      head_sha: sha,
+      head_branch: 'main',
+      head_repository_id: 1,
+      repository_id: 1,
+    },
+  };
+  assert.equal(policy.selectImageArtifact([artifact], 10, 2, repo, sha), artifact);
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, expired: true }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, name: 'tested-images-1' }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, id: 99 } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_sha: 'b'.repeat(40) } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_branch: 'pr' } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_repository_id: 2 } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_repository_id: undefined, repository_id: undefined } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([artifact, { ...artifact, id: 43 }], 10, 2, repo, sha));
+  assert.equal(policy.latestJobAttempt([first[0], first[1], second], 'Matched images'), 2);
+  assert.equal(policy.latestJobAttempt([first[0], first[1]], 'Matched images'), 1);
+  assert.throws(() => policy.latestJobAttempt([], 'Matched images'));
+});
+
+test('only the original candidate can resume from its reservation after archive expiry', () => {
+  const repo = 'markhuangai/hive';
+  const record = {
+    tag: 'v0.1.0-rc.0',
+    source: 'a'.repeat(40),
+    previous: null,
+    baseline: null,
+    runId: '7',
+    runs: { ci: [10, 2], codeql: [11, 1] },
+  };
+  const reserved = {
+    ...record,
+    images: {
+      server: 'sha256:' + '1'.repeat(64),
+      codex: 'sha256:' + '2'.repeat(64),
+      claude: 'sha256:' + '3'.repeat(64),
+    },
+  };
+  const artifact = {
+    id: 42,
+    name: 'tested-images-1',
+    expired: false,
+    workflow_run: {
+      id: 10,
+      head_sha: record.source,
+      head_branch: 'main',
+      head_repository_id: 1,
+      repository_id: 1,
+    },
+  };
+  const plan = (reservation, artifacts) =>
+    policy.candidatePlan(record, reservation, artifacts, 1, repo);
+  assert.equal(plan(null, [artifact]).ciArtifactId, 42);
+  assert.equal(plan(reserved, [artifact]).ciArtifactId, 42);
+  for (const unavailable of [[], [{ ...artifact, expired: true }]]) {
+    assert.throws(() => plan(null, unavailable), /Missing or ambiguous/);
+    assert.deepEqual(plan(reserved, unavailable), { record: reserved });
+    for (const patch of [
+      { runId: '8' },
+      { source: 'b'.repeat(40) },
+      { tag: 'v0.1.0-rc.1' },
+      { runs: { ...record.runs, ci: [10, 3] } },
+      { previous: 'v0.0.9' },
+      { images: undefined },
+    ])
+      assert.throws(() => plan({ ...reserved, ...patch }, unavailable));
+  }
+  assert.throws(() => plan(reserved, [artifact, artifact]), /ambiguous/);
+  assert.throws(() => plan(reserved, [{ ...artifact, workflow_run: {} }]), /Missing or ambiguous/);
 });

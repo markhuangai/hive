@@ -21,5 +21,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0014 · Run fresh CLI sessions on enrolled workers](0014-native-runners.md)
 - [0015 · Run a private server and a paired Claude worker](0015-portable-host.md)
 - [0016 · Provider diagnostics and execution traceability](0016-provider-diagnostics.md)
+- [0017 · Parallelize CI and build each container image once](0017-parallel-ci-and-build-once-images.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

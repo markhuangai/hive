@@ -4,7 +4,7 @@ status: accepted
 
 # Develop features test-first and require CI before merge
 
-[ADR 0012](0012-live-runtime.md) supersedes the prototype, IndexedDB and dual-build requirements below. Both independent coverage floors remain in force.
+[ADR 0012](0012-live-runtime.md) supersedes the prototype, IndexedDB and dual-build requirements below. Both independent coverage floors remain in force. [ADR 0017](0017-parallel-ci-and-build-once-images.md) splits `Hive CI` into parallel jobs with one build-once image producer and trusted `main` release reuse.
 
 Hive has no separate QA team. The person implementing a feature or fixing a bug owns the tests that demonstrate its behavior. Start with observable acceptance cases, including the failure and recovery paths relevant to the change. Write a test, run it to see the intended assertion fail, implement the smallest passing change, then refactor with the suite green.
 

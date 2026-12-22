@@ -45,33 +45,108 @@ export function changed(cwd, baseline, source) {
     );
 }
 
-export function verified(run, jobs, repo, sha, workflow) {
-  const names =
-    workflow === 'ci'
-      ? ['Hive CI', 'Matched images']
-      : [
-          'CodeQL analysis',
-          'Analyze (actions)',
-          'Analyze (javascript-typescript)',
-          'Analyze (rust)',
-        ];
-  return (
+export const ciJobs = [
+  'Hive CI',
+  'Matched images',
+  'Web and E2E',
+  'Rust tests',
+  'Coverage',
+  'Infrastructure tests',
+];
+export const legacyCiJobs = ['Hive CI', 'Matched images'];
+
+export function verified(run, jobs, repo, sha, workflow, { allowLegacyCi = false } = {}) {
+  const codeqlJobs = [
+    'CodeQL analysis',
+    'Analyze (actions)',
+    'Analyze (javascript-typescript)',
+    'Analyze (rust)',
+  ];
+  const baseValid =
     run.event === 'push' &&
     run.head_branch === 'main' &&
     run.head_sha === sha &&
     run.path === '.github/workflows/' + workflow + '.yml' &&
     run.conclusion === 'success' &&
     run.head_repository?.full_name === repo &&
-    run.repository?.full_name === repo &&
+    run.repository?.full_name === repo;
+  if (!baseValid) return false;
+  const checkNames = (names) =>
     names.every((name) => {
       const named = jobs.filter((job) => job.name === name);
+      if (named.length === 0) return false;
       const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
       const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
       return (
         matches.length === 1 && matches[0].head_sha === sha && matches[0].conclusion === 'success'
       );
-    })
+    });
+  if (workflow !== 'ci') return checkNames(codeqlJobs);
+  if (checkNames(ciJobs)) {
+    // Partial retries may reuse a producer, but a rebuild invalidates its earlier consumers.
+    const producer = latestJobAttempt(jobs, 'Matched images');
+    const gate = latestJobAttempt(jobs, 'Hive CI');
+    return ciJobs.every((name) => {
+      const attempt = latestJobAttempt(jobs, name);
+      return attempt <= gate && (name === 'Web and E2E' || attempt >= producer);
+    });
+  }
+  if (!allowLegacyCi) return false;
+  const seenNames = new Set(jobs.map((job) => job.name));
+  return (
+    seenNames.size === legacyCiJobs.length &&
+    legacyCiJobs.every((name) => seenNames.has(name)) &&
+    checkNames(legacyCiJobs)
   );
+}
+
+export function selectImageArtifact(artifacts, ciRunId, expectedAttempt, repo, sha) {
+  const expectedName = 'tested-images-' + expectedAttempt;
+  const matches = artifacts.filter(
+    (item) =>
+      item.name === expectedName &&
+      item.expired === false &&
+      item.workflow_run?.id === ciRunId &&
+      item.workflow_run?.head_sha === sha &&
+      item.workflow_run?.head_branch === 'main' &&
+      Number.isInteger(item.workflow_run?.head_repository_id) &&
+      item.workflow_run.head_repository_id === item.workflow_run?.repository_id &&
+      (!item.workflow_run?.head_repository_full_name ||
+        item.workflow_run.head_repository_full_name === repo),
+  );
+  if (matches.length !== 1)
+    throw Error(
+      'Missing or ambiguous verified CI image artifact ' + expectedName + ' for ' + sha,
+    );
+  return matches[0];
+}
+
+export function candidatePlan(record, reserved, artifacts, imagesAttempt, repo) {
+  if (reserved) {
+    assert.ok(reserved.images, 'Missing reserved image digests');
+    assert.deepEqual(reserved, { ...record, images: reserved.images }, 'Conflicting reservation');
+    const expected = 'tested-images-' + imagesAttempt;
+    if (!artifacts.some((item) => item.name === expected && item.expired !== true)) {
+      return { record: reserved };
+    }
+  }
+  const artifact = selectImageArtifact(
+    artifacts,
+    record.runs.ci[0],
+    imagesAttempt,
+    repo,
+    record.source,
+  );
+  return { record, ciArtifactId: artifact.id, imagesAttempt };
+}
+
+export function latestJobAttempt(jobs, name) {
+  const named = jobs.filter((job) => job.name === name);
+  if (named.length === 0) throw Error('Missing job ' + name);
+  const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
+  const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
+  if (matches.length !== 1) throw Error('Ambiguous job ' + name);
+  return latest;
 }
 
 export function currentCandidate(main, source, reserved) {
