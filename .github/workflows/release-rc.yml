@@ -78,10 +78,14 @@ jobs:
         run: |
           [[ "$CI_ARTIFACT_ID" =~ ^[0-9]+$ ]]
           mkdir -p "$RUNNER_TEMP/images"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CI_ARTIFACT_ID/zip" > "$RUNNER_TEMP/tested-images.zip"
-          unzip -q -o "$RUNNER_TEMP/tested-images.zip" -d "$RUNNER_TEMP/images"
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CI_ARTIFACT_ID/zip" > "$RUNNER_TEMP/tested-images.zip"; then
+            unzip -q -o "$RUNNER_TEMP/tested-images.zip" -d "$RUNNER_TEMP/images"
+            rm "$RUNNER_TEMP/tested-images.zip"
+          else
+            echo "::warning::CI image archive $CI_ARTIFACT_ID unavailable; release.mjs will recover only if the reserved digests are already verified in GHCR."
+            rm -f "$RUNNER_TEMP/tested-images.zip"
+          fi
           cp "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/images/plan.json"
-          rm "$RUNNER_TEMP/tested-images.zip"
       - run: |
           npm ci --prefix .github/scripts --ignore-scripts
           bash .github/scripts/install-regctl.sh

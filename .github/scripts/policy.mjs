@@ -53,25 +53,25 @@ export const ciJobs = [
   'Coverage',
   'Infrastructure tests',
 ];
+export const legacyCiJobs = ['Hive CI', 'Matched images'];
 
-export function verified(run, jobs, repo, sha, workflow) {
-  const names =
-    workflow === 'ci'
-      ? ciJobs
-      : [
-          'CodeQL analysis',
-          'Analyze (actions)',
-          'Analyze (javascript-typescript)',
-          'Analyze (rust)',
-        ];
-  return (
+export function verified(run, jobs, repo, sha, workflow, { allowLegacyCi = false } = {}) {
+  const codeqlJobs = [
+    'CodeQL analysis',
+    'Analyze (actions)',
+    'Analyze (javascript-typescript)',
+    'Analyze (rust)',
+  ];
+  const baseValid =
     run.event === 'push' &&
     run.head_branch === 'main' &&
     run.head_sha === sha &&
     run.path === '.github/workflows/' + workflow + '.yml' &&
     run.conclusion === 'success' &&
     run.head_repository?.full_name === repo &&
-    run.repository?.full_name === repo &&
+    run.repository?.full_name === repo;
+  if (!baseValid) return false;
+  const checkNames = (names) =>
     names.every((name) => {
       const named = jobs.filter((job) => job.name === name);
       if (named.length === 0) return false;
@@ -80,7 +80,15 @@ export function verified(run, jobs, repo, sha, workflow) {
       return (
         matches.length === 1 && matches[0].head_sha === sha && matches[0].conclusion === 'success'
       );
-    })
+    });
+  if (workflow !== 'ci') return checkNames(codeqlJobs);
+  if (checkNames(ciJobs)) return true;
+  if (!allowLegacyCi) return false;
+  const seenNames = new Set(jobs.map((job) => job.name));
+  return (
+    seenNames.size === legacyCiJobs.length &&
+    legacyCiJobs.every((name) => seenNames.has(name)) &&
+    checkNames(legacyCiJobs)
   );
 }
 

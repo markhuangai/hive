@@ -121,6 +121,26 @@ test('require a successful push and matching analyses for the exact source', asy
     }
   }
   assert.equal(verified(run, jobs, repo, sha, 'ci'), true);
+  // Pre-cutover two-job CI runs are allowed only when explicitly opted in (stable promotion).
+  const legacy = policy.legacyCiJobs.map((name) => ({
+    name,
+    conclusion: 'success',
+    head_sha: sha,
+  }));
+  assert.equal(verified(run, legacy, repo, sha, 'ci'), false);
+  assert.equal(verified(run, legacy, repo, sha, 'ci', { allowLegacyCi: true }), true);
+  assert.equal(
+    verified(run, [...legacy, { name: 'Web and E2E', conclusion: 'failure', head_sha: sha }], repo, sha, 'ci', {
+      allowLegacyCi: true,
+    }),
+    false,
+  );
+  assert.equal(
+    verified(run, [legacy[0], { ...legacy[1], conclusion: 'skipped' }], repo, sha, 'ci', {
+      allowLegacyCi: true,
+    }),
+    false,
+  );
   const retry = { ...run, run_attempt: 2 };
   const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
   const second = { ...jobs[1], run_attempt: 2 };

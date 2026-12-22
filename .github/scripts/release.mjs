@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, appendFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import {
@@ -73,7 +73,7 @@ function complete(tag) {
   assert.deepEqual(JSON.parse(release.body.split('~~~json\n').at(-1).split('\n~~~')[0]), record);
   return record;
 }
-function checks(source, trigger) {
+function checks(source, trigger, { allowLegacyCi = false } = {}) {
   const runs = {};
   for (const workflow of ['ci', 'codeql']) {
     const path =
@@ -87,7 +87,10 @@ function checks(source, trigger) {
     )
       return null;
     const jobs = list('actions/runs/' + run.id + '/jobs?filter=all', 'jobs');
-    assert.ok(verified(run, jobs, repo, source, workflow), 'Incomplete or failed ' + workflow);
+    assert.ok(
+      verified(run, jobs, repo, source, workflow, { allowLegacyCi }),
+      'Incomplete or failed ' + workflow,
+    );
     runs[workflow] = [run.id, run.run_attempt];
   }
   return runs;
@@ -159,24 +162,35 @@ async function publish() {
     record = plan.record;
     assert.equal(record.runId, runId);
     assert.equal(record.source, event.workflow_run.head_sha);
-    const [ciRunId] = record.runs.ci;
-    const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
-    const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
-    assert.equal(imagesAttempt, plan.imagesAttempt, 'Images job attempt changed');
-    const artifact = selectImageArtifact(
-      list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
-      ciRunId,
-      imagesAttempt,
-      repo,
-      record.source,
-    );
-    assert.equal(artifact.id, plan.ciArtifactId, 'Image artifact mismatch');
-    record.images = digests(dir);
-    assert.equal(
-      readFileSync(join(dir, 'revision'), 'utf8').trim(),
-      record.source,
-      'Image artifact revision mismatch',
-    );
+    const hasArchive = existsSync(join(dir, 'checksums'));
+    const existingReservation = all.includes(record.tag) ? receipt(record.tag) : undefined;
+    if (hasArchive) {
+      const [ciRunId] = record.runs.ci;
+      const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
+      const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+      assert.equal(imagesAttempt, plan.imagesAttempt, 'Images job attempt changed');
+      const artifact = selectImageArtifact(
+        list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
+        ciRunId,
+        imagesAttempt,
+        repo,
+        record.source,
+      );
+      assert.equal(artifact.id, plan.ciArtifactId, 'Image artifact mismatch');
+      record.images = digests(dir);
+      assert.equal(
+        readFileSync(join(dir, 'revision'), 'utf8').trim(),
+        record.source,
+        'Image artifact revision mismatch',
+      );
+    } else if (existingReservation?.images && existingReservation.runId === record.runId) {
+      // Recovery path: if publication was interrupted after tag reservation and the CI
+      // archive later expired, verify the reserved digests already live in GHCR.
+      images(prefix, existingReservation, 'verify');
+      record.images = existingReservation.images;
+    } else {
+      throw Error('Missing verified CI image archive and no complete reserved GHCR image set');
+    }
   }
   const { source, tag, baseline, runs } = record;
   if (previous.length) complete(previous[0]);
@@ -188,7 +202,7 @@ async function publish() {
   }
   assert.equal(record.previous, previous[0] ?? null);
   const reserved = all.includes(tag) ? receipt(tag) : undefined;
-  const validated = checks(source);
+  const validated = checks(source, undefined, { allowLegacyCi: stable });
   if (stable) verifyPromotionRuns(runs, validated);
   verifyReservation(record, reserved?.source ?? source, stable ? runs : validated, reserved);
   images(prefix, record, 'preflight');

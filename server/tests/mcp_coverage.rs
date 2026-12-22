@@ -34,7 +34,12 @@ async fn owner_token(c: &Company) -> String {
         .to_owned()
 }
 
-async fn call_mcp(base: &str, token: &str, name: &'static str, args: Value) -> Result<Value, String> {
+async fn call_mcp(
+    base: &str,
+    token: &str,
+    name: &'static str,
+    args: Value,
+) -> Result<Value, String> {
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(token),
     );
@@ -288,9 +293,14 @@ async fn start_mode_and_ticket_start_select_only_the_second_waiting_occurrence()
 
     // Non-owner cannot start a Manual occurrence.
     assert!(
-        call_mcp(&c.service.base, &c.tokens["Rowan"], "ticket_start", start_args.clone())
-            .await
-            .is_err()
+        call_mcp(
+            &c.service.base,
+            &c.tokens["Rowan"],
+            "ticket_start",
+            start_args.clone()
+        )
+        .await
+        .is_err()
     );
 
     // Owner selects the second waiting ticket.
