@@ -44,14 +44,17 @@ export async function startOAuthProvider(path: string) {
   let challenge = '';
   const state = {
     registration: '',
+    applicationType: '',
     callback: '',
     exchanges: 0,
     registrations: 0,
     redirected: 0,
     dynamic: true,
     refreshes: 0,
+    renewable: true,
     machine: 0,
     tokenPath: '/token',
+    discovery: undefined as (() => Promise<void>) | undefined,
     rejectExchange: false,
     manualDeliveries: [] as string[],
   };
@@ -79,7 +82,9 @@ export async function startOAuthProvider(path: string) {
       const reply = (data: unknown, status = 200) =>
         res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
       if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
-        reply({ resource: resource(), authorization_servers: [issuer] });
+        const send = () => reply({ resource: resource(), authorization_servers: [issuer] });
+        if (state.discovery) void state.discovery().then(send, () => res.destroy());
+        else send();
       } else if (url.pathname.startsWith('/.well-known/oauth-authorization-server')) {
         reply({
           issuer,
@@ -103,6 +108,13 @@ export async function startOAuthProvider(path: string) {
         }
         state.registrations++;
         state.registration = doc.redirect_uris[0];
+        state.applicationType =
+          'application_type' in doc && typeof doc.application_type === 'string'
+            ? doc.application_type
+            : '';
+        const expected = new URL(state.registration).protocol === 'https:' ? 'web' : 'native';
+        if (state.applicationType !== expected)
+          return void reply({ error: 'invalid_client_metadata' }, 400);
         reply({ client_id: 'hive-client', redirect_uris: [state.registration] }, 201);
       } else if (url.pathname === '/authorize') {
         challenge = url.searchParams.get('code_challenge') ?? '';
@@ -142,10 +154,10 @@ export async function startOAuthProvider(path: string) {
               400,
             );
           reply({
-            access_token: token,
+            access_token: state.renewable ? token : access,
             token_type: 'Bearer',
-            refresh_token: refresh,
-            expires_in: 1,
+            refresh_token: state.renewable ? refresh : undefined,
+            expires_in: state.renewable ? 1 : 4,
           });
         } else if (p.get('grant_type') === 'refresh_token' && p.get('refresh_token') === refresh) {
           state.refreshes++;

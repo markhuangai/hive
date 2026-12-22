@@ -391,6 +391,24 @@ pub async fn reserve(
                 prompt["questionRecipientId"] = json!(agent.id);
                 instructions.push_str(" The supplied colleagues list is the Hive directory. The requested Question target questionRecipientId is a direct report of the assignee. A CLI messaging directory cannot determine Hive routing. For a handoff use ticket_delegate on this same key, never a duplicate Question or separate message. Only the assignee on a live assignment can do this. After resuming or a stale rejection, read ticket_read again. Use expectedAttemptId from the current claimId matching ticket.state.executionAttemptId, expectedRevision from top-level orgRevision, expectedActivityCount from ticket.activityCount, expectedMessageCount from ticket.messageCount, recipientId from questionRecipientId, and nonblank title, outcome and context. Verify the reporting line before acting.");
             }
+            if portable.is_some() {
+                // Give the next actor a warning without disclosing another
+                // attempt's operation IDs, arguments, results or permissions.
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_attempts r
+                     JOIN registry_calls c ON c.attempt_id=r.id
+                     WHERE r.ticket_key=? AND c.status IN ('admitted','uncertain'))",
+                )
+                .bind(&action.ticket_key)
+                .fetch_one(&mut *pickup)
+                .await?
+                {
+                    instructions.push_str(" An earlier external call on this ticket had no confirmed response. Review the ticket and verify the remote state with your own authorized read-only access before repeating any work. If you cannot verify the outcome, report the uncertainty instead of repeating the write.");
+                }
+                if registry.is_some() {
+                    instructions.push_str(" Check remote state before external writes. For Git, fetch before pushing, reconcile conflicts safely and check for an existing pull request for the branch before creating one. If a response is lost, check the service with your own read access and record the outcome on the ticket. Never blindly repeat a write.");
+                }
+            }
             prompt["instructions"] = json!(instructions);
         }
         let prompt = prompt.to_string();

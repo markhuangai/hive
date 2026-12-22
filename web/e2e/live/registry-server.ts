@@ -22,6 +22,7 @@ export async function startSearch(extraTools = 0) {
   const receipt = randomUUID();
   const calls: z.infer<typeof call>[] = [];
   const scenario = {
+    losePublishResponse: false,
     failSecondPage: false,
     description: 'Look up the latest newsroom figure.',
     added: false,
@@ -78,10 +79,26 @@ export async function startSearch(extraTools = 0) {
             };
           }
         } else if (method === 'tools/call') {
-          calls.push(call.parse(params));
+          const requested = call.parse(params);
+          calls.push(requested);
+          if (scenario.losePublishResponse && requested.name === 'publish') {
+            res.destroy();
+            return;
+          }
           result = {
             content: [{ type: 'text', text: receipt + ' figure=42' }],
-            structuredContent: { receipt, figure: 42 },
+            structuredContent: {
+              receipt,
+              figure: 42,
+              ...(scenario.losePublishResponse
+                ? {
+                    published: calls.some(
+                      (c) =>
+                        c.name === 'publish' && c.arguments.query === requested.arguments.query,
+                    ),
+                  }
+                : {}),
+            },
           };
         } else {
           res.writeHead(400).end();

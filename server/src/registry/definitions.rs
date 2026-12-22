@@ -2,7 +2,7 @@
 //! extension fields such as execution.taskSupport during Tool deserialization.
 //! Only intercept tools/list, leaving protocol negotiation, session management,
 //! correlation, transport errors and all other requests with the SDK.
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use reqwest::{
     Client,
     header::{HeaderName, HeaderValue},
@@ -15,8 +15,8 @@ use rmcp::{
     },
 };
 use serde_json::Value;
-use sse_core::{SseDecoder, SseEvent};
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use sse_stream::Sse;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone)]
 pub(super) struct Definitions(pub Client);
@@ -27,7 +27,11 @@ pub(super) const DIGEST: &str = "hive/definitionDigest";
 const INVALID: Error =
     Error::UnexpectedServerResponse(std::borrow::Cow::Borrowed("invalid catalog response"));
 
-fn preserve(mut frame: Value) -> Result<Post, Error> {
+fn invalid_event() -> SseError {
+    SseError::Body(Box::new(std::io::Error::other("invalid catalog event")))
+}
+
+fn preserve(mut frame: Value) -> Result<Value, Error> {
     if let Some(tools) = frame
         .pointer_mut("/result/tools")
         .and_then(Value::as_array_mut)
@@ -44,7 +48,23 @@ fn preserve(mut frame: Value) -> Result<Post, Error> {
                 .insert(DIGEST.into(), Value::String(digest));
         }
     }
-    Ok(Post::Json(serde_json::from_value(frame)?, None))
+    Ok(frame)
+}
+
+// A response can start on POST and finish on GET with Last-Event-ID.
+// Apply the same comparison data before rmcp decodes either stream.
+fn preserve_event(event: Result<Sse, SseError>) -> Result<Sse, SseError> {
+    let mut event = event?;
+    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
+        && let Some(data) = &event.data
+        && !data.trim().is_empty()
+    {
+        let frame: Value = serde_json::from_str(data).map_err(|_| invalid_event())?;
+        if frame.pointer("/result/tools").is_some() {
+            event.data = Some(preserve(frame).map_err(|_| invalid_event())?.to_string());
+        }
+    }
+    Ok(event)
 }
 
 impl StreamableHttpClient for Definitions {
@@ -88,7 +108,6 @@ impl StreamableHttpClient for Definitions {
                 .post_message_with_response_limits(uri, message, session, token, headers, limits)
                 .await;
         }
-        let id = serde_json::to_value(&request.id)?;
         let mut builder = self
             .0
             .post(uri.as_ref())
@@ -117,32 +136,28 @@ impl StreamableHttpClient for Definitions {
             "text/event-stream" => true,
             _ => return Err(INVALID),
         };
-        let mut data = Vec::new();
-        let mut decoder =
-            SseDecoder::with_limit(NonZeroUsize::new(limits.max_sse_event_size).ok_or(INVALID)?);
         let mut remaining = limits.max_json_response_size;
-        while let Some(mut chunk) = response.chunk().await? {
-            remaining = remaining.checked_sub(chunk.len()).ok_or(INVALID)?;
-            if !stream {
-                data.extend_from_slice(&chunk);
-                continue;
-            }
-            while let Some(event) = decoder.next(&mut chunk) {
-                if let SseEvent::Message(item) = event.map_err(|_| INVALID)? {
-                    if item.data.trim().is_empty() {
-                        continue;
-                    }
-                    let frame: Value = serde_json::from_str(&item.data)?;
-                    if frame.get("id") == Some(&id) {
-                        return preserve(frame);
-                    }
-                }
-            }
-        }
         if stream {
-            return Err(INVALID);
+            // Return a live stream so rmcp can answer requests (including
+            // ping) before the server sends the catalog. Cap the whole body.
+            remaining = remaining.min(limits.max_sse_event_size);
+            let chunks = response.bytes_stream().map(move |chunk| {
+                let chunk = chunk.map_err(std::io::Error::other)?;
+                remaining = remaining
+                    .checked_sub(chunk.len())
+                    .ok_or_else(|| std::io::Error::other("catalog stream exceeds byte limit"))?;
+                Ok::<_, std::io::Error>(chunk)
+            });
+            let events = sse_stream::SseStream::from_bytes_stream(chunks).map(preserve_event);
+            return Ok(Post::Sse(events.boxed(), None));
         }
-        preserve(serde_json::from_slice(&data)?)
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            remaining = remaining.checked_sub(chunk.len()).ok_or(INVALID)?;
+            data.extend_from_slice(&chunk);
+        }
+        let frame = preserve(serde_json::from_slice(&data)?)?;
+        Ok(Post::Json(serde_json::from_value(frame)?, None))
     }
     async fn delete_session(
         &self,
@@ -160,8 +175,9 @@ impl StreamableHttpClient for Definitions {
         last: Option<String>,
         token: Option<String>,
         headers: Headers,
-    ) -> Result<BoxStream<'static, Result<sse_stream::Sse, SseError>>, Error> {
-        self.0
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, Error> {
+        let events = self
+            .0
             .get_stream_with_max_sse_event_size(
                 uri,
                 session,
@@ -170,6 +186,7 @@ impl StreamableHttpClient for Definitions {
                 headers,
                 super::client::LIMIT,
             )
-            .await
+            .await?;
+        Ok(events.map(preserve_event).boxed())
     }
 }

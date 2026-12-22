@@ -83,7 +83,13 @@ pub(super) struct Discovery {
     pub generation: i64,
 }
 impl Discovery {
-    pub async fn prepare(host: &Host, pool: &SqlitePool, edit: &Edit) -> Result<Option<Self>> {
+    pub async fn prepare(
+        host: &Host,
+        pool: &SqlitePool,
+        edit: &Edit,
+        owner: &str,
+        session: &str,
+    ) -> Result<Option<Self>> {
         if !matches!(
             edit.change,
             Change::Connection { .. } | Change::Test { .. } | Change::Refresh { .. }
@@ -91,15 +97,14 @@ impl Discovery {
             return Ok(None);
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current = sqlx::query_scalar::<_, bool>(
-            "SELECT revision=? AND NOT EXISTS(SELECT 1 FROM registry_writes WHERE operation_id=?)
-             AND NOT EXISTS(SELECT 1 FROM hive_runtime WHERE paused) FROM registry_state",
+        check_access(&mut tx, owner, session, edit.expected_revision).await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM registry_writes WHERE operation_id=?)",
         )
-        .bind(edit.expected_revision)
         .bind(edit.operation_id.to_string())
         .fetch_one(&mut *tx)
-        .await?;
-        if !current {
+        .await?
+        {
             return Err(Error("stale-revision"));
         }
         let saved;
@@ -116,7 +121,7 @@ impl Discovery {
                 id,
                 name,
             } => {
-                if !valid_name(name) {
+                if !valid_display_name(name) {
                     return Err(INVALID);
                 }
                 if let Some(id) = id {

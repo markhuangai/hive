@@ -27,6 +27,7 @@ const git = root('git') + '/bin/git';
 const remote = repositories + '/owner/repo.git';
 const downloads = [];
 let pulls = 0;
+let setupWrites = 0;
 let badDigest = true;
 let hold = 0;
 let interrupted;
@@ -92,6 +93,10 @@ const peer = createServer(
       return res.writeHead(404).end();
     }
     assert.ok(req.headers.authorization?.endsWith(' ' + pat), 'gh must use the bound token');
+    if (req.method === 'POST' && url.pathname === '/setup-effect') {
+      setupWrites++;
+      return json(res, 200, { ok: true });
+    }
     if (req.method === 'GET' && url.pathname === '/event-subscriptions') {
       return res.writeHead(404).end();
     }
@@ -192,7 +197,7 @@ async function workerRound(scenarios, level = 'debug') {
               generation: 1,
               maxTurns: 2,
               seconds: 55,
-              remainingMs: 55000,
+              remainingMs: task.scenario === 'timeout' ? 5000 : 55000,
               installers: ['gh'],
               tools: ['ticket_read'],
               prompt: '{}',
@@ -219,11 +224,12 @@ async function workerRound(scenarios, level = 'debug') {
           'test ! -e started',
           'git --version && gh --version',
           'touch started',
-          current.scenario === 'cancel'
-            ? 'sleep 300'
-            : current.scenario === 'failed'
-              ? 'exit 42'
-              : 'true',
+          {
+            timeout: 'gh api -X POST /setup-effect && sleep 300',
+            cancel: 'sleep 300',
+            // A command reading stdin must never consume the remaining script.
+            failed: 'read -r ignored || true\nexit 42',
+          }[current.scenario] ?? 'true',
         ].join('\n'),
       });
     }
@@ -273,11 +279,14 @@ async function workerRound(scenarios, level = 'debug') {
       const expected = {
         waiting: 'cancelled',
         failed: 'setup-failed',
+        timeout: 'setup-failed',
         revoked: 'prepare-denied',
         cancel: 'cancelled',
         corrupt: 'installer-integrity-failed',
       };
+      if (record.scenario === 'timeout') assert.equal(setupWrites, 1);
       assert.equal(reports.get(record.attemptId), expected[record.scenario], record.scenario);
+      if (record.scenario === 'failed') assert.equal(record.checks, 1);
     }
     if (hold) assert.ok(duringInstall > 2, 'poll loop must stay active during a long install');
   } finally {
@@ -373,6 +382,7 @@ try {
   hold = harness === 'codex' ? 16000 : 4000;
   await workerRound(['revoked', 'waiting', 'failed']);
   hold = 0;
+  await workerRound(['timeout']);
   const tools = await installTools(request, signal);
   assert.deepEqual(downloads, ['git', 'gh']);
   execFileSync(git, ['init', '--quiet', '--bare', '--initial-branch=main', remote], {
@@ -407,6 +417,7 @@ try {
     // environment, selected tools and helper to authenticate both remote writes.
     const command = `
       set -eu
+      test ! -e "$TMPDIR/setup.bash"
       test -n "$GH_TOKEN"
       test -f ~/.ssh/test
       git add message

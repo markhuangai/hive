@@ -1466,6 +1466,7 @@ pub async fn finish(
                     | "usage-unconfirmed"
                     | "invalid-usage"
                     | "tool-unconfirmed"
+                    | "setup-failed"
                     | "unconfirmed-cleanup"
             ) {
                 ("uncertain", result.reason.as_str())

@@ -136,6 +136,15 @@ impl ConnectionSession {
     }
 }
 
+// Discovery and dispatch must accept the same schema dialect. Keep remote
+// patterns on the linear-time engine at both boundaries.
+pub(super) fn validator(tool: &Tool) -> Result<jsonschema::Validator> {
+    jsonschema::options()
+        .with_pattern_options(jsonschema::PatternOptions::regex())
+        .build(&serde_json::Value::Object((*tool.input_schema).clone()))
+        .map_err(|_| Error("invalid-catalog"))
+}
+
 impl Credential {
     pub(super) fn kind(&self) -> &'static str {
         match self {
@@ -289,11 +298,12 @@ impl Credential {
                     if len > 64 * 1024
                         || bytes > 4 * LIMIT
                         || tools.len() >= 4096
-                        || !super::valid_name(&tool.name)
+                        || !super::valid_tool_name(&tool.name)
                         || !names.insert(tool.name.to_string())
                     {
                         return Err(Error("invalid-catalog"));
                     }
+                    validator(&tool)?;
                     tools.push(tool);
                 }
                 let Some(cursor) = page.next_cursor else {

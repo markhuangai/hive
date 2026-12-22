@@ -90,10 +90,12 @@ function discoverTools() {
 // Recognize the call forms used by the live clients and controlled providers.
 // Ignore comments and quoted examples while retaining literal identifiers.
 function invokedTools(source, file) {
-  const code = source.replace(
+  // Strip quoted strings first so a literal # cannot hide a later call.
+  const sanitized = source.replace(
     /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g,
     (part) => (/^["']\w+["']$/.test(part) ? part : ' '),
   );
+  const code = file.endsWith('.py') ? sanitized.replace(/#[^\n]*/g, ' ') : sanitized;
   const names = new Set();
   const collect = (pattern, prefix = '') => {
     for (const match of code.matchAll(pattern)) names.add(prefix + match[1]);
@@ -160,6 +162,15 @@ console.log(
 );
 
 if (process.argv.includes('--self-test')) {
+  for (const source of [
+    '# worker_tool(worker, "call_tool", {})',
+    'run()  # worker_tool(worker, "call_tool", {})',
+  ]) {
+    assert.throws(
+      () => verifyCoverage(['call_tool'], { call_tool: mcpToolCoverage.call_tool }, () => source),
+      /Coverage proof missing for call_tool/,
+    );
+  }
   assert.throws(
     () => verifyCoverage([...allTools, 'ticket_unmapped_probe'], mcpToolCoverage),
     /Unmapped MCP tools/,

@@ -1072,6 +1072,8 @@ def setup(harness):
         assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
     if mode.startswith("registry"):
         registry.configure(agent)
+        if mode == "registry":
+            registry.sign_out_during_discovery(password)
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
     if mode == "fetch-sequential":
         prompt = json.loads(job["prompt"])
@@ -1372,6 +1374,9 @@ with tempfile.TemporaryDirectory() as tmp:
             report = root / (mode + "-report")
             digest = cli("source-report", "--input", backup, "--manifest-sha256", manifest["manifestSha256"],
                          "--output", report)["reportSha256"]
+            assert json.loads(report.read_bytes())["externalCalls"] == sorted(
+                [[c["operationId"], attempts[0]["id"], c["connectionId"], c["status"]]
+                 for c in attempts[0]["externalCalls"]])
             restored = root / (mode + "-restored")
             restored.mkdir()
             cli("restore", "--input", backup, "--manifest-sha256", manifest["manifestSha256"], store=restored)

@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempDisposable, writeFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test, type APIRequestContext } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { z } from 'zod';
 import { fixtureMcpReply, fixtureMcpTimeout } from './mcp-response';
 import { approveNative } from './providers';
@@ -14,14 +15,9 @@ const origin = new URL('https://127.0.0.1:9443');
 const model = 'fixture';
 const revision = 'web-test';
 
-test('global enable waits for the next attempt, respects exclusions and keeps IDs private', async ({
-  page,
-  request,
-}) => {
-  await using home = await mkdtempDisposable(join(tmpdir(), 'inheritance-'));
-  await using search = await startSearch();
-  const config = join(home.path, 'config.yaml');
-  const live = new LiveService(home.path, config, origin.origin);
+async function site(page: Page, request: APIRequestContext, directory: string) {
+  const config = join(directory, 'config.yaml');
+  const live = new LiveService(directory, config, origin.origin);
   const password = randomUUID();
   await writeFile(
     config,
@@ -42,8 +38,6 @@ test('global enable waits for the next attempt, respects exclusions and keeps ID
   try {
     await live.start({ HIVE_BUILD_REVISION: revision });
     const c = await company(page, live, password);
-    await c.post('tickets', { body: 'Check figures independently.' });
-    await c.handoff('Rowan', 'Maya', 'NS-1');
     const get = async (path: string): Promise<unknown> =>
       (await page.request.get(live.url + '/api/' + path)).json();
     const registry = async () =>
@@ -52,28 +46,6 @@ test('global enable waits for the next attempt, respects exclusions and keeps ID
         .parse(await get('registry'));
     const save = async (edit: Record<string, unknown>) =>
       c.post('registry', { ...edit, expectedRevision: (await registry()).revision });
-    await save({
-      action: 'connection',
-      name: 'Search',
-      url: search.url,
-      credential: { kind: 'bearer', token: search.token },
-    });
-    const id = (await registry()).connections[0]?.id;
-    for (const agentId of [c.ids.Rowan, c.ids.Maya]) {
-      await save({
-        action: 'profile',
-        profile: {
-          agentId,
-          installers: [],
-          setup: '',
-          bindings: [],
-          connections: [{ id, excluded: agentId === c.ids.Maya ? ['lookup'] : [] }],
-        },
-      });
-    }
-    const toggle = (enabled: boolean) =>
-      save({ action: 'tool', id, tool: 'lookup', enabled, affected: enabled ? [c.ids.Rowan] : [] });
-    await toggle(false);
     const name = 'Access fixture';
     const enrollment = z
       .object({ id: z.uuid(), token: z.string() })
@@ -96,41 +68,271 @@ test('global enable waits for the next attempt, respects exclusions and keeps ID
       });
       await approveNative(page, live, enrollment.id, agentId, 'codex');
     }
-    await enable(c.ids.Rowan);
-    const running = await worker.launch(c.ids.Rowan);
-    expect((await running.list()).map((t) => t.name)).toEqual(['publish']);
-    await toggle(true);
-    expect((await running.list()).map((t) => t.name)).toEqual(['publish']);
-    await running.reply();
-    await c.post('tickets/NS-2/messages', { body: 'Please check again.' });
-    const next = await worker.launch(c.ids.Rowan);
-    expect(next.attemptId).not.toBe(running.attemptId);
-    const granted = await next.list();
-    const lookup = z.string().parse(granted.find((t) => t.name === 'lookup')?.id);
-    const publish = z.string().parse(granted.find((t) => t.name === 'publish')?.id);
-    await enable(c.ids.Maya);
-    const excluded = await worker.launch(c.ids.Maya);
-    const tools = await excluded.list();
-    expect(tools.map((t) => t.name)).toEqual(['publish']);
-    expect(tools[0]?.id).not.toBe(publish);
-    // Both IDs are still valid for Rowan. Even the tool shared by both agents
-    // must reject a call using another attempt's ID.
-    for (const toolId of [lookup, publish]) {
-      expect(await excluded.call(toolId)).toMatchObject({ error: { message: 'tool-denied' } });
-      expect(search.calls).toHaveLength(0);
-    }
-    expect(await next.call(lookup)).toMatchObject({
+    return {
+      c,
+      get,
+      registry,
+      save,
+      worker,
+      enable,
+      live,
+      config,
+      url: live.url,
+      [Symbol.asyncDispose]: () => live.stop(),
+    };
+  } catch (error) {
+    await live.stop();
+    throw error;
+  }
+}
+
+test('global enable waits for the next attempt, respects exclusions and keeps IDs private', async ({
+  page,
+  request,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'inheritance-'));
+  await using search = await startSearch();
+  await using fixture = await site(page, request, home.path);
+  const { c, registry, save, worker, enable } = fixture;
+  await c.post('tickets', { body: 'Check figures independently.' });
+  await c.handoff('Rowan', 'Maya', 'NS-1');
+  await save({
+    action: 'connection',
+    name: 'Search',
+    url: search.url,
+    credential: { kind: 'bearer', token: search.token },
+  });
+  const id = (await registry()).connections[0]?.id;
+  for (const agentId of [c.ids.Rowan, c.ids.Maya]) {
+    await save({
+      action: 'profile',
+      profile: {
+        agentId,
+        installers: [],
+        setup: '',
+        bindings: [],
+        connections: [{ id, excluded: agentId === c.ids.Maya ? ['lookup'] : [] }],
+      },
+    });
+  }
+  const toggle = (enabled: boolean) =>
+    save({ action: 'tool', id, tool: 'lookup', enabled, affected: enabled ? [c.ids.Rowan] : [] });
+  await toggle(false);
+  await enable(c.ids.Rowan);
+  const running = await worker.launch(c.ids.Rowan);
+  expect((await running.list()).map((t) => t.name)).toEqual(['publish']);
+  await toggle(true);
+  expect((await running.list()).map((t) => t.name)).toEqual(['publish']);
+  await running.reply();
+  await c.post('tickets/NS-2/messages', { body: 'Please check again.' });
+  const next = await worker.launch(c.ids.Rowan);
+  expect(next.attemptId).not.toBe(running.attemptId);
+  const granted = await next.list();
+  const lookup = z.string().parse(granted.find((t) => t.name === 'lookup')?.id);
+  const publish = z.string().parse(granted.find((t) => t.name === 'publish')?.id);
+  await enable(c.ids.Maya);
+  const excluded = await worker.launch(c.ids.Maya);
+  const tools = await excluded.list();
+  expect(tools.map((t) => t.name)).toEqual(['publish']);
+  expect(tools[0]?.id).not.toBe(publish);
+  // Both IDs are still valid for Rowan. Even the tool shared by both agents
+  // must reject a call using another attempt's ID.
+  for (const toolId of [lookup, publish]) {
+    expect(await excluded.call(toolId)).toMatchObject({ error: { message: 'tool-denied' } });
+    expect(search.calls).toHaveLength(0);
+  }
+  expect(await next.call(lookup)).toMatchObject({
+    result: {
+      structuredContent: {
+        status: 'confirmed',
+        result: { structuredContent: { receipt: search.receipt, figure: 42 } },
+      },
+    },
+  });
+  expect(search.calls).toEqual([{ name: 'lookup', arguments: { query: 'quarterly figure' } }]);
+});
+
+test('a lost publish response permits verification with existing access and warns the next turn', async ({
+  page,
+  request,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'verify-'));
+  await using search = await startSearch();
+  search.scenario.losePublishResponse = true;
+  await using fixture = await site(page, request, home.path);
+  const { c, registry, save, worker, enable, get, live, config } = fixture;
+  const agentId = c.ids.Rowan;
+  await c.post('tickets', { body: 'Publish the story.' });
+  await c.handoff('Rowan', 'Maya', 'NS-1');
+  await save({
+    action: 'connection',
+    name: 'Search',
+    url: search.url,
+    credential: { kind: 'bearer', token: search.token },
+  });
+  const id = (await registry()).connections[0]?.id;
+  await save({
+    action: 'profile',
+    profile: {
+      agentId,
+      installers: [],
+      setup: '',
+      bindings: [],
+      connections: [{ id, excluded: [] }],
+    },
+  });
+  await enable(agentId);
+  const snapshot = join(home.path, 'snapshot');
+  const store = ['--data-dir', live.directory, '--config', config];
+  const backup = execFileSync(live.binary, ['backup', ...store, '--output', snapshot], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const { manifestSha256 } = z.object({ manifestSha256: z.string() }).parse(JSON.parse(backup));
+  const first = await worker.launch(agentId);
+  const tools = await first.list();
+  const operation = randomUUID();
+  const publish = z.string().parse(tools.find((t) => t.name === 'publish')?.id);
+  const lookup = z.string().parse(tools.find((t) => t.name === 'lookup')?.id);
+  const lost = await first.call(publish, operation);
+  expect(lost).toMatchObject({ result: { structuredContent: { status: 'uncertain' } } });
+  const replay = await first.call(publish, operation);
+  expect(await first.call(lookup)).toMatchObject({
+    result: {
+      structuredContent: {
+        status: 'confirmed',
+        result: { structuredContent: { published: true } },
+      },
+    },
+  });
+  await first.reply();
+  expect(await get('runtime')).toMatchObject({
+    attempts: [
+      {
+        status: 'completed',
+        canRetry: false,
+        externalCalls: [{ operationId: operation, status: 'uncertain' }, { status: 'confirmed' }],
+      },
+    ],
+  });
+  expect(await worker.poll()).toBeNull();
+  await c.post('tickets/NS-2/messages', { body: 'Please finish this.' });
+  const second = await worker.launch(agentId);
+  await second.reply();
+  await enable(c.ids.Maya);
+  const unrelated = await worker.launch(c.ids.Maya);
+  expect(search.calls.map((c) => c.name)).toEqual(['publish', 'lookup']);
+  for (const receipt of [lost, replay]) {
+    expect(receipt).toMatchObject({
       result: {
         structuredContent: {
-          status: 'confirmed',
-          result: { structuredContent: { receipt: search.receipt, figure: 42 } },
+          status: 'uncertain',
+          guidance: expect.stringContaining('read-only'),
         },
       },
     });
-    expect(search.calls).toEqual([{ name: 'lookup', arguments: { query: 'quarterly figure' } }]);
-  } finally {
-    await live.stop();
   }
+  expect(first.instructions).toContain('before pushing');
+  expect(first.instructions).not.toContain('earlier external call');
+  expect(second.instructions).toContain('earlier external call');
+  expect(second.instructions).not.toContain(operation);
+  expect(unrelated.instructions).not.toContain('earlier external call');
+  await live.stop();
+  const report = join(home.path, 'report.json');
+  execFileSync(
+    live.binary,
+    [
+      'source-report',
+      ...store,
+      '--input',
+      snapshot,
+      '--manifest-sha256',
+      manifestSha256,
+      '--output',
+      report,
+    ],
+    { stdio: 'ignore' },
+  );
+  const history = await readFile(report, 'utf8');
+  const { externalCalls } = z
+    .object({ externalCalls: z.array(z.array(z.string())) })
+    .parse(JSON.parse(history));
+  expect(externalCalls).toContainEqual([operation, first.attemptId, id, 'uncertain']);
+  expect(
+    history.includes('quarterly figure') ||
+      history.includes(search.receipt) ||
+      history.includes(search.token),
+  ).toBe(false);
+});
+
+test('a failed setup needs owner resolution before retry, a later CLI failure does not', async ({
+  page,
+  request,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'retry-'));
+  await using fixture = await site(page, request, home.path);
+  const { c, save, worker, enable, get, url } = fixture;
+  const agentId = c.ids.Rowan;
+  const setup = (script: string) =>
+    save({
+      action: 'profile',
+      profile: { agentId, installers: [], setup: script, bindings: [], connections: [] },
+    });
+  const latest = async () =>
+    z
+      .object({
+        attempts: z.array(
+          z.object({ id: z.uuid(), status: z.string(), reason: z.string(), canRetry: z.boolean() }),
+        ),
+      })
+      .parse(await get('runtime')).attempts[0];
+
+  await setup('exit 42');
+  await enable(agentId);
+  const first = await worker.launch(agentId);
+  await first.fail('exit 42', 'setup-failed');
+  const retry = {
+    action: 'retry',
+    attemptId: first.attemptId,
+    expectedGeneration: first.generation,
+  };
+  const operationId = randomUUID();
+  const rejected = await page.request.post(url + '/api/runtime', {
+    headers: { Origin: url, 'x-operation-id': operationId },
+    data: { ...retry, operationId },
+  });
+  expect(rejected.status()).toBe(409);
+  expect(await rejected.json()).toMatchObject({ code: 'invalid-transition' });
+  expect(await latest()).toEqual({
+    id: first.attemptId,
+    status: 'uncertain',
+    reason: 'setup-failed',
+    canRetry: false,
+  });
+
+  await c.post('runtime', { ...retry, action: 'resolve', note: 'Checked the setup effects.' });
+  expect(await latest()).toMatchObject({ status: 'resolved', canRetry: true });
+  await setup('true');
+  await c.post('runtime', retry);
+  const second = await worker.launch(agentId);
+  expect(second.claimId).toBe(first.claimId);
+  expect(second.generation).toBe(first.generation + 1);
+  await second.fail('true', 'cli-failed');
+  expect(await latest()).toEqual({
+    id: second.attemptId,
+    status: 'failed',
+    reason: 'cli-failed',
+    canRetry: true,
+  });
+  await c.post('runtime', {
+    action: 'retry',
+    attemptId: second.attemptId,
+    expectedGeneration: second.generation,
+  });
+  const third = await worker.launch(agentId);
+  expect(third.claimId).toBe(first.claimId);
+  expect(third.generation).toBe(second.generation + 1);
+  await third.reply();
 });
 
 // Drive Hive through the direct worker protocol. Two occupied slots let us try
@@ -141,9 +343,11 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
   const active = new Set<string>();
   const job = z.object({
     agentId: z.string(),
+    claimId: z.string(),
     attemptId: z.uuid(),
     generation: z.int().positive(),
     ticketKey: z.string(),
+    prompt: z.string(),
     token: z.string(),
   });
   async function post(path: string, data: unknown, headers: Record<string, string> = {}) {
@@ -188,7 +392,14 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
     active.add(attemptId);
     const headers: Record<string, string> = { authorization: 'Bearer ' + task.token };
     const admission = await post('v1/launch', { attemptId, instanceId: instance }, headers);
-    expect(await admission.json()).toMatchObject({ ok: true });
+    const payload = z
+      .object({ ok: z.literal(true), setup: z.string().optional() })
+      .parse(await admission.json());
+    async function prepare() {
+      const response = await post('v1/prepare', {}, headers);
+      expect(await response.json()).toEqual({ ok: true });
+    }
+    if (payload.setup) await prepare();
     headers.accept = 'application/json, text/event-stream';
     let id = 0;
     async function rpc(method: string, params: unknown) {
@@ -212,8 +423,37 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
       .parse(init).result.protocolVersion;
     await post('mcp', { jsonrpc: '2.0', method: 'notifications/initialized' }, headers);
     const tool = (name: string, args: unknown) => rpc('tools/call', { name, arguments: args });
+    async function finish(reason: string) {
+      active.delete(attemptId);
+      const pending = await poll([
+        {
+          attemptId,
+          generation,
+          events: [
+            {
+              sequence: 1,
+              kind: reason === 'success' ? 'result' : 'failure',
+              reason,
+              sdkVersion: 'fixture',
+            },
+            { sequence: 2, kind: 'exit', reason: 'exited', sdkVersion: 'fixture' },
+          ],
+        },
+      ]);
+      expect(pending === null).toBe(true);
+    }
     return {
       attemptId,
+      generation,
+      claimId: task.claimId,
+      instructions: z.object({ instructions: z.string() }).parse(JSON.parse(task.prompt))
+        .instructions,
+      async fail(setup: string, reason: 'setup-failed' | 'cli-failed') {
+        expect(payload.setup).toBe(setup);
+        // Only a worker that finished setup requests a second check before CLI launch.
+        if (reason === 'cli-failed') await prepare();
+        await finish(reason);
+      },
       async list() {
         const response = await tool('search_tools', {});
         return z
@@ -226,9 +466,9 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
           })
           .parse(response).result.structuredContent.tools;
       },
-      call: (toolId: string) =>
+      call: (toolId: string, operationId = randomUUID()) =>
         tool('call_tool', {
-          operationId: randomUUID(),
+          operationId,
           toolId,
           arguments: { query: 'quarterly figure' },
         }),
@@ -242,18 +482,7 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
         ).toMatchObject({
           result: { structuredContent: { attemptFinished: true } },
         });
-        active.delete(attemptId);
-        const pending = await poll([
-          {
-            attemptId,
-            generation,
-            events: [
-              { sequence: 1, kind: 'result', reason: 'success', sdkVersion: 'fixture' },
-              { sequence: 2, kind: 'exit', reason: 'exited', sdkVersion: 'fixture' },
-            ],
-          },
-        ]);
-        expect(pending === null).toBe(true);
+        await finish('success');
       },
     };
   }

@@ -229,13 +229,24 @@ export async function runSetup(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  await runChild(
-    session,
-    ['/bin/bash', '-eu', '-o', 'pipefail', '-s'],
-    { ...bindings, ...session.env },
-    signal,
-    script,
-  );
+  // Keep commands that read stdin from consuming the rest of the script.
+  // The private tmp directory is fresh and cannot receive user file bindings.
+  const path = session.root + '/tmp/setup.bash';
+  await writeFile(path, script, { mode: 0o400, flag: 'wx' });
+  try {
+    await chown(path, session.uid, session.uid);
+    signal.throwIfAborted();
+    await runChild(
+      session,
+      ['/bin/bash', '-eu', '-o', 'pipefail', path],
+      { ...bindings, ...session.env },
+      signal,
+    );
+  } finally {
+    await rm(path, { force: true }).catch(() => {
+      throw new RunFailure('unconfirmed-cleanup');
+    });
+  }
 }
 
 export async function runCli(
@@ -354,13 +365,13 @@ export async function runCli(
 }
 
 // Both phases use the same Landlock sandbox, process reaper and cancellation path.
-// Setup arrives on stdin. Ignore its output, including anything echoed by shell tracing.
+// Ignore setup output, including anything echoed by shell tracing.
 async function runChild(
   session: Session,
   args: string[],
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
-  input: string,
+  input?: string,
   claude?: boolean,
 ) {
   const setup = claude === undefined;
@@ -409,7 +420,7 @@ async function runChild(
     invalid = true;
     stop();
   });
-  child.stdin.end(input + '\n');
+  child.stdin.end(input === undefined ? undefined : input + '\n');
   try {
     const [code] = await stopped;
     const receipt = /(?:^|\n)reaped=([1-9][0-9]{0,9})\n$/.exec(count);

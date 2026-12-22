@@ -124,6 +124,34 @@ test('grants, setup and bindings stay on the revision shown, including exclusion
   await expect.element(check('tool-0')).toBeDisabled();
 });
 
+test('an agent tool filter can be cleared after a refresh shrinks the catalog to ten tools', async () => {
+  const { save } = recorder();
+  const before = { ...connection, tools: tools.slice(0, 11) };
+  const after = { ...connection, tools: tools.slice(0, 10) };
+  const view = await render(
+    <AgentEnvironment
+      registry={{ ...snapshot, connections: [before] }}
+      agentId={ben}
+      save={save}
+    />,
+  );
+  const filter = field('Filter tools');
+  await filter.fill('tool-10');
+  await expect.element(check('tool-10')).toBeVisible();
+  await view.rerender(
+    <AgentEnvironment
+      registry={{ ...snapshot, revision: 4, connections: [after] }}
+      agentId={ben}
+      save={save}
+    />,
+  );
+  await expect.element(page.getByText('No matching tools.')).toBeVisible();
+  await expect.element(filter, { timeout: 1000 }).toHaveValue('tool-10');
+  await filter.fill('');
+  await expect.element(check('tool-0')).toBeDisabled();
+  await expect.element(check('tool-9')).toBeChecked();
+});
+
 test('file upload preserves exact bytes and rotation clears the password on page hide', async () => {
   const { save, changes } = recorder();
   await render(<EnvironmentSecrets registry={snapshot} save={save} />);

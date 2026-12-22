@@ -100,8 +100,17 @@ impl Kind {
         Ok(bytes)
     }
 }
-fn valid_name(name: &str) -> bool {
-    (1..=100).contains(&name.len()) && name.trim() == name && !name.contains(char::is_control)
+fn valid_name(name: &str, max_bytes: usize) -> bool {
+    (1..=max_bytes).contains(&name.len()) && name.trim() == name && !name.contains(char::is_control)
+}
+
+fn valid_display_name(name: &str) -> bool {
+    valid_name(name, 100)
+}
+
+fn valid_tool_name(name: &str) -> bool {
+    // MCP SEP-986 allows up to 128 ASCII characters in a tool name.
+    valid_name(name, 128)
 }
 
 pub async fn read(pool: &SqlitePool) -> Result<Value> {
@@ -188,21 +197,45 @@ async fn changed_secret(db: &mut SqliteConnection, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub async fn save(host: &Host, pool: &SqlitePool, edit: Edit) -> Result<Value> {
-    let discovery = Discovery::prepare(host, pool, &edit).await?;
+pub(crate) async fn check_access(
+    db: &mut SqliteConnection,
+    owner: &str,
+    session: &str,
+    expected: i64,
+) -> Result<()> {
+    crate::portable::check_session(db, owner, session).await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM registry_state WHERE revision=?
+         AND NOT EXISTS(SELECT 1 FROM hive_runtime WHERE paused))",
+    )
+    .bind(expected)
+    .fetch_one(db)
+    .await?
+    {
+        return Err(Error("stale-revision"));
+    }
+    Ok(())
+}
+
+pub async fn save(
+    host: &Host,
+    pool: &SqlitePool,
+    edit: Edit,
+    owner: &str,
+    session: &str,
+) -> Result<Value> {
+    let discovery = Discovery::prepare(host, pool, &edit, owner, session).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let db = &mut *tx;
+    check_access(db, owner, session, edit.expected_revision).await?;
     if matches!(edit.change, Change::Test { .. }) {
         return Ok(catalog::preview(discovery.ok_or(INVALID)?.tools));
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let db = &mut *tx;
     let revision = sqlx::query_scalar::<_, i64>(
-        "UPDATE registry_state SET revision=revision+1 WHERE revision=? AND NOT EXISTS(SELECT
-         1 FROM hive_runtime WHERE paused) RETURNING revision",
+        "UPDATE registry_state SET revision=revision+1 RETURNING revision",
     )
-    .bind(edit.expected_revision)
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or(Error("stale-revision"))?;
+    .fetch_one(&mut *db)
+    .await?;
     sqlx::query("INSERT INTO registry_writes VALUES(?,?)")
         .bind(edit.operation_id.to_string())
         .bind(revision)
@@ -243,7 +276,7 @@ pub async fn save(host: &Host, pool: &SqlitePool, edit: Edit) -> Result<Value> {
             kind,
             value,
         } => {
-            if !valid_name(&name) {
+            if !valid_display_name(&name) {
                 return Err(INVALID);
             }
             let bytes = zeroize::Zeroizing::new(kind.bytes(value)?);

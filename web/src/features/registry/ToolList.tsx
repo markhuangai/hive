@@ -18,7 +18,7 @@ export function ToolList({
   if (!tools.length) return <p className="muted-note">This connection has no tools.</p>;
   return (
     <div className="registry-tools">
-      {tools.length > 10 && (
+      {(tools.length > 10 || filter !== '') && (
         <label className="field">
           Filter tools
           <input

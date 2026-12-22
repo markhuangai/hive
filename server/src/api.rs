@@ -1568,11 +1568,18 @@ async fn registry_read(State(app): State<AppState>, c: TicketCaller) -> ApiResul
 async fn registry_save(
     State(app): State<AppState>,
     c: TicketCaller,
+    session: Session,
     input: Result<Json<crate::registry::Edit>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let host = file_host(&app, &c)?;
     let Json(edit) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
-    c.settings(crate::registry::save(host, &c.pool, edit).await, true)
+    let id = session
+        .id()
+        .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+    c.settings(
+        crate::registry::save(host, &c.pool, edit, c.principal.owner_id(), &id.to_string()).await,
+        true,
+    )
 }
 async fn registry_receipt(
     method: axum::http::Method,

@@ -157,14 +157,9 @@ impl Call {
         let (connection, tool) = self.resolve(&mut tx, scope).await?;
         let credential = connection.credential(host, &mut tx).await?;
         drop(tx);
-        let schema = Value::Object((*tool.input_schema).clone());
         let arguments = Value::Object(self.arguments.clone());
         if arguments.to_string().len() > 256 * 1024
-            || !jsonschema::options()
-                .with_pattern_options(jsonschema::PatternOptions::regex())
-                .build(&schema)
-                .map_err(|_| INVALID)?
-                .is_valid(&arguments)
+            || !client::validator(&tool)?.is_valid(&arguments)
         {
             return Err(INVALID);
         }
@@ -256,10 +251,16 @@ pub(crate) async fn dispatch(
             .await
         }
         "call_tool" => {
-            serde_json::from_value::<Call>(args)
+            let mut receipt = serde_json::from_value::<Call>(args)
                 .map_err(|_| INVALID)?
                 .invoke(pool, host, scope, op)
-                .await
+                .await?;
+            if matches!(receipt["status"].as_str(), Some("admitted" | "uncertain")) {
+                receipt["guidance"] = json!(
+                    "The operation may still complete or already have taken effect. Do not repeat the write. Check the remote state with an authorized read-only lookup. If you cannot verify it, report the uncertainty on the ticket."
+                );
+            }
+            Ok(receipt)
         }
         _ => Err(DENIED),
     }

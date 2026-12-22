@@ -4,8 +4,11 @@ import json
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
+
+LONG_TOOL = "lookup5".ljust(128, "x")
 
 
 def uid():
@@ -16,12 +19,32 @@ class Search(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        s = self.server
+        if self.headers.get("Authorization") != "Bearer " + s.token:
+            self.send_error(401)
+            return
+        raw = s.pending.pop(self.headers.get("Last-Event-ID"), None)
+        if raw is None:
+            self.send_error(405)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_POST(self):
         s = self.server
         if self.headers.get("Authorization") != "Bearer " + s.token and self.headers.get("X-Test-Key") != s.token:
             self.send_error(401)
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request.get("id") == "catalog-ping" and request.get("result") == {}:
+            s.pong.set()
+            self.send_response(202)
+            self.end_headers()
+            return
         method = request["method"]
         if method == "notifications/initialized":
             self.send_response(202)
@@ -32,6 +55,9 @@ class Search(BaseHTTPRequestHandler):
                       "serverInfo": {"name": "Search", "version": "1"}}
         elif method == "tools/list":
             if request.get("params", {}).get("cursor"):
+                if s.pause:
+                    s.arrived.set()
+                    assert s.resume.wait(8)
                 if s.fail:
                     self.send_error(503)
                     return
@@ -51,8 +77,19 @@ class Search(BaseHTTPRequestHandler):
         streaming = method == "tools/list" and bool(request.get("params", {}).get("cursor"))
         if streaming:
             raw = b": heartbeat\n\nevent: message\ndata: " + raw + b"\n\n"
+            if s.reconnect:
+                event = uid()
+                s.pending[event] = raw
+                raw = f"id: {event}\nretry: 1\ndata: \n\n".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
+        if streaming and s.ping:
+            self.end_headers()
+            self.wfile.write(b'data: {"jsonrpc":"2.0","method":"ping","id":"catalog-ping"}\n\n')
+            self.wfile.flush()
+            if s.pong.wait(timeout=3):
+                self.wfile.write(raw)
+            return
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -65,9 +102,13 @@ class Registry:
         s = self.server = ThreadingHTTPServer(("127.0.0.1", 0), Search)
         s.token, s.receipt = secrets.token_hex(), uid()
         s.calls, s.fail, s.drop = [], False, False
+        s.ping, s.pong = False, threading.Event()
+        s.reconnect, s.pending = False, {}
+        s.pause, s.arrived, s.resume = False, threading.Event(), threading.Event()
         s.tools = [{"name": f"lookup{i}", "description": "lookup",
                     "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}},
                                     "required": ["q"], "additionalProperties": False}} for i in range(80)]
+        s.tools[5]["name"] = LONG_TOOL
         threading.Thread(target=s.serve_forever, daemon=True).start()
 
     def read(self):
@@ -76,6 +117,35 @@ class Registry:
     def save(self, action, status=200, **fields):
         return self.call("/api/registry", dict(operationId=uid(), expectedRevision=self.read()["revision"],
                          action=action, **fields), status, hidden=(self.server.token,))
+
+    def sign_out_during_discovery(self, password):
+        s = self.server
+        for action in ("test", "connection", "refresh"):
+            before = self.read()
+            fields = dict(id=self.connection) if action == "refresh" else dict(
+                name="Wait", url=f"http://127.0.0.1:{s.server_port}/mcp",
+                credential={"kind": "bearer", "token": s.token})
+            s.arrived.clear()
+            s.resume.clear()
+            s.pause = True
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                response = executor.submit(self.save, action, 401, **fields)
+                try:
+                    assert s.arrived.wait(5)
+                    self.call("/api/sign-out", {})
+                    self.call("/api/sign-in", {"password": password})
+                finally:
+                    s.pause = False
+                    s.resume.set()
+                assert response.result(timeout=7)["code"] == "unauthenticated"
+            after = self.read()
+            assert after["revision"] == before["revision"]
+            if action == "refresh":
+                assert after["connections"][0]["stale"]
+                assert after["connections"][0]["tools"] == before["connections"][0]["tools"]
+                self.save("refresh", id=self.connection)
+            else:
+                assert after == before
 
     def configure(self, agent):
         s = self.server
@@ -87,6 +157,14 @@ class Registry:
             "kind": "headers", "headers": {"authorization": "Bearer " + s.token}})
         s.tools[0]["description"] = original
         self.save("test", name="Search", url=url, credential={"kind": "headers", "headers": {"X-Test-Key": s.token}})
+        s.ping = True
+        self.save("test", name="Ping", url=url, credential={"kind": "bearer", "token": s.token})
+        assert s.pong.is_set()
+        s.ping = False
+        schema = s.tools[-1]["inputSchema"]["properties"]["q"]
+        schema["pattern"] = "^(?=a)a$"
+        self.save("test", 409, name="Unsupported", url=url, credential={"kind": "bearer", "token": s.token})
+        del schema["pattern"]
         assert not self.read()["connections"]
         self.save("connection", name="Search", url=url, credential={"kind": "bearer", "token": s.token})
         connection, = self.read()["connections"]
@@ -129,6 +207,9 @@ class Registry:
         assert self.call("/runner/v1/prepare", {}, runner=worker)["ok"]
         first = worker_tool(worker, "search_tools", {"query": ""})
         assert first["total"] == 79 and first["nextCursor"]
+        # Both connections advertise the maximum-length name. Wire excludes it.
+        long_tool, = worker_tool(worker, "search_tools", {"query": LONG_TOOL})["tools"]
+        assert long_tool["name"] == LONG_TOOL and long_tool["connection"] == "Search"
         result = worker_tool(worker, "search_tools", {"query": "lookup0"})
         tool, duplicate = result["tools"]
         assert tool["id"] != duplicate["id"] and duplicate["connection"] == "Wire"
@@ -181,6 +262,12 @@ class Registry:
         assert worker_tool(worker, "call_tool", echoed)["status"] == "confirmed"
         assert len(s.calls) == 3
         s.receipt = original
+        # Resume page two via Last-Event-ID, first unchanged and then with
+        # an extension-only change to lookup3 that the typed SDK drops.
+        s.reconnect = True
+        before = self.read()["connections"][0]
+        self.save("refresh", id=self.connection)
+        assert not s.pending and self.read()["connections"][0] == before
         s.tools[0]["description"] = "changed"
         s.tools[3]["execution"] = {"taskSupport": "optional"}
         s.fail = True
@@ -192,11 +279,20 @@ class Registry:
         assert worker_tool(worker, "search_tools", {})["tools"] == [duplicate]
         denied(operationId=uid())
         s.fail = False
+        schema = s.tools[-1]["inputSchema"]["properties"]["q"]
+        schema["pattern"] = "^(?=a)a$"
+        self.save("refresh", id=self.connection)
+        paused = self.read()["connections"][0]
+        assert paused["stale"] and paused["tools"] == previous["tools"]
+        assert worker_tool(worker, "search_tools", {})["tools"] == [duplicate]
+        del schema["pattern"]
         removed = s.tools.pop()
         s.tools.append(dict(removed, name="new"))
         self.save("refresh", id=self.connection)
         current = self.read()["connections"][0]
-        assert not current["stale"]
+        assert not s.pending and not current["stale"]
+        s.reconnect = False
+        assert worker_tool(worker, "search_tools", {"query": LONG_TOOL})["tools"] == [long_tool]
         assert {t["name"] for t in current["tools"] if not t["enabled"]} == {"lookup0", "lookup2", "lookup3", "new"}
         s.tools.append(removed)
         self.save("refresh", id=self.connection)

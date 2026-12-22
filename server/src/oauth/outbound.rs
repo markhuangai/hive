@@ -16,7 +16,8 @@ use oauth2::{
     basic::{BasicClient, BasicTokenResponse, BasicTokenType},
 };
 use rmcp::transport::auth::{
-    AuthorizationManager, OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRequest,
+    AuthorizationManager, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientFuture,
+    OAuthHttpRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -110,6 +111,9 @@ fn valid(raw: &str) -> bool {
 fn bearer(token: &BasicTokenResponse) -> Result<String> {
     let access = token.access_token().secret();
     if !valid(access)
+        || token
+            .expires_in()
+            .is_some_and(|duration| duration.is_zero())
         || token.token_type() != &BasicTokenType::Bearer
         || !access.bytes().all(|b| b.is_ascii_graphic())
     {
@@ -292,6 +296,15 @@ impl Start {
                     .ok_or(Error("oauth-client-required"))?,
             )?;
             manager.set_metadata(meta);
+            if callback.starts_with("https://") {
+                // rmcp defaults to native for loopback HTTP. Hosted portals are
+                // web clients. register_client supplies the ID after registration.
+                manager
+                    .configure_client(
+                        OAuthClientConfig::new("", &callback).with_application_type("web"),
+                    )
+                    .map_err(|_| DISCOVERY)?;
+            }
             let registered = manager
                 .register_client("Hive", &callback, &scopes)
                 .await
@@ -350,17 +363,25 @@ pub(super) async fn sign_in(
     let owner = portal_owner(&app, &session, &headers).await?;
     let Json(input) = input.map_err(|_| fail(INVALID))?;
     let revision = input.expected_revision;
-    let active = sqlx::query_scalar::<_,bool>(
-        "SELECT EXISTS(SELECT 1 FROM registry_state WHERE revision=? AND NOT EXISTS(SELECT 1 FROM hive_runtime WHERE paused))"
-    ).bind(revision).fetch_one(&app.pool).await.map_err(Failure::storage)?;
-    if !active {
-        return Err(fail(Error("stale-revision")));
+    let session_id = session.id().ok_or_else(|| fail(DENIED))?.to_string();
+    {
+        let mut tx = app.pool.begin().await.map_err(Failure::storage)?;
+        crate::registry::check_access(&mut tx, &owner, &session_id, revision)
+            .await
+            .map_err(fail)?;
     }
-    let session = session_hash(&session).map_err(fail)?;
     let cb = callback(&app, &headers).map_err(fail)?;
     let prepared = tokio::time::timeout(std::time::Duration::from_secs(30), input.prepare(cb))
         .await
         .map_err(|_| fail(DISCOVERY))?
+        .map_err(fail)?;
+    let mut tx = app
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(Failure::storage)?;
+    crate::registry::check_access(&mut tx, &owner, &session_id, revision)
+        .await
         .map_err(fail)?;
     let (pending, authorization_url, state) = match prepared {
         Prepared::Review { issuer, token_url } => {
@@ -378,11 +399,6 @@ pub(super) async fn sign_in(
         } => (pending, authorization_url, state),
     };
     let host = app.portable.as_ref().ok_or_else(|| fail(DENIED))?;
-    let mut tx = app
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(Failure::storage)?;
     let vault = Vault::load(&mut tx, &host.registry_key)
         .await
         .map_err(fail)?;
@@ -400,12 +416,15 @@ pub(super) async fn sign_in(
         .execute(&mut *tx)
         .await
         .map_err(Failure::storage)?;
-    let affected=sqlx::query("INSERT INTO oauth_pending SELECT ?,?,?,revision,unixepoch()+600,? FROM registry_state WHERE revision=? AND NOT EXISTS(SELECT 1 FROM hive_runtime WHERE paused)")
-        .bind(db::digest(&state)).bind(&owner).bind(session).bind(sealed).bind(revision)
-        .execute(&mut *tx).await.map_err(Failure::storage)?.rows_affected();
-    if affected != 1 {
-        return Err(fail(Error("stale-revision")));
-    }
+    sqlx::query("INSERT INTO oauth_pending VALUES(?,?,?,?,unixepoch()+600,?)")
+        .bind(db::digest(&state))
+        .bind(&owner)
+        .bind(db::digest(&session_id))
+        .bind(revision)
+        .bind(sealed)
+        .execute(&mut *tx)
+        .await
+        .map_err(Failure::storage)?;
     tx.commit().await.map_err(Failure::storage)?;
     Ok(api::success(
         json!({"authorizationUrl":authorization_url,"nonce":pending.nonce}),
@@ -560,7 +579,9 @@ pub(crate) async fn browser_token(
     if grant.client.url != url {
         return Err(DENIED);
     }
-    if grant.expires > db::now() + 30 {
+    // The early renewal window applies only when the server issued a refresh token.
+    let renew_before = if grant.refresh.is_some() { 30 } else { 0 };
+    if grant.expires > db::now() + renew_before {
         return Ok(grant.access);
     }
     let refresh = grant.refresh.ok_or(DENIED)?;

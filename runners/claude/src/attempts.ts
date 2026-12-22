@@ -83,6 +83,7 @@ export function attempts(socket: string, capacity: number) {
     let result: Result;
     let session: Session | undefined;
     let quarantine: string | undefined;
+    let inSetup = false;
     try {
       if (input.harness) {
         quarantine = 'scratch-unverified';
@@ -124,7 +125,9 @@ export function attempts(socket: string, capacity: number) {
         const setupStarted = performance.now();
         log('info', 'runner.setup', { outcome: 'started' }, input);
         try {
+          inSetup = true;
           await runSetup(session, setup, environment, signal);
+          inSetup = false;
         } finally {
           log(
             'info',
@@ -234,7 +237,11 @@ export function attempts(socket: string, capacity: number) {
           : error instanceof RunFailure
             ? error.message
             : 'runner-error';
-      result = { kind: 'failure', reason };
+      // A script can make a remote change and then hang before the CLI starts.
+      result = {
+        kind: 'failure',
+        reason: inSetup && reason === 'timeout' ? 'setup-failed' : reason,
+      };
     }
     clearTimeout(timer);
     const sdkVersion = adapterVersion(input);

@@ -42,24 +42,28 @@ test('external MCP sign-in binds the owner, issuer, callback and resource before
       .object({ authorizationUrl: z.string(), nonce: z.string() })
       .parse(await start.json());
     expect(state.registration).toBe(hive.url + '/oauth/callback');
+    expect(state.applicationType).toBe('native');
     const auth = new URL(flow.authorizationUrl);
     expect(auth.searchParams.get('resource')).toBe(resource());
     expect(auth.searchParams.get('code_challenge_method')).toBe('S256');
     await page.goto(hive.url + '/oauth/callback.js');
-    const message = await page.evaluate(
-      (url) =>
-        new Promise<unknown>((resolve) => {
-          const popup = window.open(url);
-          window.addEventListener('message', (e) => {
-            if (e.source === popup && e.origin === location.origin) resolve(e.data);
-          });
-        }),
-      flow.authorizationUrl,
-    );
-    const grant = z
-      .object({ type: z.literal('hive-oauth'), grantId: z.uuid(), nonce: z.string() })
-      .strict()
-      .parse(message);
+    const authorize = async (authorizationUrl: string) => {
+      const message = await page.evaluate(
+        (url) =>
+          new Promise<unknown>((resolve) => {
+            const popup = window.open(url);
+            window.addEventListener('message', (e) => {
+              if (e.source === popup && e.origin === location.origin) resolve(e.data);
+            });
+          }),
+        authorizationUrl,
+      );
+      return z
+        .object({ type: z.literal('hive-oauth'), grantId: z.uuid(), nonce: z.string() })
+        .strict()
+        .parse(message);
+    };
+    const grant = await authorize(flow.authorizationUrl);
     expect(grant.nonce === flow.nonce).toBe(true);
     expect(state.exchanges).toBe(1);
     expect(
@@ -144,6 +148,17 @@ test('external MCP sign-in binds the owner, issuer, callback and resource before
     expect((await post('/api/oauth/complete', { query: proof.toString() })).ok()).toBe(false);
     expect(state.exchanges).toBe(1);
     state.dynamic = true;
+    state.renewable = false;
+    const shortFlow = z
+      .object({ authorizationUrl: z.string() })
+      .parse(await (await begin()).json());
+    const short = await authorize(shortFlow.authorizationUrl);
+    const useShortGrant = () => testConnection({ kind: 'oauth', grantId: short.grantId });
+    expect((await useShortGrant()).status()).toBe(200);
+    await expect.poll(async () => (await useShortGrant()).status(), { timeout: 10000 }).toBe(409);
+    expect(await (await useShortGrant()).json()).toMatchObject({ code: 'oauth-sign-in-required' });
+    expect(state.refreshes).toBe(1);
+    state.renewable = true;
     expect(
       (
         await post('/api/company', {
@@ -285,6 +300,49 @@ test('OAuth rejection and grant persistence failures keep secrets out of ERROR a
     expect(state.exchanges).toBe(4);
   } finally {
     await browser.close();
+    await hive.stop();
+  }
+});
+
+test('a hosted HTTPS portal dynamically registers a web client', async ({ request }) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'hive-oauth-hosted-'));
+  await using fixture = await startOAuthProvider(home.path);
+  const config = join(home.path, 'config.yaml');
+  const password = randomUUID();
+  await writeFile(config, 'portal:\n  secret: "' + password + '"\n', { mode: 0o600 });
+  const origin = 'https://hive.example.test';
+  const hive = new LiveService(home.path, config, origin);
+  try {
+    await hive.start({ SSL_CERT_FILE: fixture.certFile });
+    // Forward exactly the Host and Origin seen behind the TLS reverse proxy.
+    const headers = { Host: new URL(origin).host, Origin: origin };
+    const login = await request.post(hive.url + '/api/sign-in', { headers, data: { password } });
+    expect(login.status()).toBe(200);
+    const cookie = login.headers()['set-cookie']?.split(';')[0];
+    if (!cookie) throw new Error('Missing owner session');
+    const start = await request.post(hive.url + '/api/oauth/sign-in', {
+      headers: { ...headers, Cookie: cookie },
+      data: { expectedRevision: 0, url: fixture.resource() },
+    });
+    expect(fixture.state.registration).toBe(origin + '/oauth/callback');
+    expect(fixture.state.applicationType).toBe('web');
+    expect(start.status()).toBe(200);
+    // End the very session that requested metadata before discovery can finish.
+    let signedOut = false;
+    fixture.state.discovery = async () => {
+      const result = await request.post(hive.url + '/api/sign-out', {
+        headers: { ...headers, Cookie: cookie },
+        data: {},
+      });
+      signedOut = result.ok();
+    };
+    const stale = await request.post(hive.url + '/api/oauth/sign-in', {
+      headers: { ...headers, Cookie: cookie },
+      data: { expectedRevision: 0, url: fixture.resource(), clientId: 'manual', preview: true },
+    });
+    expect(signedOut).toBe(true);
+    expect(stale.status()).toBe(401);
+  } finally {
     await hive.stop();
   }
 });

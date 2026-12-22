@@ -68,7 +68,7 @@ impl Profile {
         }
         let mut seen = HashSet::new();
         for grant in &self.connections {
-            if !seen.insert(grant.id) || grant.excluded.iter().any(|s| !valid_name(s)) {
+            if !seen.insert(grant.id) || grant.excluded.iter().any(|s| !valid_tool_name(s)) {
                 return Err(INVALID);
             }
             Connection::load(db, grant.id).await?;

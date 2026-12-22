@@ -206,7 +206,12 @@ async function pairedAttempt(agentId, runnerId) {
       assert.equal(attempt.status, 'completed', attempt.reason);
       const records = collect(compose('logs', '--no-log-prefix', '--no-color', worker));
       assert.equal(records.filter((e) => e.event === 'runner.setup' && e.outcome === 'ended').length, 1);
-      assert.equal(compose('exec', '-T', worker, 'ls', '-A', '/scratch'), '');
+      // The attempt can commit before the worker has reaped its children.
+      const deadline = performance.now() + 10_000;
+      while (compose('exec', '-T', worker, 'ls', '-A', '/scratch') !== '') {
+        if (performance.now() >= deadline) throw new Error('Worker scratch did not empty after completion');
+        await wait(250);
+      }
       console.log('Paired Claude used private setup bindings and cleaned scratch');
       return;
     }
