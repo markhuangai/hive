@@ -16,6 +16,8 @@ export const mcpToolCoverage = {
   attachment_list: 'server/tests/ticket_attachments.rs',
   attachment_publish: 'server/tests/ticket_attachments.rs',
   attachment_read: 'server/tests/ticket_attachments.rs',
+  call_tool: 'tests/self-host/registry_case.py',
+  search_tools: 'tests/self-host/registry_case.py',
   company_setup: 'server/tests/company_directory.rs',
   directory: 'server/tests/company_directory.rs',
   identity: 'server/tests/owner_access.rs',
@@ -96,7 +98,9 @@ function invokedTools(source, file) {
   const collect = (pattern, prefix = '') => {
     for (const match of code.matchAll(pattern)) names.add(prefix + match[1]);
   };
-  if (file.endsWith('.rs')) {
+  if (file.endsWith('.py')) {
+    collect(/\bworker_tool\(\s*worker,\s*"(\w+)",/g);
+  } else if (file.endsWith('.rs')) {
     collect(/\.mcp\(\s*"\w+",\s*"(\w+)",/g);
     collect(/\bcall_mcp\(\s*&c\.service\.base,\s*&owner,\s*"(\w+)",/g);
     collect(/\.call_tool\(\s*CallToolRequestParams::new\("(\w+)"\)/g);
@@ -152,7 +156,7 @@ verifyPolicyDefinitions(policyDefinitions, knownPolicyOnlyTools);
 const allTools = [...new Set([...ownerTools, ...listRegistered, ...workerScoped])].sort();
 verifyCoverage(allTools, mcpToolCoverage);
 console.log(
-  `Verified MCP behavioral coverage mapping for ${ownerTools.length} owner tools, ${workerScoped.length} execution-scoped tools (${allTools.length} total), and ${policyDefinitions.length} policy-only definitions.`,
+  `Verified MCP behavioral coverage mapping for ${ownerTools.length} owner tools, ${allTools.length - ownerTools.length} execution-scoped tools (${allTools.length} total), and ${policyDefinitions.length} policy-only definitions.`,
 );
 
 if (process.argv.includes('--self-test')) {

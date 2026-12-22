@@ -95,6 +95,7 @@ async function remote() {
     });
   }
   if (direct) {
+    callbacks.set('/v1/prepare', { url: new URL('/runner/v1/prepare', base), stream: false });
     for (const path of ['/v1/messages', '/v1/responses']) {
       callbacks.set(path, { url: new URL(path, base), stream: true });
     }

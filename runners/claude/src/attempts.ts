@@ -9,7 +9,8 @@ import {
   type Result,
   type Start,
 } from './contract.ts';
-import { createSession, runCli, type Session } from './session.ts';
+import { createSession, prepareSession, runSetup, runCli, type Session } from './session.ts';
+import { installTools } from './installers.ts';
 import { gateway, exactTools } from './gateway.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -89,10 +90,17 @@ export function attempts(socket: string, capacity: number) {
         quarantine = undefined;
         signal.throwIfAborted();
       }
+      const tools = await installTools(input, signal);
+      signal.throwIfAborted();
       const response = await decision(socket, input, signal, 'launch');
       const admission = z
         .object({
           ok: z.literal(true),
+          setup: z.string().max(65536).default(''),
+          files: z
+            .array(z.object({ path: z.string().min(1).max(4096), value: z.base64() }))
+            .max(16)
+            .default([]),
           environment: z
             .record(z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), z.string().min(1).max(8192))
             .default({}),
@@ -101,6 +109,32 @@ export function attempts(socket: string, capacity: number) {
       if (!admission.success) throw new RunFailure('launch-unconfirmed');
       signal.throwIfAborted();
       if (!session) throw new RunFailure('invalid-assignment');
+      const { setup, files, environment } = admission.data;
+      if ((setup || files.length) && !input.installers) throw new RunFailure('invalid-assignment');
+      const recheck = input.installers
+        ? async () => {
+            const value = await decision(socket, input, signal, 'prepare');
+            if (!z.object({ ok: z.literal(true) }).safeParse(value).success)
+              throw new RunFailure('prepare-denied');
+          }
+        : undefined;
+      await prepareSession(session, tools, files, environment, signal);
+      if (setup && recheck) {
+        await recheck();
+        const setupStarted = performance.now();
+        log('info', 'runner.setup', { outcome: 'started' }, input);
+        try {
+          await runSetup(session, setup, environment, signal);
+        } finally {
+          log(
+            'info',
+            'runner.setup',
+            { outcome: 'ended', durationMs: Math.round(performance.now() - setupStarted) },
+            input,
+          );
+        }
+      }
+      signal.throwIfAborted();
       let bridge = await gateway(socket, input, signal, session);
       try {
         const client = new Client({ name: 'hive', version: '1' });
@@ -125,8 +159,8 @@ export function attempts(socket: string, capacity: number) {
           await client.close();
         }
         log('info', 'runner.mcp', { outcome: 'ready', activeCount: input.tools.length }, input);
-        let outcome = await runCli(session, input, bridge, signal, admission.data.environment);
-        if (bridge.canFollowUp()) {
+        let outcome = await runCli(session, input, bridge, signal, environment, undefined, recheck);
+        if (!setup && bridge.canFollowUp()) {
           const prompt = JSON.parse(input.prompt);
           if (!prompt.linkedOwnerReply) {
             // The first process and descendants have exited cleanly. Never reuse
@@ -139,6 +173,7 @@ export function attempts(socket: string, capacity: number) {
             session = await createSession(physicalSlot);
             quarantine = undefined;
             signal.throwIfAborted();
+            await prepareSession(session, tools, files, environment, signal);
             bridge = await gateway(socket, input, signal, session);
             Object.assign(bridge.totals, totals);
             prompt.clarificationFollowUp =

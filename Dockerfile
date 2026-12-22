@@ -36,15 +36,18 @@ COPY runners/claude/package.json .
 COPY runners/claude/src/contract.ts runners/claude/src/gateway.ts runners/claude/src/hive.ts runners/claude/src/http.ts runners/claude/src/native-stream.ts runners/claude/src/pricing.ts runners/claude/src/provider.ts runners/claude/src/tool-policy.ts runners/claude/src/vault.ts ./src/
 
 FROM runtime AS worker
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libcurl3-gnutls libexpat1 && \
+    find /var/lib/apt/lists -mindepth 1 -delete && install -d -m 0755 /var/lib/hive-tools
+COPY installers/ ./installers/
 COPY --from=compiled /hive-session /bin/hive-session
-COPY runners/claude/src/attempts.ts runners/claude/src/local-tool.ts runners/claude/src/remote.ts runners/claude/src/session.ts ./src/
+COPY runners/claude/src/attempts.ts runners/claude/src/installers.ts runners/claude/src/local-tool.ts runners/claude/src/remote.ts runners/claude/src/session.ts ./src/
 RUN printf '%s' "$HIVE_BUILD_REVISION" > revision
 ENTRYPOINT ["node","src/remote.ts"]
 
 FROM worker AS claude
 LABEL ai.hive.variant="claude"
 ENV HIVE_HARNESS=claude
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg gpgv jq coreutils && \
+RUN apt-get update && apt-get install -y --no-install-recommends gnupg gpgv jq coreutils && \
     find /var/lib/apt/lists -mindepth 1 -delete && install -d -m 0755 /usr/local/share/hive-cli
 COPY scripts/install-claude.sh /opt/hive/install-claude.sh
 

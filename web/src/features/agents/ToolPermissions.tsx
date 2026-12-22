@@ -59,8 +59,9 @@ export function ToolPermissions({
           per-host approval.
         </p>
         <p className="muted-note">
-          Commands may read any separately granted session secrets. This approval grants no secrets
-          and does not remove ticket restrictions. Revoke does not undo work already performed.
+          Every runner you approve now or later can receive this agent’s environment bindings.
+          Commands can read bound secrets. Ticket restrictions still apply. Revoking access cannot
+          recall a delivered secret. Rotate it at its source.
         </p>
       </div>
       <div className="settings-panel">

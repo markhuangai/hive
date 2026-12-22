@@ -39,3 +39,7 @@ runners/**
 !scripts/
 scripts/**
 !scripts/install-claude.sh
+!installers/
+installers/**
+!installers/catalog.json
+!installers/*.sh

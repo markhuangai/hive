@@ -49,6 +49,7 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
   const ticketKey = TicketKeySchema.parse('NS-1');
   const oldId = crypto.randomUUID();
   const newer = crypto.randomUUID();
+  const operation = crypto.randomUUID();
   const base = {
     id: oldId,
     ticketKey,
@@ -85,6 +86,21 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
             usageIncomplete: true,
             inputTokens: 32,
             outputTokens: 7,
+            externalCalls: [
+              {
+                operationId: oldId,
+                connectionId: base.connectionId,
+                status: 'confirmed',
+                durationMs: 22,
+                arguments: 'not-for-display',
+              },
+              {
+                operationId: operation,
+                connectionId: base.connectionId,
+                status: 'uncertain',
+                durationMs: null,
+              },
+            ],
             providerExchanges: [
               { status: 400, durationMs: 710, requestId: oldId, reason: 'tools-with-reasoning' },
               { status: null, durationMs: 0, requestId: oldId, reason: 'unexpected-tools' },
@@ -123,6 +139,10 @@ test('a linked run selects only the ticket and generation, and cannot retry a su
       />,
     );
     const article = page.getByRole('article');
+    await expect.element(article).toMatchTextContent('External MCP · confirmed · 22 ms');
+    await expect.element(article).toMatchTextContent('External MCP · uncertain');
+    await expect.element(article).toMatchTextContent('Operation ' + operation);
+    await expect.element(article).not.toMatchTextContent('not-for-display');
     await expect.element(article).toMatchTextContent(`Attempt ${oldId} · Generation 1 ·`);
     await expect.element(article).toMatchTextContent('HTTP 400 · 710 ms');
     await expect.element(article).toMatchTextContent('function tools with reasoning');

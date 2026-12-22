@@ -807,8 +807,15 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
                 .success()
         );
     }
-    runtime_authority::approve(&c, registration["id"].as_str().unwrap(), agent, harness).await;
+    // Queue the next ticket before the first submission puts a review at
+    // the head of Maya's queue and before the worker has execution authority.
     let ticket = c.assign("Ben").await;
+    let next = if cleanup_fault {
+        Some(c.assign("Ben").await)
+    } else {
+        None
+    };
+    runtime_authority::approve(&c, registration["id"].as_str().unwrap(), agent, harness).await;
     let attempt = timeout(Duration::from_secs(52), async {
         loop {
             let history = c
@@ -847,6 +854,48 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
         })
         .await
         .expect("unremovable scratch must quarantine after exit");
+        let next = next.expect("second eligible ticket");
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let inventory = c
+                    .service
+                    .client
+                    .get(c.service.url("/api/runners"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                let slot = &inventory["runners"][0];
+                if slot["quarantined"] == 1 {
+                    assert_eq!(slot["available"], true);
+                    assert_eq!(slot["reserved"], 0);
+                    assert_eq!(slot["capacity"], 1);
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("worker must report lost capacity to Hive");
+        let history = c
+            .service
+            .client
+            .get(c.service.url("/api/runtime"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(
+            history["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["ticketKey"] != next)
+        );
     }
     drop(worker);
     let diagnostics = std::fs::read_to_string(root.join("diagnostics")).unwrap();

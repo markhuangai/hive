@@ -311,6 +311,7 @@ impl Settings {
 }
 
 pub struct Host {
+    pub registry_key: PathBuf,
     pub settings: RwLock<Settings>,
     pub client: reqwest::Client,
     pub shutdown: tokio::sync::watch::Sender<bool>,
@@ -342,6 +343,7 @@ impl Host {
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self {
+            registry_key: settings.path.with_file_name("registry.key"),
             settings: RwLock::new(settings),
             previews: Default::default(),
             shutdown: tokio::sync::watch::channel(false).0,

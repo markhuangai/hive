@@ -36,13 +36,18 @@ export const start = z.object({
   maxTurns: z.int().positive().max(10000),
   seconds: z.int().positive().max(86400),
   direct: z.literal(true).optional(),
+  installers: z
+    .array(z.enum(['git', 'gh']))
+    .max(2)
+    .refine((ids) => new Set(ids).size === ids.length)
+    .optional(),
   budget: z.number().positive().nullable(),
   tools: z
     .array(
       z
         .string()
         .regex(
-          /^(?:ticket_[a-z_]+|attachment_(?:list|read|copy|publish)|file_(?:read|write)|shell_run|web_read)$/,
+          /^(?:ticket_[a-z_]+|search_tools|call_tool|attachment_(?:list|read|copy|publish)|file_(?:read|write)|shell_run|web_read)$/,
         ),
     )
     .min(1)
@@ -63,7 +68,7 @@ export const assignment = start.refine(
   (job) =>
     (job.direct
       ? !!job.harness && job.price === null && job.budget === null
-      : job.price !== null && job.budget !== null) &&
+      : job.installers === undefined && job.price !== null && job.budget !== null) &&
     new Set(job.tools).size === job.tools.length &&
     // A native assignment is pinned to its protocol's CLI, not just a similarly named model.
     (!job.harness || (job.harness === 'claude') === (job.provider === 'claude')) &&

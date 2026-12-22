@@ -20,6 +20,8 @@ Automation starts off. [Configure a provider](docs/self-hosting.md#private-serve
 
 Native execution requires a separate owner authorization for an enrolled runner and the agent it may serve. In **Automatic**, the agent joins the eligible queue. In **Manual**, the owner can select **Start** on one action and let the agent wait again afterward. Selecting a model or starting a ticket does not give a runner access to commands, the network, or secrets, and does not approve the result. An approved agent can publish a selected handoff file to a Work ticket before its temporary workspace is removed. The next handler can read it on the same ticket, even on another machine. The owner can download it in Ticket Detail.
 
+On the current two-service installation, [connect an MCP server](docs/self-hosting.md#connect-an-external-mcp-server) once and choose which agents can use its tools. Give a developer [GitHub access](installers/README.md#give-an-agent-github-access) with GitHub CLI and a repository-scoped token. Hive caches verified tools and starts each attempt in a clean workspace. You can also [authorize your own Codex](docs/self-hosting.md#authorize-personal-codex) to manage Hive.
+
 Protect [company backups](docs/self-hosting.md) and keep a separate copy of your settings or recovery key. A restored company starts paused so you can review later work and permission changes before resuming.
 
 [Build from source](server/README.md) · [Test the UI](web/README.md) · [Project decisions](docs/README.md)

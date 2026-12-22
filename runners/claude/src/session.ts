@@ -39,16 +39,20 @@ export async function createSession(slot: number) {
     if (unsafe) throw new RunFailure('unconfirmed-cleanup');
     await rm(root, { recursive: true, maxRetries: 2 });
   }
-  async function transfer(path: string, signal: AbortSignal, data?: Buffer) {
+  async function transfer(path: string, signal: AbortSignal, data?: Buffer, bind = false) {
     if (closing || unsafe || transfers.size >= 4 || !path || path.includes('\0'))
       throw new RunFailure('invalid-input');
     signal.throwIfAborted();
     const operation = async () => {
-      const child = spawn(helper, [String(uid), data ? '--write' : '--read', path], {
-        env: {},
-        stdio: ['pipe', 'pipe', 'ignore'],
-        timeout: 10000,
-      });
+      const child = spawn(
+        helper,
+        [String(uid), bind ? '--bind' : data ? '--write' : '--read', path],
+        {
+          env: {},
+          stdio: ['pipe', 'pipe', 'ignore'],
+          timeout: 10000,
+        },
+      );
       const stopped = once(child, 'close');
       const stop = () => child.kill('SIGTERM');
       signal.addEventListener('abort', stop, { once: true });
@@ -99,7 +103,7 @@ export async function createSession(slot: number) {
         TMPDIR: root + '/tmp',
         CODEX_HOME: root + '/config',
         CLAUDE_CONFIG_DIR: root + '/config',
-      },
+      } as Record<string, string>,
     };
   } catch (error) {
     await cleanup();
@@ -176,6 +180,64 @@ export async function probe(harness: 'codex' | 'claude', slot = 1) {
 export type Session = Awaited<ReturnType<typeof createSession>>;
 type Bridge = { url: string; apiKey: string; mcpToken?: string };
 
+export async function prepareSession(
+  session: Session,
+  tools: Map<'git' | 'gh', string>,
+  files: { path: string; value: string }[],
+  environment: Record<string, string>,
+  signal: AbortSignal,
+) {
+  const { env, uid, root } = session;
+  const cache = '/var/lib/hive-tools/';
+  let total = 0;
+  for (const file of files) {
+    const data = Buffer.from(file.value, 'base64');
+    total += data.length;
+    if (!data.length || data.length > 256 * 1024 || total > 512 * 1024)
+      throw new RunFailure('invalid-binding');
+    await session.transfer(file.path, signal, data, true);
+  }
+  if (!tools.size) return;
+  const dirs = [...tools.values()];
+  env.HIVE_TOOL_DIRS = dirs.join(':');
+  const prefix = dirs.map((id) => cache + id + '/bin').join(':');
+  env.PATH = prefix + ':' + env.PATH;
+  // Debian's /etc/profile resets PATH in the login shells started by the CLIs.
+  const profile = root + '/home/.profile';
+  await writeFile(profile, 'export PATH=' + prefix + ':"$PATH"\n', { mode: 0o600, flag: 'wx' });
+  await chown(profile, uid, uid);
+  const git = tools.get('git');
+  if (git) {
+    env.GIT_EXEC_PATH = cache + git + '/libexec';
+    env.GIT_TEMPLATE_DIR = cache + git + '/templates';
+    if (tools.has('gh') && environment.GH_TOKEN) {
+      // Never put the token in a remote URL, helper command line or config file.
+      env.GIT_CONFIG_COUNT = '1';
+      env.GIT_CONFIG_KEY_0 = 'credential.https://github.com.helper';
+      env.GIT_CONFIG_VALUE_0 = '!gh auth git-credential';
+      env.GIT_TERMINAL_PROMPT = '0';
+      env.GH_PROMPT_DISABLED = '1';
+      env.GH_NO_UPDATE_NOTIFIER = '1';
+    }
+  }
+}
+
+export async function runSetup(
+  session: Session,
+  script: string,
+  bindings: Record<string, string>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  await runChild(
+    session,
+    ['/bin/bash', '-eu', '-o', 'pipefail', '-s'],
+    { ...bindings, ...session.env },
+    signal,
+    script,
+  );
+}
+
 export async function runCli(
   session: Session,
   job: Pick<Start, 'provider' | 'model' | 'effort' | 'prompt'>,
@@ -183,6 +245,7 @@ export async function runCli(
   signal: AbortSignal,
   bindings: Record<string, string> = {},
   followUp?: { previous: Result; admit: () => Promise<boolean> },
+  recheck?: () => Promise<void>,
 ): Promise<Result> {
   const { root, uid } = session;
   const env: NodeJS.ProcessEnv = { ...bindings, ...session.env };
@@ -284,7 +347,24 @@ export async function runCli(
   signal.throwIfAborted();
   if (followUp && !(await followUp.admit())) return followUp.previous;
   signal.throwIfAborted();
-  const child = spawn(helper, [String(uid), ...args], {
+  if (recheck) await recheck();
+  signal.throwIfAborted();
+  await runChild(session, args, env, signal, job.prompt, claude);
+  return { kind: 'result', reason: 'cli-completed' };
+}
+
+// Both phases use the same Landlock sandbox, process reaper and cancellation path.
+// Setup arrives on stdin. Ignore its output, including anything echoed by shell tracing.
+async function runChild(
+  session: Session,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  input: string,
+  claude?: boolean,
+) {
+  const setup = claude === undefined;
+  const child = spawn(helper, [String(session.uid), ...args], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -305,7 +385,7 @@ export async function runCli(
   let fragment = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (data: string) => {
-    if (invalid) return;
+    if (setup || invalid) return;
     const lines = (fragment + data).split('\n');
     fragment = lines.pop()!;
     try {
@@ -329,17 +409,18 @@ export async function runCli(
     invalid = true;
     stop();
   });
-  child.stdin.end(job.prompt + '\n');
+  child.stdin.end(input + '\n');
   try {
     const [code] = await stopped;
     const receipt = /(?:^|\n)reaped=([1-9][0-9]{0,9})\n$/.exec(count);
     if (!receipt) throw new RunFailure('unconfirmed-cleanup');
-    session.reapedCount = Number(receipt[1]);
+    session.reapedCount += Number(receipt[1]);
     if (code === 78) throw new RunFailure('isolation-unavailable');
     if (code !== 0 && code !== 2) throw new RunFailure('unconfirmed-cleanup');
     signal.throwIfAborted();
-    if (code !== 0 || invalid || fragment.trim() || !completed) throw new RunFailure('cli-failed');
-    return { kind: 'result', reason: 'cli-completed' };
+    if (code !== 0 || invalid || (!setup && (fragment.trim() || !completed))) {
+      throw new RunFailure(setup ? 'setup-failed' : 'cli-failed');
+    }
   } finally {
     signal.removeEventListener('abort', stop);
   }

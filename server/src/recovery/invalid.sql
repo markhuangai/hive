@@ -1,4 +1,18 @@
 SELECT 1 FROM portable_pending
+UNION ALL SELECT 1 FROM registry_state WHERE revision < 0
+    OR (key_hash IS NULL AND (EXISTS(SELECT 1 FROM registry_secrets)
+        OR EXISTS(SELECT 1 FROM registry_connections)))
+    OR length(key_hash)<>32
+UNION ALL SELECT 1 FROM registry_secrets WHERE version<1 OR length(ciphertext)<=28
+UNION ALL SELECT 1 FROM registry_calls WHERE length(input_digest)<>32 OR duration_ms<0
+UNION ALL SELECT 1 FROM hive_runtime WHERE paused AND (
+    EXISTS(SELECT 1 FROM registry_profiles)
+    OR EXISTS(SELECT 1 FROM registry_connections WHERE enabled OR NOT stale)
+    OR EXISTS(SELECT 1 FROM registry_calls WHERE status='admitted')
+    OR EXISTS(SELECT 1 FROM oauth_pending)
+    OR EXISTS(SELECT 1 FROM oauth_grants)
+    OR EXISTS(SELECT 1 FROM oauth_clients)
+    OR EXISTS(SELECT 1 FROM oauth_families))
 UNION ALL SELECT 1 FROM portable_pending_evidence
 UNION ALL SELECT 1 FROM local_publication
 UNION ALL SELECT 1 FROM portable_providers WHERE length(verifier)<>32 OR NOT EXISTS(SELECT 1 FROM portable_store)

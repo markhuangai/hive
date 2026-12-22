@@ -8,9 +8,10 @@ rust-version = "1.100"
 [dependencies]
 serde-saphyr = { version = "=3.1.0", default-features = false, features = ["serialize", "deserialize"] }
 sse-core = { version = "=0.3.0", default-features = false, features = ["std"] }
+sse-stream = "=0.2.6"
 futures-util = "0.3.34"
 tempfile = "3.27.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream", "query"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream", "query", "form"] }
 async-trait = "0.1.92"
 axum = "=0.8.9"
 tokio = { version = "=1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
@@ -20,7 +21,7 @@ rust-embed = { version = "=8.14.0", features = ["debug-embed", "mime-guess"] }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "time"] }
 tower-sessions = { version = "=0.15.0", default-features = false, features = ["axum-core"] }
 tower-sessions-sqlx-store = { version = "=0.16.0", features = ["sqlite"] }
-rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-streamable-http-server", "client", "transport-streamable-http-client-reqwest", "auth"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -38,6 +39,11 @@ sha2 = "=0.11.3"
 zeroize = { version = "1.9.2", features = ["derive"] }
 rustix = { version = "=1.1.6", features = ["process", "thread", "fs"] }
 landlock = "=0.4.8"
+ring = "=0.17.14"
+jsonschema = { version = "=0.67.0", default-features = false }
+oauth-provider = { version = "=0.1.4", default-features = false }
+oauth-provider-sqlite = { version = "=0.1.4", default-features = false }
+oauth2 = { version = "=5.0.0", default-features = false }
 
 [build-dependencies]
 scraper = "=0.29.0"

@@ -1,9 +1,11 @@
 import { appendFileSync } from 'node:fs';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { buffer, json } from 'node:stream/consumers';
 import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request, type IncomingMessage } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -30,6 +32,8 @@ const linkedReplyReceipt = z.object({
   nextHistoryPage: z.literal(1),
 });
 type Step =
+  | { lookup: string }
+  | { newsroom: { marker: string; receipt: string; revision: number } }
   | { page: { data: { id: string }[]; has_more: boolean } }
   | {
       resolveLinkedReply: {
@@ -145,7 +149,7 @@ async function stop(child: MonitoredProcess | null) {
   }
 }
 
-export async function startRunner({ startRelay = true } = {}) {
+export async function startRunner({ startRelay = true, debug = false } = {}) {
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-sdk-'));
   const path = directory.path;
   const worker = await mkdtempDisposable(resolve(root, '../../server/target/hive-worker-'));
@@ -205,7 +209,75 @@ export async function startRunner({ startRelay = true } = {}) {
       running = false;
     }
   }
-  async function launch(token: string, harness: 'claude' | 'codex') {
+  // Tunnel raw TLS through a private socket so the worker can retain --network none.
+  // Hive receives exactly the named HTTPS identity, Host and Origin of a remote worker.
+  let proxy: ReturnType<typeof createTlsServer> | undefined;
+  const reminders = { requested: 0, probes: [] as boolean[], prepared: false };
+  async function launchDirect(
+    token: string,
+    url: string,
+    name: string,
+    harness: 'codex' | 'claude',
+    probeAtTurn?: number,
+  ) {
+    let turns = 0;
+    const cert = await readFile(join(path, 'ca.pem'));
+    await writeFile(join(worker.path, 'ca.pem'), cert);
+    proxy = createTlsServer({ cert, key: await readFile(join(path, 'tls.pem')) }, (req, res) => {
+      if (req.url === '/runner/v1/clarification') reminders.requested++;
+      const probe = req.url === '/v1/responses' && ++turns === probeAtTurn;
+      const upstream = request(
+        new URL(req.url ?? '/', url),
+        { method: req.method ?? 'POST', headers: req.headers },
+        (reply) => {
+          res.writeHead(reply.statusCode ?? 502, reply.headers);
+          if (!probe) return reply.pipe(res);
+          // Wait until Hive has recorded terminal usage. Keep the worker from
+          // completing the attempt until we independently check the server gate.
+          void buffer(reply)
+            .then(async (body) => {
+              reminders.prepared =
+                execFileSync(
+                  'docker',
+                  [
+                    'exec',
+                    workerName,
+                    'find',
+                    '/scratch',
+                    '-path',
+                    '*/work/prepared',
+                    '-print',
+                    '-quit',
+                  ],
+                  { encoding: 'utf8', stdio: 'pipe' },
+                ).trim().length > 0;
+              const response = await new Promise<IncomingMessage>((resolve, reject) => {
+                const check = request(
+                  new URL('/runner/v1/clarification', url),
+                  {
+                    method: 'POST',
+                    headers: { ...req.headers, 'content-length': 2 },
+                  },
+                  resolve,
+                );
+                check.on('error', reject);
+                check.end('{}');
+              });
+              reminders.probes.push(z.object({ ok: z.boolean() }).parse(await json(response)).ok);
+              res.end(body);
+            })
+            .catch(() => res.destroy());
+        },
+      );
+      upstream.on('error', () => res.destroy());
+      res.on('close', () => upstream.destroy());
+      req.pipe(upstream);
+    });
+    proxy.listen(join(worker.path, 'https.sock'));
+    await once(proxy, 'listening');
+    await launch(token, harness, name);
+  }
+  async function launch(token: string, harness: 'claude' | 'codex', directName?: string) {
     const binary =
       harness === 'claude'
         ? process.env.HIVE_TEST_CLAUDE
@@ -250,6 +322,7 @@ export async function startRunner({ startRelay = true } = {}) {
         binary + ':/usr/local/bin/' + harness + ':ro',
         '-e',
         'HIVE_HARNESS=' + harness,
+        ...(debug ? ['-e', 'HIVE_LOG=debug'] : []),
         ...(harness === 'claude'
           ? [
               '-e',
@@ -263,18 +336,72 @@ export async function startRunner({ startRelay = true } = {}) {
         'HIVE_BUILD_REVISION=web-test',
         '-e',
         'HIVE_RUNNER_FILE=/worker/identity',
-        '-e',
-        'HIVE_WORKER_SOCKET=/worker/worker.sock',
+        ...(directName
+          ? [
+              '-e',
+              'HIVE_RUNNER_NAME=' + directName,
+              '-e',
+              'HIVE_RUNNER_URL=https://127.0.0.1:9443',
+              '-e',
+              'NODE_EXTRA_CA_CERTS=/worker/ca.pem',
+            ]
+          : ['-e', 'HIVE_WORKER_SOCKET=/worker/worker.sock']),
         'node:24-bookworm-slim',
         'node',
-        '/app/src/remote.ts',
+        ...(directName
+          ? [
+              '--input-type=module',
+              '-e',
+              `
+          import {createServer,connect} from 'node:net';
+          import {once} from 'node:events';
+          const relay=createServer(socket=>{
+            const target=connect('/worker/https.sock');
+            target.on('error',()=>socket.destroy());
+            socket.on('error',()=>target.destroy());
+            socket.pipe(target).pipe(socket);
+          }).listen(9443,'127.0.0.1');
+          await once(relay,'listening');
+          relay.unref();
+          await import('/app/src/remote.ts');
+        `,
+            ]
+          : ['/app/src/remote.ts']),
       ],
       { stdio: 'pipe' },
     );
     running = true;
   }
+  function workerLogs() {
+    const log = spawnSync('docker', ['logs', workerName], {
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (log.status !== 0) throw new Error('Could not read worker diagnostics');
+    return log.stdout + log.stderr;
+  }
+  function collectWorkerLogs(markers: readonly string[]) {
+    const raw = workerLogs();
+    if (!raw || markers.some((value) => raw.includes(value)))
+      throw new Error('Missing or sensitive raw worker diagnostics');
+    const dir = join(path, 'worker-logs');
+    const script = resolve('../scripts/collect-logs.py');
+    const collected = spawnSync('python3', [script, dir], { input: raw, timeout: 5000 });
+    if (collected.status !== 0) throw new Error('Worker diagnostics failed collection');
+    const read = spawnSync('python3', [script, '--read', dir], {
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (read.status !== 0 || markers.some((value) => read.stdout.includes(value)))
+      throw new Error('Invalid or sensitive collected worker diagnostics');
+    return read.stdout;
+  }
   async function close() {
     stopWorker();
+    proxy?.closeAllConnections();
+    proxy?.close();
     await worker.remove();
     const closed = await Promise.allSettled([pause(), stop(provider)]);
     await directory.remove();
@@ -309,6 +436,13 @@ export async function startRunner({ startRelay = true } = {}) {
       environment,
       expectKey,
       launch,
+      launchDirect,
+      reminders,
+      collectWorkerLogs,
+      workerExits: () =>
+        workerLogs()
+          .split('\n')
+          .filter((line) => line.includes('"runner.exit"')).length,
       stopWorker,
       start,
       pause,

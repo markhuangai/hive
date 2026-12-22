@@ -18,8 +18,9 @@ import { join } from 'node:path';
 import { request } from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
 
-const [server, runner, network, certificate] = process.argv.slice(2);
-assert.ok(server && runner && network && certificate, 'Run through tests/self-host/local.mjs');
+const [server, runner, network, certificate, endpoint, provider] = process.argv.slice(2);
+assert.ok(server && runner && network && certificate && endpoint && provider,
+  'Run through tests/self-host/local.mjs');
 const project = 'boot-' + randomUUID();
 const dir = mkdtempSync(join(tmpdir(), project));
 const hive = 'hive-server';
@@ -160,6 +161,60 @@ function api(path, body) {
   });
 }
 
+async function pairedAttempt(agentId, runnerId) {
+  const value = randomUUID();
+  const encoded = Buffer.from(value + '\n').toString('base64');
+  const setup = 'test "$(cat "$HOME/.ssh/check")" = "$CHECK_TOKEN"\necho "$CHECK_TOKEN"';
+  hidden.push(value, encoded, 'cat "$HOME/.ssh/check"');
+  const save = async (change) => api('registry', {
+    operationId: randomUUID(),
+    expectedRevision: (await api('registry')).revision,
+    ...change,
+  });
+  await save({ action: 'secret', name: 'File', kind: 'file', value: encoded });
+  await save({ action: 'secret', name: 'Value', kind: 'string', value });
+  const { secrets } = await api('registry');
+  await save({
+    action: 'profile',
+    profile: {
+      agentId, setup, connections: [], installers: [],
+      bindings: [
+        { secretId: secrets.find((s) => s.name === 'File').id, target: '~/.ssh/check' },
+        { secretId: secrets.find((s) => s.name === 'Value').id, target: 'CHECK_TOKEN' },
+      ],
+    },
+  });
+  const catalog = await api('providers');
+  const id = catalog.configured[0].id;
+  const model = 'claude-sonnet-4-6';
+  const discovery = await api('providers/discover', { id, expectedRevision: catalog.revision });
+  const update = await api('providers/file', {
+    id, expectedRevision: discovery.revision, operationId: randomUUID(),
+    protocol: 'messages', name: 'Private', baseUrl: endpoint + '/prefix', allowedModels: [model],
+  });
+  await api('providers', {
+    operationId: randomUUID(), expectedRevision: update.revision,
+    kind: 'direct', agentId, model, connectionId: id, enabled: true, seconds: 60, maxTurns: 2,
+  });
+  await api('tool-policy', {
+    operationId: randomUUID(), expectedRevision: (await api('tool-policy')).revision,
+    kind: 'approveRuntime', agentId, runnerId, harness: 'claude', mode: 'native_networked',
+  });
+  for (let n = 0; n < 180; n++) {
+    const [attempt] = (await api('runtime')).attempts;
+    if (attempt && !['starting', 'running', 'cancelling'].includes(attempt.status)) {
+      assert.equal(attempt.status, 'completed', attempt.reason);
+      const records = collect(compose('logs', '--no-log-prefix', '--no-color', worker));
+      assert.equal(records.filter((e) => e.event === 'runner.setup' && e.outcome === 'ended').length, 1);
+      assert.equal(compose('exec', '-T', worker, 'ls', '-A', '/scratch'), '');
+      console.log('Paired Claude used private setup bindings and cleaned scratch');
+      return;
+    }
+    await wait(500);
+  }
+  throw new Error('Paired setup did not complete');
+}
+
 async function start() {
   compose('up', '-d', '--wait', '--wait-timeout', '60');
   assert.equal(compose('port', hive, '4183'), '127.0.0.1:' + port);
@@ -188,6 +243,7 @@ try {
   mkdirSync(join(dir, 'data'), { mode: 0o700 });
   copyFileSync('docker-compose.yml', join(dir, 'docker-compose.yml'));
   copyFileSync(certificate, join(dir, 'download.pem'));
+  copyFileSync(join(provider, 'ca.pem'), join(dir, 'provider.pem'));
   writeFileSync(
     join(dir, 'test.yaml'),
     `services:
@@ -195,7 +251,8 @@ try {
     image: ${server}
     pull_policy: never
     ports: !override ["127.0.0.1:${port}:4183"]
-    environment: { HIVE_COMPOSE_PORT: "${port}" }
+    environment: { HIVE_COMPOSE_PORT: "${port}", SSL_CERT_FILE: /provider.pem }
+    volumes: ["./provider.pem:/provider.pem:ro"]
   hive-runner:
     image: ${runner}
     pull_policy: never
@@ -208,7 +265,7 @@ networks:
   const rendered = JSON.parse(compose('config', '--format', 'json'));
   for (const [service, paths] of [
     [hive, ['company', 'config', 'workers']],
-    [worker, ['cli', 'workers']],
+    [worker, ['cli', 'tools', 'workers']],
   ]) {
     const mounts = rendered.services[service].volumes;
     for (const path of paths) assert.ok(mounts.some((m) => m.source === join(dir, 'data', path)));
@@ -279,14 +336,14 @@ networks:
   refused(/stop-hive-before-recovery/, hive);
   refused(/conflicting-portable-configuration/, '-e', 'HIVE_WORKER_SOCKET=/conflict', worker);
   const before = statSync(hostConfig);
-  const apiKey = randomUUID();
+  const apiKey = readFileSync(join(provider, 'expected-key'), 'utf8');
   hidden.push(apiKey);
   const edit = {
     operationId: randomUUID(),
     expectedRevision: (await api('providers')).revision,
     protocol: 'messages',
     name: 'Private',
-    baseUrl: 'https://example.org',
+    baseUrl: endpoint + '/prefix',
     apiKey,
     allowedModels: [],
   };
@@ -375,6 +432,7 @@ networks:
     organization.rootAgentId,
   );
   assert.deepEqual((await api('tickets/NS-1')).ticket, ticket);
+  await pairedAttempt(organization.rootAgentId, first.runnerId);
   assert.ok(logs().some((e) => e.event === 'container.prepare' && e.decision === 'reused'));
   compose('down');
   const helper = ['run', '--rm', '-T', '--no-deps'];
@@ -474,7 +532,7 @@ networks:
   );
   assert.deepEqual(
     sources.sort(),
-    [custom, join(dir, 'data/other'), join(dir, 'data/links')].sort(),
+    [custom, join(dir, 'data/other'), join(dir, 'data/links'), join(dir, 'provider.pem')].sort(),
   );
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
   cookie = undefined;

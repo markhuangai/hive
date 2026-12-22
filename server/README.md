@@ -23,6 +23,8 @@ Run this command on the host with access to the data directory. Keep its output 
 
 Open the UI, enter that code and a password of 12 to 256 bytes, then sign in. A code expires after ten minutes and can establish only one owner. The database retains the owner across restarts. Enter the company and root manager names to create the first board. Existing prototype data is never imported automatically.
 
+For personal Codex on a portal-key installation, [sign in through the browser](../docs/self-hosting.md#authorize-personal-codex). To make an external service available to managed agents, [configure its connection in Settings](../docs/self-hosting.md#connect-an-external-mcp-server).
+
 Create an MCP credential in the UI and store the secret securely. Configure your MCP client for Streamable HTTP at `http://127.0.0.1:4183/mcp` with that bearer token. Use `identity` to check the caller and company. An owner can instead call `company_setup` with `companyName`, `rootManagerName` and a fresh UUID as `operationId`. Reuse that UUID and the same inputs on retry. Read the current revision with `organization_read` before calling `organization_edit`. Refresh after a stale revision. Use `agent_credential_mint` and `agent_credential_revoke` or the agent profile to manage access. Agents can call `identity` and `directory`. Revoking a credential denies the next request, including inside an existing MCP session. The browser session uses a separate cookie.
 
 ## Work with tickets

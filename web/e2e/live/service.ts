@@ -21,10 +21,25 @@ export class LiveService {
   constructor(
     readonly directory: string,
     readonly config?: string,
+    readonly publicOrigin?: string,
   ) {}
 
   private environment: NodeJS.ProcessEnv = {};
-  async start(environment = this.environment) {
+  private raw: Buffer[] | undefined;
+  private quiet = false;
+
+  assertRawLogsExclude(markers: readonly string[]) {
+    if (!this.raw || (!this.quiet && this.raw.length === 0))
+      throw new Error('No raw Hive diagnostics captured');
+    const bytes = Buffer.concat(this.raw);
+    if (markers.some((marker) => bytes.includes(marker)))
+      throw new Error('Sensitive data in raw Hive diagnostics');
+  }
+
+  async start(environment = this.environment, { debug = false, quiet = false } = {}) {
+    if (quiet && !this.url) throw new Error('Quiet startup requires a previously bound URL');
+    this.quiet = quiet;
+    this.raw = debug ? [] : undefined;
     this.environment = environment;
     this.collector = spawn(
       'python3',
@@ -38,6 +53,7 @@ export class LiveService {
       [
         'serve',
         ...(this.config ? ['--config', this.config] : []),
+        ...(this.publicOrigin ? ['--public-origin', this.publicOrigin] : []),
         '--data-dir',
         this.directory,
         '--listen',
@@ -45,14 +61,37 @@ export class LiveService {
       ],
       {
         stdio: ['ignore', 'ignore', 'pipe'],
-        env: { ...process.env, ...environment, HIVE_LOG: 'info' },
+        env: {
+          ...process.env,
+          ...environment,
+          HIVE_LOG: quiet ? 'error' : debug ? 'debug' : 'info',
+        },
       },
     );
     this.serviceProcess = monitorProcess(this.child, 'Hive service');
     if (!this.child.stderr || !this.collector.stdin) throw new Error('Missing diagnostic pipes');
-    const ready = waitForService(this.serviceProcess, this.collectorProcess);
+    if (debug)
+      this.child.stderr.on('data', (chunk: Buffer) => {
+        this.raw?.push(chunk);
+      });
+    const ready = quiet ? null : waitForService(this.serviceProcess, this.collectorProcess);
     this.child.stderr.pipe(this.collector.stdin);
-    this.url = await ready;
+    if (ready) this.url = await ready;
+    else {
+      // At ERROR the server intentionally omits the listening event.
+      await expect
+        .poll(
+          async () => {
+            const reply = await fetch(this.url + '/api/session', {
+              signal: AbortSignal.timeout(1000),
+            }).catch(() => null);
+            await reply?.body?.cancel();
+            return reply?.status;
+          },
+          { timeout: 10000 },
+        )
+        .toBe(200);
+    }
   }
 
   code(seconds = 600) {
@@ -77,6 +116,13 @@ export class LiveService {
         failures,
         'Hive or diagnostic collector did not complete successfully',
       );
+  }
+
+  async allCollectedLogs() {
+    const dir = join(this.directory, 'logs');
+    const files = await capturedLogs(dir, resolve('../scripts/collect-logs.py'));
+    if (!files.length) throw new Error('No collected Hive diagnostics');
+    return (await Promise.all(files.map((file) => readFile(join(dir, file), 'utf8')))).join('');
   }
 
   async logs() {

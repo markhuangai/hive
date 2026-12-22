@@ -72,6 +72,19 @@ for path in alias pipe hard . /etc/passwd ../live; do
 done
 if printf overwritten | hive-session 20000 --write received; then exit 1; fi
 test "$(hive-session 20000 --read received)" = copied
+printf 'test\nfile\n' | hive-session 20000 --bind '~/.ssh/test-key'
+hive-session 20000 bash -euc '
+  test "$(stat -c %a /scratch/20000/home/.ssh)" = 700
+  test "$(stat -c %a /scratch/20000/home/.ssh/test-key)" = 600
+  test "$(wc -l </scratch/20000/home/.ssh/test-key)" = 2
+  ln -s /scratch/20000/home link'
+for path in '~/.bash_profile' '~/.bash_login' '~/.ssh/test-key' link/alias ../home/secret /tmp/secret .git/config '' 'a//b' 'name~' "$(printf 'a/%.0s' {1..512})b"; do
+  rc=0
+  printf duplicate | hive-session 20000 --bind "$path" || rc=$?
+  test "$rc" = 2
+done
+printf selected | hive-session 20000 --bind nested/readme
+test "$(hive-session 20000 --read nested/readme)" = selected
 echo "Session transfers accept only private regular files and fresh destinations"
 DRILL
 profile=$(mktemp)

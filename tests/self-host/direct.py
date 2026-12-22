@@ -77,6 +77,11 @@ class Provider(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if mode == "registry-responses":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": registry.server.token + registry.profile["setup"]}}).encode())
+            return
         if scenario == "locked-rejection":
             started.set()
             release.wait(5)
@@ -169,6 +174,8 @@ class Provider(BaseHTTPRequestHandler):
                 "input_tokens": 4, "output_tokens": 2, "total_tokens": 6,
                 "output_tokens_details": {"reasoning_tokens": 1}}}}]
         events[0]["text"] = "文"
+        if mode.startswith("registry"):
+            events[0]["text"] += registry.server.token + registry.profile["setup"]
         if scenario == "late-error":
             events = [{"type":"content_block_delta", "text":"prior-output" * 900},
                       {"type":"error", "error":{"message":"final stream failure"}}]
@@ -1063,6 +1070,8 @@ def setup(harness):
         assert after["connections"][0]["name"] == "Renamed"
         assert after["connections"][0]["destinationRevision"] == before["connections"][0]["destinationRevision"]
         assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
+    if mode.startswith("registry"):
+        registry.configure(agent)
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
     if mode == "fetch-sequential":
         prompt = json.loads(job["prompt"])
@@ -1071,7 +1080,9 @@ def setup(harness):
     assert job["direct"] and job["budget"] is None and job["price"] is None
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
     worker["Authorization"] = "Bearer " + job["token"]
-    call("/runner/v1/launch", {"attemptId":job["attemptId"], "instanceId":job["instance"]}, runner=worker)
+    launch = call("/runner/v1/launch", {"attemptId":job["attemptId"], "instanceId":job["instance"]}, runner=worker)
+    if mode.startswith("registry"):
+        registry.check(worker, worker_tool, job, launch)
     route = "/v1/messages" if harness == "claude" else "/v1/responses"
     tools = [{"name": "mcp__hive__" + t} for t in job["tools"]] if harness == "claude" else [
         {"name":"mcp__hive","type":"namespace","tools":[{"type":"function","name":t} for t in job["tools"]]}]
@@ -1099,7 +1110,7 @@ def setup(harness):
     return worker, registration, agent, body, route
 
 
-def worker_tool(worker, name, arguments):
+def worker_tool(worker, name, arguments, *, discard=False):
     # Use the worker's actual MCP transport while the inference response is in flight.
     auth = {**headers, **worker, "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json"}
@@ -1115,6 +1126,8 @@ def worker_tool(worker, name, arguments):
                 return
             if session := response.headers.get("mcp-session-id"):
                 auth["mcp-session-id"] = session
+            if discard and method == "tools/call":
+                return {"structuredContent": None}
             if response.headers.get_content_type() == "text/event-stream":
                 for line in response:
                     if line.startswith(b"data:") and line[5:].strip():
@@ -1283,6 +1296,106 @@ with tempfile.TemporaryDirectory() as tmp:
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(leaf, private)
     case = sys.argv[2] if len(sys.argv) > 2 else None
+    if case is None or case == "--registry":
+        from registry_case import Registry
+        selected = "exact.A"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint = f"https://127.0.0.1:{server.server_port}/prefix"
+        previous_agent_tool = None
+        for mode, level in [("registry", "debug"), ("registry-responses", "debug"), ("registry-responses", "error")]:
+            data = root / (mode + level)
+            config = root / (mode + level + ".yaml")
+            config.write_text(f'portal:\n  secret: "{password}"\nlogging:\n  level: {level}\n')
+            calls.clear()
+            registry = Registry(call, previous_agent_tool)
+            with serve(quiet=level == "error") as log:
+                runner, registration, agent, body, route = setup("codex" if mode.endswith("responses") else "claude")
+                previous_agent_tool = (agent, registry.discovered)
+                if mode == "registry-responses":
+                    call(route, body, 400, runner, hidden=(registry.server.token,))
+                else:
+                    assert b"data:" in call(route, body, runner=runner)
+                if mode == "registry":
+                    active = call("/api/runtime")["attempts"][0]
+                    assert active["status"] == "running"
+                    file = registry.read()["secrets"][0]
+                    registry.save("revoke", id=file["id"])
+                    cancelled = call("/api/runtime")["attempts"][0]
+                    assert cancelled["status"] == "cancelling" and cancelled["reason"] == "environment-changed"
+                    call("/runner/v1/prepare", {}, 401, runner)
+                    call("/runner/v1/launch", {"attemptId": active["id"], "instanceId": runner["X-Hive-Instance"]},
+                         401, runner)
+                    registry.save("secret", id=file["id"], kind="file", name="File", value="Yg==")
+                attempt = call("/api/runtime")["attempts"][0]
+            capture = root / ("registry-capture-" + mode + level)
+            collector = Path(__file__).resolve().parents[2] / "scripts" / "collect-logs.py"
+            subprocess.run([sys.executable, collector, capture], input=log.read_bytes(), check=True)
+            registry.verify_diagnostics(attempt, log, capture, os.getenv("HIVE_BUILD_REVISION", "test"), level)
+            if level == "error":
+                continue
+            # Simulate a crash between durable admission and writing the final receipt.
+            with sqlite3.connect(data / "hive.sqlite3") as db:
+                assert db.execute("UPDATE registry_calls SET status='admitted' WHERE status='uncertain'").rowcount == 1
+            with serve():
+                call("/api/sign-in", {"password": password})
+                attempts = call("/api/runtime")["attempts"]
+                assert [c["status"] for c in attempts[0]["externalCalls"]] == ["confirmed", "confirmed", "confirmed", "uncertain"]
+                assert len(attempts) == 1 and attempts[0]["status"] == "uncertain"
+                intent = {"attemptId": attempts[0]["id"], "action": "retry"}
+                call("/api/runtime", dict(intent, operationId=uid()), 409)
+                call("/api/runtime", dict(intent, operationId=uid(), action="resolve",
+                                          note="Checked Search receipt before allowing another attempt."))
+                assert call("/api/runtime")["attempts"][0]["status"] == "resolved"
+                vault = config.with_name("registry.key")
+                saved = vault.read_bytes()
+                assert len(saved) == 32 and vault.stat().st_mode & 0o777 == 0o600
+                vault.rename(vault.with_suffix(".saved"))
+                registry.save("refresh", 409, id=registry.connection)
+                assert not vault.exists()
+                vault.write_bytes(os.urandom(32))
+                vault.chmod(0o600)
+                registry.save("refresh", 409, id=registry.connection)
+                vault.with_suffix(".saved").replace(vault)
+                assert registry.read()["connections"][0]["stale"]
+            backup = root / (mode + "-backup")
+            manifest = cli("backup", "--output", backup)
+            with serve():
+                call("/api/sign-in", {"password": password})
+                file, token = registry.read()["secrets"]
+                registry.save("secret", id=token["id"], kind="string", name="PAT", value=secret())
+                registry.save("revoke", id=token["id"])
+                assert registry.read()["secrets"][1]["revoked"]
+                registry.save("secret", id=file["id"], kind="file", name="File", value="YQ==")
+                registry.save("enable", id=registry.wire, enabled=False)
+            report = root / (mode + "-report")
+            digest = cli("source-report", "--input", backup, "--manifest-sha256", manifest["manifestSha256"],
+                         "--output", report)["reportSha256"]
+            restored = root / (mode + "-restored")
+            restored.mkdir()
+            cli("restore", "--input", backup, "--manifest-sha256", manifest["manifestSha256"], store=restored)
+            with sqlite3.connect(restored / "hive.sqlite3") as db:
+                assert not db.execute("SELECT 1 FROM registry_profiles").fetchall()
+                assert db.execute("SELECT enabled,stale FROM registry_connections").fetchall() == [(0, 1)] * 2
+            original = config.read_text()
+            replacement = secret()
+            config.write_text(original.replace(password, replacement))
+            cli("recover-owner", stdin=replacement, store=restored)
+            cli("reconcile", "--report", report, "--report-sha256", digest, "--source-isolated",
+                "--effects-settled", "--confirm-access", stdin=replacement, store=restored)
+            cli("resume", "--report-sha256", digest, stdin=replacement, store=restored)
+            data = restored
+            with serve():
+                call("/api/sign-in", {"password": replacement})
+                assert all(item["revoked"] for item in registry.read()["secrets"])
+                registry.save("refresh", 409, id=registry.wire)
+            assert registry.server.token.encode() not in (data / "hive.sqlite3").read_bytes()
+        server.shutdown()
+        server.server_close()
+        calls.clear()
+        if case == "--registry":
+            sys.exit(0)
     assert case in (None, "--discovery-preview", "--discovery-405")
     discovery_acceptance(tls, case)
     if case is not None:

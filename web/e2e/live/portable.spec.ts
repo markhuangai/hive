@@ -679,3 +679,40 @@ test('portal writes a portable provider, retains models after failed discovery a
   await page.reload();
   await expect(button('Sign in')).toBeVisible();
 });
+
+test('registry keeps reusable secrets out of reads and resumes a lost save by ID', async ({
+  page,
+  portable: { service },
+}) => {
+  const url = service.url + '/api/registry';
+  const headers = { Origin: service.url };
+  const read = await page.request.get(url);
+  expect(read.status()).toBe(200);
+  const initial = z
+    .object({ revision: z.number(), secrets: z.array(z.unknown()) })
+    .parse(await read.json());
+  expect(initial.secrets).toEqual([]);
+  const operationId = randomUUID();
+  const value = randomUUID();
+  const save = await page.request.post(url, {
+    headers,
+    data: {
+      operationId,
+      expectedRevision: initial.revision,
+      action: 'secret',
+      name: 'Test token',
+      kind: 'string',
+      value,
+    },
+  });
+  expect(save.status()).toBe(200);
+  const receipt = await page.request.get(url + '/operations/' + operationId);
+  expect(receipt.status()).toBe(200);
+  expect(await receipt.json()).toMatchObject({ revision: initial.revision + 1 });
+  const current = await page.request.get(url);
+  expect(await current.json()).toMatchObject({
+    secrets: [{ name: 'Test token', kind: 'string', version: 1 }],
+  });
+  for (const response of [save, receipt, current])
+    expect((await response.text()).includes(value)).toBe(false);
+});

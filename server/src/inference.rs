@@ -440,7 +440,7 @@ impl Exchange {
                     let reason = capture.reason(status.as_u16());
                     runtime_event!(exchange.op,tracing::Level::ERROR,event="provider.use",operationId=%exchange.id,executionAttemptId=%exchange.scope.id,
                         providerStatus=status.as_u16(),protocol=?protocol,retryCount=u8::from(retry),durationMs=sent.elapsed().as_millis() as u64,
-                        reason,responseBody=capture.body(&provider,&upstream),truncated=capture.incomplete,outcome="rejected");
+                        reason,responseBody=if exchange.scope.sensitive() {None} else {capture.body(&provider,&upstream)},truncated=capture.incomplete,outcome="rejected");
                     exchange.record_response(Some(status), reason, sent).await;
                     cancelled.map_or(Ok(()), Err)
                 }).await.map_err(|_| Error("provider-transport"))??;
@@ -819,7 +819,9 @@ impl Stream {
         let Some(host) = &self.request.app.portable else {
             return;
         };
-        let body = if error.is_none()
+        let body = if self.request.scope.sensitive() {
+            None
+        } else if error.is_none()
             || matches!(
                 error,
                 Some(
@@ -831,7 +833,8 @@ impl Stream {
                         | "missing-usage"
                         | "invalid-usage"
                 )
-            ) {
+            )
+        {
             self.capture.body(host, &self.upstream)
         } else {
             None

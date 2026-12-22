@@ -91,6 +91,9 @@ export async function request<T>(
     path !== '/api/runners' &&
     path !== '/api/providers' &&
     path !== '/api/runtime' &&
+    path !== '/api/registry' &&
+    !path.startsWith('/api/registry/operations/') &&
+    !path.startsWith('/api/oauth/') &&
     !path.startsWith('/api/providers/') &&
     !/^\/api\/agents\/[^/]+\/start-mode$/u.test(path);
   if (body && recoveryUnavailable() && path.includes('credential'))
@@ -137,7 +140,10 @@ export async function request<T>(
       credentials: 'same-origin',
       cache: 'no-store',
       signal: AbortSignal.timeout(
-        path === '/api/providers/models' || path === '/api/providers/discover'
+        path === '/api/providers/models' ||
+          path === '/api/providers/discover' ||
+          path === '/api/registry' ||
+          path === '/api/oauth/sign-in'
           ? 25_000
           : path === '/api/providers/pricing'
             ? 20_000

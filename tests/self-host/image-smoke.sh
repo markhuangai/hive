@@ -17,6 +17,10 @@ docker run "${flags[@]}" --entrypoint bash "$image" -euc '
     node --input-type=module -e "await import(\"./src/gateway.ts\")"
   else
     test ! -e src/main.ts
+    test -r installers/catalog.json && test -r installers/debian.sh
+    test -d /var/lib/hive-tools
+    ! command -v git
+    ! command -v gh
     test ! -e /usr/local/bin/hive
     test "$(cat revision)" = "$2"
     node --input-type=module -e "await import(\"./src/attempts.ts\")"
@@ -27,4 +31,5 @@ case "$variant" in
   claude) flags+=(--mount "type=bind,src=${HIVE_TEST_CLAUDE:?verified Claude executable},dst=/usr/local/bin/claude,readonly") ;;
   *) exit 2 ;;
 esac
-docker run "${flags[@]}" --ipc=none --pids-limit 2048 --tmpfs /scratch:rw,exec,nodev,nosuid,mode=0711 --tmpfs /tmp:mode=0700   --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL   --mount "type=bind,src=$PWD/runners/claude/test/native.mjs,dst=/opt/hive/test/native.mjs,readonly"   --entrypoint node "$image" test/native.mjs
+docker run "${flags[@]}" --ipc=none --pids-limit 2048 --tmpfs /scratch:rw,exec,nodev,nosuid,mode=0711 --tmpfs /tmp:mode=0700   --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL   --mount "type=bind,src=$PWD/runners/claude/test/native-turn.mjs,dst=/opt/hive/test/native-turn.mjs,readonly" \
+  --mount "type=bind,src=$PWD/runners/claude/test/native.mjs,dst=/opt/hive/test/native.mjs,readonly"   --entrypoint node "$image" test/native.mjs

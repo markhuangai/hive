@@ -240,7 +240,25 @@ pub async fn reserve(
         if action.kind == "assignment" && tools.contains(&"attachment_publish") {
             tools.push("ticket_progress");
         }
+        let registry = if portable.is_some() {
+            match crate::registry::reserve(&mut pickup, agent_id).await {
+                Ok(pin) => pin,
+                Err(providers::Error("environment-changed" | "invalid-input")) => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         let mut config = json!(binding);
+        if let Some(pin) = &registry {
+            if pin.external {
+                tools.extend(["search_tools", "call_tool"]);
+            }
+            if tools.len() > 64 {
+                return Err(providers::Error("unexpected-tools"));
+            }
+            config["registry"] = json!(pin);
+        }
         if action.kind == "clarification" && choice.mode == start::Mode::Automatic {
             config["automaticClarificationRevision"] = json!(choice.mode_revision);
         }
@@ -431,6 +449,9 @@ pub async fn reserve(
         );
         if binding.budget.is_none() {
             job["direct"] = json!(true);
+        }
+        if let Some(pin) = registry {
+            job["installers"] = json!(pin.installers);
         }
         job["instance"] = json!(worker.instance);
         job["runnerId"] = json!(worker.id);

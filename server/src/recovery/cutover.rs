@@ -292,6 +292,28 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
+        // Never copy a later credential from the source. A changed credential
+        // or tool policy requires a new owner decision on the restored host.
+        if change.kind == "registry.secret" {
+            count += sqlx::query(
+                "UPDATE registry_secrets SET ciphertext=NULL,version=version+1
+                 WHERE id=? AND ciphertext IS NOT NULL",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if change.kind == "registry.connection" {
+            count += sqlx::query(
+                "UPDATE registry_connections SET encrypted=NULL,enabled=0,stale=1
+                 WHERE id=? AND encrypted IS NOT NULL",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if change.kind == "runtime_ticket_block.set" {
             // A later denial is safe to apply. A later unblocking never removes
             // the restored ticket's restriction without fresh owner review.

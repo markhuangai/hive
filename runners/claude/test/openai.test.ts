@@ -722,6 +722,7 @@ test('clarification eligibility follows confirmed events even before transport E
       'unconfirmed',
       'exec_command',
       'ticket_read',
+      'call_tool',
       'disconnect',
       'rate-limit',
     ]) {
