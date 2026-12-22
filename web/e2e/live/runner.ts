@@ -223,11 +223,32 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
     let turns = 0;
     const cert = await readFile(join(path, 'ca.pem'));
     await writeFile(join(worker.path, 'ca.pem'), cert);
+    // Build destinations from the same fixed routes as the direct worker.
+    // Only use the incoming request target as an exact lookup key.
+    const routes = new Map<string, URL>();
+    for (const route of [
+      '/runner/v1/poll',
+      '/runner/mcp',
+      '/runner/v1/launch',
+      '/runner/v1/prepare',
+      '/runner/v1/clarification',
+      '/runner/v1/tool',
+      '/runner/v1/attachments',
+      '/v1/messages',
+      '/v1/responses',
+    ]) {
+      routes.set(route, new URL(route, url));
+    }
     proxy = createTlsServer({ cert, key: await readFile(join(path, 'tls.pem')) }, (req, res) => {
+      const destination = routes.get(req.url ?? '');
+      if (!destination) {
+        res.writeHead(404).end();
+        return;
+      }
       if (req.url === '/runner/v1/clarification') reminders.requested++;
       const probe = req.url === '/v1/responses' && ++turns === probeAtTurn;
       const upstream = request(
-        new URL(req.url ?? '/', url),
+        destination,
         { method: req.method ?? 'POST', headers: req.headers },
         (reply) => {
           res.writeHead(reply.statusCode ?? 502, reply.headers);
@@ -276,6 +297,7 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
     proxy.listen(join(worker.path, 'https.sock'));
     await once(proxy, 'listening');
     await launch(token, harness, name);
+    return join(worker.path, 'https.sock');
   }
   async function launch(token: string, harness: 'claude' | 'codex', directName?: string) {
     const binary =

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempDisposable, writeFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -81,13 +82,24 @@ for (const mode of ['read-only', 'setup', 'external call'] as const) {
       const { id, token } = z
         .object({ id: z.uuid(), token: z.string() })
         .parse(await c.post('runners', { action: 'enroll', name: 'Clarifications' }));
-      await runner.launchDirect(
+      const socketPath = await runner.launchDirect(
         token,
         live.url,
         'Clarifications',
         'codex',
         control ? undefined : external ? 3 : 2,
       );
+      if (control) {
+        // The isolated worker can only reach the direct worker routes.
+        const ca = await readFile(runner.ca);
+        const status = await new Promise<number | undefined>((resolve, reject) => {
+          httpsGet({ socketPath, ca, path: '/api/session' }, (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          }).on('error', reject);
+        });
+        expect(status).toBe(404);
+      }
       await approveNative(page, live, id, c.ids.Maya, 'codex');
       const catalog = z
         .object({ revision: z.number(), configured: z.array(z.object({ id: z.uuid() })) })

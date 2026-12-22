@@ -257,7 +257,13 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
     const { operationId, expectedRevision } = receipt.parse(body);
     if (writes.length === 1)
       return Promise.resolve(Response.json({ code: 'stale-revision' }, { status: 409 }));
-    return Promise.resolve(Response.json({ operationId, revision: expectedRevision + 1 }));
+    // A receipt confirms the write before the portal reloads the catalog.
+    // Publish each snapshot only when the corresponding write arrives.
+    const revision = expectedRevision + 1;
+    const change = z.object({ action: z.string(), enabled: z.boolean().optional() }).parse(body);
+    const enabled = change.action === 'enable' ? change.enabled === true : connection.enabled;
+    catalog = { ...snapshot, revision, connections: [{ ...connection, enabled }] };
+    return Promise.resolve(Response.json({ operationId, revision }));
   });
   await render(<RegistrySettings companyId={companyId} paused={false} />);
   await button('Add connection').click();
@@ -283,21 +289,22 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   catalog = { ...snapshot, revision: 4, connections: [{ ...connection, stale: true }] };
   await button('Refresh registry').click();
   await expect.element(button('Disable tool-1')).toBeDisabled();
-  catalog = { ...snapshot, revision: 5 };
   await button('Retry').click();
   await expect.element(page.getByText('Confirmed revision 5.')).toBeVisible();
   expect(writes[1]).toMatchObject({ action: 'refresh', id: connectionId });
-  catalog = { ...snapshot, revision: 6, connections: [{ ...connection, enabled: false }] };
+  await expect.element(button('Refresh tools')).toBeEnabled();
   await button('Disable connection').click();
   await expect.element(button('Enable connection')).toBeVisible();
   expect(writes[2]).toMatchObject({ action: 'enable', enabled: false });
-  catalog = { ...snapshot, revision: 7 };
+  await button('Enable connection').click();
+  await expect.element(button('Disable connection')).toBeEnabled();
+  expect(writes[3]).toMatchObject({ action: 'enable', enabled: true });
   await button('Disable tool-1').click();
-  await expect.element(button('Disable connection')).toBeVisible();
-  expect(writes[3]).toMatchObject({ action: 'tool', tool: 'tool-1', enabled: false, affected: [] });
+  await expect.element(page.getByText('Confirmed revision 8.')).toBeVisible();
+  expect(writes[4]).toMatchObject({ action: 'tool', tool: 'tool-1', enabled: false, affected: [] });
   await button('Revoke Codex access').click();
   await expect.element(page.getByText('No personal Codex authorizations.')).toBeVisible();
-  expect(writes).toHaveLength(4);
+  expect(writes).toHaveLength(5);
 });
 
 test('reselecting a connection in an unsaved draft preserves excluded tools', async () => {

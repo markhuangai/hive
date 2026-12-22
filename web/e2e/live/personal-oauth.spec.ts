@@ -1,6 +1,6 @@
 import { createServer } from 'node:https';
 import { request as upstreamRequest } from 'node:http';
-import { tlsFixture } from './oauth-tls';
+import { tlsFixture } from './oauth-provider';
 import { test, expect, type Page } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
