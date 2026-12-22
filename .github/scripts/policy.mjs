@@ -121,6 +121,25 @@ export function selectImageArtifact(artifacts, ciRunId, expectedAttempt, repo, s
   return matches[0];
 }
 
+export function candidatePlan(record, reserved, artifacts, imagesAttempt, repo) {
+  if (reserved) {
+    assert.ok(reserved.images, 'Missing reserved image digests');
+    assert.deepEqual(reserved, { ...record, images: reserved.images }, 'Conflicting reservation');
+    const expected = 'tested-images-' + imagesAttempt;
+    if (!artifacts.some((item) => item.name === expected && item.expired !== true)) {
+      return { record: reserved };
+    }
+  }
+  const artifact = selectImageArtifact(
+    artifacts,
+    record.runs.ci[0],
+    imagesAttempt,
+    repo,
+    record.source,
+  );
+  return { record, ciArtifactId: artifact.id, imagesAttempt };
+}
+
 export function latestJobAttempt(jobs, name) {
   const named = jobs.filter((job) => job.name === name);
   if (named.length === 0) throw Error('Missing job ' + name);

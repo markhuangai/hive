@@ -201,3 +201,54 @@ test('require a successful push and matching analyses for the exact source', asy
   assert.equal(policy.latestJobAttempt([first[0], first[1]], 'Matched images'), 1);
   assert.throws(() => policy.latestJobAttempt([], 'Matched images'));
 });
+
+test('only the original candidate can resume from its reservation after archive expiry', () => {
+  const repo = 'markhuangai/hive';
+  const record = {
+    tag: 'v0.1.0-rc.0',
+    source: 'a'.repeat(40),
+    previous: null,
+    baseline: null,
+    runId: '7',
+    runs: { ci: [10, 2], codeql: [11, 1] },
+  };
+  const reserved = {
+    ...record,
+    images: {
+      server: 'sha256:' + '1'.repeat(64),
+      codex: 'sha256:' + '2'.repeat(64),
+      claude: 'sha256:' + '3'.repeat(64),
+    },
+  };
+  const artifact = {
+    id: 42,
+    name: 'tested-images-1',
+    expired: false,
+    workflow_run: {
+      id: 10,
+      head_sha: record.source,
+      head_branch: 'main',
+      head_repository_id: 1,
+      repository_id: 1,
+    },
+  };
+  const plan = (reservation, artifacts) =>
+    policy.candidatePlan(record, reservation, artifacts, 1, repo);
+  assert.equal(plan(null, [artifact]).ciArtifactId, 42);
+  assert.equal(plan(reserved, [artifact]).ciArtifactId, 42);
+  for (const unavailable of [[], [{ ...artifact, expired: true }]]) {
+    assert.throws(() => plan(null, unavailable), /Missing or ambiguous/);
+    assert.deepEqual(plan(reserved, unavailable), { record: reserved });
+    for (const patch of [
+      { runId: '8' },
+      { source: 'b'.repeat(40) },
+      { tag: 'v0.1.0-rc.1' },
+      { runs: { ...record.runs, ci: [10, 3] } },
+      { previous: 'v0.0.9' },
+      { images: undefined },
+    ])
+      assert.throws(() => plan({ ...reserved, ...patch }, unavailable));
+  }
+  assert.throws(() => plan(reserved, [artifact, artifact]), /ambiguous/);
+  assert.throws(() => plan(reserved, [{ ...artifact, workflow_run: {} }]), /Missing or ambiguous/);
+});

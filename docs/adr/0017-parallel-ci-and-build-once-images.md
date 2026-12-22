@@ -23,5 +23,5 @@ Both independent 90% executable-line coverage floors, the source inventory valid
 
 - Each Hive container image is built once per CI run and reused by consumers and trusted `main` release candidates.
 - Partial reruns of failed CI jobs reuse the exact `Matched images` artifact via job outputs and `latestJobAttempt`. If the producer runs again, all three image consumers must succeed on that attempt or a later one. The final gate must be at least as recent as every job it checks.
-- Missing, expired, or tampered artifacts fail loudly instead of silently rebuilding.
+- The release plan passes between jobs as a workflow output. Before reserving a tag, the publisher saves a seven-day copy of the tested images in the release run. An interrupted upload can use that copy only when its digests match the original reservation. If both archives expire, the original run can finish publication by verifying all three reserved digests and image labels in GHCR. It cannot replace a missing image or rebuild it.
 - The `scripts/check-mcp-coverage.mjs` guard fails CI if a newly exposed MCP tool lacks a mapped behavioral test.

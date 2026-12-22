@@ -23,9 +23,7 @@ jobs:
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.select.outputs.tag }}
-      ci-artifact-id: ${{ steps.select.outputs.ci-artifact-id }}
-      plan-artifact: ${{ steps.upload.outputs.artifact-id }}
+      plan: ${{ steps.select.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,19 +37,11 @@ jobs:
       - id: select
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node .github/scripts/release.mjs select "$RUNNER_TEMP/plan.json"
-      - id: upload
-        if: steps.select.outputs.tag
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-plan-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/plan.json
-          retention-days: 7
-          if-no-files-found: error
+        run: node .github/scripts/release.mjs select
 
   publish:
     needs: prepare
-    if: needs.prepare.outputs.tag
+    if: needs.prepare.outputs.plan
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -66,30 +56,46 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          artifact-ids: ${{ needs.prepare.outputs.plan-artifact }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/plan
-      - name: Download verified main CI images
+      - name: Fetch tested images or the original release run’s recovery copy
+        id: download
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_ARTIFACT_ID: ${{ needs.prepare.outputs.ci-artifact-id }}
+          CI_ARTIFACT_ID: ${{ fromJSON(needs.prepare.outputs.plan).ciArtifactId }}
         run: |
-          [[ "$CI_ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          mkdir -p "$RUNNER_TEMP/images"
-          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CI_ARTIFACT_ID/zip" > "$RUNNER_TEMP/tested-images.zip"; then
-            unzip -q -o "$RUNNER_TEMP/tested-images.zip" -d "$RUNNER_TEMP/images"
-            rm "$RUNNER_TEMP/tested-images.zip"
+          mkdir "$RUNNER_TEMP/images"
+          archive="$RUNNER_TEMP/images.zip"
+          fetch_archive() {
+            [[ "$1" =~ ^[0-9]+$ ]] &&
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$archive"
+          }
+          if fetch_archive "$CI_ARTIFACT_ID"; then
+            echo "source=ci" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::CI image archive $CI_ARTIFACT_ID unavailable; release.mjs will recover only if the reserved digests are already verified in GHCR."
-            rm -f "$RUNNER_TEMP/tested-images.zip"
+            recovery_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              --jq '.artifacts[] | select(.expired == false and (.name | test("^recovery-images-[0-9]+$"))) | .id' |
+              sort -rn | sed -n '1p')
+            if ! fetch_archive "$recovery_id"; then
+              echo "::warning::No archive available. All reserved images must already match in GHCR."
+              exit 0
+            fi
+            echo "source=recovery" >> "$GITHUB_OUTPUT"
           fi
-          cp "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/images/plan.json"
+          unzip -q "$archive" -d "$RUNNER_TEMP/images"
+      - name: Retain the tested images before reserving a tag
+        if: steps.download.outputs.source == 'ci'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: recovery-images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
       - run: |
           npm ci --prefix .github/scripts --ignore-scripts
           bash .github/scripts/install-regctl.sh
       - env:
+          ARCHIVE_SOURCE: ${{ steps.download.outputs.source }}
+          RELEASE_PLAN: ${{ needs.prepare.outputs.plan }}
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
