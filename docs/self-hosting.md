@@ -89,7 +89,7 @@ A managed attempt uses `search_tools` with an empty query to page through permit
 
 If a write loses its reply, the agent can check the receipt in the same attempt by repeating the exact call with the same operation ID. Hive returns the status without resending it. Hive directs the agent to use its own read access to verify what happened. For example, fetch the branch and look up an existing pull request before pushing or creating another one. If the result is unclear, the agent should report that on the ticket and avoid repeating the write. A manager needs their own access to investigate.
 
-**Run history** keeps the original receipt even if a later lookup confirms the effect. A saved ticket response stands. A new message can start another turn with a warning about earlier calls that lacked a confirmed response. This guidance cannot prevent a duplicate command issued through a CLI or a new operation ID. Interrupted attempts with no committed ticket action still follow [the recovery procedure](#recover-to-an-empty-volume).
+**Run history** keeps the original receipt even if a later lookup confirms the effect. A saved ticket response stands. A new message can start another turn with a warning about earlier calls that lacked a confirmed response. This guidance cannot prevent a duplicate command issued through a CLI or a new operation ID. If the attempt was interrupted before committing a ticket action, follow the [interrupted work steps](#interrupted-work) in Run history.
 
 ### Set up an agent environment
 
@@ -103,7 +103,7 @@ The first attempt that selects an installer downloads and verifies its packages 
 
 The optional setup script runs in Bash before CLI launch in a fresh workspace and home. Standard input is empty. Hive removes the private script file before starting the CLI. Files created by setup remain available for that attempt. Shell exports stay in setup. Hive stops local processes and removes temporary files afterward.
 
-A nonzero exit or timeout during setup stops the attempt. Before retrying, check whether the script made remote changes and use **Record resolution** in Run history. A later CLI failure after successful setup does not by itself require this step. Write setup scripts so repeating them is safe. Local cleanup cannot undo remote changes.
+Setup fails if the script exits with an error, times out, or is interrupted by cancellation or runner shutdown. Before retrying, check whether the script made remote changes and use **Record resolution** in Run history. Cancelling before setup starts or after it succeeds does not by itself require this step. Neither does a later CLI failure. Write setup scripts so repeating them is safe. Local cleanup cannot undo remote changes.
 
 ### Test a portable provider
 
@@ -184,6 +184,8 @@ These steps apply to an installation created with the two-service Compose file. 
    ```
 
    If the command stops with `pending-local-pairing`, start the source server with its original worker directory to finish pairing, then stop it and retry the report.
+
+   Check `externalCalls` against the upstream service even for completed attempts. The target restores history as of the backup. Keep the source report for later receipts and verify those effects before confirming `--effects-settled`. Use a newer backup if the target needs the later history and warnings.
 
    Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the private `key-backup/` directory separately. Transfer the trusted digests independently.
 
@@ -520,9 +522,13 @@ For Claude Code export `HIVE_CLAUDE_BINARY` and `HIVE_CLAUDE_SHA256` from the ve
 
 **Incomplete usage** means at least one portable request has no confirmed usage receipt. This can appear while a response is streaming. If it remains after completion, check charges with your provider. A committed action stays committed. Retrying solely to recover counts can repeat work. A portable agent can check `remainingTurns` in a scoped `ticket_read` or `ticket_progress` response. This snapshot counts admitted requests, including a response still streaming. The limit applies to the entire attempt. Claude Code may use an additional turn to summarize a page fetched with `WebFetch` or to perform a provider-hosted search with `WebSearch`. Search requires support from the configured provider. If a gateway asks the client to perform the hosted search, Hive reports search as unavailable to Claude and logs `client-web-search`. No search runs on the client.
 
-**Interrupted work.** Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
+### Interrupted work
 
-**Verification.** With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
+Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
+
+### Verify the worker connection
+
+With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
 
 ## Provider diagnostics
 

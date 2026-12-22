@@ -1343,7 +1343,7 @@ with tempfile.TemporaryDirectory() as tmp:
             with serve():
                 call("/api/sign-in", {"password": password})
                 attempts = call("/api/runtime")["attempts"]
-                assert [c["status"] for c in attempts[0]["externalCalls"]] == ["confirmed", "confirmed", "confirmed", "uncertain"]
+                assert [c["status"] for c in attempts[0]["externalCalls"]] == ["confirmed"] * 4 + ["uncertain"]
                 assert len(attempts) == 1 and attempts[0]["status"] == "uncertain"
                 intent = {"attemptId": attempts[0]["id"], "action": "retry"}
                 call("/api/runtime", dict(intent, operationId=uid()), 409)
@@ -1395,7 +1395,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 call("/api/sign-in", {"password": replacement})
                 assert all(item["revoked"] for item in registry.read()["secrets"])
                 registry.save("refresh", 409, id=registry.wire)
-            assert registry.server.token.encode() not in (data / "hive.sqlite3").read_bytes()
+            database = (data / "hive.sqlite3").read_bytes()
+            assert registry.server.token.encode() not in database and registry.server.tenant.encode() not in database
         server.shutdown()
         server.server_close()
         calls.clear()

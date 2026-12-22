@@ -314,6 +314,7 @@ async fn supervise(mut args: impl Iterator<Item = String>) -> io::Result<ExitCod
         .any(|line| line == "restricted");
     eprintln!("ready");
     let mut count = 0;
+    let mut stopping = false;
     let outcome = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -325,11 +326,14 @@ async fn supervise(mut args: impl Iterator<Item = String>) -> io::Result<ExitCod
                 });
             }
             Err(error) => break Err(error),
+            // A stop can wake us after the child has already exited. Only
+            // report interruption if the child is still running on recheck.
+            Ok(None) if stopping => break Ok(ExitCode::from(2)),
             Ok(None) => {}
         }
         tokio::select! {
-            _ = stop.recv() => break Ok(ExitCode::from(2)),
-            _ = interrupt.recv() => break Ok(ExitCode::from(2)),
+            _ = stop.recv() => stopping = true,
+            _ = interrupt.recv() => stopping = true,
             _ = sleep(Duration::from_millis(25)) => {}
         }
     };

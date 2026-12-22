@@ -13,6 +13,43 @@ import { join, resolve } from 'node:path';
 import { LiveService } from './service';
 import { fixtureMcpReply } from './mcp-response';
 
+test('an upgraded portal session survives sign-out and a fresh sign-in without Codex', async ({
+  page,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'hive-cookie-'));
+  const path = join(home.path, 'config.yaml');
+  const password = randomUUID();
+  await writeFile(path, JSON.stringify({ portal: { secret: password } }), { mode: 0o600 });
+  const hive = new LiveService(home.path, path);
+  try {
+    await hive.start();
+    await page.goto(hive.url);
+    const signIn = async () => {
+      await page.getByLabel('Password', { exact: true }).fill(password);
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await expect(page.getByLabel('Company name')).toBeVisible();
+    };
+    await signIn();
+    const context = page.context();
+    const sessions = async () => (await context.cookies()).filter((c) => c.name === 'hive.sid');
+    const [session] = await sessions();
+    if (!session) throw new Error('Missing portal session');
+    // Keep the real server session and reproduce its pre-upgrade cookie path.
+    await context.clearCookies();
+    await context.addCookies([{ ...session, path: '/' }]);
+    await page.reload();
+    await expect(page.getByLabel('Company name')).toBeVisible();
+    await page.getByText('Account', { exact: true }).click();
+    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await signIn();
+    await page.reload();
+    await expect(page.getByLabel('Company name')).toBeVisible();
+    expect((await sessions()).map((c) => c.path)).toEqual(['/api']);
+  } finally {
+    await hive.stop();
+  }
+});
+
 test('personal Codex discovers owner OAuth on the portal-key server', async ({ request, page }) => {
   await using home = await mkdtempDisposable(join(tmpdir(), 'hive-oauth-'));
   const dir = join(home.path, 'config');

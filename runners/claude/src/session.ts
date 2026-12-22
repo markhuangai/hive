@@ -227,6 +227,7 @@ export async function runSetup(
   script: string,
   bindings: Record<string, string>,
   signal: AbortSignal,
+  recheck?: () => Promise<void>,
 ) {
   signal.throwIfAborted();
   // Keep commands that read stdin from consuming the rest of the script.
@@ -235,6 +236,8 @@ export async function runSetup(
   await writeFile(path, script, { mode: 0o400, flag: 'wx' });
   try {
     await chown(path, session.uid, session.uid);
+    signal.throwIfAborted();
+    if (recheck) await recheck();
     signal.throwIfAborted();
     await runChild(
       session,
@@ -428,10 +431,12 @@ async function runChild(
     session.reapedCount += Number(receipt[1]);
     if (code === 78) throw new RunFailure('isolation-unavailable');
     if (code !== 0 && code !== 2) throw new RunFailure('unconfirmed-cleanup');
+    // The supervisor records Bash's exit before reaping descendants. A stop
+    // during reaping must preserve that result, including a successful exit.
+    const failed = code !== 0 || invalid;
+    if (setup && failed) throw new RunFailure('setup-failed');
     signal.throwIfAborted();
-    if (code !== 0 || invalid || (!setup && (fragment.trim() || !completed))) {
-      throw new RunFailure(setup ? 'setup-failed' : 'cli-failed');
-    }
+    if (!setup && (failed || fragment.trim() || !completed)) throw new RunFailure('cli-failed');
   } finally {
     signal.removeEventListener('abort', stop);
   }

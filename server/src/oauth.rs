@@ -202,10 +202,7 @@ fn protect(mut response: Response) -> Response {
     );
     // Pre-upgrade cookies span loopback ports. Retire the old root cookie
     // before redirecting to the listener. New cookies are limited to /api.
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_static("hive.sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
-    );
+    api::retire_root_cookie(&mut response);
     response
 }
 

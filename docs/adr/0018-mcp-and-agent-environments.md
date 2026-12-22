@@ -39,7 +39,7 @@ Reuse verified, pinned [installer artifacts](../../installers/README.md) across 
 ## Risk
 
 - A previously reviewed tool can acquire different behavior. Disable additions, changed definitions and returning tools until reviewed. Recheck grants at dispatch.
-- A second invocation or CLI command could repeat a remote effect. Hive deduplicates an operation ID and suppresses automatic retries. Agents must check remote state before repeating work. A failed setup script requires resolution before retry because local cleanup cannot undo its remote writes.
+- A second invocation or CLI command could repeat a remote effect. Hive deduplicates an operation ID and suppresses automatic retries. Agents must check remote state before repeating work. A failed setup script requires resolution before retry because local cleanup cannot undo its remote writes. Stopping a running script counts as a setup failure, even when the owner requested cancellation.
 - Every runner the owner authorizes for an agent, including future approvals, can receive its bindings. A GitHub token can authorize a push even when the corresponding MCP tool is blocked. Limit credentials upstream, rotate exposed values and [omit sensitive provider responses](0016-provider-diagnostics.md) from logs.
 - Restoring a snapshot could reinstate withdrawn privileges. A recovery pause clears profiles and OAuth grants, disables connections, marks catalogs stale and leaves admitted calls uncertain. Review later changes and rebuild access explicitly.
 

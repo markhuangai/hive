@@ -14,6 +14,32 @@ for uid in 20000 20001; do
   mkdir -m 700 "/scratch/$uid"/{work,home,config,cache,tmp}
   chown "$uid:$uid" "/scratch/$uid"/*
 done
+# Stop the supervisor until Bash has exited. Even if the cancellation
+# arrives before the next status check, a successful script stays successful.
+wait_for_process_state() {
+  local pid=$1 expected=$2 state attempt
+  for attempt in {1..200}; do
+    read -r _ _ state _ < "/proc/$pid/stat" || return 1
+    if [[ $state == "$expected" ]]; then return 0; fi
+    sleep 0.005
+  done
+  return 1
+}
+hive-session 20000 bash -c 'echo $$ > setup.pid; until [[ -e finish ]]; do sleep 0.005; done; exit 0' &
+supervisor=$!
+for attempt in {1..200}; do
+  if [[ -s /scratch/20000/work/setup.pid ]]; then break; fi
+  sleep 0.005
+done
+read -r script < /scratch/20000/work/setup.pid
+kill -STOP "$supervisor"
+wait_for_process_state "$supervisor" T
+: > /scratch/20000/work/finish
+wait_for_process_state "$script" Z
+kill -TERM "$supervisor"
+kill -CONT "$supervisor"
+wait "$supervisor"
+echo "Late cancellation preserved the successful setup exit status"
 for uid in 20000 20001; do
   other=$((40001-uid))
   hive-session "$other" bash -c 'echo $$ > "/scratch/$1/work/live"; exec -a public-marker sleep 30' bash "$other" &

@@ -70,6 +70,8 @@ class Search(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             result = {"content": [{"type": "text", "text": s.receipt}]}
+            if s.echo_tenant:
+                result["structuredContent"] = {"tenant": int(self.headers["X-Tenant"])}
         else:
             self.send_error(400)
             return
@@ -101,6 +103,7 @@ class Registry:
         self.call = call
         s = self.server = ThreadingHTTPServer(("127.0.0.1", 0), Search)
         s.token, s.receipt = secrets.token_hex(), uid()
+        s.tenant, s.echo_tenant = str(10**15 + secrets.randbelow(10**15)), False
         s.calls, s.fail, s.drop = [], False, False
         s.ping, s.pong = False, threading.Event()
         s.reconnect, s.pending = False, {}
@@ -112,11 +115,11 @@ class Registry:
         threading.Thread(target=s.serve_forever, daemon=True).start()
 
     def read(self):
-        return self.call("/api/registry", hidden=(self.server.token,))
+        return self.call("/api/registry", hidden=(self.server.token, self.server.tenant))
 
     def save(self, action, status=200, **fields):
         return self.call("/api/registry", dict(operationId=uid(), expectedRevision=self.read()["revision"],
-                         action=action, **fields), status, hidden=(self.server.token,))
+                         action=action, **fields), status, hidden=(self.server.token, self.server.tenant))
 
     def sign_out_during_discovery(self, password):
         s = self.server
@@ -156,6 +159,11 @@ class Registry:
         self.save("test", 409, name="Echo", url=url, credential={
             "kind": "headers", "headers": {"authorization": "Bearer " + s.token}})
         s.tools[0]["description"] = original
+        headers = {"kind": "headers", "headers": {"X-Test-Key": s.token, "X-Tenant": s.tenant}}
+        properties = s.tools[0]["inputSchema"]["properties"]
+        properties["tenant"] = {"type": "integer", "default": int(s.tenant)}
+        assert self.save("test", 409, name="Numeric echo", url=url, credential=headers)["code"] == "credential-echo"
+        del properties["tenant"]
         self.save("test", name="Search", url=url, credential={"kind": "headers", "headers": {"X-Test-Key": s.token}})
         s.ping = True
         self.save("test", name="Ping", url=url, credential={"kind": "bearer", "token": s.token})
@@ -172,7 +180,7 @@ class Registry:
         assert len(connection["tools"]) == 80 and all(t["enabled"] for t in connection["tools"])
         self.save("tool", id=self.connection, tool="lookup2", enabled=False, affected=[])
         # A second grant with a duplicate tool name stays available during a failed refresh.
-        self.save("connection", name="Wire", url=url, credential={"kind": "headers", "headers": {"X-Test-Key": s.token, "X-Tenant": "me"}})
+        self.save("connection", name="Wire", url=url, credential=headers)
         wire = self.read()["connections"][1]
         self.wire = wire["id"]
         self.file_marker = uid()
@@ -262,6 +270,14 @@ class Registry:
         assert worker_tool(worker, "call_tool", echoed)["status"] == "confirmed"
         assert len(s.calls) == 3
         s.receipt = original
+        s.echo_tenant = True
+        numeric = dict(request, toolId=duplicate["id"], operationId=uid())
+        withheld = worker_tool(worker, "call_tool", numeric)
+        assert withheld["status"] == "confirmed" and withheld["result"] is None
+        assert withheld["reason"] == "credential-echo" and s.tenant not in json.dumps(withheld)
+        assert worker_tool(worker, "call_tool", numeric) == {"operationId": numeric["operationId"], "status": "confirmed"}
+        assert len(s.calls) == 4
+        s.echo_tenant = False
         # Resume page two via Last-Event-ID, first unchanged and then with
         # an extension-only change to lookup3 that the typed SDK drops.
         s.reconnect = True
@@ -300,7 +316,7 @@ class Registry:
         self.save("tool", 409, id=self.connection, tool="lookup0", enabled=True, affected=[])
         self.save("tool", id=self.connection, tool="lookup0", enabled=True, affected=[self.profile["agentId"]])
         denied(operationId=uid())
-        assert len(s.calls) == 3
+        assert len(s.calls) == 4
         remaining = worker_tool(worker, "search_tools", {"query": "lookup4"})["tools"][0]
         # Replacing an account at the same URL must not upgrade a running attempt.
         s.tools[0]["description"] = "lookup"
@@ -314,12 +330,12 @@ class Registry:
         op = uid()
         assert invoke(toolId=remaining["id"], operationId=op)["status"] == "uncertain"
         assert invoke(toolId=remaining["id"], operationId=op)["status"] == "uncertain"
-        assert len(s.calls) == 4
+        assert len(s.calls) == 5
         self.server.shutdown()
         self.server.server_close()
 
     def verify_diagnostics(self, attempt, log, capture, build, level):
-        markers = [self.server.token, self.profile["setup"], self.argument, self.server.receipt,
+        markers = [self.server.token, self.server.tenant, self.profile["setup"], self.argument, self.server.receipt,
                    self.file_marker, base64.b64encode(self.value).decode()]
         for artifact in [log, *capture.glob("service.jsonl*")]:
             text = artifact.read_text()
@@ -330,8 +346,8 @@ class Registry:
             assert any(e["event"] == "provider.use" and e.get("providerStatus") == 400 for e in events)
             return
         records = [e for e in events if e["event"] == "registry.call"]
-        assert len(records) == len(attempt["externalCalls"]) == 4
-        reasons = ["response-received", "response-received", "credential-echo", "response-unconfirmed"]
+        assert len(records) == len(attempt["externalCalls"]) == 5
+        reasons = ["response-received", "response-received", "credential-echo", "credential-echo", "response-unconfirmed"]
         for event, call, reason in zip(records, attempt["externalCalls"], reasons):
             assert event["executionAttemptId"] == attempt["id"]
             assert event["buildRevision"] == build and event["parentOperationId"] == self.parent

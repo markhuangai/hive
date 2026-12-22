@@ -131,7 +131,10 @@ impl ConnectionSession {
             Value::Object(map) => map
                 .iter()
                 .any(|(key, item)| contains(key) || self.contains_secret(item)),
-            _ => false,
+            // A peer can parse a credential as a JSON scalar before echoing it.
+            Value::Number(_) | Value::Bool(_) | Value::Null => {
+                self.secrets.contains(&value.to_string())
+            }
         }
     }
 }

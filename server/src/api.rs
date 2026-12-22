@@ -223,6 +223,13 @@ pub fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(8192))
 }
 
+pub(crate) fn retire_root_cookie(response: &mut Response) {
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("hive.sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+    );
+}
+
 pub async fn renew_session(
     State(state): State<AppState>,
     Extension(operation): Extension<Operation>,
@@ -430,6 +437,14 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
         session_failure = cause;
         response
     };
+    // An old root cookie can shadow the current /api session after an upgrade.
+    // Append the deletion after the session layer issues, renews or clears its cookie.
+    if state.portable.is_some()
+        && route.starts_with("/api/")
+        && response.headers().contains_key(header::SET_COOKIE)
+    {
+        retire_root_cookie(&mut response);
+    }
     if route == "/api/sign-in"
         && response.status().is_server_error()
         && response.extensions().get::<Outcome>().is_none()

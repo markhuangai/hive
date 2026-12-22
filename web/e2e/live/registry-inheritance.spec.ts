@@ -218,9 +218,16 @@ test('a lost publish response permits verification with existing access and warn
   expect(await worker.poll()).toBeNull();
   await c.post('tickets/NS-2/messages', { body: 'Please finish this.' });
   const second = await worker.launch(agentId);
-  await second.reply();
+  await second.escalate();
+  const { clarifications } = z
+    .object({ clarifications: z.tuple([z.object({ ownerThreadTicketKey: z.string() })]) })
+    .parse(await get('tickets/NS-2'));
   await enable(c.ids.Maya);
   const unrelated = await worker.launch(c.ids.Maya);
+  await c.post('tickets/' + clarifications[0].ownerThreadTicketKey + '/messages', {
+    body: 'Use the verified result.',
+  });
+  const linked = await worker.launch(agentId);
   expect(search.calls.map((c) => c.name)).toEqual(['publish', 'lookup']);
   for (const receipt of [lost, replay]) {
     expect(receipt).toMatchObject({
@@ -237,6 +244,10 @@ test('a lost publish response permits verification with existing access and warn
   expect(second.instructions).toContain('earlier external call');
   expect(second.instructions).not.toContain(operation);
   expect(unrelated.instructions).not.toContain('earlier external call');
+  expect(linked.instructions).toContain('linkedOwnerReply ticket_direction');
+  expect(linked.instructions).toContain('earlier external call');
+  expect(linked.instructions).toContain('before pushing');
+  expect(linked.instructions).not.toContain(operation);
   await live.stop();
   const report = join(home.path, 'report.json');
   execFileSync(
@@ -265,75 +276,87 @@ test('a lost publish response permits verification with existing access and warn
   ).toBe(false);
 });
 
-test('a failed setup needs owner resolution before retry, a later CLI failure does not', async ({
-  page,
-  request,
-}) => {
-  await using home = await mkdtempDisposable(join(tmpdir(), 'retry-'));
-  await using fixture = await site(page, request, home.path);
-  const { c, save, worker, enable, get, url } = fixture;
-  const agentId = c.ids.Rowan;
-  const setup = (script: string) =>
-    save({
-      action: 'profile',
-      profile: { agentId, installers: [], setup: script, bindings: [], connections: [] },
+for (const outcome of ['failed', 'interrupted']) {
+  test(`${outcome} setup needs owner resolution before retry, a later CLI failure does not`, async ({
+    page,
+    request,
+  }) => {
+    await using home = await mkdtempDisposable(join(tmpdir(), 'retry-'));
+    await using fixture = await site(page, request, home.path);
+    const { c, save, worker, enable, get, url } = fixture;
+    const agentId = c.ids.Rowan;
+    const setup = (script: string) =>
+      save({
+        action: 'profile',
+        profile: { agentId, installers: [], setup: script, bindings: [], connections: [] },
+      });
+    const latest = async () =>
+      z
+        .object({
+          attempts: z.array(
+            z.object({
+              id: z.uuid(),
+              status: z.string(),
+              reason: z.string(),
+              canRetry: z.boolean(),
+            }),
+          ),
+        })
+        .parse(await get('runtime')).attempts[0];
+
+    const script = outcome === 'interrupted' ? 'sleep 300' : 'exit 42';
+    await setup(script);
+    await enable(agentId);
+    const first = await worker.launch(agentId);
+    if (outcome === 'interrupted') {
+      await c.post('runtime', { action: 'cancel', attemptId: first.attemptId });
+      expect(await latest()).toMatchObject({ status: 'cancelling' });
+    }
+    await first.fail(script, 'setup-failed');
+    const retry = {
+      action: 'retry',
+      attemptId: first.attemptId,
+      expectedGeneration: first.generation,
+    };
+    const operationId = randomUUID();
+    const rejected = await page.request.post(url + '/api/runtime', {
+      headers: { Origin: url, 'x-operation-id': operationId },
+      data: { ...retry, operationId },
     });
-  const latest = async () =>
-    z
-      .object({
-        attempts: z.array(
-          z.object({ id: z.uuid(), status: z.string(), reason: z.string(), canRetry: z.boolean() }),
-        ),
-      })
-      .parse(await get('runtime')).attempts[0];
+    expect(rejected.status()).toBe(409);
+    expect(await rejected.json()).toMatchObject({ code: 'invalid-transition' });
+    expect(await latest()).toEqual({
+      id: first.attemptId,
+      status: 'uncertain',
+      reason: 'setup-failed',
+      canRetry: false,
+    });
 
-  await setup('exit 42');
-  await enable(agentId);
-  const first = await worker.launch(agentId);
-  await first.fail('exit 42', 'setup-failed');
-  const retry = {
-    action: 'retry',
-    attemptId: first.attemptId,
-    expectedGeneration: first.generation,
-  };
-  const operationId = randomUUID();
-  const rejected = await page.request.post(url + '/api/runtime', {
-    headers: { Origin: url, 'x-operation-id': operationId },
-    data: { ...retry, operationId },
+    await c.post('runtime', { ...retry, action: 'resolve', note: 'Checked the setup effects.' });
+    expect(await latest()).toMatchObject({ status: 'resolved', canRetry: true });
+    await setup('true');
+    await c.post('runtime', retry);
+    const second = await worker.launch(agentId);
+    expect(second.claimId).toBe(first.claimId);
+    expect(second.generation).toBe(first.generation + 1);
+    await second.fail('true', 'cli-failed');
+    expect(await latest()).toEqual({
+      id: second.attemptId,
+      status: 'failed',
+      reason: 'cli-failed',
+      canRetry: true,
+    });
+    await c.post('runtime', {
+      action: 'retry',
+      attemptId: second.attemptId,
+      expectedGeneration: second.generation,
+    });
+    const third = await worker.launch(agentId);
+    expect(third.claimId).toBe(first.claimId);
+    expect(third.generation).toBe(second.generation + 1);
+    await third.reply();
   });
-  expect(rejected.status()).toBe(409);
-  expect(await rejected.json()).toMatchObject({ code: 'invalid-transition' });
-  expect(await latest()).toEqual({
-    id: first.attemptId,
-    status: 'uncertain',
-    reason: 'setup-failed',
-    canRetry: false,
-  });
-
-  await c.post('runtime', { ...retry, action: 'resolve', note: 'Checked the setup effects.' });
-  expect(await latest()).toMatchObject({ status: 'resolved', canRetry: true });
-  await setup('true');
-  await c.post('runtime', retry);
-  const second = await worker.launch(agentId);
-  expect(second.claimId).toBe(first.claimId);
-  expect(second.generation).toBe(first.generation + 1);
-  await second.fail('true', 'cli-failed');
-  expect(await latest()).toEqual({
-    id: second.attemptId,
-    status: 'failed',
-    reason: 'cli-failed',
-    canRetry: true,
-  });
-  await c.post('runtime', {
-    action: 'retry',
-    attemptId: second.attemptId,
-    expectedGeneration: second.generation,
-  });
-  const third = await worker.launch(agentId);
-  expect(third.claimId).toBe(first.claimId);
-  expect(third.generation).toBe(second.generation + 1);
-  await third.reply();
-});
+}
 
 // Drive Hive through the direct worker protocol. Two occupied slots let us try
 // one agent's still-live tool ID from the other agent's authenticated session.
@@ -472,6 +495,21 @@ function directWorker(wire: APIRequestContext, url: string, name: string, token:
           toolId,
           arguments: { query: 'quarterly figure' },
         }),
+      async escalate() {
+        expect(
+          await tool('ticket_clarify', {
+            ticketKey,
+            operationId: randomUUID(),
+            expectedAttemptId: task.claimId,
+            routeKind: 'escalation',
+            blocking: true,
+            question: 'Which version should we use?',
+          }),
+        ).toMatchObject({
+          result: { structuredContent: { attemptFinished: true } },
+        });
+        await finish('success');
+      },
       async reply() {
         expect(
           await tool('ticket_message_append', {

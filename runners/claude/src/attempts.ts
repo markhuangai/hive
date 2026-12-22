@@ -83,7 +83,6 @@ export function attempts(socket: string, capacity: number) {
     let result: Result;
     let session: Session | undefined;
     let quarantine: string | undefined;
-    let inSetup = false;
     try {
       if (input.harness) {
         quarantine = 'scratch-unverified';
@@ -121,13 +120,10 @@ export function attempts(socket: string, capacity: number) {
         : undefined;
       await prepareSession(session, tools, files, environment, signal);
       if (setup && recheck) {
-        await recheck();
         const setupStarted = performance.now();
         log('info', 'runner.setup', { outcome: 'started' }, input);
         try {
-          inSetup = true;
-          await runSetup(session, setup, environment, signal);
-          inSetup = false;
+          await runSetup(session, setup, environment, signal, recheck);
         } finally {
           log(
             'info',
@@ -223,25 +219,17 @@ export function attempts(socket: string, capacity: number) {
         bridge.close();
       }
     } catch (error) {
-      if (
-        error instanceof RunFailure &&
-        ['unconfirmed-cleanup', 'isolation-unavailable'].includes(error.message)
-      )
-        quarantine = error.message;
+      const failure = error instanceof RunFailure ? error.message : 'runner-error';
+      if (['unconfirmed-cleanup', 'isolation-unavailable'].includes(failure)) quarantine = failure;
       const reason =
         !quarantine &&
+        failure !== 'setup-failed' &&
         signal.aborted &&
         typeof signal.reason === 'string' &&
         ['cancelled', 'timeout', 'runner-stopping', 'mcp-unavailable'].includes(signal.reason)
           ? signal.reason
-          : error instanceof RunFailure
-            ? error.message
-            : 'runner-error';
-      // A script can make a remote change and then hang before the CLI starts.
-      result = {
-        kind: 'failure',
-        reason: inSetup && reason === 'timeout' ? 'setup-failed' : reason,
-      };
+          : failure;
+      result = { kind: 'failure', reason };
     }
     clearTimeout(timer);
     const sdkVersion = adapterVersion(input);

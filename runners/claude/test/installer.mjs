@@ -135,6 +135,7 @@ await once(peer, 'listening');
 // Exercise the actual poll loop, heartbeat, installation barrier and per-attempt cleanup.
 // A late revocation is returned by the final, post-setup check. No provider is contacted.
 async function workerRound(scenarios, level = 'debug') {
+  const writesBefore = setupWrites;
   const id = randomUUID();
   const identity = randomBytes(32).toString('base64url');
   writeFileSync('/tmp/identity', identity, { mode: 0o600 });
@@ -161,11 +162,25 @@ async function workerRound(scenarios, level = 'debug') {
       if (body.active.length && !existsSync(git)) duringInstall++;
       const task = pending.shift();
       if (task) issued.push(task);
+      // Let Bash finish successfully while this poll is open. Its background
+      // child receives TERM only after the supervisor has saved the exit status.
+      const work = '/scratch/20000/work/';
+      const cleanup = issued.find(
+        (s) => s.scenario === 'cleanup' && body.active.includes(s.attemptId),
+      );
+      if (cleanup && existsSync(work + 'child-ready') && !existsSync(work + 'finish')) {
+        writeFileSync(work + 'finish', '');
+        while (!existsSync(work + 'reaping')) await delay(10, undefined, { signal });
+      }
       const cancel = issued.filter(
         (s) =>
           body.active.includes(s.attemptId) &&
           (s.scenario === 'waiting' ||
-            (s.scenario === 'cancel' && existsSync('/scratch/20000/work/started'))),
+            (s.scenario === 'staging' && s.checks === 1) ||
+            (s.scenario === 'interrupted' && setupWrites > writesBefore) ||
+            (s === cleanup && existsSync(work + 'reaping')) ||
+            (s.scenario === 'afterSetup' && s.checks === 2) ||
+            (s.scenario === 'cancel' && existsSync(work + 'started'))),
       );
       return json(res, 200, {
         runnerId: id,
@@ -226,6 +241,11 @@ async function workerRound(scenarios, level = 'debug') {
           'touch started',
           {
             timeout: 'gh api -X POST /setup-effect && sleep 300',
+            interrupted: 'gh api -X POST /setup-effect && sleep 300',
+            cleanup: `
+              (trap ': > reaping' TERM; touch child-ready; while :; do sleep 0.05; done) &
+              until test -e finish; do sleep 0.01; done
+            `,
             cancel: 'sleep 300',
             // A command reading stdin must never consume the remaining script.
             failed: 'read -r ignored || true\nexit 42',
@@ -235,7 +255,16 @@ async function workerRound(scenarios, level = 'debug') {
     }
     if (req.url === '/runner/v1/prepare') {
       assert.deepEqual(body, {});
-      return json(res, ++current.checks === 1 ? 200 : 403, { ok: current.checks === 1 });
+      current.checks++;
+      if (current.scenario === 'staging') {
+        // Stop after the file is ready but before the shell is admitted.
+        assert.ok(existsSync('/scratch/20000/tmp/setup.bash'));
+        assert.ok(!existsSync('/scratch/20000/work/started'));
+        return;
+      }
+      // Hold the post-setup admission until the next poll cancels the attempt.
+      if (current.scenario === 'afterSetup' && current.checks === 2) return;
+      return json(res, current.checks === 1 ? 200 : 403, { ok: current.checks === 1 });
     }
     assert.equal(req.url, '/runner/mcp');
     if (req.method !== 'POST') return res.writeHead(405).end();
@@ -278,15 +307,22 @@ async function workerRound(scenarios, level = 'debug') {
     for (const record of issued) {
       const expected = {
         waiting: 'cancelled',
+        staging: 'cancelled',
         failed: 'setup-failed',
         timeout: 'setup-failed',
         revoked: 'prepare-denied',
-        cancel: 'cancelled',
+        interrupted: 'setup-failed',
+        cancel: 'setup-failed',
+        cleanup: 'cancelled',
+        afterSetup: 'cancelled',
         corrupt: 'installer-integrity-failed',
       };
-      if (record.scenario === 'timeout') assert.equal(setupWrites, 1);
+      if (['timeout', 'interrupted'].includes(record.scenario))
+        assert.equal(setupWrites, writesBefore + 1);
       assert.equal(reports.get(record.attemptId), expected[record.scenario], record.scenario);
-      if (record.scenario === 'failed') assert.equal(record.checks, 1);
+      if (expected[record.scenario] === 'setup-failed') assert.equal(record.checks, 1);
+      if (['staging', 'cleanup'].includes(record.scenario)) assert.equal(record.checks, 1);
+      if (record.scenario === 'afterSetup') assert.equal(record.checks, 2);
     }
     if (hold) assert.ok(duringInstall > 2, 'poll loop must stay active during a long install');
   } finally {
@@ -382,7 +418,10 @@ try {
   hold = harness === 'codex' ? 16000 : 4000;
   await workerRound(['revoked', 'waiting', 'failed']);
   hold = 0;
+  await workerRound(['cleanup']);
+  await workerRound(['staging']);
   await workerRound(['timeout']);
+  await workerRound(['interrupted', 'afterSetup']);
   const tools = await installTools(request, signal);
   assert.deepEqual(downloads, ['git', 'gh']);
   execFileSync(git, ['init', '--quiet', '--bare', '--initial-branch=main', remote], {
