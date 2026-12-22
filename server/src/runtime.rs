@@ -80,6 +80,7 @@ struct Summary {
     cost_usd: Option<f64>,
     price: Option<Json<Value>>,
     provider_exchanges: Json<Vec<Value>>,
+    external_calls: Json<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +173,7 @@ pub async fn read(
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
+         (SELECT json_group_array(json_object('operationId',operation_id,'connectionId',connection_id,'status',status,'durationMs',duration_ms) ORDER BY rowid) FROM registry_calls WHERE attempt_id=r.id) external_calls,
          (SELECT json_group_array(json(CASE WHEN e.kind='provider.usage' THEN e.detail->'$.response'
                                              ELSE e.detail END) ORDER BY e.id)
           FROM runtime_events e WHERE e.attempt_id=r.id AND
@@ -427,6 +429,7 @@ struct AttemptConfig {
     #[serde(default)]
     environment: Vec<providers::EnvironmentRef>,
     automatic_clarification_revision: Option<i64>,
+    registry: Option<crate::registry::Pin>,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -446,6 +449,12 @@ pub struct Scope {
     pub generation: i64,
 }
 impl Scope {
+    pub fn registry(&self) -> Option<&crate::registry::Pin> {
+        self.config.registry.as_ref()
+    }
+    pub fn sensitive(&self) -> bool {
+        self.registry().is_some() || !self.config.environment.is_empty()
+    }
     pub fn request_config(&self) -> (&Binding, &[String]) {
         (&self.config.binding, &self.config.tools)
     }
@@ -805,6 +814,17 @@ async fn admit(
             }
         }
     }
+    let mut launch_data = json!({"ok":true,"environment":bindings});
+    if launch && let Some(pin) = s.registry() {
+        launch_data = pin
+            .launch(
+                app.portable.as_deref().ok_or(StatusCode::FORBIDDEN)?,
+                &mut tx,
+                &s.agent_id,
+            )
+            .await
+            .map_err(|e| e.status())?;
+    }
     if launch {
         sqlx::query("UPDATE runtime_attempts SET status='running',reason='launched',runner_instance=? WHERE id=?")
             .bind(&input.instance_id).bind(&s.id).execute(&mut *tx).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -851,11 +871,7 @@ async fn admit(
         destinationRevision=s.config.binding.destination_revision,attempt=number,admitted=true,
         scope=if payload["context"]["privateOwner"].is_null(){"organization"}else{"private"},
         grant=true,outcome="authorized",committed=true);
-    Ok(Body(if launch {
-        json!({"ok":true,"environment":bindings})
-    } else {
-        payload
-    }))
+    Ok(Body(if launch { launch_data } else { payload }))
 }
 pub(crate) async fn authenticate(
     State(app): State<AppState>,
@@ -1135,7 +1151,14 @@ async fn admit_follow_up(app: &AppState, s: &Scope, op: &Operation) -> Result<Bo
     s.check(&mut tx).await?;
     let mode = crate::tickets::start::get_mode(&mut tx, &s.agent_id).await?;
     let runner = s.runner_id.as_deref().ok_or(Error("attempt-fenced"))?;
-    if mode.mode != crate::tickets::start::Mode::Automatic
+    if s.registry().is_some_and(|p| p.setup)
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM registry_calls WHERE attempt_id=?)",
+        )
+        .bind(&s.id)
+        .fetch_one(&mut *tx)
+        .await?
+        || mode.mode != crate::tickets::start::Mode::Automatic
         || s.config.automatic_clarification_revision != Some(mode.revision)
         || providers::environment_refs(&mut tx, &s.agent_id, runner).await? != s.config.environment
         || !sqlx::query_scalar::<_, bool>(
@@ -1178,6 +1201,23 @@ async fn admit_follow_up(app: &AppState, s: &Scope, op: &Operation) -> Result<Bo
     Ok(Body(json!({"ok":eligible})))
 }
 
+async fn prepare(
+    State(app): State<AppState>,
+    Extension(s): Extension<Scope>,
+) -> std::result::Result<Body<Value>, StatusCode> {
+    let mut tx = app
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    s.check(&mut tx).await.map_err(|e| e.status())?;
+    s.registry()
+        .ok_or(StatusCode::FORBIDDEN)?
+        .check(&mut tx, &s.agent_id)
+        .await
+        .map_err(|e| e.status())?;
+    Ok(Body(json!({"ok":true})))
+}
 pub fn callbacks(
     app: &AppState,
     config: Option<rmcp::transport::streamable_http_server::StreamableHttpServerConfig>,
@@ -1186,12 +1226,13 @@ pub fn callbacks(
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
     let pool = app.pool.clone();
+    let portable = app.portable.clone();
     let remote = config.is_some();
     let mcp = StreamableHttpService::new(
         move || {
             Ok(mcp::Identity {
                 pool: pool.clone(),
-                portable: None,
+                portable: portable.clone(),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -1212,7 +1253,7 @@ pub fn callbacks(
         .merge(crate::tool_policy::attempt_routes())
         .merge(crate::attachments::attempt_routes());
     let routes = if app.portable.is_some() {
-        routes
+        routes.route("/v1/prepare", post(prepare))
     } else {
         routes.route(
             "/v1/relay",
@@ -1425,6 +1466,7 @@ pub async fn finish(
                     | "usage-unconfirmed"
                     | "invalid-usage"
                     | "tool-unconfirmed"
+                    | "setup-failed"
                     | "unconfirmed-cleanup"
             ) {
                 ("uncertain", result.reason.as_str())
@@ -1440,6 +1482,19 @@ pub async fn finish(
         }
         _ if tool.is_some() => ("completed", "tool-committed"),
         _ => ("uncertain", "invalid-runner-response"),
+    };
+    let (state, reason) = if tool.is_none()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM registry_calls
+         WHERE attempt_id=? AND status IN ('admitted','uncertain'))",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        ("uncertain", "external-call-unconfirmed")
+    } else {
+        (state, reason)
     };
     let receipt = sqlx::query_as(
         "UPDATE runtime_attempts SET status=?,reason=?,token_digest=NULL,sequence=? WHERE id=?

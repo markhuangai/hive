@@ -1,3 +1,4 @@
+import { nativeTurn } from './native-turn.mjs';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -39,73 +40,7 @@ const server = createServer(async (req, res) => {
   const first = !isWireFixture && !JSON.stringify(json).includes('hive-check-output');
   if (!first && !isWireFixture) completed.add(json.model);
   const command = 'printf done > result; echo hive-check-output';
-  const id = 'rsp_' + randomUUID();
-  const call = 'call_' + randomUUID();
-  const usage = { input_tokens: 15, output_tokens: 8, total_tokens: 23 };
-  res.writeHead(200, { 'content-type': 'text/event-stream' });
-  const event = (type, data = {}) =>
-    res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...data }) + '\n\n');
-  if (claude) {
-    event('message_start', {
-      message: {
-        id,
-        type: 'message',
-        role: 'assistant',
-        model: json.model,
-        content: [],
-        stop_reason: null,
-        stop_sequence: null,
-        usage: { input_tokens: 15, output_tokens: 0 },
-      },
-    });
-    event('content_block_start', {
-      index: 0,
-      content_block: first
-        ? { type: 'tool_use', name: 'Bash', id: call, input: {} }
-        : { type: 'text', text: '' },
-    });
-    event('content_block_delta', {
-      index: 0,
-      delta: first
-        ? {
-            type: 'input_json_delta',
-            partial_json: JSON.stringify({ command }),
-          }
-        : { type: 'text_delta', text: 'OK' },
-    });
-    event('content_block_stop', { index: 0 });
-    event('message_delta', {
-      delta: {
-        stop_reason: first ? 'tool_use' : 'end_turn',
-        stop_sequence: null,
-      },
-      usage: { output_tokens: 8 },
-    });
-    event('message_stop');
-  } else {
-    const item = first
-      ? {
-          id: 'fc_' + id,
-          type: 'function_call',
-          name: 'exec_command',
-          arguments: JSON.stringify({ cmd: command }),
-          call_id: call,
-        }
-      : {
-          type: 'message',
-          id: 'msg_' + id,
-          role: 'assistant',
-          content: [{ type: 'output_text', text: 'OK' }],
-        };
-    event('response.created', {
-      response: { id, status: 'in_progress', output: [] },
-    });
-    event('response.output_item.done', { output_index: 0, item });
-    event('response.completed', {
-      response: { id, status: 'completed', output: [item], usage },
-    });
-  }
-  res.end();
+  nativeTurn(res, json, claude, first ? command : undefined);
 });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');

@@ -62,6 +62,16 @@ const Runtime = z.object({
       actionKind: z.string(),
       status: RunStatus,
       reason: z.string(),
+      externalCalls: z
+        .array(
+          z.object({
+            operationId: z.uuid(),
+            connectionId: z.uuid(),
+            status: z.enum(['admitted', 'confirmed', 'uncertain', 'denied']),
+            durationMs: z.int().nonnegative().nullable(),
+          }),
+        )
+        .optional(),
       providerExchanges: z
         .array(
           z.object({
@@ -320,6 +330,14 @@ export function RunHistory(props: Props) {
               }
             >
               {run.reason && <p className="muted-note">{explain(run.reason)}</p>}
+              {run.externalCalls?.map((call) => (
+                <p className="muted-note" key={call.operationId}>
+                  External MCP · {call.status}
+                  {call.durationMs !== null && ' · ' + String(call.durationMs) + ' ms'}{' '}
+                  <code>Connection {call.connectionId}</code>{' '}
+                  <code>Operation {call.operationId}</code>
+                </p>
+              ))}
               {run.providerExchanges?.map((exchange, index) => (
                 <p className="muted-note" key={exchange.requestId + '-' + String(index)}>
                   {exchange.reason === 'turn-limit'

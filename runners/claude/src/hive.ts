@@ -41,7 +41,7 @@ export async function decision(
   socket: string,
   job: Start,
   signal: AbortSignal,
-  action: 'launch' | 'authorize' | 'clarification',
+  action: 'launch' | 'authorize' | 'clarification' | 'prepare',
   followUp?: boolean,
 ) {
   let failure = action + '-denied';
@@ -53,14 +53,19 @@ export async function decision(
       'POST',
       '/v1/' + action,
       Buffer.from(
-        JSON.stringify({
-          attemptId: job.attemptId,
-          instanceId: job.instance ?? instanceId,
-          followUp,
-        }),
+        JSON.stringify(
+          action === 'prepare'
+            ? {}
+            : {
+                attemptId: job.attemptId,
+                instanceId: job.instance ?? instanceId,
+                followUp,
+              },
+        ),
       ),
     );
-    if (response.statusCode === 200) return await parse(response);
+    if (response.statusCode === 200)
+      return await parse(response, action === 'launch' ? 3 * 1024 * 1024 : undefined);
     response.destroy();
   } catch {
     failure = action + '-unconfirmed';

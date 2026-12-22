@@ -1649,7 +1649,7 @@ pub async fn catalog(
     result
 }
 
-fn safe_variable(name: &str) -> bool {
+pub(crate) fn safe_variable(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name

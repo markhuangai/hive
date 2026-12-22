@@ -52,3 +52,4 @@ services:
     volumes:
       - ./data/workers:/run/workers:ro
       - ./data/cli:/usr/local/share/hive-cli
+      - ./data/tools:/var/lib/hive-tools

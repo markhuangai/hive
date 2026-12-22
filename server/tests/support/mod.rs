@@ -21,9 +21,9 @@ pub struct Service {
 }
 
 impl Service {
-    pub async fn start() -> Self {
+    pub fn unstarted() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let mut service = Self {
+        Self {
             child: None,
             collector: None,
             client: reqwest::Client::builder()
@@ -33,7 +33,10 @@ impl Service {
             base: String::new(),
             logs: Vec::new(),
             directory,
-        };
+        }
+    }
+    pub async fn start() -> Self {
+        let mut service = Self::unstarted();
         service.restart().await;
         service
     }
@@ -72,6 +75,14 @@ impl Service {
         env: &std::collections::HashMap<String, String>,
         public_origin: Option<&str>,
     ) {
+        self.restart_configured(env, public_origin, None).await;
+    }
+    pub async fn restart_configured(
+        &mut self,
+        env: &std::collections::HashMap<String, String>,
+        public_origin: Option<&str>,
+        config: Option<&std::path::Path>,
+    ) {
         self.stop();
         let log = self
             .directory
@@ -81,6 +92,9 @@ impl Service {
         let listen = self.base.strip_prefix("http://").unwrap_or("127.0.0.1:0");
         let mut server = Command::new(env!("CARGO_BIN_EXE_hive"));
         server.arg("serve");
+        if let Some(config) = config {
+            server.arg("--config").arg(config);
+        }
         if let Some(origin) = public_origin {
             server.args(["--public-origin", origin]);
         }

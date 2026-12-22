@@ -34,7 +34,7 @@ For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kern
 4. In **Settings**, enter a provider URL, protocol and key. Choose **Load models** to preview the connection before saving, then select the exact IDs agents may use. You can save without loading models. See [Test a portable provider](#test-a-portable-provider) for URL construction and troubleshooting.
 5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. A valid binding save enables scheduling unless you explicitly turn it off. Choose Automatic or Manual. For the root manager, authorize an enrolled runner in **Tool permissions**. When you create a team manager or SME, Hive preselects the eligible runners. Clear any you want to exclude, then confirm the remaining selection once. **Set spending limits upstream.** A fresh instance cannot start any native work until the owner authorizes the runtime. A missing model, changed key or changed destination can disable work until reviewed.
 
-Hive claims only empty root-owned server directories. It drops privileges to the configured UID and GID before loading settings. The operator owns the company database in `data/company/`, YAML in `data/config/` and pairing identity and socket in `data/workers/`. Keep the runner’s verified, root-owned CLI cache in `data/cli/` separate. Preserve all four directories between starts. Use positive decimal IDs below 4294967295 and outside the worker range 20000–20255. Rootless and remapped Docker can translate IDs. Verify actual host ownership with `stat -c '%u:%g %a %n' data/{company,config,workers}` before adding real data.
+Hive claims only empty root-owned server directories. It drops privileges to the configured UID and GID before loading settings. The operator owns the company database in `data/company/`, YAML in `data/config/` and pairing identity and socket in `data/workers/`. Keep the runner’s verified, root-owned CLI cache in `data/cli/` separate. Preserve all four directories between starts. The separate `data/tools/` cache holds verified agent installers and can be repopulated. Use positive decimal IDs below 4294967295 and outside the worker range 20000–20255. Rootless and remapped Docker can translate IDs. Verify actual host ownership with `stat -c '%u:%g %a %n' data/{company,config,workers}` before adding real data.
 
 Older Compose files that pass neither ID retain 10001:10001 with a newer image. If using this template with those directories, set **both** IDs to 10001 first. An image upgrade alone does not transfer ownership. To change accounts, use a stopped [backup and restore](#move-a-portable-company) with a matching build that supports both owners. Never start an old company with an empty replacement configuration directory.
 
@@ -53,6 +53,57 @@ If a save is unconfirmed, keep the tab open. Check the configuration directory p
 The runner downloads Claude Code 2.1.347 and verifies the signed manifest on first start. It rechecks the cached binary without downloading on restart. Check **Settings** for Local Claude to come online after server health passes. Keep the worker directory across restarts. If pairing is lost, revoke **Local Claude**, choose **Replace local pairing** and restart the worker. Inspect `docker compose logs --no-log-prefix hive-runner` for isolation and verification failures. For `claude-download-failed`, check network access and availability of the pinned release. For `claude-integrity-failed`, check the signed files and cache permissions. A damaged cache requires a clean CLI directory. Preserve the worker link and company data. Review [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance).
 
 For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. The supplied private Compose publication serves the local installation only. To keep the local worker and add remote runners, append `--public-origin https://hive.example.org` to the server command, keeping `--container` and substituting your HTTPS origin. Use a TLS reverse proxy preserving the Host header for `/runner/`, `/v1/messages` and `/v1/responses`. With a public origin Hive sets secure cookies, so use HTTPS for portal access too. Keep the default SSH setup for a local worker alone. MCP and API clients retain separate bearer credentials.
+
+### Authorize personal Codex
+
+Use the current Compose installation with a portal password. In **Settings → Personal Codex access**, copy the Hive MCP URL. For the default local installation add this entry to your Codex configuration, usually `~/.codex/config.toml`.
+
+```toml
+[mcp_servers.hive]
+url = "http://localhost:4183/mcp"
+```
+
+Run `codex mcp login hive`. In the browser, check that you started this login, verify the Hive address and local return address, enter the portal password and choose **Authorize Codex**. Run `identity` through the connection to check the company. To withdraw this authorization use **Revoke Codex access** in Settings.
+
+This grants administrative access through Hive owner tools, including permission to manage agents and approve runners. External MCP tools remain available only to managed attempts. Existing bearer clients can continue to use their own credentials.
+
+HTTP is a local exception for loopback access, including the default loopback Compose publication. Use the same host spelling throughout login. Remote access requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
+
+### Connect an external MCP server
+
+In **Settings → MCP connections**, choose **Add connection** and enter a name and the Streamable HTTP endpoint as reached from the **server**. For example, `http://search:8080/mcp` requires a service named `search` on a network Hive can reach. Use a direct endpoint without embedded credentials, a query string, a fragment or redirects. Use HTTPS whenever possible. Explicit HTTP sends credentials, arguments and results in plaintext.
+
+| Authentication | What to configure |
+| --- | --- |
+| Bearer token | Paste the token value without a `Bearer ` prefix. HTTP and HTTPS are supported. |
+| Custom headers | Enter each distinct header and value, for example `X-API-Key`. Use HTTP only on a trusted network. Hive reserves protocol and routing headers. |
+| Browser OAuth | Use an HTTPS service. Leave client fields empty if registration is advertised. Otherwise register the exact **OAuth callback URL** displayed by Hive, such as `https://hive.example.org/oauth/callback`, and enter the issued client ID. Choose **Review destinations**, check the issuer and token URL against the service’s documentation, then select **Approve these OAuth destinations** before entering an optional client secret. Choose **Sign in**, allow the popup and approve the requested scopes. Agents share that external account. |
+| OAuth client credentials | Supply the HTTPS MCP URL, HTTPS token URL, client ID, client secret and any required space-separated scopes. |
+
+1. Choose **Test connection** to preview the catalog, then **Save connection**. First discovery enables all tools. No agent receives the connection until you assign it. Disable any unsuitable tools before assigning agents.
+2. Open an agent’s **Agent environment**, select the connection, clear any additional tools to exclude and choose **Save environment**. Globally blocked tools stay grey. Hover, focus or tap the lock to see **Globally disabled**. A saved exclusion survives global changes.
+3. Use **Refresh tools** after a server change. Unchanged tools keep their settings. New, changed and returning tools start disabled. Before enabling one, review which connected agents will inherit it on their next attempt. If the preview becomes stale, refresh the registry and check it again. Editing the destination requires fresh credentials and tool review.
+4. If any page fails, calls and searches pause for that connection. The last complete list remains visible. Check the URL, credentials, service health, catalog size and tool input schemas, then choose **Retry**. Hive validates schemas during discovery. Unsupported regular expressions such as look-around prevent publication of the entire catalog. Discovery allows 20 seconds, up to 4,096 tools and 4 MiB of definitions. For a lost save response choose **Check operation** before submitting again. Hive retains the operation ID and expected revision in the tab without retaining the secret form.
+
+A managed attempt uses `search_tools` with an empty query to page through permitted tools, or a search term to narrow them. It passes the returned ID and arguments to `call_tool`. Those two tools count toward the 64 direct tools alongside the normal Hive tools. Hive keeps external credentials on the server. If a service echoes a credential, Hive rejects the catalog or withholds the call result. A confirmed call may still have taken effect. Inspect the service and rotate the exposed credential before retrying.
+
+If a write loses its reply, the agent can check the receipt in the same attempt by repeating the exact call with the same operation ID. Hive returns the status without resending it. Hive directs the agent to use its own read access to verify what happened. For example, fetch the branch and look up an existing pull request before pushing or creating another one. If the result is unclear, the agent should report that on the ticket and avoid repeating the write. A manager needs their own access to investigate.
+
+**Run history** keeps the original receipt even if a later lookup confirms the effect. A saved ticket response stands. A new message can start another turn with a warning about earlier calls that lacked a confirmed response. This guidance cannot prevent a duplicate command issued through a CLI or a new operation ID. If the attempt was interrupted before committing a ticket action, follow the [interrupted work steps](#interrupted-work) in Run history.
+
+### Set up an agent environment
+
+Under **Settings → Environment secrets**, add a named string or upload a file. Hive encrypts the value and displays metadata after saving. In **Agent environment** select **Add binding**, choose the secret and enter an environment variable or a file path. Use a relative path for the workspace or `~/` for the temporary home. Keep secret values out of the setup script, which is visible in the profile and stored with the company.
+
+For GitHub, select **GitHub CLI** and bind a fine-grained personal access token as `GH_TOKEN`. Git is included. Use HTTPS repository URLs. Set the commit author in setup if needed. See [token permissions, Git configuration and installer troubleshooting](../installers/README.md). A separately granted token can authorize an action blocked through MCP.
+
+Every runner you authorize for this agent, now or later, can receive its bindings. Enrollment alone grants nothing. Setup and the CLI can read them and use the network. To withdraw access, revoke the binding or runner, review active work and rotate any delivered credential at its source.
+
+The first attempt that selects an installer downloads and verifies its packages on that worker. Allow download time in the attempt limit. Only verified tools are reused. Separate workers need a dedicated cache mounted at `/var/lib/hive-tools` as described in the [installer guide](../installers/README.md#what-persists).
+
+The optional setup script runs in Bash before CLI launch in a fresh workspace and home. Standard input is empty. Hive removes the private script file before starting the CLI. Files created by setup remain available for that attempt. Shell exports stay in setup. Hive stops local processes and removes temporary files afterward.
+
+Setup fails if the script exits with an error, times out, or is interrupted by cancellation or runner shutdown. Before retrying, check whether the script made remote changes and use **Record resolution** in Run history. Cancelling before setup starts or after it succeeds does not by itself require this step. Neither does a later CLI failure. Write setup scripts so repeating them is safe. Local cleanup cannot undo remote changes.
 
 ### Test a portable provider
 
@@ -98,26 +149,33 @@ Optionally create the [private configuration](#private-server-and-claude-worker)
 
 ### Move a portable company
 
+**Upgrading from schema 12.** Drain work and keep a stopped backup with the original image pair and configuration. Upgrade the server and workers together and add the `./data/tools:/var/lib/hive-tools` worker mount from [Compose](../docker-compose.yml). Startup applies [schema 13](../server/migrations/0013_agent_registry.sql) for the registry and [schema 14](../server/migrations/0014_oauth.sql) for OAuth. Existing agents start without registry grants or setup. To roll back, restore the prior backup with its matching version in isolation. Never open upgraded state with an older binary.
+
+**Protect the registry key.** Hive creates `registry.key` beside `config.yaml` when it first needs encryption. The SQLite snapshot excludes both files. Protect the matching key separately from the database as carefully as the provider configuration. Use a private regular file owned by the server account with mode 0600. A missing or mismatched key blocks decryption. Restore the original file from protected storage. A new key cannot unlock old values. The copy commands below assume the default configuration directory and a matching operator account. For a custom directory or account, adjust both file copies and preserve ownership.
+
 For backup and recovery, pin the actual installed image digests from one complete release in a private copy of the deployment file on both hosts. Replace the two image references with `ghcr.io/markhuangai/hive-server@sha256:…` and `ghcr.io/markhuangai/hive-runner@sha256:…` using the server and Claude digests respectively. Set the shared `pull_policy` to `never` once those images are cached. The static file ignores `HIVE_RELEASE`.
 
 Copying only `config.yaml` starts a new company. To keep an existing company, use the same matched release on both hosts. Use the original Compose project on the source and a fresh project, empty data directory and new worker directories on the target. Keep the source stopped once you take its final report. Never run both companies at once.
 
 These steps apply to an installation created with the two-service Compose file. A standalone portable database has no local runner registration. Keep running it with standalone `hive serve --config` and separately enrolled runners. If startup reports `standalone-store-requires-standalone-server`, return to that setup.
 
-1. On the source, finish active work and stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash, the default mount paths and the operator's Linux account. Confirm the actual IDs before backup. For a source owned by 10001, retain its original IDs and use `sudo cp -p data/config/config.yaml archive/config.yaml` followed by `sudo chown 10001:10001 archive` in place of the copy below.
+1. On the source, finish active work. Save a private record of the agent setup, bindings, grants and exclusions you will need to review. Stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash, the default mount paths and the operator's Linux account. Confirm the actual IDs before backup. For a source owned by 10001, retain its original IDs. Run the configuration file checks and copies as that owner or with sudo, then run `sudo chown 10001:10001 archive`. Protect the key copy independently from the archive.
 
    ```bash
    set -eo pipefail
    umask 077
    docker compose -f docker-compose.yml stop hive-runner hive-server
-   mkdir -m 700 archive
+   mkdir -m 700 archive key-backup
    cp -p data/config/config.yaml archive/config.yaml
+   if test -f data/config/registry.key; then
+     cp -p data/config/registry.key key-backup/registry.key
+   fi
    source_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
      -v "$PWD/archive:/snapshots" hive-server --config /etc/hive/config.yaml)
    "${source_hive[@]}" backup --output /snapshots/company
    ```
 
-2. Record the printed `manifestSha256` separately. With the source still isolated, export the report and retain its `reportSha256` separately too. The report pauses the source and invalidates access. For a previous snapshot use its original YAML for the target and the current YAML for the source.
+2. Record the printed `manifestSha256` separately. With the source still isolated, prepare to export the report and retain its `reportSha256` separately too. The report pauses the source and invalidates access. For a previous snapshot use its original YAML and matching registry key for the target and the current files for the source. A recovery pause clears agent environment profiles and OAuth grants on the paused installation, disables connections, marks catalogs stale and marks admitted external calls uncertain.
 
    ```bash
    read -r -p 'Manifest SHA-256 ' manifest
@@ -127,9 +185,11 @@ These steps apply to an installation created with the two-service Compose file. 
 
    If the command stops with `pending-local-pairing`, start the source server with its original worker directory to finish pairing, then stop it and retry the report.
 
-   Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the trusted digests independently.
+   Check `externalCalls` against the upstream service even for completed attempts. The target restores history as of the backup. Keep the source report for later receipts and verify those effects before confirming `--effects-settled`. Use a newer backup if the target needs the later history and warnings.
 
-3. In a new target directory place `docker-compose.yml` and the transferred `archive/`. Use the same pinned image pair and a unique project name. Configure both target IDs for the new account before restore. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Keep the archive directory private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+   Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the private `key-backup/` directory separately. Transfer the trusted digests independently.
+
+3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Configure both target IDs for the new account before restore. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
 
    ```bash
    set -eo pipefail
@@ -137,6 +197,9 @@ These steps apply to an installation created with the two-service Compose file. 
    export COMPOSE_PROJECT_NAME=hive-recovered
    mkdir -m 700 data data/config data/company
    cp -p archive/config.yaml data/config/config.yaml
+   if test -f key-backup/registry.key; then
+     cp -p key-backup/registry.key data/config/registry.key
+   fi
    chmod 600 data/config/config.yaml
    "${EDITOR:-vi}" data/config/config.yaml
    target_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
@@ -159,7 +222,9 @@ These steps apply to an installation created with the two-service Compose file. 
    docker compose -f docker-compose.yml up -d --wait hive-server
    ```
 
-5. Sign in through the target SSH tunnel. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `docker compose -f docker-compose.yml up -d hive-runner` in the same target project. Reissue any needed agent, MCP and additional runner credentials. Review provider access and enable automation explicitly. Keep the source offline.
+5. Sign in through the target SSH tunnel. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `docker compose -f docker-compose.yml up -d hive-runner` in the same target project. Reissue any needed agent, MCP and additional runner credentials. Keep the source offline.
+
+6. Before enabling automation, reconcile external calls and later permission changes. Hive revokes restored secrets that changed after the snapshot. If a connection’s credentials or tool permissions changed, edit the restored connection to supply fresh credentials and review its disabled tools. Rotate withdrawn credentials at the upstream service. Repeat personal Codex login and external OAuth sign-in as needed. Review credentials and destinations, retry discovery, check each tool and explicitly re-enable reviewed connections. Recreate agent grants, exclusions, secret bindings, installers and setup. Review runner approvals and provider access before allowing new work.
 
 If a provider save is interrupted, restart with the original directory. Hive cancels an unpublished edit or completes a published edit once. A third version blocks settlement. Restore the matching old or new file before restarting. Collect each service's JSON logs separately with [the collector](../scripts/collect-logs.py). Share only sanitized diagnostics. See [the design decision](adr/0015-portable-host.md).
 
@@ -351,7 +416,7 @@ Hive stages and syncs the report before committing the pause. If `source-paused-
 "${hive_source[@]}" run --rm -T --no-deps --entrypoint cat -v "$archive:/snapshots:ro" hive "/snapshots/$report"
 ```
 
-The report lists changes after the snapshot, attempt and claim IDs, receipts, provider events, key versions, grants and destination approvals. If attempts remain uncertain, start only the paused source core, sign in and record the outcome of each attempt after checking its effects. Stop the core and produce a new report with a fresh filename. Use the newest trusted digest.
+The report lists changes after the snapshot, attempt and claim IDs, receipts, provider events, key versions, grants and destination approvals. Each `externalCalls` entry contains the operation ID, attempt ID, connection ID and status, in that order. Check uncertain calls even for completed attempts against the ticket and remote service before confirming `--effects-settled`. If attempts remain uncertain, start only the paused source core, sign in and record the outcome of each attempt after checking its effects. Stop the core and produce a new report with a fresh filename. Use the newest trusted digest.
 
 2. Select an unused Compose project and build the matching release. Use a fresh service credential for the replacement. When enabling the runner, keep the original recovery key and verify its public fingerprint against the trusted record. For a core-only recovery skip the four runner setup commands between the array definition and the build.
 
@@ -457,9 +522,13 @@ For Claude Code export `HIVE_CLAUDE_BINARY` and `HIVE_CLAUDE_SHA256` from the ve
 
 **Incomplete usage** means at least one portable request has no confirmed usage receipt. This can appear while a response is streaming. If it remains after completion, check charges with your provider. A committed action stays committed. Retrying solely to recover counts can repeat work. A portable agent can check `remainingTurns` in a scoped `ticket_read` or `ticket_progress` response. This snapshot counts admitted requests, including a response still streaming. The limit applies to the entire attempt. Claude Code may use an additional turn to summarize a page fetched with `WebFetch` or to perform a provider-hosted search with `WebSearch`. Search requires support from the configured provider. If a gateway asks the client to perform the hosted search, Hive reports search as unavailable to Claude and logs `client-web-search`. No search runs on the client.
 
-**Interrupted work.** Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
+### Interrupted work
 
-**Verification.** With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
+Workers poll Hive under a 15-second lease. A lost heartbeat, revocation or backend restart invalidates prior assignments. Hive keeps committed ticket changes. For an uncertain attempt, compare **Run history** with provider records and external effects. Enter a reconciliation note and choose **Record resolution**. Select **Retry work** only when another attempt is safe. A reconnect alone cannot retry uncertain work. [Source pause and recovery](#recover-to-an-empty-volume) invalidate worker credentials. Enroll fresh identities only on the active installation after resume.
+
+### Verify the worker connection
+
+With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuilt release binary, run [the Docker drill](../tests/self-host/remote-smoke.sh) with `bash tests/self-host/remote-smoke.sh`. On an Ubuntu 24.04 x86-64 host with current signed archive indexes, run `bash tests/self-host/two-host-smoke.sh` for [two disposable Linux guests](../tests/self-host/two-host-smoke.sh). This uses software emulation, temporary guest disks and an ephemeral test certificate. Both drills test a real file handoff, a lost response after commit, a refused provider send after revocation and an explicit retry with direct-manager approval. They use synthetic credentials and a controlled HTTPS provider.
 
 ## Provider diagnostics
 
@@ -471,7 +540,7 @@ docker compose logs --no-log-prefix --no-color hive-server | jq -R 'fromjson? | 
 
 For a legacy installation match the trace to `requestId` in the relay log. Check the destination, status, retry count and `responseBody`. A gateway can map Messages to a route that rejects function tools with reasoning. Configure a route that supports both and verify with a tool request before retrying work. Check for an existing committed action first. A greeting can end a turn while Root keeps the conversation slot.
 
-The portable server logs errors at ERROR. Successful response bodies require `logging.level: debug` or trace. The first 8 KiB can include model output, proposed tool arguments or echoed user data, even at ERROR when a stream fails. `truncated` marks a partial capture. Access Docker logs only on a trusted host. Use [the collector](../scripts/collect-logs.py) for exports. It removes raw bodies before writing files. The default Compose file rotates five 10 MiB files per service. Set `HIVE_LOG_MAX_SIZE` and `HIVE_LOG_MAX_FILES` before recreating containers to adjust retention. Existing Compose copies keep their own limits.
+For portable attempts with an agent environment profile or session bindings, Hive omits provider response bodies even at ERROR, debug and trace. Use the trace, status, duration and reason instead. For ordinary attempts the portable server logs errors at ERROR. Successful response bodies require `logging.level: debug` or trace. The first 8 KiB can include model output, proposed tool arguments or echoed user data, even at ERROR when a stream fails. `truncated` marks a partial capture. Access Docker logs only on a trusted host. Use [the collector](../scripts/collect-logs.py) for exports. It removes raw bodies before writing files. The default Compose file rotates five 10 MiB files per service. Set `HIVE_LOG_MAX_SIZE` and `HIVE_LOG_MAX_FILES` before recreating containers to adjust retention. Existing Compose copies keep their own limits.
 
 Keep a copy of the matching collector when rolling back. Older collectors reject the new response fields and may stop partway through an export. Use the newer collector to read retained captures and repeat any interrupted export into a fresh directory while the source logs are available.
 

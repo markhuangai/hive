@@ -14,6 +14,32 @@ for uid in 20000 20001; do
   mkdir -m 700 "/scratch/$uid"/{work,home,config,cache,tmp}
   chown "$uid:$uid" "/scratch/$uid"/*
 done
+# Stop the supervisor until Bash has exited. Even if the cancellation
+# arrives before the next status check, a successful script stays successful.
+wait_for_process_state() {
+  local pid=$1 expected=$2 state attempt
+  for attempt in {1..200}; do
+    read -r _ _ state _ < "/proc/$pid/stat" || return 1
+    if [[ $state == "$expected" ]]; then return 0; fi
+    sleep 0.005
+  done
+  return 1
+}
+hive-session 20000 bash -c 'echo $$ > setup.pid; until [[ -e finish ]]; do sleep 0.005; done; exit 0' &
+supervisor=$!
+for attempt in {1..200}; do
+  if [[ -s /scratch/20000/work/setup.pid ]]; then break; fi
+  sleep 0.005
+done
+read -r script < /scratch/20000/work/setup.pid
+kill -STOP "$supervisor"
+wait_for_process_state "$supervisor" T
+: > /scratch/20000/work/finish
+wait_for_process_state "$script" Z
+kill -TERM "$supervisor"
+kill -CONT "$supervisor"
+wait "$supervisor"
+echo "Late cancellation preserved the successful setup exit status"
 for uid in 20000 20001; do
   other=$((40001-uid))
   hive-session "$other" bash -c 'echo $$ > "/scratch/$1/work/live"; exec -a public-marker sleep 30' bash "$other" &
@@ -72,6 +98,19 @@ for path in alias pipe hard . /etc/passwd ../live; do
 done
 if printf overwritten | hive-session 20000 --write received; then exit 1; fi
 test "$(hive-session 20000 --read received)" = copied
+printf 'test\nfile\n' | hive-session 20000 --bind '~/.ssh/test-key'
+hive-session 20000 bash -euc '
+  test "$(stat -c %a /scratch/20000/home/.ssh)" = 700
+  test "$(stat -c %a /scratch/20000/home/.ssh/test-key)" = 600
+  test "$(wc -l </scratch/20000/home/.ssh/test-key)" = 2
+  ln -s /scratch/20000/home link'
+for path in '~/.bash_profile' '~/.bash_login' '~/.ssh/test-key' link/alias ../home/secret /tmp/secret .git/config '' 'a//b' 'name~' "$(printf 'a/%.0s' {1..512})b"; do
+  rc=0
+  printf duplicate | hive-session 20000 --bind "$path" || rc=$?
+  test "$rc" = 2
+done
+printf selected | hive-session 20000 --bind nested/readme
+test "$(hive-session 20000 --read nested/readme)" = selected
 echo "Session transfers accept only private regular files and fresh destinations"
 DRILL
 profile=$(mktemp)

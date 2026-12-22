@@ -1185,3 +1185,71 @@ test.describe('retained readiness diagnostic evidence', () => {
     }
   });
 });
+
+for (const change of ['profile', 'rotate', 'revoke'] as const) {
+  test(
+    'environment change clears a selected Start and rejects stale tabs on ' + change,
+    async ({ page, site }) => {
+      await saveBinding(site, 'responses', { startMode: 'manual', expectedStartModeRevision: 0 });
+      const registry = z.object({
+        revision: z.int(),
+        secrets: z.array(z.object({ id: z.uuid() })),
+      });
+      async function edit(fields: Record<string, unknown>) {
+        const { revision } = registry.parse(await site.api('registry'));
+        await site.api('registry', { ...fields, expectedRevision: revision });
+      }
+      const secret = { action: 'secret', name: 'Edition', kind: 'string' };
+      await edit({ ...secret, value: randomUUID() });
+      const id = registry.parse(await site.api('registry')).secrets[0]?.id;
+      if (!id) throw Error('Missing saved binding');
+      const profile = {
+        agentId: site.agent,
+        connections: [],
+        bindings: [{ secretId: id, target: 'EDITION_TOKEN' }],
+        installers: [],
+        setup: '',
+      };
+      await edit({ action: 'profile', profile });
+      await site.api('tickets', { body: 'Confirm the edition' });
+      const original = await manualAssignment(site, 'NS-1');
+      await selectAssignment(site, original);
+      const work = () => site.api('tickets/work/' + site.agent);
+      expect(await work()).toMatchObject({ manual: [{ start: { selected: true } }] });
+      if (change === 'profile')
+        await edit({ action: 'profile', profile: { ...profile, setup: 'touch marker' } });
+      else if (change === 'rotate') await edit({ ...secret, id, value: randomUUID() });
+      else await edit({ action: 'revoke', id });
+      const updated = await work();
+      expect(updated).toMatchObject({ manual: [{ start: { selected: false } }] });
+      if (change === 'revoke') {
+        expect(updated).toMatchObject({
+          readiness: { status: 'invalid-binding' },
+          manual: [{ readiness: { status: 'invalid-binding' } }],
+        });
+        const history = await openTicket(page, site, 'NS-1');
+        await expect(history).toContainText('Agent environment');
+      }
+      const operationId = randomUUID();
+      const stale = await page.request.post(site.url + '/api/tickets/NS-1/start', {
+        headers: { origin: site.url, 'x-operation-id': operationId },
+        data: {
+          operationId,
+          agentId: site.agent,
+          actionId: original.actionId,
+          actionKind: original.actionKind,
+          ...original.start,
+        },
+      });
+      expect(stale.status()).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: 'stale-start' });
+      expect((await manualAssignment(site, 'NS-1')).start.occurrence).not.toBe(
+        original.start.occurrence,
+      );
+      if (change !== 'revoke') {
+        expect(updated).toMatchObject({ readiness: { status: 'waiting-for-start' } });
+        await selectAssignment(site, await manualAssignment(site, 'NS-1'));
+      }
+    },
+  );
+}

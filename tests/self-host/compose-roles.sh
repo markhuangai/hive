@@ -61,7 +61,8 @@ check_sample() {
   $w.depends_on["hive-server"].condition=="service_healthy" and
   ([$h.volumes[], $w.volumes[]] | all(.type=="bind")) and
   ($h.volumes|map(.source)|sort)==[$root+"/data/company",$root+"/data/config",$root+"/data/workers"] and
-  ($w.volumes|map(.source)|sort)==[$root+"/data/cli",$root+"/data/workers"] and
+  ($w.volumes|map(.source)|sort)==[$root+"/data/cli",$root+"/data/tools",$root+"/data/workers"] and
+  ($w.volumes|any(.target=="/var/lib/hive-tools" and (.read_only|not))) and
   ($w.volumes|any(.target=="/run/workers" and .read_only))' >/dev/null
 }
 check_sample

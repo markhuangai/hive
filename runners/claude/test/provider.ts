@@ -16,6 +16,8 @@ type LinkedReplyFixture = {
 type Messages = { role: string; content: string | { text?: string }[] }[];
 
 type Step = {
+  lookup?: string;
+  newsroom?: { marker: string; receipt: string; revision: number };
   capabilities?: unknown;
   page?: unknown;
   delayMs?: number;
@@ -194,6 +196,86 @@ function receivedLinkedReply(
     expectedAttemptId: input.expectedAttemptId,
   };
 }
+// Only advance the synthetic story when the preceding real CLI tool output proves
+// each step. The provider never receives the dynamic tool ID from the test driver.
+function newsroomStep(
+  expected: NonNullable<Step['newsroom']>,
+  data: {
+    input?: { type?: string; output?: unknown }[];
+    messages?: { content: string | { type?: string; content?: unknown }[] }[];
+  },
+  body: string,
+): Step {
+  const outputs = data.input
+    ? data.input.filter((item) => item.type === 'function_call_output').map((item) => item.output)
+    : (data.messages ?? []).flatMap(({ content }) =>
+        typeof content === 'string'
+          ? []
+          : content.filter((block) => block.type === 'tool_result').map((block) => block.content),
+      );
+  const output = JSON.stringify(outputs.at(-1) ?? '').replaceAll('\\', '');
+  const invalid = { status: 422, text: 'Unexpected newsroom evidence' };
+  switch (outputs.length) {
+    case 0:
+      if (expected.revision === 2 && !body.includes('Identify the figure as synthetic.'))
+        return invalid;
+      return data.input
+        ? { tool: 'exec_command', input: { cmd: 'cat marker' } }
+        : { tool: 'Bash', input: { command: 'cat marker' } };
+    case 1:
+      return output.includes(expected.marker)
+        ? { tool: 'search_tools', input: { query: '' } }
+        : invalid;
+    case 2:
+      // 67 tools minus the global block and Ben's own exclusion. Confirm an
+      // empty search is paged before asking for the sole allowed newsroom tool.
+      if (
+        !/"total"\s*:\s*65\b/.test(output) ||
+        !/"nextCursor"\s*:\s*"\d+"/.test(output) ||
+        output.includes('publish') ||
+        output.includes('archive')
+      )
+        return invalid;
+      return { tool: 'search_tools', input: { query: 'newsroom' } };
+    case 3: {
+      const toolId = /"id"\s*:\s*"([a-f0-9]{64})"/.exec(output)?.[1];
+      if (
+        !toolId ||
+        !output.includes('lookup') ||
+        output.includes('publish') ||
+        output.includes('archive') ||
+        !/"total"\s*:\s*1\b/.test(output)
+      )
+        return invalid;
+      return {
+        tool: 'call_tool',
+        input: {
+          toolId,
+          arguments: { query: 'quarterly figure' },
+          operationId: '$operationId',
+        },
+      };
+    }
+    case 4:
+      if (!output.includes(expected.receipt) || !output.includes('42')) return invalid;
+      return {
+        tool: 'ticket_submit',
+        input: {
+          ticketKey: '$ticketKey',
+          expectedAttemptId: '$claimId',
+          operationId: '$operationId',
+          result:
+            expected.revision === 1
+              ? 'Private draft with 42 units.'
+              : 'Verified synthetic figure is 42 units.',
+          evidence: [{ kind: 'note', body: 'Controlled quarterly source' }],
+        },
+      };
+    default:
+      return invalid;
+  }
+}
+
 const server = createServer(
   { cert: readFileSync(cert), key: readFileSync(key) },
   async (req, res) => {
@@ -304,6 +386,24 @@ const server = createServer(
     let current = step(
       String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
     );
+    if (current.lookup) {
+      const outputs = data.input.filter(
+        (item: { type: string }) => item.type === 'function_call_output',
+      );
+      const output = JSON.stringify(outputs.at(-1)?.output ?? '').replaceAll('\\', '');
+      const toolId = /"id"\s*:\s*"([a-f0-9]{64})"/.exec(output)?.[1];
+      if (outputs.length === 1 && toolId && output.includes('lookup')) {
+        current = {
+          tool: 'call_tool',
+          input: { toolId, arguments: { query: 'quarterly figure' }, operationId: '$operationId' },
+        };
+      } else if (outputs.length === 2 && output.includes(current.lookup)) {
+        current = { text: 'Source checked.' };
+      } else {
+        current = { status: 422, text: 'Missing lookup evidence' };
+      }
+    }
+    if (current.newsroom) current = newsroomStep(current.newsroom, data, body);
     if (current.questionRoute) {
       const wire = userTexts(data.messages ?? data.input).find(
         (text) => text?.trim().startsWith('{') && text.includes('"claimId"'),

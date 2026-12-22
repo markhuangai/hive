@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Agent, AgentId } from '../agents/agent';
 import { PortableSettings } from './PortableSettings';
 import { ModelSettings } from './ModelSettings';
+import { RegistrySettings } from '../registry/RegistrySettings';
 import { ProviderForm } from '../agents/ProviderForm';
 import type { Organization } from './reporting';
 import { ControlFeedback } from '../../live/ControlFeedback';
@@ -938,19 +939,29 @@ export function ProviderSettings({
       )}
     </>
   );
+  const registry = catalog?.portable && catalog.companyId === organization.companyId && (
+    <RegistrySettings
+      companyId={organization.companyId}
+      paused={catalog.paused}
+      {...(agent ? { agentId: agent.id } : {})}
+    />
+  );
   if (agent) {
     return (
-      <section className="provider-area settings-section" aria-label="Provider settings">
-        <div className="settings-aside">
-          <h2>Provider settings</h2>
-          <p className="muted-note">Model binding, limits, secrets, and private keys.</p>
-          <ControlFeedback controls={controls} label="settings" />
-        </div>
-        <div className="settings-panel">
-          <StartModeField mode={start} locked={controls.locked} />
-          {body}
-        </div>
-      </section>
+      <>
+        <section className="provider-area settings-section" aria-label="Provider settings">
+          <div className="settings-aside">
+            <h2>Provider settings</h2>
+            <p className="muted-note">Model binding, limits, secrets, and private keys.</p>
+            <ControlFeedback controls={controls} label="settings" />
+          </div>
+          <div className="settings-panel">
+            <StartModeField mode={start} locked={controls.locked} />
+            {body}
+          </div>
+        </section>
+        {registry}
+      </>
     );
   }
   return (
@@ -963,6 +974,7 @@ export function ProviderSettings({
         <ControlFeedback controls={controls} label="settings" />
       </header>
       {body}
+      {registry}
     </section>
   );
 }

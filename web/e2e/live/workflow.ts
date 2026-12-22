@@ -18,12 +18,14 @@ export const ticketResult = z.object({
     }),
   }),
 });
-export async function company(page: Page, live: LiveService) {
-  const password = randomUUID();
+export async function company(page: Page, live: LiveService, portalPassword?: string) {
+  const password = portalPassword ?? randomUUID();
   await page.goto(live.url);
-  await page.getByLabel('Enrollment code').fill(live.code());
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByRole('button', { name: 'Enroll owner' }).click();
+  if (!portalPassword) {
+    await page.getByLabel('Enrollment code').fill(live.code());
+    await page.getByLabel('Password', { exact: true }).fill(password);
+    await page.getByRole('button', { name: 'Enroll owner' }).click();
+  }
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeEnabled();
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();

@@ -15,6 +15,8 @@ flowchart LR
     Docker -->|omit responseBody| Collector
 ```
 
+**Sensitive attempts.** Under [ADR 0018](0018-mcp-and-agent-environments.md), portable inference omits response bodies at every log level when the attempt carries a registry profile or session environment bindings. A provider can echo setup data or tool results even in a rejection. Retain the trace, outcome, duration and fixed reason. The capture policy below applies to ordinary responses.
+
 - ERROR records the original failure response when available. WARN identifies retries and recoverable failures. INFO records dispatch, status, timing and confirmed usage. DEBUG enables successful response bodies on the portable server and legacy relay.
 - Capture up to 8 KiB per response. Stop reading an HTTP rejection after two seconds. Mark incomplete captures with `truncated`. Stream forwarding and usage checks remain independent of capture limits.
 - Mask configured credentials before emission. Normalize alternate JSON escape sequences before matching credentials and withhold ambiguous fragments when decoding fails. Do not log request bodies, headers or credentials. Keep response bodies in private service logs only. Strip `responseBody` before writing a collected artifact.

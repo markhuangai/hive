@@ -1,3 +1,5 @@
+#[path = "support/oauth.rs"]
+mod oauth;
 mod support;
 
 use rmcp::{
@@ -1064,6 +1066,12 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .iter()
         .find(|tool| tool.name == "organization_edit")
         .unwrap();
+    assert!(
+        edit.description
+            .as_deref()
+            .unwrap()
+            .contains("current and future environment bindings")
+    );
     let variants = edit.input_schema["properties"]["change"]["oneOf"]
         .as_array()
         .expect("organization_edit must describe each change");
@@ -1216,7 +1224,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
         .unwrap();
     assert_eq!(start["requestId"], rejected["requestId"]);
     assert_eq!(start["instanceId"], rejected["instanceId"]);
-    assert_eq!(rejected["schemaVersion"], 12);
+    assert_eq!(rejected["schemaVersion"], 14);
     assert_eq!(rejected["uiBuild"].as_str().unwrap().len(), 64);
     assert!(rejected["timestamp"].as_str().unwrap().contains('T'));
     assert!(events.iter().any(|event| event["event"] == "identity"

@@ -69,6 +69,25 @@ fn restrict(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     }
     let read = AccessFs::from_read(ABI::V1);
     let all = AccessFs::from_all(ABI::V1);
+    // The supervisor constructs this list from verified, root-owned cache entries.
+    // Derive access from individual version directories, never their common parent.
+    let tools = env::var("HIVE_TOOL_DIRS").unwrap_or_default();
+    let mut selected = Vec::new();
+    for id in tools.split(':').filter(|id| !id.is_empty()) {
+        if !id.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
+        {
+            return Err("invalid installer directory".into());
+        }
+        let path = format!("/var/lib/hive-tools/{id}");
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o222 != 0 {
+            return Err("unsafe installer directory".into());
+        }
+        selected.push(path);
+    }
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(all)?
@@ -106,6 +125,7 @@ fn restrict(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
             ["work", "home", "tmp", "cache", "config"].map(|name| format!("{root}/{name}")),
             all,
         ))?
+        .add_rules(path_beneath_rules(selected, read))?
         .restrict_self()?;
     if status.ruleset != RulesetStatus::FullyEnforced
         || !status.no_new_privs
@@ -117,14 +137,40 @@ fn restrict(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn transfer(uid: u32, path: &str, write: bool) -> io::Result<()> {
+fn transfer(uid: u32, path: &str, mode: &str) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
     use std::{
         io::{Read, Write},
         os::unix::fs::MetadataExt,
         path::Component,
     };
-    const LIMIT: u64 = 8 * 1024 * 1024;
+    let binding = mode == "--bind";
+    let limit = if binding { 256 * 1024 } else { 8 * 1024 * 1024 };
+    let (dir, path) = match path.strip_prefix("~/") {
+        Some(relative) if binding => ("home", relative),
+        _ => ("work", path),
+    };
+    if binding
+        && ((dir == "home" && matches!(path, ".bash_profile" | ".bash_login"))
+            || path.len() > 1024
+            || path.contains(char::is_control)
+            || path.contains(['~', '\\'])
+            || path.split('/').any(|name| {
+                name.len() > 255
+                    || matches!(
+                        name,
+                        ".git"
+                            | ".codex"
+                            | ".claude"
+                            | ".config"
+                            | ".gitconfig"
+                            | ".bashrc"
+                            | ".profile"
+                    )
+            }))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     if path.is_empty()
         || path.len() > 4096
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -140,17 +186,36 @@ fn transfer(uid: u32, path: &str, write: bool) -> io::Result<()> {
         Mode::empty(),
     )?;
     let flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
-    let work = openat2(
+    let mut work = openat2(
         root,
-        "work",
+        dir,
         OFlags::DIRECTORY | OFlags::RDONLY,
         Mode::empty(),
         flags,
     )?;
     let mut bytes = Vec::new();
-    if write {
-        io::stdin().take(LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > LIMIT {
+    if mode != "--read" {
+        // Walk each component through an already confined descriptor. A concurrent
+        // rename or symlink cannot redirect a private file outside this session.
+        let mut path = path;
+        if binding {
+            while let Some((parent, tail)) = path.split_once('/') {
+                match rustix::fs::mkdirat(&work, parent, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                work = openat2(
+                    &work,
+                    parent,
+                    OFlags::DIRECTORY | OFlags::RDONLY,
+                    Mode::empty(),
+                    flags,
+                )?;
+                path = tail;
+            }
+        }
+        io::stdin().take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut file = fs::File::from(openat2(
@@ -171,10 +236,10 @@ fn transfer(uid: u32, path: &str, write: bool) -> io::Result<()> {
         flags,
     )?);
     let before = file.metadata()?;
-    if !before.is_file() || before.uid() != uid || before.nlink() != 1 || before.len() > LIMIT {
+    if !before.is_file() || before.uid() != uid || before.nlink() != 1 || before.len() > limit {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    (&mut file).take(LIMIT + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
     let after = file.metadata()?;
     let current =
         fs::File::from(openat2(work, path, OFlags::PATH, Mode::empty(), flags)?).metadata()?;
@@ -201,9 +266,9 @@ fn main() -> io::Result<ExitCode> {
         }
         eprintln!("restricted");
         let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-        if matches!(program.as_str(), "--read" | "--write") {
+        if matches!(program.as_str(), "--read" | "--write" | "--bind") {
             let path = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-            return Ok(if transfer(uid, &path, program == "--write").is_ok() {
+            return Ok(if transfer(uid, &path, &program).is_ok() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
@@ -211,6 +276,7 @@ fn main() -> io::Result<ExitCode> {
         }
         return Err(Command::new(program)
             .args(args)
+            .env_remove("HIVE_TOOL_DIRS")
             .stderr(std::process::Stdio::null())
             .exec());
     }
@@ -248,6 +314,7 @@ async fn supervise(mut args: impl Iterator<Item = String>) -> io::Result<ExitCod
         .any(|line| line == "restricted");
     eprintln!("ready");
     let mut count = 0;
+    let mut stopping = false;
     let outcome = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -259,11 +326,14 @@ async fn supervise(mut args: impl Iterator<Item = String>) -> io::Result<ExitCod
                 });
             }
             Err(error) => break Err(error),
+            // A stop can wake us after the child has already exited. Only
+            // report interruption if the child is still running on recheck.
+            Ok(None) if stopping => break Ok(ExitCode::from(2)),
             Ok(None) => {}
         }
         tokio::select! {
-            _ = stop.recv() => break Ok(ExitCode::from(2)),
-            _ = interrupt.recv() => break Ok(ExitCode::from(2)),
+            _ = stop.recv() => stopping = true,
+            _ = interrupt.recv() => stopping = true,
             _ = sleep(Duration::from_millis(25)) => {}
         }
     };

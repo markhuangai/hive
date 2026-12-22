@@ -84,6 +84,7 @@ fn check_container(ids: Option<(&str, &str)>) {
 fn portable_installation() {
     for script in ["portable.py", "direct.py"] {
         let status = Command::new("python3")
+            .arg("-B")
             .arg(format!("../tests/self-host/{script}"))
             .arg(env!("CARGO_BIN_EXE_hive"))
             .status()

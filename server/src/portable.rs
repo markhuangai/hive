@@ -311,6 +311,7 @@ impl Settings {
 }
 
 pub struct Host {
+    pub registry_key: PathBuf,
     pub settings: RwLock<Settings>,
     pub client: reqwest::Client,
     pub shutdown: tokio::sync::watch::Sender<bool>,
@@ -342,6 +343,7 @@ impl Host {
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self {
+            registry_key: settings.path.with_file_name("registry.key"),
             settings: RwLock::new(settings),
             previews: Default::default(),
             shutdown: tokio::sync::watch::channel(false).0,
@@ -1382,6 +1384,27 @@ fn log_save(
     );
 }
 
+// Network discovery releases the database lock. Check the original session
+// inside the transaction that publishes results, even after a fresh sign-in.
+pub(crate) async fn check_session(
+    db: &mut SqliteConnection,
+    owner: &str,
+    session: &str,
+) -> Result<()> {
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tower_sessions,owners WHERE id=? AND expiry_date>? AND owner_id=?)",
+    )
+    .bind(session)
+    .bind(time::OffsetDateTime::now_utc())
+    .bind(owner)
+    .fetch_one(db)
+    .await?
+    {
+        return Err(Error("unauthenticated"));
+    }
+    Ok(())
+}
+
 struct DiscoveryRun<'a> {
     op: &'a Operation,
     owner: &'a str,
@@ -1409,17 +1432,7 @@ impl DiscoveryRun<'_> {
         let result = check_revision(&state, self.expected);
         self.company = Some(state.company_id);
         result?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM tower_sessions,owners WHERE id=? AND expiry_date>? AND owner_id=?)",
-        )
-        .bind(self.session)
-        .bind(time::OffsetDateTime::now_utc())
-        .bind(self.owner)
-        .fetch_one(&mut *db)
-        .await?
-        {
-            return Err(Error("unauthenticated"));
-        }
+        check_session(db, self.owner, self.session).await?;
         if sqlx::query_scalar::<_, bool>("SELECT providers_disabled FROM portable_store")
             .fetch_one(db)
             .await?

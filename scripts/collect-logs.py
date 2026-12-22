@@ -12,7 +12,7 @@ import sys
 from uuid import UUID
 
 FIELDS = {
-    "truncated",
+    "truncated", "installer", "version",
     "upstreamRequestId", "confirmedInputTokens", "confirmedOutputTokens", "confirmedCostUsd", "retryCount",
     "compatible", "toolCount", "hiveToolCount", "streamStage", "reapedCount",
     "bindingId", "bindingVersion", "grantRevision", "modelCount", "page", "protocol",

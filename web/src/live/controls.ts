@@ -111,6 +111,32 @@ export function explainPortable(code: string) {
   );
 }
 
+export const credentialEchoWarning =
+  'Hive blocked sensitive data in the MCP response. Check the server and rotate exposed credentials before retrying.';
+
+function explainRegistry(code: string) {
+  switch (code) {
+    case 'cancelled-write':
+      return 'The change was cancelled. Refresh the registry before editing again.';
+    case 'secret-name-conflict':
+      return 'A secret already uses this name.';
+    case 'credential-echo':
+      return credentialEchoWarning;
+    case 'connection-credential-required':
+      return 'Edit the restored connection and enter fresh credentials before retrying.';
+    case 'registry-key-unavailable':
+      return 'The registry key is unavailable. Restore the matching key before using secrets.';
+    case 'stale-revision':
+      return 'Registry settings changed. Refresh the registry and review the current permissions before saving.';
+    case 'invalid-input':
+      return 'Check the settings, secret destinations and credentials.';
+    case 'unauthenticated':
+      return 'Sign in again to manage the registry.';
+    default:
+      return 'Hive could not save the registry change. Check the connection, credentials and permissions.';
+  }
+}
+
 const readFailure = 'Hive could not load these settings. Refresh to try again.';
 const Receipt = z.object({ operationId: z.uuid(), revision: z.int().positive() });
 const RuntimeTarget = z.object({ id: z.uuid(), generation: z.int().positive() });
@@ -132,7 +158,7 @@ function readPending(key: string): Pending | null | 'unavailable' {
 
 export function useControls<T>(
   companyId: CompanyId,
-  path: '/api/providers' | '/api/tool-policy' | '/api/runtime',
+  path: '/api/providers' | '/api/tool-policy' | '/api/runtime' | '/api/registry',
   schema: z.ZodType<T>,
   readQuery = '',
   { keepData = false, observe = false } = {},
@@ -207,7 +233,7 @@ export function useControls<T>(
             ...(expectedRevision === null ? {} : { expectedRevision }),
           })
         : await request(
-            '/api/providers/operations/' + operationId,
+            (path === '/api/registry' ? path : '/api/providers') + '/operations/' + operationId,
             confirmation,
             cancel ? {} : undefined,
           );
@@ -226,6 +252,12 @@ export function useControls<T>(
       window.dispatchEvent(new Event('hive:owner-controls-changed'));
       return true;
     } catch (error) {
+      // Refresh may have paused the connection before discovery failed. Read
+      // the last complete catalog again without clearing the specific error.
+      if (path === '/api/registry' && payload?.action === 'refresh') {
+        setConfirming(true);
+        setGeneration((current) => current + 1);
+      }
       if (
         error instanceof AccessFailure &&
         (error.code === 'cancelled-write' ||
@@ -234,7 +266,13 @@ export function useControls<T>(
       ) {
         sessionStorage.removeItem(key);
         setPending(null);
-        setError(file ? explainPortable(error.code) : explain(error.code));
+        setError(
+          path === '/api/registry'
+            ? explainRegistry(error.code)
+            : file
+              ? explainPortable(error.code)
+              : explain(error.code),
+        );
       } else {
         setPending(operation);
         setError(

@@ -8,11 +8,13 @@ mod db;
 mod diagnostics;
 mod inference;
 mod mcp;
+mod oauth;
 mod organization;
 mod portable;
 mod pricing;
 mod providers;
 mod recovery;
+mod registry;
 mod relay;
 mod runtime;
 mod tickets;
@@ -241,6 +243,11 @@ async fn serve(
     }
     let pool = db::open(path).await?;
     recovery::require_recovered(&pool).await?;
+    // No in-flight external request survives the serving process. Its peer may
+    // already have committed, so preserve the receipt and never redispatch.
+    sqlx::query("UPDATE registry_calls SET status='uncertain' WHERE status='admitted'")
+        .execute(&pool)
+        .await?;
     let store = SqliteStore::new(pool.clone());
     store.migrate().await?;
     portable::initialize(&pool, portable.as_deref(), false, operation)
@@ -302,17 +309,32 @@ async fn serve(
     );
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
+        .with_path(if state.portable.is_some() {
+            "/api"
+        } else {
+            "/"
+        })
         .with_http_only(true)
         .with_secure(!loopback_http)
         .with_same_site(SameSite::Strict)
         .with_expiry(Expiry::OnInactivity(INACTIVITY));
-    let browser = api::routes()
+    let browser = if state.portable.is_some() {
+        api::routes().merge(oauth::portal())
+    } else {
+        api::routes()
+    };
+    let browser = browser
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::renew_session,
         ))
         .layer(sessions);
-    let app = Router::new()
+    let public = if state.portable.is_some() {
+        oauth::routes()
+    } else {
+        Router::new()
+    };
+    let app = public
         .merge(browser)
         .merge(workers::routes(state.clone(), mcp_config))
         .route("/", get(assets::index))

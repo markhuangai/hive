@@ -69,7 +69,7 @@ impl Failure {
             committed: false,
         }
     }
-    fn storage(error: sqlx::Error) -> Self {
+    pub(crate) fn storage(error: sqlx::Error) -> Self {
         let cause = error
             .as_database_error()
             .and_then(|v| v.code())
@@ -129,7 +129,12 @@ impl IntoResponse for Failure {
 
 type ApiResult = Result<Response, Failure>;
 
-fn success(body: impl Serialize, owner: Option<String>, committed: bool, reason: &str) -> Response {
+pub(crate) fn success(
+    body: impl Serialize,
+    owner: Option<String>,
+    committed: bool,
+    reason: &str,
+) -> Response {
     let mut response = Json(body).into_response();
     response.extensions_mut().insert(Outcome {
         code: "completed",
@@ -142,6 +147,14 @@ fn success(body: impl Serialize, owner: Option<String>, committed: bool, reason:
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/registry",
+            get(registry_read).merge(post(registry_save).layer(DefaultBodyLimit::max(1024 * 1024))),
+        )
+        .route(
+            "/api/registry/operations/{id}",
+            get(registry_receipt).post(registry_receipt),
+        )
         .route("/api/directory", get(directory))
         .route("/api/tickets", get(ticket_list).post(ticket_create))
         .route("/api/tickets/claim", post(ticket_claim))
@@ -210,6 +223,13 @@ pub fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(8192))
 }
 
+pub(crate) fn retire_root_cookie(response: &mut Response) {
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("hive.sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+    );
+}
+
 pub async fn renew_session(
     State(state): State<AppState>,
     Extension(operation): Extension<Operation>,
@@ -234,7 +254,11 @@ pub async fn renew_session(
     match refresh_session(&state.pool, &id).await {
         Ok((Some(previous), Some(resulting), 1)) => {
             let mut cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
-                .path("/")
+                .path(if state.portable.is_some() {
+                    "/api"
+                } else {
+                    "/"
+                })
                 .http_only(true)
                 .same_site(tower_sessions::cookie::SameSite::Strict)
                 .secure(true)
@@ -358,6 +382,7 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
         false,
     );
     request.extensions_mut().insert(operation.clone());
+    let path = request.uri().path();
     let host = request
         .headers()
         .get(header::HOST)
@@ -367,7 +392,11 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok());
+    let exchange = state.portable.is_some()
+        && matches!(path, "/oauth/token" | "/oauth/revoke")
+        && !request.headers().contains_key(header::COOKIE);
     let mutation = !mcp
+        && !exchange
         && !matches!(
             *request.method(),
             axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -383,20 +412,39 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        match authenticate_mcp(&state, bearer).await {
+        let auth = if path == "/mcp" {
+            crate::oauth::authenticate(&state, request.headers(), bearer).await
+        } else {
+            authenticate_mcp(&state, bearer).await
+        };
+        match auth {
             Ok(principal) => {
                 request.headers_mut().remove(header::AUTHORIZATION);
                 request.headers_mut().remove(header::COOKIE);
                 request.extensions_mut().insert(principal);
                 next.run(request).await
             }
-            Err(failure) => failure.into_response(),
+            Err(failure) => {
+                let mut response = failure.into_response();
+                if path == "/mcp" {
+                    crate::oauth::challenge(&state, request.headers(), &mut response);
+                }
+                response
+            }
         }
     } else {
         let (response, cause) = crate::diagnostics::session_response(next.run(request)).await;
         session_failure = cause;
         response
     };
+    // An old root cookie can shadow the current /api session after an upgrade.
+    // Append the deletion after the session layer issues, renews or clears its cookie.
+    if state.portable.is_some()
+        && route.starts_with("/api/")
+        && response.headers().contains_key(header::SET_COOKIE)
+    {
+        retire_root_cookie(&mut response);
+    }
     if route == "/api/sign-in"
         && response.status().is_server_error()
         && response.extensions().get::<Outcome>().is_none()
@@ -498,7 +546,7 @@ pub async fn authenticate_mcp(
     }
 }
 
-async fn owner(session: &Session, state: &AppState) -> Result<String, Failure> {
+pub(crate) async fn owner(session: &Session, state: &AppState) -> Result<String, Failure> {
     let id: String = session
         .get("owner")
         .await
@@ -764,12 +812,11 @@ struct PasswordInput {
     password: String,
 }
 
-async fn sign_in(
-    State(state): State<AppState>,
-    session: Session,
-    Json(input): Json<PasswordInput>,
-) -> ApiResult {
-    let password = Zeroizing::new(input.password);
+pub(crate) async fn verify_owner_password(
+    state: &AppState,
+    password: String,
+) -> Result<String, Failure> {
+    let password = Zeroizing::new(password);
     if !db::valid_password(&password) {
         return Err(Failure::new(StatusCode::UNAUTHORIZED, "invalid-password"));
     }
@@ -793,6 +840,15 @@ async fn sign_in(
     {
         return Err(Failure::new(StatusCode::UNAUTHORIZED, "invalid-password"));
     }
+    Ok(owner)
+}
+
+async fn sign_in(
+    State(state): State<AppState>,
+    session: Session,
+    Json(input): Json<PasswordInput>,
+) -> ApiResult {
+    let owner = verify_owner_password(&state, input.password).await?;
     let principal = Principal::Owner {
         owner_id: owner.clone(),
     };
@@ -1518,4 +1574,37 @@ async fn discover(
         .discover(&c.pool, input, &c.operation, c.principal.owner_id(), &id)
         .await;
     c.settings(result, write)
+}
+
+async fn registry_read(State(app): State<AppState>, c: TicketCaller) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(crate::registry::read(&c.pool).await, false)
+}
+async fn registry_save(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    session: Session,
+    input: Result<Json<crate::registry::Edit>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let host = file_host(&app, &c)?;
+    let Json(edit) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+    let id = session
+        .id()
+        .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+    c.settings(
+        crate::registry::save(host, &c.pool, edit, c.principal.owner_id(), &id.to_string()).await,
+        true,
+    )
+}
+async fn registry_receipt(
+    method: axum::http::Method,
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Path(id): Path<Uuid>,
+) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(
+        crate::registry::receipt(&c.pool, id, method == axum::http::Method::POST).await,
+        false,
+    )
 }

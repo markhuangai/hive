@@ -53,7 +53,7 @@ async function mcp(
     if (!job.tools.includes(call.name) || !approved(call.name, args)) return json(res, 403);
     if (
       !call.name.startsWith('ticket_') &&
-      !['attachment_list', 'attachment_read'].includes(call.name)
+      !['attachment_list', 'attachment_read', 'search_tools', 'call_tool'].includes(call.name)
     ) {
       const { localTool } = await import('./local-tool.ts');
       const result = await localTool(socket, job, signal, call.name, args, session);

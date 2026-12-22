@@ -281,7 +281,9 @@ export function AgentForm({
             ) : (
               <>
                 <p className="muted-note">
-                  Only selected runners get access. Runners added later need separate approval.
+                  Only selected runners get access. Runners added later need separate approval. Each
+                  runner you approve now or later can receive this agent’s environment bindings,
+                  including secrets, during a run.
                 </p>
                 <div className="runner-choices">
                   {eligible.map((runner) => (

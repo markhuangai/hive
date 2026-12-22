@@ -60,6 +60,13 @@ test('retain unshipped product changes across skipped heads', () => {
   mkdirSync(join(dir.path, 'compat'));
   const legacy = commit('compat/compose.remote.yaml');
   assert.equal(changed(dir.path, sample, legacy), true);
+  mkdirSync(join(dir.path, 'installers'));
+  const installer = commit('installers/catalog.json');
+  assert.equal(changed(dir.path, legacy, installer), true);
+  const script = commit('installers/debian.sh');
+  assert.equal(changed(dir.path, installer, script), true);
+  const guide = commit('installers/README.md');
+  assert.equal(changed(dir.path, script, guide), false);
   const tag = 'v0.1.0-rc.0';
   const record = { tag, source: product, runId: '7', runs: { ci: [3, 1], codeql: [4, 1] } };
   git('update-ref', 'refs/heads/main', product);

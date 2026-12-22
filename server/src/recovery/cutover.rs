@@ -55,6 +55,7 @@ struct Report {
     last_sequence: i64,
     changes: Vec<Change>,
     attempts: Vec<Attempt>,
+    external_calls: Vec<(String, String, String, String)>,
     receipts: Vec<(String, String, String)>,
     events: Vec<(String, String, i64)>,
     keys: Vec<Key>,
@@ -148,6 +149,7 @@ pub(super) async fn report(
         previous_report_sha256:previous,cutoff:m.cutoff,last_sequence,
         changes:sqlx::query_as("SELECT * FROM change_log WHERE seq>? ORDER BY seq").bind(m.cutoff).fetch_all(&mut *tx).await?,
         attempts:sqlx::query_as("SELECT id,agent_id,ticket_key,claim_id,status,tool FROM runtime_attempts ORDER BY id").fetch_all(&mut *tx).await?,
+        external_calls:sqlx::query_as("SELECT operation_id,attempt_id,connection_id,status FROM registry_calls ORDER BY operation_id").fetch_all(&mut *tx).await?,
         receipts:sqlx::query_as("SELECT operation_id,action,ticket_id FROM ticket_receipts WHERE operation_id IN
             (SELECT subject FROM change_log WHERE kind='ticket_receipts.insert' AND seq>?) ORDER BY operation_id")
             .bind(m.cutoff).fetch_all(&mut *tx).await?,
@@ -292,6 +294,28 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
+        // Never copy a later credential from the source. A changed credential
+        // or tool policy requires a new owner decision on the restored host.
+        if change.kind == "registry.secret" {
+            count += sqlx::query(
+                "UPDATE registry_secrets SET ciphertext=NULL,version=version+1
+                 WHERE id=? AND ciphertext IS NOT NULL",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if change.kind == "registry.connection" {
+            count += sqlx::query(
+                "UPDATE registry_connections SET encrypted=NULL,enabled=0,stale=1
+                 WHERE id=? AND encrypted IS NOT NULL",
+            )
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if change.kind == "runtime_ticket_block.set" {
             // A later denial is safe to apply. A later unblocking never removes
             // the restored ticket's restriction without fresh owner review.

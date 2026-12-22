@@ -136,6 +136,7 @@ try {
     );
     images.push(image(variant));
   }
+  execFileSync('bash', ['tests/self-host/installer-smoke.sh', image('codex'), image('claude')], { stdio: 'inherit' });
   mkdirSync(fixture);
   mkdirSync(join(dir, 'data'), { mode: 0o700 });
   mkdirSync(join(dir, 'config'), { mode: 0o700 });
@@ -258,6 +259,13 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     'fixture startup',
   );
   chmodSync(join(fixture, 'ca.pem'), 0o644);
+  script([
+    { page: { data: [{ id: 'claude-sonnet-4-6' }], has_more: false } },
+    {
+      tool: 'ticket_message_append',
+      input: { ticketKey: '$ticketKey', operationId: '$operationId', body: randomUUID() },
+    },
+  ]);
   execFileSync(
     process.execPath,
     [
@@ -266,9 +274,16 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
       image('claude'),
       name + '_default',
       join(dir, 'download.pem'),
+      endpoint,
+      fixture,
     ],
     { stdio: 'inherit' },
   );
+  assert.deepEqual(requests().map((r) => [r.path, r.keyMatched]), [
+    ['/prefix/v1/models', true],
+    ['/prefix/v1/messages', true],
+  ]);
+  writeFileSync(join(fixture, 'requests.jsonl'), '');
   up('-d', '--wait', 'hive-server', 'hive-runner');
   const port = compose('port', 'tunnel', '22').split(':').at(-1);
   const host = compose('exec', '-T', 'tunnel', 'cat', '/etc/ssh/ssh_host_ed25519_key.pub');

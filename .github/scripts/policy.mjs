@@ -39,7 +39,7 @@ export function changed(cwd, baseline, source) {
   return files
     .split('\0')
     .some((name) =>
-      /^(Dockerfile$|\.dockerignore$|docker-compose\.yml$|compat\/compose[^/]*\.yaml$|server\/(src\/|migrations\/|build\.rs$|Cargo\.(toml|lock)$)|web\/(src\/|e2e\/|[^/]+\.config\.ts$|tsconfig.*\.json$|index\.html$|package(-lock)?\.json$)|runners\/claude\/(src\/|CODEX-(LICENSE|NOTICE)$|package(-lock)?\.json$)|scripts\/install-claude\.sh$)/.test(
+      /^(installers\/(catalog\.json|[^/]*\.sh)$|Dockerfile$|\.dockerignore$|docker-compose\.yml$|compat\/compose[^/]*\.yaml$|server\/(src\/|migrations\/|build\.rs$|Cargo\.(toml|lock)$)|web\/(src\/|e2e\/|[^/]+\.config\.ts$|tsconfig.*\.json$|index\.html$|package(-lock)?\.json$)|runners\/claude\/(src\/|CODEX-(LICENSE|NOTICE)$|package(-lock)?\.json$)|scripts\/install-claude\.sh$)/.test(
         name,
       ),
     );

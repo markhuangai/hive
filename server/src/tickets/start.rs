@@ -690,6 +690,14 @@ async fn action_readiness(
             _ => Ok(target.view(ReadyStatus::InvalidBinding, Some(harness))),
         };
     }
+    if !crate::registry::environment_ready(db, agent).await? {
+        let mut view = target.view(ReadyStatus::InvalidBinding, Some(harness));
+        view["message"] = json!(
+            "A bound secret is unavailable. Replace or remove it in Agent environment before starting work."
+        );
+        view["nextAction"] = json!("none");
+        return Ok(view);
+    }
     if let Some(item) = action
         && mode.mode == Mode::Manual
         && item.startable

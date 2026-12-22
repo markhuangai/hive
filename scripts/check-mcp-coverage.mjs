@@ -16,6 +16,8 @@ export const mcpToolCoverage = {
   attachment_list: 'server/tests/ticket_attachments.rs',
   attachment_publish: 'server/tests/ticket_attachments.rs',
   attachment_read: 'server/tests/ticket_attachments.rs',
+  call_tool: 'tests/self-host/registry_case.py',
+  search_tools: 'tests/self-host/registry_case.py',
   company_setup: 'server/tests/company_directory.rs',
   directory: 'server/tests/company_directory.rs',
   identity: 'server/tests/owner_access.rs',
@@ -88,15 +90,19 @@ function discoverTools() {
 // Recognize the call forms used by the live clients and controlled providers.
 // Ignore comments and quoted examples while retaining literal identifiers.
 function invokedTools(source, file) {
-  const code = source.replace(
+  // Strip quoted strings first so a literal # cannot hide a later call.
+  const sanitized = source.replace(
     /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g,
     (part) => (/^["']\w+["']$/.test(part) ? part : ' '),
   );
+  const code = file.endsWith('.py') ? sanitized.replace(/#[^\n]*/g, ' ') : sanitized;
   const names = new Set();
   const collect = (pattern, prefix = '') => {
     for (const match of code.matchAll(pattern)) names.add(prefix + match[1]);
   };
-  if (file.endsWith('.rs')) {
+  if (file.endsWith('.py')) {
+    collect(/\bworker_tool\(\s*worker,\s*"(\w+)",/g);
+  } else if (file.endsWith('.rs')) {
     collect(/\.mcp\(\s*"\w+",\s*"(\w+)",/g);
     collect(/\bcall_mcp\(\s*&c\.service\.base,\s*&owner,\s*"(\w+)",/g);
     collect(/\.call_tool\(\s*CallToolRequestParams::new\("(\w+)"\)/g);
@@ -152,10 +158,19 @@ verifyPolicyDefinitions(policyDefinitions, knownPolicyOnlyTools);
 const allTools = [...new Set([...ownerTools, ...listRegistered, ...workerScoped])].sort();
 verifyCoverage(allTools, mcpToolCoverage);
 console.log(
-  `Verified MCP behavioral coverage mapping for ${ownerTools.length} owner tools, ${workerScoped.length} execution-scoped tools (${allTools.length} total), and ${policyDefinitions.length} policy-only definitions.`,
+  `Verified MCP behavioral coverage mapping for ${ownerTools.length} owner tools, ${allTools.length - ownerTools.length} execution-scoped tools (${allTools.length} total), and ${policyDefinitions.length} policy-only definitions.`,
 );
 
 if (process.argv.includes('--self-test')) {
+  for (const source of [
+    '# worker_tool(worker, "call_tool", {})',
+    'run()  # worker_tool(worker, "call_tool", {})',
+  ]) {
+    assert.throws(
+      () => verifyCoverage(['call_tool'], { call_tool: mcpToolCoverage.call_tool }, () => source),
+      /Coverage proof missing for call_tool/,
+    );
+  }
   assert.throws(
     () => verifyCoverage([...allTools, 'ticket_unmapped_probe'], mcpToolCoverage),
     /Unmapped MCP tools/,

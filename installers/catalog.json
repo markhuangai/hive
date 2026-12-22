@@ -1,0 +1,24 @@
+[
+  {
+    "id": "git",
+    "version": "2.39.5-0+deb12u3",
+    "platform": "linux-x64",
+    "dependencies": [],
+    "source": "https://deb.debian.org/debian/pool/main/g/git/git_2.39.5-0+deb12u3_amd64.deb",
+    "sha256": "637a85ddd6247fab13bdd0592f2f39aff04ce4dbf0655d3ab553ac359a38ce6f",
+    "installedSha256": "73f9be6d43c35ad6c8acbc69e7f1ad3ef48f477cb001c4877d9de62f40bc70d1",
+    "script": "debian.sh",
+    "check": "git version 2.39.5"
+  },
+  {
+    "id": "gh",
+    "version": "2.108.0",
+    "platform": "linux-x64",
+    "dependencies": ["git"],
+    "source": "https://cli.github.com/packages/pool/main/g/gh/gh_2.108.0_amd64.deb",
+    "sha256": "76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f",
+    "installedSha256": "d25ed8e5a4dd164ff037d3f402e56eb511623b4720664d1fea904f49baec4960",
+    "script": "debian.sh",
+    "check": "gh version 2.108.0"
+  }
+]
