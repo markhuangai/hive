@@ -12,7 +12,7 @@ Split [Pull request checks](../../.github/workflows/ci.yml) into parallel jobs w
 
 1. **Matched images** builds the `server`, `codex`, and `claude` targets once via [`.github/scripts/images.sh`](../../.github/scripts/images.sh) (`--export-only`), validates each image with `image-smoke.sh`, records digests, `revision`, and `checksums`, and uploads them as `tested-images-<attempt>` (7-day retention).
 2. **Web and E2E** starts immediately and runs whitespace and Markdown link checks, runner and UI type-checking, UI lint/formatting/build, UI unit and integration tests, the full Playwright suite, and the executable-only packaging check.
-3. **Rust tests**, **Coverage**, and **Infrastructure tests** depend on **Matched images**, verify checksums and revision, load only the needed images, and disable implicit Compose rebuilds and replacement pulls (`--no-build --pull never`) for shared images.
+3. **Rust tests**, **Coverage**, and **Infrastructure tests** depend on **Matched images**, verify checksums and revision, load only the needed images, and disable implicit Compose rebuilds and replacement pulls (`--no-build --pull never`) for shared images. The [candidate Compose override](../../tests/self-host/candidate.yaml) also removes build instructions and disables pulls for one-off backup and recovery commands.
 4. **Hive CI** runs with `if: always()` after all five jobs and fails unless every dependency reports `success`. Failed, cancelled, or skipped dependencies cannot produce a green required check.
 
 The [Paired release candidate workflow](../../.github/workflows/release-rc.yml) no longer rebuilds images. It selects the verified `tested-images-<attempt>` artifact from the latest successful `Matched images` attempt of the exact `main` push CI run (even when CodeQL completes last), validates the run, branch, repository IDs, revision, artifact ID, checksums, and OCI digests in [`.github/scripts/release.mjs`](../../.github/scripts/release.mjs) and [`.github/scripts/policy.mjs`](../../.github/scripts/policy.mjs), and imports those exact digests for candidate publication and later manual stable promotion.
@@ -22,6 +22,6 @@ Both independent 90% executable-line coverage floors, the source inventory valid
 ## Consequences
 
 - Each Hive container image is built once per CI run and reused by consumers and trusted `main` release candidates.
-- Partial reruns of failed CI jobs reuse the exact `Matched images` artifact via job outputs and `latestJobAttempt`.
+- Partial reruns of failed CI jobs reuse the exact `Matched images` artifact via job outputs and `latestJobAttempt`. If the producer runs again, all three image consumers must succeed on that attempt or a later one. The final gate must be at least as recent as every job it checks.
 - Missing, expired, or tampered artifacts fail loudly instead of silently rebuilding.
 - The `scripts/check-mcp-coverage.mjs` guard fails CI if a newly exposed MCP tool lacks a mapped behavioral test.

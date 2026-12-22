@@ -107,6 +107,7 @@ const adapters = [
   '-f',
   'compat/compose.runner.yaml',
   ...(codex ? [] : ['-f', 'compat/compose.claude.yaml']),
+  ...(candidate ? ['-f', 'tests/self-host/candidate.yaml'] : []),
   '--profile',
   'runner',
 ];
@@ -556,7 +557,7 @@ async function verifyHandoff(call, page, handoff) {
 }
 
 async function install(browser) {
-  console.log('Building isolated Compose project ' + name);
+  console.log('Starting isolated Compose project ' + name);
   service(base, 'up', '-d', ...(candidate ? ['--no-build', '--pull', 'never'] : [buildFlag]), '--wait', 'hive');
   assert.equal(service(base, 'port', 'hive', '4183'), '127.0.0.1:' + port);
   assert.equal(await hostCheck({ Host: 'invalid.example' }), 403);
@@ -894,6 +895,20 @@ try {
   env.HIVE_RECOVERY_KEY_ID = key.id;
   env.HIVE_SERVICE_FILE = credential('service');
   cleanup = paid ? source : restored;
+  if (candidate) {
+    for (const image of [env.HIVE_SERVER_IMAGE, env.HIVE_RUNNER_IMAGE]) {
+      if (run('docker', ['image', 'inspect', image]).status !== 0)
+        throw new Error('Missing local candidate image ' + image);
+    }
+    // Compose run (backup, restore and resume) does not inherit flags from compose up.
+    for (const stack of [source, restored]) {
+      const { services } = JSON.parse(service(stack, 'config', '--format', 'json'));
+      for (const role of ['hive', 'relay', 'runner']) {
+        assert.ok(!services[role].build, role + ' must not build a missing candidate image');
+        assert.equal(services[role].pull_policy, 'never', role + ' must not pull a replacement');
+      }
+    }
+  }
   browser = await chromium.launch();
   await runSource(browser);
 } catch (error) {

@@ -1,0 +1,11 @@
+# Also applies to one-off recovery commands, which do not inherit compose up flags.
+services:
+  hive:
+    build: !reset null
+    pull_policy: never
+  relay:
+    build: !reset null
+    pull_policy: never
+  runner:
+    build: !reset null
+    pull_policy: never

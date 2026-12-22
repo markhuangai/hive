@@ -5,46 +5,46 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// Every exposed MCP tool must map to a real behavioral test file and a quoted call-specific token
-// so bare tool names in test function identifiers cannot satisfy the guard.
+// The mapping names test files only. Invocation evidence is derived from the
+// test helpers below so a new mapping cannot supply an arbitrary proof string.
 export const mcpToolCoverage = {
-  agent_credential_mint: { file: 'server/tests/company_directory.rs', token: '"agent_credential_mint"' },
-  agent_credential_revoke: { file: 'server/tests/company_directory.rs', token: '"agent_credential_revoke"' },
-  agent_start_mode_read: { file: 'server/tests/mcp_coverage.rs', token: '"agent_start_mode_read"' },
-  agent_start_mode_write: { file: 'server/tests/mcp_coverage.rs', token: '"agent_start_mode_write"' },
-  attachment_copy: { file: 'runners/claude/test/remote.test.ts', token: "name = 'attachment_copy'" },
-  attachment_list: { file: 'server/tests/ticket_attachments.rs', token: '"attachment_list"' },
-  attachment_publish: { file: 'server/tests/ticket_attachments.rs', token: '"attachment_publish"' },
-  attachment_read: { file: 'server/tests/ticket_attachments.rs', token: '"attachment_read"' },
-  company_setup: { file: 'server/tests/company_directory.rs', token: '"company_setup"' },
-  directory: { file: 'server/tests/company_directory.rs', token: '"directory"' },
-  identity: { file: 'server/tests/owner_access.rs', token: 'CallToolRequestParams::new("identity")' },
-  organization_edit: { file: 'server/tests/company_directory.rs', token: '"organization_edit"' },
-  organization_read: { file: 'server/tests/company_directory.rs', token: '"organization_read"' },
-  provider_configure: { file: 'server/tests/provider_connections.rs', token: '"provider_configure"' },
-  provider_settings: { file: 'server/tests/provider_connections.rs', token: '"provider_settings"' },
-  ticket_board: { file: 'server/tests/mcp_coverage.rs', token: '"ticket_board"' },
-  ticket_child: { file: 'server/tests/work_reviews.rs', token: '"ticket_child"' },
-  ticket_claim: { file: 'server/tests/board_claims.rs', token: '"ticket_claim"' },
-  ticket_clarification_answer: { file: 'server/tests/manager_clarifications.rs', token: '"ticket_clarification_answer"' },
-  ticket_clarification_claim: { file: 'web/e2e/live/manager-clarifications.spec.ts', token: "'clarification_claim'" },
-  ticket_clarify: { file: 'server/tests/runtime_attempts.rs', token: '"ticket_clarify"' },
-  ticket_create: { file: 'server/tests/mcp_coverage.rs', token: '"ticket_create"' },
-  ticket_delegate: { file: 'server/tests/runtime_attempts.rs', token: '"ticket_delegate"' },
-  ticket_direction: { file: 'server/tests/runtime_attempts.rs', token: '"ticket_direction"' },
-  ticket_dispatch: { file: 'web/e2e/live/approved-questions.spec.ts', token: "'dispatch'" },
-  ticket_list: { file: 'web/e2e/live/root-conversation.spec.ts', token: "'ticket_list'" },
-  ticket_message_append: { file: 'server/tests/runtime_attempts.rs', token: 'c.mcp("Rowan", "ticket_message_append"' },
-  ticket_progress: { file: 'server/tests/ticket_attachments.rs', token: '"ticket_progress"' },
-  ticket_question: { file: 'server/tests/runtime_attempts.rs', token: '"ticket_question"' },
-  ticket_read: { file: 'server/tests/runtime_attempts.rs', token: '"ticket_read"' },
-  ticket_review_decide: { file: 'web/e2e/live/work-reviews.spec.ts', token: "'review_decide'" },
-  ticket_review_start: { file: 'web/e2e/live/work-reviews.spec.ts', token: "'review_start'" },
-  ticket_start: { file: 'server/tests/mcp_coverage.rs', token: '"ticket_start"' },
-  ticket_submit: { file: 'server/tests/work_reviews.rs', token: '"ticket_submit"' },
-  ticket_work: { file: 'server/tests/mcp_coverage.rs', token: '"ticket_work"' },
-  tool_policy_read: { file: 'server/tests/agent_tool_permissions.rs', token: '"tool_policy_read"' },
-  tool_policy_write: { file: 'server/tests/agent_tool_permissions.rs', token: '"tool_policy_write"' },
+  agent_credential_mint: 'server/tests/company_directory.rs',
+  agent_credential_revoke: 'server/tests/company_directory.rs',
+  agent_start_mode_read: 'server/tests/mcp_coverage.rs',
+  agent_start_mode_write: 'server/tests/mcp_coverage.rs',
+  attachment_copy: 'runners/claude/test/remote.test.ts',
+  attachment_list: 'server/tests/ticket_attachments.rs',
+  attachment_publish: 'server/tests/ticket_attachments.rs',
+  attachment_read: 'server/tests/ticket_attachments.rs',
+  company_setup: 'server/tests/company_directory.rs',
+  directory: 'server/tests/company_directory.rs',
+  identity: 'server/tests/owner_access.rs',
+  organization_edit: 'server/tests/company_directory.rs',
+  organization_read: 'server/tests/company_directory.rs',
+  provider_configure: 'server/tests/provider_connections.rs',
+  provider_settings: 'server/tests/provider_connections.rs',
+  ticket_board: 'server/tests/mcp_coverage.rs',
+  ticket_child: 'server/tests/work_reviews.rs',
+  ticket_claim: 'server/tests/board_claims.rs',
+  ticket_clarification_answer: 'server/tests/manager_clarifications.rs',
+  ticket_clarification_claim: 'web/e2e/live/manager-clarifications.spec.ts',
+  ticket_clarify: 'server/tests/runtime_attempts.rs',
+  ticket_create: 'server/tests/mcp_coverage.rs',
+  ticket_delegate: 'server/tests/runtime_attempts.rs',
+  ticket_direction: 'server/tests/runtime_attempts.rs',
+  ticket_dispatch: 'web/e2e/live/approved-questions.spec.ts',
+  ticket_list: 'web/e2e/live/root-conversation.spec.ts',
+  ticket_message_append: 'server/tests/runtime_attempts.rs',
+  ticket_progress: 'server/tests/ticket_attachments.rs',
+  ticket_question: 'server/tests/runtime_attempts.rs',
+  ticket_read: 'server/tests/runtime_attempts.rs',
+  ticket_review_decide: 'web/e2e/live/work-reviews.spec.ts',
+  ticket_review_start: 'web/e2e/live/work-reviews.spec.ts',
+  ticket_start: 'server/tests/mcp_coverage.rs',
+  ticket_submit: 'server/tests/work_reviews.rs',
+  ticket_work: 'server/tests/mcp_coverage.rs',
+  tool_policy_read: 'server/tests/agent_tool_permissions.rs',
+  tool_policy_write: 'server/tests/agent_tool_permissions.rs',
 };
 
 // Legacy policy-only definitions added via crate::tool_policy::definitions() in list_tools().
@@ -85,23 +85,56 @@ function discoverTools() {
   };
 }
 
-export function verifyCoverage(tools, coverage, read = (file) => readFileSync(join(root, file), 'utf8')) {
+// Recognize the call forms used by the live clients and controlled providers.
+// Ignore comments and quoted examples while retaining literal identifiers.
+function invokedTools(source, file) {
+  const code = source.replace(
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g,
+    (part) => (/^["']\w+["']$/.test(part) ? part : ' '),
+  );
+  const names = new Set();
+  const collect = (pattern, prefix = '') => {
+    for (const match of code.matchAll(pattern)) names.add(prefix + match[1]);
+  };
+  if (file.endsWith('.rs')) {
+    collect(/\.mcp\(\s*"\w+",\s*"(\w+)",/g);
+    collect(/\bcall_mcp\(\s*&c\.service\.base,\s*&owner,\s*"(\w+)",/g);
+    collect(/\.call_tool\(\s*CallToolRequestParams::new\("(\w+)"\)/g);
+    collect(/\.call_tool\(\s*call\(\s*"(\w+)",/g);
+    for (const [, helper, name] of code.matchAll(/let (\w+) = \|\| \{\s*call\(\s*"(\w+)",/g)) {
+      if (code.includes('.call_tool(' + helper + '())')) names.add(name);
+    }
+    // Only count requests in the worker script, never expected JSON in assertions.
+    for (const [, script] of code.matchAll(/\blet (?:steps|publish)\s*=\s*json!\(([^;]+)\);/g)) {
+      for (const [, name] of script.matchAll(/"tool"\s*:\s*"(\w+)"\s*,\s*"input"\s*:\s*\{/g))
+        names.add(name);
+    }
+  } else {
+    collect(/\.callTool\(\s*\{\s*name:\s*'(\w+)',/g);
+    collect(/\bc\.act\(\s*(?:'\w+'|\w+),\s*'(\w+)',/g, 'ticket_');
+    // The remote worker fixture emits the selected name and input as a function call.
+    if (/type: 'function_call'[\s\S]*?\bname,\s*arguments: JSON\.stringify\(input\)/.test(code)) {
+      collect(/\bname = '(\w+)';\s*input = \{/g);
+    }
+  }
+  return names;
+}
+
+export function verifyCoverage(
+  tools,
+  coverage,
+  read = (file) => readFileSync(join(root, file), 'utf8'),
+) {
   const missing = tools.filter((name) => !Object.hasOwn(coverage, name));
   assert.deepEqual(missing, [], `Unmapped MCP tools: ${missing.join(', ')}`);
   const extra = Object.keys(coverage).filter((name) => !tools.includes(name));
   assert.deepEqual(extra, [], `Stale MCP coverage entries: ${extra.join(', ')}`);
+  const byFile = new Map();
   for (const name of tools) {
-    const entry = coverage[name];
-    assert.ok(entry?.file && entry?.token, `Incomplete coverage entry for ${name}`);
-    assert.ok(
-      /["']/.test(entry.token),
-      `Coverage token for ${name} must be call-specific (quoted): ${entry.token}`,
-    );
-    const content = read(entry.file);
-    assert.ok(
-      content.includes(entry.token),
-      `Coverage proof for ${name} missing token ${entry.token} in ${entry.file}`,
-    );
+    const file = coverage[name];
+    assert.ok(typeof file === 'string' && file, 'Missing test file for ' + name);
+    if (!byFile.has(file)) byFile.set(file, invokedTools(read(file), file));
+    assert.ok(byFile.get(file).has(name), 'Coverage proof missing for ' + name + ' in ' + file);
   }
 }
 
@@ -128,22 +161,49 @@ if (process.argv.includes('--self-test')) {
     /Unmapped MCP tools/,
   );
   assert.throws(
-    () => verifyPolicyDefinitions([...policyDefinitions, 'exec_unmapped_probe'], knownPolicyOnlyTools),
+    () =>
+      verifyPolicyDefinitions([...policyDefinitions, 'exec_unmapped_probe'], knownPolicyOnlyTools),
     /tool_policy::definitions\(\) changed/,
   );
-  const bareToken = {
-    ...mcpToolCoverage,
-    ticket_board: { file: 'server/tests/mcp_coverage.rs', token: 'ticket_board' },
-  };
-  assert.throws(() => verifyCoverage(allTools, bareToken), /must be call-specific/);
+  for (const source of [
+    'async fn ticket_direction_resolves() {}',
+    'assert_eq!(result["tool"], "ticket_direction");',
+    'let inventory = ["ticket_direction"];',
+    'assert_eq!(result, json!({"tool":"ticket_direction","input":{}}));',
+    '// {"tool":"ticket_direction","input":{}}',
+    '/* c.mcp("Rowan", "ticket_direction", args).await; */',
+    'c.mcp("Rowan", "ticket_read", json!({"body":"ticket_direction"})).await;',
+  ]) {
+    assert.throws(
+      () =>
+        verifyCoverage(
+          ['ticket_direction'],
+          { ticket_direction: mcpToolCoverage.ticket_direction },
+          () => source,
+        ),
+      /Coverage proof/,
+      source,
+    );
+  }
   assert.throws(
     () =>
       verifyCoverage(
-        ['ticket_board'],
-        { ticket_board: mcpToolCoverage.ticket_board },
-        () => 'async fn ticket_board_lists_accessible_tickets() {}',
+        ['ticket_review_start'],
+        { ticket_review_start: mcpToolCoverage.ticket_review_start },
+        () =>
+          "const route = ['Start review', 'review_start']; // c.act('Maya', 'review_start', key);",
       ),
-    /missing token "ticket_board"/,
+    /Coverage proof missing for ticket_review_start/,
+  );
+  assert.throws(
+    () =>
+      verifyCoverage(allTools, mcpToolCoverage, (file) =>
+        readFileSync(join(root, file), 'utf8').replaceAll(
+          /"tool"\s*:\s*"ticket_direction"/g,
+          '"tool":"ticket_read"',
+        ),
+      ),
+    /Coverage proof missing for ticket_direction/,
   );
   console.log('MCP coverage guard self-test passed.');
 }

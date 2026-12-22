@@ -82,7 +82,15 @@ export function verified(run, jobs, repo, sha, workflow, { allowLegacyCi = false
       );
     });
   if (workflow !== 'ci') return checkNames(codeqlJobs);
-  if (checkNames(ciJobs)) return true;
+  if (checkNames(ciJobs)) {
+    // Partial retries may reuse a producer, but a rebuild invalidates its earlier consumers.
+    const producer = latestJobAttempt(jobs, 'Matched images');
+    const gate = latestJobAttempt(jobs, 'Hive CI');
+    return ciJobs.every((name) => {
+      const attempt = latestJobAttempt(jobs, name);
+      return attempt <= gate && (name === 'Web and E2E' || attempt >= producer);
+    });
+  }
   if (!allowLegacyCi) return false;
   const seenNames = new Set(jobs.map((job) => job.name));
   return (

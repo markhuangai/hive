@@ -144,10 +144,20 @@ test('require a successful push and matching analyses for the exact source', asy
   const retry = { ...run, run_attempt: 2 };
   const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
   const second = { ...jobs[1], run_attempt: 2 };
-  assert.equal(
-    verified(retry, [first[0], { ...first[1], conclusion: 'failure' }, ...first.slice(2), second], repo, sha, 'ci'),
-    true,
+  const afterRebuild = jobs
+    .filter((job) => job.name !== 'Web and E2E')
+    .map((job) => ({ ...job, run_attempt: 2 }));
+  const failedProducer = first.map((job) =>
+    job.name === 'Matched images' ? { ...job, conclusion: 'failure' } : job,
   );
+  assert.equal(verified(retry, [...failedProducer, ...afterRebuild], repo, sha, 'ci'), true);
+  for (const name of ['Rust tests', 'Coverage', 'Infrastructure tests', 'Hive CI']) {
+    const stale = [...first, ...afterRebuild.filter((job) => job.name !== name)];
+    assert.equal(verified(retry, stale, repo, sha, 'ci'), false, name + ' predates the images');
+  }
+  // A consumer can be retried against an earlier successful producer.
+  const partial = afterRebuild.filter((job) => ['Hive CI', 'Coverage'].includes(job.name));
+  assert.equal(verified(retry, [...first, ...partial], repo, sha, 'ci'), true);
   assert.equal(
     verified(retry, [...first, { ...second, conclusion: 'failure' }], repo, sha, 'ci'),
     false,

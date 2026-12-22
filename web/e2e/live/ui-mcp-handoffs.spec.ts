@@ -140,15 +140,59 @@ test('MCP builds an organization that renders accurately in Teams and Agents aft
   await expect(page.getByRole('group', { name: 'Maya', exact: true })).toBeVisible();
   await expect(page.getByRole('group', { name: 'Avery', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Reporting lines' }).click();
-  await expect(page.getByRole('group', { name: 'Ada', exact: true })).toBeVisible();
-  await expect(page.getByRole('group', { name: 'Ben', exact: true })).toBeVisible();
+  const reports = [
+    ['Rowan', 'Owner'],
+    ['Maya', 'Rowan'],
+    ['Avery', 'Rowan'],
+    ['Ada', 'Maya'],
+    ['Ben', 'Avery'],
+  ] as const;
+  for (const [name, manager] of reports) {
+    const person = page.getByRole('group', { name, exact: true });
+    await expect(person.getByText('Reports to ' + manager, { exact: true })).toBeVisible();
+  }
 
   await link(page, 'Agents').click();
+  const directory = page.getByRole('table', { name: 'Agent directory' });
+  for (const [name, manager] of reports) {
+    const row = directory.getByRole('row').filter({ has: link(page, name) });
+    await expect(row.getByRole('cell', { name: manager, exact: true })).toBeVisible();
+  }
   await link(page, 'Ada').click();
+  await expect(page.getByLabel('Direct manager')).toHaveValue(deskId);
   await expect(page.getByLabel('Scale', { exact: true })).toHaveValue('3');
   await expect(page.getByLabel('Role instructions', { exact: true })).toHaveValue(
     'Senior Reporter',
   );
+});
+
+test('owner changes a reporting line in Agents and MCP sees the saved assignment', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  const ownerToken = z.object({ token: z.string() }).parse(await c.post('credential', {})).token;
+  await page.goto(live.url + '/owner/agents');
+  await link(page, 'Ada').click();
+  const manager = page.getByLabel('Direct manager');
+  await expect(manager).toHaveValue(c.ids.Avery);
+  await manager.selectOption({ label: 'Maya' });
+  await page.getByLabel('Role instructions').fill('Verify the forecast.');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByRole('status')).toHaveText('Changes saved.');
+  await page.reload();
+  await expect(manager).toHaveValue(c.ids.Maya);
+  await expect(page.getByLabel('Role instructions')).toHaveValue('Verify the forecast.');
+  await link(page, 'Teams').click();
+  await page.getByRole('button', { name: 'Reporting lines' }).click();
+  await expect(page.getByRole('group', { name: 'Ada', exact: true })).toContainText(
+    'Reports to Maya',
+  );
+  const directory = await mcpCall(live, ownerToken, 'directory');
+  const colleagues = z
+    .array(z.object({ id: z.string(), managerId: z.string().nullable() }))
+    .parse(directory.colleagues);
+  expect(colleagues.find(({ id }) => id === c.ids.Ada)?.managerId).toBe(c.ids.Maya);
 });
 
 test('owner requests changes in the UI, agent resubmits via MCP, and owner approves', async ({
