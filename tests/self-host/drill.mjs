@@ -35,6 +35,7 @@ if (candidate) {
 }
 const codex = harness === 'codex';
 const buildFlag = candidate ? '--no-build' : '--build';
+const upFlags = candidate ? ['--no-build', '--pull', 'never'] : [];
 const operator = process.env;
 const limits = paid
   ? {
@@ -534,7 +535,7 @@ async function enrollWorker(call, stack) {
     '-d',
     '--no-deps',
     '--force-recreate',
-    remote ? '--no-build' : buildFlag,
+    ...(candidate ? ['--no-build', '--pull', 'never'] : remote ? ['--no-build'] : [buildFlag]),
     'runner',
   );
   await until(() => compatibleWorker(call, registration.id), 90, 'No matching enrolled heartbeat');
@@ -556,7 +557,7 @@ async function verifyHandoff(call, page, handoff) {
 
 async function install(browser) {
   console.log('Building isolated Compose project ' + name);
-  service(base, 'up', '-d', buildFlag, '--wait', 'hive');
+  service(base, 'up', '-d', ...(candidate ? ['--no-build', '--pull', 'never'] : [buildFlag]), '--wait', 'hive');
   assert.equal(service(base, 'port', 'hive', '4183'), '127.0.0.1:' + port);
   assert.equal(await hostCheck({ Host: 'invalid.example' }), 403);
   assert.equal(await hostCheck({ Origin: 'https://invalid.example' }), 403);
@@ -592,7 +593,7 @@ async function install(browser) {
   assert.equal((await tool(token, 'identity')).ownerId, (await call('identity')).ownerId);
   assert.equal((await call('runtime')).runnerAvailable, false);
   service(base, 'restart', 'hive');
-  service(base, 'up', '-d', '--wait', 'hive');
+  service(base, 'up', '-d', ...upFlags, '--wait', 'hive');
   assert.equal(
     (await call('organization')).snapshot.organization.rootAgentId,
     setup.organization.rootAgentId,
@@ -620,7 +621,7 @@ async function runSource(browser) {
       env.DRILL_CA = service(source, 'exec', '-T', 'provider', 'cat', '/fixture/ca.pem') + '\n';
     else assert.ok(existsSync(join(fixture, 'ca.pem')));
   }
-  service(source, 'up', '-d', '--wait', 'hive', 'relay');
+  service(source, 'up', '-d', ...upFlags, '--wait', 'hive', 'relay');
   const sourceRunner = await enrollWorker(call, source);
   for (const svc of ['hive', 'relay', 'runner']) {
     const id = service(source, 'ps', '-q', svc);
@@ -743,7 +744,7 @@ async function recover(browser, config, input, report, before, oldToken) {
   ];
   const resume = ['resume', '--report-sha256', report.reportSha256];
   cli(restored, resume, recoveredPassword, 'reconcile-before-resume');
-  service(restored, 'up', '-d', '--wait', 'hive');
+  service(restored, 'up', '-d', ...upFlags, '--wait', 'hive');
   const page = await browser.newPage();
   const call = api(page);
   await call('sign-in', { password }, 401);
@@ -773,16 +774,16 @@ async function recover(browser, config, input, report, before, oldToken) {
   cli(restored, review, recoveredPassword, 'runner-offline');
   const current = env.HIVE_RECOVERY_FILE;
   env.HIVE_RECOVERY_FILE = recoveryKey('other.pem').path;
-  service(restored, 'up', '-d', '--force-recreate', 'relay');
+  service(restored, 'up', '-d', ...upFlags, '--force-recreate', 'relay');
   await runnerReady(restored);
   cli(restored, review, recoveredPassword, 'recovery-key-mismatch');
   env.HIVE_RECOVERY_FILE = current;
-  service(restored, 'up', '-d', '--force-recreate', 'relay');
+  service(restored, 'up', '-d', ...upFlags, '--force-recreate', 'relay');
   await runnerReady(restored);
   cli(restored, review, recoveredPassword);
   assert.equal(requests().length, 3);
   cli(restored, resume, recoveredPassword);
-  service(restored, 'up', '-d', '--wait', 'hive');
+  service(restored, 'up', '-d', ...upFlags, '--wait', 'hive');
   const ready = await call('providers');
   assert.equal(ready.paused, false);
   assert.deepEqual(await approved(), []);
@@ -828,7 +829,7 @@ async function recover(browser, config, input, report, before, oldToken) {
   );
   assert.ok(reverse.lastSequence > reverse.cutoff);
   env.HIVE_SERVICE_FILE = previous;
-  service(source, 'up', '-d', '--force-recreate', 'relay');
+  service(source, 'up', '-d', ...upFlags, '--force-recreate', 'relay');
   await runnerReady(source);
   cli(
     source,
@@ -845,7 +846,7 @@ async function recover(browser, config, input, report, before, oldToken) {
     password,
   );
   cli(source, ['resume', '--report-sha256', reverse.reportSha256], password);
-  service(source, 'up', '-d', '--wait', 'hive');
+  service(source, 'up', '-d', ...upFlags, '--wait', 'hive');
   await call('sign-in', { password });
   assert.equal(
     (await call('providers')).keys.find((k) => k.id === config.keyId).grants.includes(config.ben),

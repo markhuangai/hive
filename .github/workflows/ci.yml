@@ -10,8 +10,44 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Hive CI
+  images:
+    name: Matched images
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Check release policy and Compose roles
+        run: |
+          npm ci --prefix .github/scripts --ignore-scripts
+          node --test .github/scripts/*.test.mjs
+          bash .github/scripts/install-regctl.sh
+          bash tests/self-host/compose-roles.sh
+          bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude"
+      - name: Build, validate and export all three images once
+        env:
+          HIVE_TEST_CLAUDE: ${{ runner.temp }}/claude/claude
+        run: bash .github/scripts/images.sh --export-only "$RUNNER_TEMP/images" "$GITHUB_SHA"
+      - id: upload
+        name: Upload tested OCI image archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  web:
+    name: Web and E2E
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -79,12 +115,92 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
-          components: rustfmt, clippy, llvm-tools-preview
+          components: rustfmt, clippy
 
-      - name: Install Rust coverage
-        uses: taiki-e/install-action@v2
+      - name: Build the embedding release executable
+        working-directory: server
+        run: cargo build --release --locked
+
+      - name: Install signed Claude test fixture
+        run: bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude-code"
+
+      - name: Run UI unit tests
+        working-directory: web
+        run: |
+          node --test ../scripts/run-web-tests.test.mjs
+          npm run test:unit
+
+      - name: Run UI integration tests against the real service
+        working-directory: web
+        run: npm run test:integration
+
+      - name: Run Playwright against the production build
+        working-directory: web
+        run: HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" npm run test:e2e
+
+      - name: Exercise the executable-only package and UI-only rebuild
+        run: python3 scripts/check-release.py
+
+      - name: Retain sanitized live failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
         with:
-          tool: cargo-llvm-cov@0.9.4
+          name: live-service-failure-logs
+          retention-days: 7
+          path: |
+            web/test-results/**/attachments/service-log-*
+            web/test-results/integration-service/**/service.jsonl*
+
+  rust:
+    name: Rust tests
+    needs: [images]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+
+      - name: Download tested OCI image archives
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.images.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+
+      - name: Verify and load shared Codex image
+        run: |
+          cd "$RUNNER_TEMP/images"
+          sha256sum --check checksums
+          test "$(cat revision)" = "$GITHUB_SHA"
+          docker load -i codex.tar
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            runners/claude/package-lock.json
+
+      - name: Install optional runner and build embedded UI
+        run: |
+          npm ci --prefix runners/claude
+          npm ci --prefix web
+          npm run build --prefix web
+
+      - name: Check MCP tool coverage manifest
+        run: node scripts/check-mcp-coverage.mjs --self-test
+
+      - name: Set up the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
 
       - name: Check Rust formatting and lint
         working-directory: server
@@ -93,7 +209,157 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo tree --locked -i libsqlite3-sys
 
-      - name: Build the service for real browser integration
+      - name: Install signed Claude test fixture
+        run: bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude-code"
+
+      - name: Run Rust unit and integration tests
+        working-directory: server
+        env:
+          HIVE_TEST_IMAGE_REVISION: ${{ github.sha }}
+        run: |
+          cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
+          cargo test --locked --test agent_tool_permissions --test ticket_attachments --test remote_runners
+          HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" cargo test --locked --test remote_runners -- \
+            concurrent_slots enrolled_native \
+            one_runner_slot_goes_to_the_oldest_ready_action_across_agents \
+            occupied_scratch_quarantines_the_slot_without_reuse
+          cargo test --locked --test owner_access
+          cargo test --locked
+
+  coverage:
+    name: Coverage
+    needs: [images]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+
+      - name: Download tested OCI image archives
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.images.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+
+      - name: Verify and load shared Codex image
+        run: |
+          cd "$RUNNER_TEMP/images"
+          sha256sum --check checksums
+          test "$(cat revision)" = "$GITHUB_SHA"
+          docker load -i codex.tar
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            runners/claude/package-lock.json
+
+      - name: Install optional runner and UI dependencies
+        run: |
+          npm ci --prefix runners/claude
+          npm ci --prefix web
+          npm run build --prefix web
+          (cd web && npx playwright install --with-deps chromium)
+
+      - name: Set up the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: llvm-tools-preview
+
+      - name: Install Rust coverage
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Build release service for frontend coverage
+        working-directory: server
+        run: cargo build --release --locked
+
+      - name: Measure all frontend source
+        working-directory: web
+        run: npm run test:coverage
+
+      - name: Measure Rust production source including startup and embedding
+        working-directory: server
+        env:
+          HIVE_TEST_IMAGE_REVISION: ${{ github.sha }}
+        run: cargo llvm-cov --locked --include-build-script --fail-under-lines 90 --json --summary-only --output-path target/coverage.json
+
+      - name: Enforce independent coverage floors and reject incomplete reports
+        run: node scripts/check-coverage.mjs --self-test
+
+      - name: Retain coverage summaries
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-summaries
+          retention-days: 7
+          path: |
+            web/coverage/coverage-summary.json
+            server/target/coverage.json
+
+  infra:
+    name: Infrastructure tests
+    needs: [images]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+
+      - name: Download tested OCI image archives
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.images.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+
+      - name: Verify and load all three shared images
+        run: |
+          cd "$RUNNER_TEMP/images"
+          sha256sum --check checksums
+          test "$(cat revision)" = "$GITHUB_SHA"
+          for variant in server codex claude; do
+            docker load -i "$variant.tar"
+          done
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            runners/claude/package-lock.json
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          npm ci --prefix .github/scripts --ignore-scripts
+          bash .github/scripts/install-regctl.sh
+          npm ci --prefix runners/claude
+          npm ci --prefix web
+          npm run build --prefix web
+          (cd web && npx playwright install --with-deps chromium)
+
+      - name: Set up the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Build release service and session helper
         working-directory: server
         run: cargo build --release --locked
 
@@ -109,103 +375,45 @@ jobs:
 
       - name: Exercise the host relay with controlled HTTPS
         working-directory: runners/claude
+        env:
+          HIVE_TEST_IMAGE_REVISION: ${{ github.sha }}
         run: npm test
 
-      - name: Run UI unit tests
-        working-directory: web
-        run: |
-          node --test ../scripts/run-web-tests.test.mjs
-          npm run test:unit
-
-      - name: Run UI integration tests against the real service
-        working-directory: web
-        run: npm run test:integration
-
-      - name: Measure all frontend source
-        working-directory: web
-        run: npm run test:coverage
-
-      - name: Run Rust unit and integration tests
-        working-directory: server
-        run: |
-          cargo test --locked --test provider_connections --test provider_keys --test runtime_attempts --test backup_restore
-          cargo test --locked --test agent_tool_permissions --test ticket_attachments --test remote_runners
-          HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" cargo test --locked --test remote_runners -- \
-            concurrent_slots enrolled_native \
-            one_runner_slot_goes_to_the_oldest_ready_action_across_agents \
-            occupied_scratch_quarantines_the_slot_without_reuse
-          cargo test --locked --test owner_access
-          cargo test --locked
-
-      - name: Measure Rust production source including startup and embedding
-        working-directory: server
-        run: cargo llvm-cov --locked --include-build-script --fail-under-lines 90 --json --summary-only --output-path target/coverage.json
-
-      - name: Enforce independent coverage floors and reject incomplete reports
-        run: node scripts/check-coverage.mjs --self-test
-
-      - name: Build the embedding release executable
-        working-directory: server
-        run: cargo build --release --locked
-
-      - name: Run Playwright against the production build
-        working-directory: web
-        run: HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude-code/claude" npm run test:e2e
-
-      - name: Exercise the executable-only package and UI-only rebuild
-        run: python3 scripts/check-release.py
-
-      - name: Exercise a fresh Compose install and recovery
+      - name: Exercise a fresh Compose install and recovery with shared images
         env:
+          HIVE_CANDIDATE_REVISION: ${{ github.sha }}
           HIVE_TEST_CLAUDE: ${{ runner.temp }}/claude-code/claude
           HIVE_SESSION_BINARY: ${{ github.workspace }}/server/target/release/hive-session
-        run: bash tests/self-host/compose-smoke.sh
+        run: bash tests/self-host/compose-smoke.sh --skip-remote --skip-session
+
+      - name: Exercise isolated registry release promotion and reuse
+        run: bash tests/self-host/release-smoke.sh "$RUNNER_TEMP/images" "$GITHUB_SHA"
 
       - name: Exercise handoff between independent Linux guests
         run: bash tests/self-host/two-host-smoke.sh
 
-      - name: Retain coverage summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-summaries
-          retention-days: 7
-          path: |
-            web/coverage/coverage-summary.json
-            server/target/coverage.json
-
-      - name: Retain sanitized live failure logs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: live-service-failure-logs
-          retention-days: 7
-          path: |
-            web/test-results/**/attachments/service-log-*
-            web/test-results/integration-service/**/service.jsonl*
-
-  images:
-    name: Matched images
+  verify:
+    name: Hive CI
+    needs: [images, web, rust, coverage, infra]
+    if: always()
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - uses: docker/setup-docker-action@v4
-        with:
-          daemon-config: '{"features":{"containerd-snapshotter":true}}'
-      - run: |
-          npm ci --prefix .github/scripts --ignore-scripts
-          node --test .github/scripts/*.test.mjs
-          bash .github/scripts/install-regctl.sh
-          bash tests/self-host/compose-roles.sh
-          npm ci --prefix web
-          (cd web && npx playwright install --with-deps chromium)
-          bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude"
-      - run: |
-          export HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude/claude"
-          bash .github/scripts/images.sh "$RUNNER_TEMP/images" "$GITHUB_SHA"
-          bash tests/self-host/release-smoke.sh "$RUNNER_TEMP/images" "$GITHUB_SHA"
+      - name: Require every parallel job to succeed
+        env:
+          IMAGES: ${{ needs.images.result }}
+          WEB: ${{ needs.web.result }}
+          RUST: ${{ needs.rust.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          INFRA: ${{ needs.infra.result }}
+        run: |
+          failed=0
+          for entry in "images:$IMAGES" "web:$WEB" "rust:$RUST" "coverage:$COVERAGE" "infra:$INFRA"; do
+            name=${entry%%:*}
+            result=${entry#*:}
+            echo "$name=$result"
+            if [[ "$result" != "success" ]]; then
+              echo "::error::Required job '$name' did not succeed (result=$result)"
+              failed=1
+            fi
+          done
+          exit "$failed"

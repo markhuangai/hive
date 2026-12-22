@@ -6,6 +6,8 @@ import {
   currentCandidate,
   verifyReservation,
   verifyPromotionRuns,
+  selectImageArtifact,
+  latestJobAttempt,
   history,
   candidate,
   promotion,
@@ -105,6 +107,16 @@ async function select() {
   const tag = candidate(versions, base);
   const runs = checks(source, event.workflow_run);
   if (!runs) return console.log('Waiting for current main validation', source);
+  const [ciRunId] = runs.ci;
+  const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
+  const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+  const artifact = selectImageArtifact(
+    list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
+    ciRunId,
+    imagesAttempt,
+    repo,
+    source,
+  );
   const record = {
     source,
     tag,
@@ -113,8 +125,9 @@ async function select() {
     runId,
     previous: versions[0] ?? null,
   };
-  writeFileSync(dir, JSON.stringify(record));
+  writeFileSync(dir, JSON.stringify({ record, ciArtifactId: artifact.id, imagesAttempt }));
   appendFileSync(output, 'tag=' + tag + '\n');
+  appendFileSync(output, 'ci-artifact-id=' + artifact.id + '\n');
 }
 
 async function publish() {
@@ -141,10 +154,29 @@ async function publish() {
     record = { ...rc, tag, baseline, from: rc.tag, runId, previous: previous[0] };
   } else {
     assert.equal(mode, 'publish');
-    record = JSON.parse(readFileSync(join(dir, 'plan.json')));
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json')));
+    assert.ok(plan.record, 'Missing release plan record');
+    record = plan.record;
     assert.equal(record.runId, runId);
     assert.equal(record.source, event.workflow_run.head_sha);
+    const [ciRunId] = record.runs.ci;
+    const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
+    const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+    assert.equal(imagesAttempt, plan.imagesAttempt, 'Images job attempt changed');
+    const artifact = selectImageArtifact(
+      list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
+      ciRunId,
+      imagesAttempt,
+      repo,
+      record.source,
+    );
+    assert.equal(artifact.id, plan.ciArtifactId, 'Image artifact mismatch');
     record.images = digests(dir);
+    assert.equal(
+      readFileSync(join(dir, 'revision'), 'utf8').trim(),
+      record.source,
+      'Image artifact revision mismatch',
+    );
   }
   const { source, tag, baseline, runs } = record;
   if (previous.length) complete(previous[0]);

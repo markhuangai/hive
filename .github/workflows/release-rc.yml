@@ -24,7 +24,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.select.outputs.tag }}
-      artifact: ${{ steps.upload.outputs.artifact-id }}
+      ci-artifact-id: ${{ steps.select.outputs.ci-artifact-id }}
+      plan-artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,26 +40,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/release.mjs select "$RUNNER_TEMP/plan.json"
-      - if: steps.select.outputs.tag
-        uses: docker/setup-docker-action@e43656e248c0bd0647d3f5c195d116aacf6fcaf4 # v4
-        with:
-          daemon-config: '{"features":{"containerd-snapshotter":true}}'
-      - if: steps.select.outputs.tag
-        run: |
-          npm ci --prefix web --ignore-scripts
-          (cd web && npx playwright install --with-deps chromium)
-          bash scripts/install-claude.sh 2.1.347 "$RUNNER_TEMP/claude"
-          export HIVE_TEST_CLAUDE="$RUNNER_TEMP/claude/claude"
-          bash .github/scripts/images.sh "$RUNNER_TEMP/images" "$(git rev-parse HEAD)"
-          cp "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/images/"
       - id: upload
         if: steps.select.outputs.tag
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: tested-images-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/images
+          name: release-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan.json
           retention-days: 7
-          compression-level: 0
           if-no-files-found: error
 
   publish:
@@ -80,9 +68,20 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          artifact-ids: ${{ needs.prepare.outputs.plan-artifact }}
           merge-multiple: true
-          path: ${{ runner.temp }}/images
+          path: ${{ runner.temp }}/plan
+      - name: Download verified main CI images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACT_ID: ${{ needs.prepare.outputs.ci-artifact-id }}
+        run: |
+          [[ "$CI_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          mkdir -p "$RUNNER_TEMP/images"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CI_ARTIFACT_ID/zip" > "$RUNNER_TEMP/tested-images.zip"
+          unzip -q -o "$RUNNER_TEMP/tested-images.zip" -d "$RUNNER_TEMP/images"
+          cp "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/images/plan.json"
+          rm "$RUNNER_TEMP/tested-images.zip"
       - run: |
           npm ci --prefix .github/scripts --ignore-scripts
           bash .github/scripts/install-regctl.sh

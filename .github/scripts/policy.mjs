@@ -45,10 +45,19 @@ export function changed(cwd, baseline, source) {
     );
 }
 
+export const ciJobs = [
+  'Hive CI',
+  'Matched images',
+  'Web and E2E',
+  'Rust tests',
+  'Coverage',
+  'Infrastructure tests',
+];
+
 export function verified(run, jobs, repo, sha, workflow) {
   const names =
     workflow === 'ci'
-      ? ['Hive CI', 'Matched images']
+      ? ciJobs
       : [
           'CodeQL analysis',
           'Analyze (actions)',
@@ -65,6 +74,7 @@ export function verified(run, jobs, repo, sha, workflow) {
     run.repository?.full_name === repo &&
     names.every((name) => {
       const named = jobs.filter((job) => job.name === name);
+      if (named.length === 0) return false;
       const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
       const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
       return (
@@ -72,6 +82,36 @@ export function verified(run, jobs, repo, sha, workflow) {
       );
     })
   );
+}
+
+export function selectImageArtifact(artifacts, ciRunId, expectedAttempt, repo, sha) {
+  const expectedName = 'tested-images-' + expectedAttempt;
+  const matches = artifacts.filter(
+    (item) =>
+      item.name === expectedName &&
+      item.expired === false &&
+      item.workflow_run?.id === ciRunId &&
+      item.workflow_run?.head_sha === sha &&
+      item.workflow_run?.head_branch === 'main' &&
+      Number.isInteger(item.workflow_run?.head_repository_id) &&
+      item.workflow_run.head_repository_id === item.workflow_run?.repository_id &&
+      (!item.workflow_run?.head_repository_full_name ||
+        item.workflow_run.head_repository_full_name === repo),
+  );
+  if (matches.length !== 1)
+    throw Error(
+      'Missing or ambiguous verified CI image artifact ' + expectedName + ' for ' + sha,
+    );
+  return matches[0];
+}
+
+export function latestJobAttempt(jobs, name) {
+  const named = jobs.filter((job) => job.name === name);
+  if (named.length === 0) throw Error('Missing job ' + name);
+  const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
+  const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
+  if (matches.length !== 1) throw Error('Ambiguous job ' + name);
+  return latest;
 }
 
 export function currentCandidate(main, source, reserved) {

@@ -122,5 +122,5 @@ export async function company(page: Page, live: LiveService) {
     });
   }
   await post('tickets', { body: 'Quote request' });
-  return { post, tool, act, handoff, ids };
+  return { post, tool, act, handoff, ids, tokens };
 }

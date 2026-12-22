@@ -106,21 +106,26 @@ test('require a successful push and matching analyses for the exact source', asy
     head_repository: { full_name: repo },
     repository: { full_name: repo },
   };
-  const jobs = ['Hive CI', 'Matched images'].map((name) => ({
+  const jobs = policy.ciJobs.map((name) => ({
     name,
     conclusion: 'success',
     head_sha: sha,
   }));
   assert.equal(verified(run, jobs.slice(0, 1), repo, sha, 'ci'), false);
-  for (const conclusion of ['failure', 'skipped', 'cancelled']) {
-    assert.equal(verified(run, [jobs[0], { ...jobs[1], conclusion }], repo, sha, 'ci'), false);
+  for (let i = 0; i < jobs.length; i++) {
+    const missing = jobs.filter((_, index) => index !== i);
+    assert.equal(verified(run, missing, repo, sha, 'ci'), false);
+    for (const conclusion of ['failure', 'skipped', 'cancelled']) {
+      const mutated = jobs.map((job, index) => (index === i ? { ...job, conclusion } : job));
+      assert.equal(verified(run, mutated, repo, sha, 'ci'), false);
+    }
   }
   assert.equal(verified(run, jobs, repo, sha, 'ci'), true);
   const retry = { ...run, run_attempt: 2 };
   const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
   const second = { ...jobs[1], run_attempt: 2 };
   assert.equal(
-    verified(retry, [first[0], { ...first[1], conclusion: 'failure' }, second], repo, sha, 'ci'),
+    verified(retry, [first[0], { ...first[1], conclusion: 'failure' }, ...first.slice(2), second], repo, sha, 'ci'),
     true,
   );
   assert.equal(
@@ -141,4 +146,28 @@ test('require a successful push and matching analyses for the exact source', asy
     verified({ ...run, path: '.github/workflows/codeql.yml' }, jobs, repo, sha, 'codeql'),
     false,
   );
+  const artifact = {
+    id: 42,
+    name: 'tested-images-2',
+    expired: false,
+    workflow_run: {
+      id: 10,
+      head_sha: sha,
+      head_branch: 'main',
+      head_repository_id: 1,
+      repository_id: 1,
+    },
+  };
+  assert.equal(policy.selectImageArtifact([artifact], 10, 2, repo, sha), artifact);
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, expired: true }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, name: 'tested-images-1' }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, id: 99 } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_sha: 'b'.repeat(40) } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_branch: 'pr' } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_repository_id: 2 } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([{ ...artifact, workflow_run: { ...artifact.workflow_run, head_repository_id: undefined, repository_id: undefined } }], 10, 2, repo, sha));
+  assert.throws(() => policy.selectImageArtifact([artifact, { ...artifact, id: 43 }], 10, 2, repo, sha));
+  assert.equal(policy.latestJobAttempt([first[0], first[1], second], 'Matched images'), 2);
+  assert.equal(policy.latestJobAttempt([first[0], first[1]], 'Matched images'), 1);
+  assert.throws(() => policy.latestJobAttempt([], 'Matched images'));
 });
