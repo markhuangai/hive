@@ -149,11 +149,20 @@ test('require a successful push and matching analyses for the exact source', asy
     false,
   );
   const retry = { ...run, run_attempt: 2 };
-  const first = jobs.map((job) => ({ ...job, run_attempt: 1 }));
-  const second = { ...jobs[1], run_attempt: 2 };
+  const execution = (job, attempt) => ({
+    ...job,
+    run_id: 10,
+    run_attempt: attempt,
+    runner_id: 100 + attempt,
+    created_at: `2026-12-23T0${attempt}:00:00Z`,
+    started_at: `2026-12-23T0${attempt}:00:01Z`,
+    completed_at: `2026-12-23T0${attempt}:01:00Z`,
+  });
+  const first = jobs.map((job) => execution(job, 1));
+  const second = execution(jobs[1], 2);
   const afterRebuild = jobs
     .filter((job) => job.name !== 'Web and E2E')
-    .map((job) => ({ ...job, run_attempt: 2 }));
+    .map((job) => execution(job, 2));
   const failedProducer = first.map((job) =>
     job.name === 'Matched images' ? { ...job, conclusion: 'failure' } : job,
   );
@@ -161,10 +170,20 @@ test('require a successful push and matching analyses for the exact source', asy
   for (const name of ['Rust tests', 'Coverage', 'Infrastructure tests', 'Hive CI']) {
     const stale = [...first, ...afterRebuild.filter((job) => job.name !== name)];
     assert.equal(verified(retry, stale, repo, sha, 'ci'), false, name + ' predates the images');
+    const copied = {
+      ...first.find((job) => job.name === name),
+      run_attempt: 2,
+      created_at: second.created_at,
+    };
+    assert.equal(verified(retry, [...stale, copied], repo, sha, 'ci'), false, name + ' was reused');
   }
   // A consumer can be retried against an earlier successful producer.
   const partial = afterRebuild.filter((job) => ['Hive CI', 'Coverage'].includes(job.name));
   assert.equal(verified(retry, [...first, ...partial], repo, sha, 'ci'), true);
+  const carried = first
+    .filter((job) => !partial.some((rerun) => rerun.name === job.name))
+    .map((job) => ({ ...job, run_attempt: 2, created_at: second.created_at }));
+  assert.equal(verified(retry, [...first, ...partial, ...carried], repo, sha, 'ci'), true);
   assert.equal(
     verified(retry, [...first, { ...second, conclusion: 'failure' }], repo, sha, 'ci'),
     false,
@@ -207,6 +226,84 @@ test('require a successful push and matching analyses for the exact source', asy
   assert.equal(policy.latestJobAttempt([first[0], first[1], second], 'Matched images'), 2);
   assert.equal(policy.latestJobAttempt([first[0], first[1]], 'Matched images'), 1);
   assert.throws(() => policy.latestJobAttempt([], 'Matched images'));
+});
+
+test('a partial retry keeps the original image archive and the new CI receipt', () => {
+  // Run 51233795440: GitHub created a new job row after the original build finished.
+  const repo = 'markhuangai/hive';
+  const source = 'a'.repeat(40);
+  const build = {
+    name: 'Matched images',
+    id: 158253318127,
+    run_id: 51233795440,
+    run_attempt: 1,
+    head_sha: source,
+    runner_id: 1000075072,
+    conclusion: 'success',
+    created_at: '2026-12-23T03:02:34Z',
+    started_at: '2026-12-23T03:02:36Z',
+    completed_at: '2026-12-23T03:10:08Z',
+  };
+  const copy = {
+    ...build,
+    id: 158574584301,
+    run_attempt: 2,
+    created_at: '2026-12-23T12:16:46Z',
+  };
+  const archive = {
+    id: 17621488956,
+    name: 'tested-images-1',
+    expired: false,
+    workflow_run: {
+      id: build.run_id,
+      head_sha: source,
+      head_branch: 'main',
+      head_repository_id: 1,
+      repository_id: 1,
+    },
+  };
+  function select(jobs, attempt, artifacts = [archive]) {
+    const record = { source, runs: { ci: [build.run_id, attempt] } };
+    const producer = policy.latestJobAttempt(jobs, build.name);
+    return policy.candidatePlan(record, null, artifacts, producer, repo);
+  }
+  const plan = select([copy, build], 2);
+  assert.equal(plan.ciArtifactId, archive.id);
+  assert.equal(plan.imagesAttempt, 1);
+  assert.deepEqual(plan.record.runs.ci, [build.run_id, 2]);
+  const third = { ...copy, id: copy.id + 1, run_attempt: 3, created_at: '2026-12-23T15:00:00Z' };
+  assert.equal(select([copy, third, build], 3).imagesAttempt, 1);
+
+  const rebuilt = {
+    ...copy,
+    started_at: '2026-12-23T12:16:48Z',
+    completed_at: '2026-12-23T12:24:00Z',
+  };
+  const replacement = { ...archive, id: archive.id + 1, name: 'tested-images-2' };
+  assert.throws(() => select([build, rebuilt], 2), /tested-images-2/);
+  assert.equal(select([build, rebuilt], 2, [archive, replacement]).ciArtifactId, replacement.id);
+  const reusedBuild = { ...rebuilt, id: third.id, run_attempt: 3, created_at: third.created_at };
+  assert.equal(select([build, rebuilt, reusedBuild], 3, [archive, replacement]).imagesAttempt, 2);
+
+  for (const history of [
+    [copy],
+    [build, { ...build, id: 42 }, copy],
+    [build, copy, copy],
+    [build, rebuilt, third],
+    [build, { ...copy, runner_id: 99 }],
+    [build, { ...copy, run_id: 11 }],
+    [build, { ...copy, head_sha: 'b'.repeat(40) }],
+    [build, { ...copy, completed_at: null }],
+    [build, { ...copy, created_at: null }],
+    [build, { ...copy, created_at: build.started_at }],
+    [build, { ...copy, conclusion: 'failure' }, third],
+    [{ ...build, conclusion: 'failure' }, copy],
+  ]) {
+    assert.throws(
+      () => select(history, history.at(-1).run_attempt, [archive, replacement]),
+      /Matched images/,
+    );
+  }
 });
 
 test('only the original candidate can resume from its reservation after archive expiry', () => {
