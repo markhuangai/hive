@@ -2,13 +2,24 @@ use std::process::Command;
 
 #[test]
 fn container_prepares_private_storage_before_serving() {
-    check_container(None);
-    check_container(Some(("1101", "1102")));
+    check_container(None, None);
+    for supplied in [
+        None,
+        Some("644"),
+        Some("000"),
+        Some("200"),
+        Some("interrupted"),
+    ] {
+        check_container(Some(("1101", "1102")), supplied);
+    }
 }
 
-fn check_container(ids: Option<(&str, &str)>) {
+fn check_container(ids: Option<(&str, &str)>, supplied: Option<&str>) {
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm"]);
+    if let Some(case) = supplied {
+        docker.arg(format!("--env=SUPPLIED={case}"));
+    }
     if let Some((uid, gid)) = ids {
         docker.args([
             format!("--env=USER_UID={uid}"),
@@ -31,6 +42,54 @@ fn check_container(ids: Option<(&str, &str)>) {
             if env -u USER_GID USER_UID=1101 hive --portable-container serve --container --config /etc/hive/config.yaml 2>error; then exit 1; fi
             grep -q 'set both USER_UID and USER_GID' error
             test "$(stat -c %u /data)" = 0
+            if test -n "${SUPPLIED:-}"; then
+                chmod 755 /data /etc/hive /run/workers
+                printf '# Preserve this file\nportal:\n  secret: "%s"\n' "$(cat /proc/sys/kernel/random/uuid)" >expected
+                config=/etc/hive/config.yaml
+                unchanged() {
+                    before=$(stat -c '%u:%g:%a:%i' /data /etc/hive /run/workers "$config")
+                    status=0
+                    timeout 10 hive --portable-container serve --container --config "$config" 2>error || status=$?
+                    test "$status" = 1
+                    grep -q "$1" error
+                    test "$before" = "$(stat -c '%u:%g:%a:%i' /data /etc/hive /run/workers "$config")"
+                }
+                if test "$SUPPLIED" = interrupted; then
+                    cp expected "$config"
+                    chmod 600 "$config"
+                    chown "$uid:$gid" "$config"
+                    unchanged unsafe-root-owned-config
+                    # Confirmed fresh install: finish only the directory handoff.
+                    chmod 700 /etc/hive
+                    chown "$uid:$gid" /etc/hive
+                elif test "$SUPPLIED" = 644; then
+                    ln -s /tmp/expected "$config"
+                    unchanged unsafe-root-owned-config
+                    unlink "$config"
+                    cp expected "$config"
+                    chmod 644 "$config"
+                    ln "$config" /etc/hive/link
+                    unchanged 'unsafe-root-owned-config\|nonempty-root-owned-directory'
+                    unlink /etc/hive/link
+                    touch /etc/hive/.extra
+                    unchanged nonempty-root-owned-directory
+                    unlink /etc/hive/.extra
+                    touch /run/workers/identity
+                    unchanged nonempty-root-owned-directory
+                    unlink /run/workers/identity
+                    touch /data/hive.sqlite3
+                    unchanged nonempty-root-owned-directory
+                    unlink /data/hive.sqlite3
+                    chmod 700 /data
+                    chown "$uid:$gid" /data
+                    unchanged nonempty-root-owned-directory
+                    chown 0:0 /data
+                    chmod 755 /data
+                else
+                    cp expected "$config"
+                    chmod "$SUPPLIED" "$config"
+                fi
+            fi
             LLVM_PROFILE_FILE=/tmp/server.profraw hive --portable-container serve --container --config /etc/hive/config.yaml >&2 &
             pid=$!
             attempts=0
@@ -42,6 +101,7 @@ fn check_container(ids: Option<(&str, &str)>) {
                 test "$(owner stat -c %u:%g:%a "$dir")" = "$uid:$gid:700"
             done
             test "$(owner stat -c %u:%g:%a /etc/hive/config.yaml)" = "$uid:$gid:600"
+            if test -n "${SUPPLIED:-}"; then owner cmp expected /etc/hive/config.yaml; fi
             owner test -r /data/hive.sqlite3
             for group in "$gid" 1104; do
                 setpriv --reuid=1103 --regid="$group" --clear-groups bash -ec '

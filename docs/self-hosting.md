@@ -4,27 +4,25 @@ Use Linux with a local Docker Engine, Docker Compose v2.24.4 or newer, Bash and 
 
 ## Private server and Claude worker
 
-For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kernel with Landlock. Use a local Linux filesystem that supports Unix ownership, file locks and sockets. The sample needs a stable release with configurable ownership. For an unreleased version, [build a local pair](#try-this-checkout). RC.2 always uses 10001:10001. [Existing companies](#existing-and-manual-installations) must keep their original storage layout.
+For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kernel with Landlock. Use a local Linux filesystem that supports Unix ownership, file locks and sockets. Use a release that supports first-boot configuration or [build a local pair](#try-this-checkout). [Existing companies](#existing-and-manual-installations) must keep their original storage layout.
 
-1. Save [docker-compose.yml](../docker-compose.yml) in a new private directory. Check `id -u` and `id -g`. If either differs from 1000, set both values in a new `.env` beside Compose before starting. The following Bash command refuses to overwrite an existing file.
+1. Save [docker-compose.yml](../docker-compose.yml) in a new private directory. Hive defaults to `1000:1000`. Check the account that should own the settings before starting.
 
-   ```bash
-   (set -C; printf 'USER_UID=%s\nUSER_GID=%s\n' "$(id -u)" "$(id -g)" > .env)
-   ```
+   - **Running Compose as root** — Keep the defaults if they belong to a trusted operator. Otherwise set `USER_UID` and `USER_GID` in `.env` beside Compose to that operator’s IDs. Hive rejects zero for either ID.
+   - **Running Compose as a non-root user** — Check `id -u` and `id -g`. If either differs from 1000, set both `USER_UID` and `USER_GID` in `.env` to those values so you can read and edit the private file. Shell variables take precedence over `.env`.
 
-   To choose a password first, save [config.example.yaml](../config.example.yaml) alongside Compose and run the following commands once. Enter a unique 12–256 byte password in `portal.secret` using your editor. Leave passwords out of Compose, shell arguments and version control.
+   Hive uses `./config/` by default. To choose another dedicated folder, set `HIVE_CONFIG_DIR` in `.env` before starting. Keep it separate from the company, worker and cache directories. Hive reads and updates the same host file through `/etc/hive/config.yaml`. Mount the directory so Settings can replace the file atomically.
+
+   To choose your own password, save [config.example.yaml](../config.example.yaml) beside Compose and run these commands once, substituting your chosen directory if needed. Set `portal.secret` to a unique 12–256 byte password in your editor. Keep secrets out of Compose, command arguments and version control.
 
    ```sh
    umask 077
-   mkdir -m 700 data data/config
-   cp -n config.example.yaml data/config/config.yaml
-   chmod 600 data/config/config.yaml
-   "${EDITOR:-vi}" data/config/config.yaml
+   mkdir -m 700 config
+   cp -n config.example.yaml config/config.yaml
+   "${EDITOR:-vi}" config/config.yaml
    ```
 
-   Alternatively set `HIVE_CONFIG_DIR` in `.env` to a dedicated directory containing `config.yaml`. Give that directory mode 0700 and the file mode 0600. Mount the directory so Settings can replace the file atomically. Check `docker compose config` for the intended bind sources and account IDs. Keep the configuration outside the company, worker and CLI trees. Shell variables take precedence over `.env`.
-
-2. For automatic setup skip the file creation step. Start both services and open `./data/config/config.yaml` privately in your host editor to find the generated `portal.secret`. Save it in your password manager. Hive only generates a file when all three server directories are empty.
+2. Start both services. If all three server mounts are empty, Hive creates `config.yaml` in the selected directory. Open the file privately and save `portal.secret` in your password manager.
 
    ```sh
    docker compose up -d --wait
@@ -34,11 +32,15 @@ For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kern
 4. In **Settings**, enter a provider URL, protocol and key. Choose **Load models** to preview the connection before saving, then select the exact IDs agents may use. You can save without loading models. See [Test a portable provider](#test-a-portable-provider) for URL construction and troubleshooting.
 5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. A valid binding save enables scheduling unless you explicitly turn it off. Choose Automatic or Manual. For the root manager, authorize an enrolled runner in **Tool permissions**. When you create a team manager or SME, Hive preselects the eligible runners. Clear any you want to exclude, then confirm the remaining selection once. **Set spending limits upstream.** A fresh instance cannot start any native work until the owner authorizes the runtime. A missing model, changed key or changed destination can disable work until reviewed.
 
-Hive claims only empty root-owned server directories. It drops privileges to the configured UID and GID before loading settings. The operator owns the company database in `data/company/`, YAML in `data/config/` and pairing identity and socket in `data/workers/`. Keep the runner’s verified, root-owned CLI cache in `data/cli/` separate. Preserve all four directories between starts. The separate `data/tools/` cache holds verified agent installers and can be repopulated. Use positive decimal IDs below 4294967295 and outside the worker range 20000–20255. Rootless and remapped Docker can translate IDs. Verify actual host ownership with `stat -c '%u:%g %a %n' data/{company,config,workers}` before adding real data.
+On first boot, Hive prepares empty root-owned directories. It can also accept a root-owned `config.yaml` when all three mounts belong to `0:0`, the company and worker directories are empty and the configuration directory contains only that file. It must be a regular file with one link. Neither the file nor its directory may allow group or public writes. Hive sets the directories to `0700` and the file to `0600`, assigns them to the configured account, then drops privileges before parsing the YAML. A file you prepare as the configured account must already have these private permissions. Hive never searches other directories for settings.
+
+Keep the company database in `data/company/`, configuration and any `registry.key` in the chosen folder, pairing identity and socket in `data/workers/` and the runner’s verified root-owned CLI cache in `data/cli/`. The separate `data/tools/` cache can be repopulated. Use positive decimal IDs below 4294967295 and outside the worker range 20000–20255. Rootless and remapped Docker can translate IDs. Verify ownership with `stat -c '%u:%g %a %n' data/{company,workers} config config/config.yaml`, adjusting the paths for your configuration directory.
 
 Older Compose files that pass neither ID retain 10001:10001 with a newer image. If using this template with those directories, set **both** IDs to 10001 first. An image upgrade alone does not transfer ownership. To change accounts, use a stopped [backup and restore](#move-a-portable-company) with a matching build that supports both owners. Never start an old company with an empty replacement configuration directory.
 
 Check `docker compose logs --no-log-prefix hive-server` for `container.prepare`. A permissions error identifies the directory, expected owner and mode. Check the bind source before changing anything. If settings are missing with existing state, stop both services and restore the matching file. For a company lock error, stop the other process using that directory. Never recursively change ownership of an existing installation.
+
+If the first start stopped after assigning your supplied file but before assigning its directory, Hive refuses the mixed ownership on retry. Stop both services and check the actual bind sources and IDs with `docker compose config`. Only for a known unused installation, verify that the company and worker folders are empty, the configuration directory still belongs to `0:0` and its only entry is your original regular, single-link `config.yaml` with mode `0600` and the configured UID and GID. On a host without ID remapping, finish the directory change as root with `chmod 700 ./config` followed by `chown 1000:1000 ./config`, substituting the actual directory and configured IDs. Retry `docker compose up -d --wait`. Leave the file untouched. If any check fails, keep the installation stopped and investigate before changing ownership.
 
 An interrupted first boot can leave temporary settings, a `.hive-init-*` directory or a worker identity before `data/company/hive.sqlite3` exists. Hive reports `missing-config-with-existing-state` or `missing-database-with-existing-state` because those files alone cannot prove that the installation was empty. Run `docker compose stop` and keep the entire directory private and intact. If you started with an empty folder and know the company was never used, copy only `docker-compose.yml` into a new empty folder with a different name and repeat step 1. Otherwise restore a matching backup before starting. Never delete individual staging files or pairing credentials to force a retry.
 
@@ -128,7 +130,9 @@ done
 install_dir=$(mktemp -d "$HOME/hive-local.XXXXXXXX")
 cp docker-compose.yml config.example.yaml "$install_dir/"
 cd "$install_dir"
-printf 'USER_UID=%s\nUSER_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+if [ "$(id -u)" -ne 0 ]; then
+  printf 'USER_UID=%s\nUSER_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+fi
 cat > docker-compose.override.yml <<EOF
 services:
   hive-server:
@@ -151,7 +155,7 @@ Optionally create the [private configuration](#private-server-and-claude-worker)
 
 **Upgrading from schema 12.** Drain work and keep a stopped backup with the original image pair and configuration. Upgrade the server and workers together and add the `./data/tools:/var/lib/hive-tools` worker mount from [Compose](../docker-compose.yml). Startup applies [schema 13](../server/migrations/0013_agent_registry.sql) for the registry and [schema 14](../server/migrations/0014_oauth.sql) for OAuth. Existing agents start without registry grants or setup. To roll back, restore the prior backup with its matching version in isolation. Never open upgraded state with an older binary.
 
-**Protect the registry key.** Hive creates `registry.key` beside `config.yaml` when it first needs encryption. The SQLite snapshot excludes both files. Protect the matching key separately from the database as carefully as the provider configuration. Use a private regular file owned by the server account with mode 0600. A missing or mismatched key blocks decryption. Restore the original file from protected storage. A new key cannot unlock old values. The copy commands below assume the default configuration directory and a matching operator account. For a custom directory or account, adjust both file copies and preserve ownership.
+**Protect the registry key.** Hive creates `registry.key` beside `config.yaml` when it first needs encryption. The SQLite snapshot excludes both files. Protect the matching key separately from the database as carefully as the provider configuration. Use a private regular file owned by the server account with mode 0600. A missing or mismatched key blocks decryption. Restore the original file from protected storage. A new key cannot unlock old values.
 
 For backup and recovery, pin the actual installed image digests from one complete release in a private copy of the deployment file on both hosts. Replace the two image references with `ghcr.io/markhuangai/hive-server@sha256:…` and `ghcr.io/markhuangai/hive-runner@sha256:…` using the server and Claude digests respectively. Set the shared `pull_policy` to `never` once those images are cached. The static file ignores `HIVE_RELEASE`.
 
@@ -159,18 +163,25 @@ Copying only `config.yaml` starts a new company. To keep an existing company, us
 
 These steps apply to an installation created with the two-service Compose file. A standalone portable database has no local runner registration. Keep running it with standalone `hive serve --config` and separately enrolled runners. If startup reports `standalone-store-requires-standalone-server`, return to that setup.
 
-1. On the source, finish active work. Save a private record of the agent setup, bindings, grants and exclusions you will need to review. Stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash, the default mount paths and the operator's Linux account. Confirm the actual IDs before backup. For a source owned by 10001, retain its original IDs. Run the configuration file checks and copies as that owner or with sudo, then run `sudo chown 10001:10001 archive`. Protect the key copy independently from the archive.
+1. On the source, finish active work. Save a private record of the agent setup, bindings, grants and exclusions you will need to review. Stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. Use Bash and jq. Run all commands with the same Compose files and environment as the installed server. The source commands read the directory bound to `/etc/hive` from the resolved Compose configuration. Confirm that it matches the stopped installation before proceeding. Run the source commands as the server account or as root. When run as root, the commands give the server account access to the new backup directories. Protect the key copy independently from the archive.
 
    ```bash
    set -eo pipefail
    umask 077
-   docker compose -f docker-compose.yml stop hive-runner hive-server
+   docker compose stop hive-runner hive-server
+   source_config=$(docker compose config --format json |
+     jq -er '.services["hive-server"].volumes[]
+       | select(.target == "/etc/hive" and .type == "bind")
+       | .source | select(startswith("/"))')
    mkdir -m 700 archive key-backup
-   cp -p data/config/config.yaml archive/config.yaml
-   if test -f data/config/registry.key; then
-     cp -p data/config/registry.key key-backup/registry.key
+   cp -p "$source_config/config.yaml" archive/config.yaml
+   if test -f "$source_config/registry.key"; then
+     cp -p "$source_config/registry.key" key-backup/registry.key
    fi
-   source_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+   if [ "$(id -u)" = 0 ]; then
+     chown --reference="$source_config/config.yaml" archive key-backup
+   fi
+   source_hive=(docker compose run --rm -T --no-deps
      -v "$PWD/archive:/snapshots" hive-server --config /etc/hive/config.yaml)
    "${source_hive[@]}" backup --output /snapshots/company
    ```
@@ -189,19 +200,19 @@ These steps apply to an installation created with the two-service Compose file. 
 
    Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the private `key-backup/` directory separately. Transfer the trusted digests independently.
 
-3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Configure both target IDs for the new account before restore. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Run the target commands as the non-root destination account with Docker access. Export `USER_UID=$(id -u)` and `USER_GID=$(id -g)` before restore and keep those values for subsequent starts. Use the default target directory or substitute the chosen `HIVE_CONFIG_DIR` for `config` throughout the target commands. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
 
    ```bash
    set -eo pipefail
    umask 077
    export COMPOSE_PROJECT_NAME=hive-recovered
-   mkdir -m 700 data data/config data/company
-   cp -p archive/config.yaml data/config/config.yaml
+   mkdir -m 700 data config data/company
+   cp -p archive/config.yaml config/config.yaml
    if test -f key-backup/registry.key; then
-     cp -p key-backup/registry.key data/config/registry.key
+     cp -p key-backup/registry.key config/registry.key
    fi
-   chmod 600 data/config/config.yaml
-   "${EDITOR:-vi}" data/config/config.yaml
+   chmod 600 config/config.yaml
+   "${EDITOR:-vi}" config/config.yaml
    target_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
      -v "$PWD/archive:/snapshots:ro" hive-server --config /etc/hive/config.yaml)
    read -r -p 'Trusted manifest SHA-256 ' manifest

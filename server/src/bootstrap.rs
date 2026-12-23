@@ -14,7 +14,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, Write},
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
 use zeroize::Zeroizing;
@@ -196,11 +196,13 @@ impl Preparation {
     fn directories(&mut self, owner: Owner) -> Result<(), String> {
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
-        for (role, path) in [
+        let mut supplied = None;
+        let mounts = [
             ("company", DATA),
             ("config", "/etc/hive"),
             ("workers", WORKERS),
-        ] {
+        ];
+        for (role, path) in mounts {
             self.stage = role;
             let flags = OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
             let handle = fs::open(path, flags | OFlags::PATH, Mode::empty()).map_err(os_error)?;
@@ -235,14 +237,36 @@ impl Preparation {
             let fd =
                 fs::openat(&dir, ".", flags | OFlags::RDONLY, Mode::empty()).map_err(os_error)?;
             for entry in fs::Dir::read_from(&fd).map_err(os_error)? {
-                if !matches!(
-                    entry.map_err(os_error)?.file_name().to_bytes(),
-                    b"." | b".."
-                ) {
-                    return Err("nonempty-root-owned-directory".into());
+                match entry.map_err(os_error)?.file_name().to_bytes() {
+                    b"." | b".." => continue,
+                    b"config.yaml" if role == "config" && supplied.is_none() => {
+                        supplied = Some(root_config(&fd, &meta)?);
+                    }
+                    _ => return Err("nonempty-root-owned-directory".into()),
                 }
             }
             fresh.push((role, fd));
+        }
+        // A private operator-owned mount may already contain a company or pairing.
+        // Never take ownership of supplied settings unless every mount was fresh.
+        if let Some(file) = supplied {
+            self.stage = "config";
+            if fresh.len() != mounts.len() {
+                return Err("nonempty-root-owned-directory".into());
+            }
+            // O_PATH pins even an unreadable file without opening its contents.
+            // chmod via procfs targets that descriptor, never a second lookup by name.
+            let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+            fs::chmod(pinned.as_str(), Mode::RUSR | Mode::WUSR).map_err(os_error)?;
+            fs::chownat(
+                &file,
+                "",
+                Some(owner.uid),
+                Some(owner.gid),
+                fs::AtFlags::EMPTY_PATH,
+            )
+            .map_err(os_error)?;
+            self.claimed.push("config.yaml");
         }
         for (role, fd) in fresh {
             self.stage = role;
@@ -252,6 +276,39 @@ impl Preparation {
         }
         Ok(())
     }
+}
+
+// Keep the checked file open until all three directories pass inspection. A
+// nested bind mount must never redirect the ownership change to another file.
+fn root_config(dir: &impl std::os::fd::AsFd, parent: &std::fs::Metadata) -> Result<File, String> {
+    use fs::{AtFlags, FileType, ResolveFlags};
+    let entry = fs::statat(dir, "config.yaml", AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+    if parent.mode() & 0o022 != 0 || FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile
+    {
+        return Err("unsafe-root-owned-config".into());
+    }
+    let file = File::from(
+        fs::openat2(
+            dir,
+            "config.yaml",
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(os_error)?,
+    );
+    let meta = file.metadata().map_err(os_error)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != 0
+        || meta.gid() != 0
+        || meta.mode() & 0o022 != 0
+        || meta.dev() != entry.st_dev
+        || meta.ino() != entry.st_ino
+    {
+        return Err("unsafe-root-owned-config".into());
+    }
+    Ok(file)
 }
 
 fn os_error(error: impl Into<io::Error>) -> String {

@@ -25,7 +25,7 @@ services:
     ports: ["127.0.0.1:4183:4183"]
     volumes:
       - ./data/company:/data
-      - "${HIVE_CONFIG_DIR:-./data/config}:/etc/hive"
+      - "${HIVE_CONFIG_DIR:-./config}:/etc/hive"
       - ./data/workers:/run/workers
     tmpfs: ["/tmp:mode=1777"]
     healthcheck:
