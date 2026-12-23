@@ -2,16 +2,23 @@ use std::process::Command;
 
 #[test]
 fn container_prepares_private_storage_before_serving() {
-    check_container(None, false);
-    check_container(Some(("1101", "1102")), false);
-    check_container(Some(("1101", "1102")), true);
+    check_container(None, None);
+    for supplied in [
+        None,
+        Some("644"),
+        Some("000"),
+        Some("200"),
+        Some("interrupted"),
+    ] {
+        check_container(Some(("1101", "1102")), supplied);
+    }
 }
 
-fn check_container(ids: Option<(&str, &str)>, supplied: bool) {
+fn check_container(ids: Option<(&str, &str)>, supplied: Option<&str>) {
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm"]);
-    if supplied {
-        docker.arg("--env=SUPPLIED=1");
+    if let Some(case) = supplied {
+        docker.arg(format!("--env=SUPPLIED={case}"));
     }
     if let Some((uid, gid)) = ids {
         docker.args([
@@ -47,28 +54,41 @@ fn check_container(ids: Option<(&str, &str)>, supplied: bool) {
                     grep -q "$1" error
                     test "$before" = "$(stat -c '%u:%g:%a:%i' /data /etc/hive /run/workers "$config")"
                 }
-                ln -s /tmp/expected "$config"
-                unchanged unsafe-root-owned-config
-                unlink "$config"
-                cp expected "$config"
-                chmod 644 "$config"
-                ln "$config" /etc/hive/link
-                unchanged 'unsafe-root-owned-config\|nonempty-root-owned-directory'
-                unlink /etc/hive/link
-                touch /etc/hive/.extra
-                unchanged nonempty-root-owned-directory
-                unlink /etc/hive/.extra
-                touch /run/workers/identity
-                unchanged nonempty-root-owned-directory
-                unlink /run/workers/identity
-                touch /data/hive.sqlite3
-                unchanged nonempty-root-owned-directory
-                unlink /data/hive.sqlite3
-                chmod 700 /data
-                chown "$uid:$gid" /data
-                unchanged nonempty-root-owned-directory
-                chown 0:0 /data
-                chmod 755 /data
+                if test "$SUPPLIED" = interrupted; then
+                    cp expected "$config"
+                    chmod 600 "$config"
+                    chown "$uid:$gid" "$config"
+                    unchanged unsafe-root-owned-config
+                    # Confirmed fresh install: finish only the directory handoff.
+                    chmod 700 /etc/hive
+                    chown "$uid:$gid" /etc/hive
+                elif test "$SUPPLIED" = 644; then
+                    ln -s /tmp/expected "$config"
+                    unchanged unsafe-root-owned-config
+                    unlink "$config"
+                    cp expected "$config"
+                    chmod 644 "$config"
+                    ln "$config" /etc/hive/link
+                    unchanged 'unsafe-root-owned-config\|nonempty-root-owned-directory'
+                    unlink /etc/hive/link
+                    touch /etc/hive/.extra
+                    unchanged nonempty-root-owned-directory
+                    unlink /etc/hive/.extra
+                    touch /run/workers/identity
+                    unchanged nonempty-root-owned-directory
+                    unlink /run/workers/identity
+                    touch /data/hive.sqlite3
+                    unchanged nonempty-root-owned-directory
+                    unlink /data/hive.sqlite3
+                    chmod 700 /data
+                    chown "$uid:$gid" /data
+                    unchanged nonempty-root-owned-directory
+                    chown 0:0 /data
+                    chmod 755 /data
+                else
+                    cp expected "$config"
+                    chmod "$SUPPLIED" "$config"
+                fi
             fi
             LLVM_PROFILE_FILE=/tmp/server.profraw hive --portable-container serve --container --config /etc/hive/config.yaml >&2 &
             pid=$!

@@ -14,7 +14,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, Write},
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
 use zeroize::Zeroizing;
@@ -254,8 +254,18 @@ impl Preparation {
             if fresh.len() != mounts.len() {
                 return Err("nonempty-root-owned-directory".into());
             }
-            fs::fchmod(&file, Mode::RUSR | Mode::WUSR).map_err(os_error)?;
-            fs::fchown(&file, Some(owner.uid), Some(owner.gid)).map_err(os_error)?;
+            // O_PATH pins even an unreadable file without opening its contents.
+            // chmod via procfs targets that descriptor, never a second lookup by name.
+            let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+            fs::chmod(pinned.as_str(), Mode::RUSR | Mode::WUSR).map_err(os_error)?;
+            fs::chownat(
+                &file,
+                "",
+                Some(owner.uid),
+                Some(owner.gid),
+                fs::AtFlags::EMPTY_PATH,
+            )
+            .map_err(os_error)?;
             self.claimed.push("config.yaml");
         }
         for (role, fd) in fresh {
@@ -281,7 +291,7 @@ fn root_config(dir: &impl std::os::fd::AsFd, parent: &std::fs::Metadata) -> Resu
         fs::openat2(
             dir,
             "config.yaml",
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )

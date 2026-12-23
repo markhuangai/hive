@@ -40,6 +40,8 @@ Older Compose files that pass neither ID retain 10001:10001 with a newer image. 
 
 Check `docker compose logs --no-log-prefix hive-server` for `container.prepare`. A permissions error identifies the directory, expected owner and mode. Check the bind source before changing anything. If settings are missing with existing state, stop both services and restore the matching file. For a company lock error, stop the other process using that directory. Never recursively change ownership of an existing installation.
 
+If the first start stopped after assigning your supplied file but before assigning its directory, Hive refuses the mixed ownership on retry. Stop both services and check the actual bind sources and IDs with `docker compose config`. Only for a known unused installation, verify that the company and worker folders are empty, the configuration directory still belongs to `0:0` and its only entry is your original regular, single-link `config.yaml` with mode `0600` and the configured UID and GID. On a host without ID remapping, finish the directory change as root with `chmod 700 ./config` followed by `chown 1000:1000 ./config`, substituting the actual directory and configured IDs. Retry `docker compose up -d --wait`. Leave the file untouched. If any check fails, keep the installation stopped and investigate before changing ownership.
+
 An interrupted first boot can leave temporary settings, a `.hive-init-*` directory or a worker identity before `data/company/hive.sqlite3` exists. Hive reports `missing-config-with-existing-state` or `missing-database-with-existing-state` because those files alone cannot prove that the installation was empty. Run `docker compose stop` and keep the entire directory private and intact. If you started with an empty folder and know the company was never used, copy only `docker-compose.yml` into a new empty folder with a different name and repeat step 1. Otherwise restore a matching backup before starting. Never delete individual staging files or pairing credentials to force a retry.
 
 Use `docker compose restart` to restart the installed versions, or `docker compose up -d --pull never --wait` to recreate from cached images. The default `up` refreshes both images. Before upgrading, stop work, back up the company and settings, and record both original image digests. Only a manually promoted stable release moves `latest` and `latest-claude`. Pull both images together with `docker compose pull` and check both digests against the same completed stable release before starting with `--pull never`. If either tag is missing or the pair differs, [pin the server and Claude digests](#move-a-portable-company) from that release. Use an isolated backup restore for rollback.
@@ -153,7 +155,7 @@ Optionally create the [private configuration](#private-server-and-claude-worker)
 
 **Upgrading from schema 12.** Drain work and keep a stopped backup with the original image pair and configuration. Upgrade the server and workers together and add the `./data/tools:/var/lib/hive-tools` worker mount from [Compose](../docker-compose.yml). Startup applies [schema 13](../server/migrations/0013_agent_registry.sql) for the registry and [schema 14](../server/migrations/0014_oauth.sql) for OAuth. Existing agents start without registry grants or setup. To roll back, restore the prior backup with its matching version in isolation. Never open upgraded state with an older binary.
 
-**Protect the registry key.** Hive creates `registry.key` beside `config.yaml` when it first needs encryption. The SQLite snapshot excludes both files. Protect the matching key separately from the database as carefully as the provider configuration. Use a private regular file owned by the server account with mode 0600. A missing or mismatched key blocks decryption. Restore the original file from protected storage. A new key cannot unlock old values. The copy commands below assume the default configuration directory and a matching operator account. For a custom directory or account, adjust both file copies and preserve ownership.
+**Protect the registry key.** Hive creates `registry.key` beside `config.yaml` when it first needs encryption. The SQLite snapshot excludes both files. Protect the matching key separately from the database as carefully as the provider configuration. Use a private regular file owned by the server account with mode 0600. A missing or mismatched key blocks decryption. Restore the original file from protected storage. A new key cannot unlock old values.
 
 For backup and recovery, pin the actual installed image digests from one complete release in a private copy of the deployment file on both hosts. Replace the two image references with `ghcr.io/markhuangai/hive-server@sha256:…` and `ghcr.io/markhuangai/hive-runner@sha256:…` using the server and Claude digests respectively. Set the shared `pull_policy` to `never` once those images are cached. The static file ignores `HIVE_RELEASE`.
 
@@ -161,18 +163,25 @@ Copying only `config.yaml` starts a new company. To keep an existing company, us
 
 These steps apply to an installation created with the two-service Compose file. A standalone portable database has no local runner registration. Keep running it with standalone `hive serve --config` and separately enrolled runners. If startup reports `standalone-store-requires-standalone-server`, return to that setup.
 
-1. On the source, finish active work. Save a private record of the agent setup, bindings, grants and exclusions you will need to review. Stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. The examples use Bash, the default mount paths and the operator's Linux account. If you set `HIVE_CONFIG_DIR`, substitute the actual host directory for `config/` in the backup and restore commands for that host. Confirm the actual IDs before backup. For a source owned by 10001, retain its original IDs. Run the configuration file checks and copies as that owner or with sudo, then run `sudo chown 10001:10001 archive`. Protect the key copy independently from the archive.
+1. On the source, finish active work. Save a private record of the agent setup, bindings, grants and exclusions you will need to review. Stop both services. Save the configuration with the snapshot in a new private archive. The SQLite backup excludes YAML. Use Bash and jq. Run all commands with the same Compose files and environment as the installed server. The source commands read the directory bound to `/etc/hive` from the resolved Compose configuration. Confirm that it matches the stopped installation before proceeding. Run the source commands as the server account or as root. When run as root, the commands give the server account access to the new backup directories. Protect the key copy independently from the archive.
 
    ```bash
    set -eo pipefail
    umask 077
-   docker compose -f docker-compose.yml stop hive-runner hive-server
+   docker compose stop hive-runner hive-server
+   source_config=$(docker compose config --format json |
+     jq -er '.services["hive-server"].volumes[]
+       | select(.target == "/etc/hive" and .type == "bind")
+       | .source | select(startswith("/"))')
    mkdir -m 700 archive key-backup
-   cp -p config/config.yaml archive/config.yaml
-   if test -f config/registry.key; then
-     cp -p config/registry.key key-backup/registry.key
+   cp -p "$source_config/config.yaml" archive/config.yaml
+   if test -f "$source_config/registry.key"; then
+     cp -p "$source_config/registry.key" key-backup/registry.key
    fi
-   source_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+   if [ "$(id -u)" = 0 ]; then
+     chown --reference="$source_config/config.yaml" archive key-backup
+   fi
+   source_hive=(docker compose run --rm -T --no-deps
      -v "$PWD/archive:/snapshots" hive-server --config /etc/hive/config.yaml)
    "${source_hive[@]}" backup --output /snapshots/company
    ```
@@ -191,7 +200,7 @@ These steps apply to an installation created with the two-service Compose file. 
 
    Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the private `key-backup/` directory separately. Transfer the trusted digests independently.
 
-3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Configure both target IDs for the new account before restore. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Run the target commands as the non-root destination account with Docker access. Export `USER_UID=$(id -u)` and `USER_GID=$(id -g)` before restore and keep those values for subsequent starts. Use the default target directory or substitute the chosen `HIVE_CONFIG_DIR` for `config` throughout the target commands. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
 
    ```bash
    set -eo pipefail
