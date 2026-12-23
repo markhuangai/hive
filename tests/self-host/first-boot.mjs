@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { request } from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
 
@@ -41,7 +41,7 @@ await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '12
 const port = probe.address().port;
 await new Promise((resolve) => probe.close(resolve));
 const origin = 'http://127.0.0.1:' + port;
-const hostConfig = join(dir, 'data/config/config.yaml');
+const hostConfig = join(dir, 'config/config.yaml');
 const hidden = [];
 function run(program, args, input, expected = 0) {
   const result = spawnSync(program, args, {
@@ -76,7 +76,7 @@ const fixture = (script) =>
     '--user',
     '0',
     '-v',
-    join(dir, 'data') + ':/fixture',
+    dir + ':/fixture',
     '--entrypoint',
     'sh',
     server,
@@ -269,23 +269,23 @@ networks:
   );
   const rendered = JSON.parse(compose('config', '--format', 'json'));
   for (const [service, paths] of [
-    [hive, ['company', 'config', 'workers']],
-    [worker, ['cli', 'tools', 'workers']],
+    [hive, ['data/company', 'config', 'data/workers']],
+    [worker, ['data/cli', 'data/tools', 'data/workers']],
   ]) {
     const mounts = rendered.services[service].volumes;
-    for (const path of paths) assert.ok(mounts.some((m) => m.source === join(dir, 'data', path)));
+    for (const path of paths) assert.ok(mounts.some((m) => m.source === join(dir, path)));
   }
   assert.equal(rendered.services[hive].environment.USER_UID, String(uid));
   assert.equal(rendered.services[hive].environment.USER_GID, String(gid));
   for (const bad of ['USER_UID=0', 'USER_GID=20000', 'USER_UID=', 'USER_GID=4294967295']) {
     refused(/USER_[UG]ID/, '-e', bad, hive);
   }
-  for (const role of ['company', 'config', 'workers'])
-    assert.equal(statSync(join(dir, 'data', role)).uid, 0);
+  for (const role of ['data/company', 'config', 'data/workers'])
+    assert.equal(statSync(join(dir, role)).uid, 0);
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
-  for (const file of ['company/hive.sqlite3', 'config/config.yaml', 'workers/identity']) {
-    const path = join(dir, 'data', file);
-    const parent = statSync(join(dir, 'data', file.split('/')[0]));
+  for (const file of ['data/company/hive.sqlite3', 'config/config.yaml', 'data/workers/identity']) {
+    const path = join(dir, file);
+    const parent = statSync(dirname(path));
     assert.equal(parent.uid, uid, file + ' directory must belong to the host operator');
     assert.equal(parent.gid, gid);
     accessSync(path, constants.R_OK | constants.W_OK);
@@ -417,7 +417,7 @@ networks:
         (e) => e.event === 'startup' && e.outcome === 'ready' && e.operationId === prep.operationId,
       ),
   );
-  const cache = () => fixture('stat -c %i /fixture/cli/2.1.347/claude');
+  const cache = () => fixture('stat -c %i /fixture/data/cli/2.1.347/claude');
   const inode = cache();
   compose('down');
   const rotated = randomBytes(32).toString('base64url');
@@ -463,7 +463,7 @@ networks:
   const readOnly = join(dir, 'read-only.yaml');
   writeFileSync(
     readOnly,
-    'services:\n  hive-server:\n    volumes: ["./data/config:/etc/hive:ro"]\n',
+    'services:\n  hive-server:\n    volumes: ["./config:/etc/hive:ro"]\n',
   );
   base.push('-f', readOnly);
   try {
@@ -484,24 +484,25 @@ networks:
       ' config.yaml && chmod 600 config.yaml',
   );
   refused(/invalid-yaml/, hive);
-  fixture('cd /fixture/config && mv ../saved config.yaml && chmod 755 /fixture/workers');
+  assert.ok(readFileSync(hostConfig, 'utf8') === 'broken: [');
+  fixture('cd /fixture/config && mv ../saved config.yaml && chmod 755 /fixture/data/workers');
   refused(/0700/, hive);
   fixture(
-    "chmod 700 /fixture/workers && sed -i 's/level: info/level: error/' /fixture/config/config.yaml && chown " +
+    "chmod 700 /fixture/data/workers && sed -i 's/level: info/level: error/' /fixture/config/config.yaml && chown " +
       user +
       ' /fixture/config/config.yaml',
   );
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
   assert.ok(!compose('logs', '--no-log-prefix', hive).includes('container.prepare'));
   compose('down');
-  fixture('cd /fixture && mv company previous && mkdir company');
+  fixture('cd /fixture/data && mv company previous && mkdir company');
   refused(/missing-database-with-existing-state/, hive);
-  fixture('cd /fixture && mv workers previous-workers && mkdir workers');
+  fixture('cd /fixture/data && mv workers previous-workers && mkdir workers');
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
   assert.ok(readFileSync(hostConfig, 'utf8').includes(rotated));
   assert.ok(!compose('logs', '--no-log-prefix', hive).includes('container.prepare'));
   compose('down');
-  fixture('cd /fixture && mv company seeded && mkdir -m 700 company && chown ' + user + ' company');
+  fixture('cd /fixture/data && mv company seeded && mkdir -m 700 company && chown ' + user + ' company');
   compose(
     ...helper,
     '-v',
@@ -539,7 +540,17 @@ networks:
     sources.sort(),
     [custom, join(dir, 'data/other'), join(dir, 'data/links'), join(dir, 'provider.pem')].sort(),
   );
+  fixture(
+    'cd /fixture && chown 0:0 custom custom/config.yaml && chmod 755 custom && ' +
+      'chmod 644 custom/config.yaml && ln custom/config.yaml outside',
+  );
+  refused(/unsafe-root-owned-config/, hive);
+  assert.equal(statSync(supplied).uid, 0);
+  fixture('unlink /fixture/outside && chmod 666 /fixture/custom/config.yaml');
+  refused(/unsafe-root-owned-config/, hive);
+  fixture('chmod 644 /fixture/custom/config.yaml');
   compose('up', '-d', '--wait', '--wait-timeout', '60', hive);
+  assert.equal(exec('stat', '-c', '%u:%g:%a', '/etc/hive', config), user + ':700\n' + user + ':600');
   cookie = undefined;
   assert.ok((await api('sign-in', { password: next })).ownerId);
   assert.ok(readFileSync(supplied, 'utf8') === text);
@@ -549,7 +560,7 @@ networks:
   delete process.env.HIVE_CONFIG_DIR;
   const original = join(dir, 'data/legacy');
   mkdirSync(original, { mode: 0o700 });
-  fixture('cd /fixture/legacy && mkdir -m 700 archive && chown 10001:10001 archive');
+  fixture('cd /fixture/data/legacy && mkdir -m 700 archive && chown 10001:10001 archive');
   writeFileSync(
     fresh,
     `services:
@@ -595,7 +606,7 @@ networks:
       '/snapshots/company',
     ),
   );
-  fixture('cd /fixture/legacy && cp -a archive transfer && chown -R ' + user + ' transfer');
+  fixture('cd /fixture/data/legacy && cp -a archive transfer && chown -R ' + user + ' transfer');
   assert.equal(statSync(legacy).uid, 10001);
   process.env.HIVE_CONFIG_DIR = custom;
   writeFileSync(
@@ -627,6 +638,6 @@ networks:
   console.log('Fresh Hive boot, isolated runner, recreation and startup refusals passed');
 } finally {
   compose('down');
-  fixture('chown -R ' + process.getuid() + ':' + process.getgid() + ' /fixture');
+  fixture('chown -R ' + user + ' /fixture');
   rmSync(dir, { recursive: true });
 }

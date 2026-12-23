@@ -60,7 +60,7 @@ check_sample() {
   $h.ports[0].target==4183 and $w.ports==null and
   $w.depends_on["hive-server"].condition=="service_healthy" and
   ([$h.volumes[], $w.volumes[]] | all(.type=="bind")) and
-  ($h.volumes|map(.source)|sort)==[$root+"/data/company",$root+"/data/config",$root+"/data/workers"] and
+  ($h.volumes|map(.source)|sort)==[$root+"/config",$root+"/data/company",$root+"/data/workers"] and
   ($w.volumes|map(.source)|sort)==[$root+"/data/cli",$root+"/data/tools",$root+"/data/workers"] and
   ($w.volumes|any(.target=="/var/lib/hive-tools" and (.read_only|not))) and
   ($w.volumes|any(.target=="/run/workers" and .read_only))' >/dev/null
