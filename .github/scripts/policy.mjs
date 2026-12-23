@@ -84,10 +84,12 @@ export function verified(run, jobs, repo, sha, workflow, { allowLegacyCi = false
   if (workflow !== 'ci') return checkNames(codeqlJobs);
   if (checkNames(ciJobs)) {
     // Partial retries may reuse a producer, but a rebuild invalidates its earlier consumers.
-    const producer = latestJobAttempt(jobs, 'Matched images');
-    const gate = latestJobAttempt(jobs, 'Hive CI');
+    const attempts = new Map(ciJobs.map((name) => [name, executionAttempt(jobs, name)]));
+    if ([...attempts.values()].includes(null)) return false;
+    const producer = attempts.get('Matched images');
+    const gate = attempts.get('Hive CI');
     return ciJobs.every((name) => {
-      const attempt = latestJobAttempt(jobs, name);
+      const attempt = attempts.get(name);
       return attempt <= gate && (name === 'Web and E2E' || attempt >= producer);
     });
   }
@@ -140,13 +142,55 @@ export function candidatePlan(record, reserved, artifacts, imagesAttempt, repo) 
   return { record, ciArtifactId: artifact.id, imagesAttempt };
 }
 
-export function latestJobAttempt(jobs, name) {
+function executionAttempt(jobs, name) {
   const named = jobs.filter((job) => job.name === name);
-  if (named.length === 0) throw Error('Missing job ' + name);
   const latest = Math.max(...named.map((job) => job.run_attempt ?? 1));
   const matches = named.filter((job) => (job.run_attempt ?? 1) === latest);
-  if (matches.length !== 1) throw Error('Ambiguous job ' + name);
-  return latest;
+  if (matches.length !== 1 || !Number.isSafeInteger(latest) || latest < 1) return null;
+  const [job] = matches;
+  if (job.conclusion !== 'success') return null;
+  if (latest === 1) return latest;
+
+  // A partial rerun can copy a completed job into a new row with a new ID.
+  // Only the original row existed when this execution started.
+  const start = Date.parse(job.started_at);
+  const end = Date.parse(job.completed_at);
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start > end ||
+    !Number.isSafeInteger(job.run_id) ||
+    !Number.isSafeInteger(job.runner_id) ||
+    !job.head_sha
+  )
+    return null;
+  const sameExecution = (row) =>
+    row.run_id === job.run_id &&
+    row.head_sha === job.head_sha &&
+    row.runner_id === job.runner_id &&
+    row.started_at === job.started_at &&
+    row.completed_at === job.completed_at &&
+    row.conclusion === job.conclusion;
+  const originals = named.filter((row) => sameExecution(row) && Date.parse(row.created_at) <= start);
+  if (originals.length !== 1) return null;
+  const [original] = originals;
+  const attempt = original.run_attempt;
+  if (!Number.isSafeInteger(attempt) || attempt < 1) return null;
+
+  // Never reach past another build or a failed retry to reuse an older success.
+  const subsequent = named.filter((row) => row.run_attempt >= attempt);
+  if (new Set(subsequent.map((row) => row.run_attempt)).size !== subsequent.length) return null;
+  for (const row of subsequent) {
+    if (row === original) continue;
+    if (!sameExecution(row) || !(Date.parse(row.created_at) > end)) return null;
+  }
+  return attempt;
+}
+
+export function latestJobAttempt(jobs, name) {
+  const attempt = executionAttempt(jobs, name);
+  if (attempt === null) throw Error('Missing or ambiguous execution of ' + name);
+  return attempt;
 }
 
 export function currentCandidate(main, source, reserved) {

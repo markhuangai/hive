@@ -97,6 +97,15 @@ function checks(source, trigger, { allowLegacyCi = false } = {}) {
   return runs;
 }
 
+function imageBuild(ciRunId) {
+  const path = 'actions/runs/' + ciRunId;
+  const jobs = list(path + '/jobs?filter=all', 'jobs');
+  return {
+    imagesAttempt: latestJobAttempt(jobs, 'Matched images'),
+    artifacts: list(path + '/artifacts', 'artifacts'),
+  };
+}
+
 async function select() {
   const source = event.workflow_run.head_sha;
   assert.equal(git('rev-parse', 'HEAD'), source);
@@ -117,8 +126,7 @@ async function select() {
   const runs = checks(source, event.workflow_run);
   if (!runs) return console.log('Waiting for current main validation', source);
   const [ciRunId] = runs.ci;
-  const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
-  const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+  const { imagesAttempt, artifacts } = imageBuild(ciRunId);
   const record = {
     source,
     tag,
@@ -127,13 +135,7 @@ async function select() {
     runId,
     previous: versions[0] ?? null,
   };
-  const plan = candidatePlan(
-    record,
-    reserved,
-    list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
-    imagesAttempt,
-    repo,
-  );
+  const plan = candidatePlan(record, reserved, artifacts, imagesAttempt, repo);
   appendFileSync(output, 'plan=' + JSON.stringify(plan) + '\n');
 }
 
@@ -169,16 +171,9 @@ async function publish() {
     assert.equal(record.source, event.workflow_run.head_sha);
     if (process.env.ARCHIVE_SOURCE === 'ci') {
       const [ciRunId] = record.runs.ci;
-      const ciJobs = list('actions/runs/' + ciRunId + '/jobs?filter=all', 'jobs');
-      const imagesAttempt = latestJobAttempt(ciJobs, 'Matched images');
+      const { imagesAttempt, artifacts } = imageBuild(ciRunId);
       assert.equal(imagesAttempt, plan.imagesAttempt, 'Images job attempt changed');
-      const artifact = selectImageArtifact(
-        list('actions/runs/' + ciRunId + '/artifacts', 'artifacts'),
-        ciRunId,
-        imagesAttempt,
-        repo,
-        record.source,
-      );
+      const artifact = selectImageArtifact(artifacts, ciRunId, imagesAttempt, repo, record.source);
       assert.equal(artifact.id, plan.ciArtifactId, 'Image artifact mismatch');
     } else if (!registryOnly) {
       assert.equal(process.env.ARCHIVE_SOURCE, 'recovery');
