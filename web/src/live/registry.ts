@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import { request } from './api';
@@ -71,12 +72,12 @@ export function testConnection(destination: Destination, expectedRevision: numbe
     ...destination,
     expectedRevision,
     action: 'test',
-    operationId: crypto.randomUUID(),
+    operationId: randomUUID(),
   });
 }
 
 export const OAuth = z.object({
-  callbackUrl: z.url({ protocol: /^https?$/ }),
+  callbackUrl: z.url({ protocol: /^https?$/ }).nullable(),
   clients: z.array(z.object({ id: z.string(), createdAt: z.int() })),
 });
 export function revokeClient(id: string) {

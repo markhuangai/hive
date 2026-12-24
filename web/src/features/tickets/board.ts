@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 import { AgentIdSchema, type Agent } from '../agents/agent';
 import { CompanyIdSchema } from '../organization/company';
@@ -34,7 +35,7 @@ export const IssuedPrefixSchema = z.object({
 export type IssuedPrefix = z.infer<typeof IssuedPrefixSchema>;
 
 export function newBoardId(): BoardId {
-  return BoardIdSchema.parse(`board-${crypto.randomUUID()}`);
+  return BoardIdSchema.parse(`board-${randomUUID()}`);
 }
 
 const FALLBACK_PREFIX = 'HQ';

@@ -22,7 +22,7 @@ services:
     cap_add: [CHOWN, SETGID, SETUID]
     entrypoint: ["hive", "--portable-container"]
     command: ["serve", "--container", "--config", "/etc/hive/config.yaml"]
-    ports: ["127.0.0.1:4183:4183"]
+    ports: ["4183:4183"]
     volumes:
       - ./data/company:/data
       - "${HIVE_CONFIG_DIR:-./config}:/etc/hive"

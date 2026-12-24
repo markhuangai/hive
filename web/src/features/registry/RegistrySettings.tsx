@@ -176,6 +176,7 @@ function OwnerSettings({ registry, save }: { registry: Registry; save: Save }) {
               save={save}
               revision={registry.revision}
               callback={oauth.data?.callbackUrl}
+              oauthFailed={oauth.failed}
               connection={editing === 'new' ? undefined : editing}
               cancel={() => {
                 edit(undefined);
@@ -238,8 +239,15 @@ function OwnerSettings({ registry, save }: { registry: Registry; save: Save }) {
               Revocation unconfirmed. Check the current authorizations.
             </p>
           )}
-          {oauth.data?.clients.length === 0 && (
-            <p className="muted-note">No personal Codex authorizations.</p>
+          {oauth.data?.callbackUrl === null ? (
+            <p className="muted-note">
+              OAuth requires a configured HTTPS address or a local Hive URL. You can use a Hive
+              bearer credential at this MCP URL.
+            </p>
+          ) : (
+            oauth.data?.clients.length === 0 && (
+              <p className="muted-note">No personal Codex authorizations.</p>
+            )
           )}
           {oauth.data?.clients.map((client) => (
             <div key={client.id} className="registry-row">

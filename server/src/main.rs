@@ -202,9 +202,6 @@ async fn serve(
     guard: Option<std::fs::File>,
     operation: &Operation,
 ) -> RuntimeResult {
-    if !address.ip().is_loopback() && public.is_empty() && compose_port.is_none() {
-        return Err("Remote listening requires --public-origin with TLS reverse proxy".into());
-    }
     let (settings, container) = mode;
     if container && settings.is_none() {
         return Err("config-required".into());
@@ -273,13 +270,13 @@ async fn serve(
         .iter()
         .map(|v| v.split_once("://").unwrap().1.to_string())
         .collect::<Vec<_>>();
-    let loopback_http = (bound.ip().is_loopback() || compose_port.is_some()) && public.is_empty();
+    let loopback_oauth = public.is_empty();
     let state = api::AppState {
         portable,
         local_transport: false,
         pool: pool.clone(),
         origins: Arc::new(origins.clone()),
-        loopback_http,
+        loopback_oauth,
         instance_id: operation.instance_id.clone(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -287,12 +284,13 @@ async fn serve(
         .execute(&pool)
         .await?;
     runtime::start(state.clone()).await?;
-    let mcp_config = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
-        .with_allowed_hosts(hosts)
-        .with_allowed_origins(origins.clone())
-        .enforce_origin_validation()
-        .with_json_response(true);
-    let cancellation = mcp_config.cancellation_token.clone();
+    let worker_config =
+        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+            .with_allowed_hosts(hosts)
+            .with_allowed_origins(origins.clone())
+            .enforce_origin_validation()
+            .with_json_response(true);
+    let cancellation = worker_config.cancellation_token.clone();
     let mcp_pool = pool.clone();
     let mcp_portable = state.portable.clone();
     let mcp = rmcp::transport::streamable_http_server::StreamableHttpService::new(
@@ -305,7 +303,12 @@ async fn serve(
         Arc::new(
             rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
         ),
-        mcp_config.clone(),
+        // Public MCP shares the request-relative Origin check in api::observe.
+        // Keep the pinned authorities for worker callbacks on their own config.
+        worker_config
+            .clone()
+            .disable_allowed_hosts()
+            .disable_allowed_origins(),
     );
     let sessions = SessionManagerLayer::new(diagnostics::SessionStore(store))
         .with_name("hive.sid")
@@ -315,7 +318,7 @@ async fn serve(
             "/"
         })
         .with_http_only(true)
-        .with_secure(!loopback_http)
+        .with_secure(true)
         .with_same_site(SameSite::Strict)
         .with_expiry(Expiry::OnInactivity(INACTIVITY));
     let browser = if state.portable.is_some() {
@@ -336,7 +339,7 @@ async fn serve(
     };
     let app = public
         .merge(browser)
-        .merge(workers::routes(state.clone(), mcp_config))
+        .merge(workers::routes(state.clone(), worker_config))
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
         .route("/owner/tickets/{key}", get(assets::index))
@@ -351,7 +354,7 @@ async fn serve(
         .route("/owner/agents/{id}", get(assets::index))
         .route("/assets/{*path}", get(assets::asset))
         .route_service("/mcp", mcp);
-    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),allowedOrigins=?origins,secureCookie=!loopback_http);
+    tracing::info!(target:"hive",event="listening",address=%bound,appVersion=env!("CARGO_PKG_VERSION"),schemaVersion=db::SCHEMA_VERSION,uiBuild=env!("HIVE_UI_BUILD"),protocolOrigins=?origins);
     operation.emit(
         tracing::Level::INFO,
         Event {

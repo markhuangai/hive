@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { z } from 'zod';
 import type { Agent, AgentId } from '../agents/agent';
@@ -87,7 +88,7 @@ function readKey(
   const value = input.value;
   input.value = '';
   return {
-    id: previous?.id ?? crypto.randomUUID(),
+    id: previous?.id ?? randomUUID(),
     name: previous?.name ?? z.string().trim().parse(new FormData(form).get('keyName')),
     privateOwner,
     version: (previous?.version ?? 0) + 1,
@@ -136,7 +137,7 @@ function ConnectionForm({
         await save(
           {
             kind: 'connection',
-            id: connectionId ?? crypto.randomUUID(),
+            id: connectionId ?? randomUUID(),
             name: name.trim(),
             provider,
             protocol,

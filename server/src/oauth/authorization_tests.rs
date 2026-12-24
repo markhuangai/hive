@@ -52,7 +52,7 @@ impl Portal {
             local_transport: false,
             pool,
             origins: Arc::new(vec![ORIGIN.into(), "http://localhost:4183".into()]),
-            loopback_http: false,
+            loopback_oauth: false,
             instance_id: "test".into(),
             passwords: Arc::new(tokio::sync::Semaphore::new(2)),
         };

@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import {
   AuthKind,
@@ -86,7 +87,7 @@ function HeaderFields() {
           className="btn btn-sm"
           disabled={rows.length >= 16}
           onClick={() => {
-            setRows([...rows, crypto.randomUUID()]);
+            setRows([...rows, randomUUID()]);
           }}
         >
           Add header
@@ -196,11 +197,19 @@ function useBrowserLogin() {
 type Props = {
   connection: Connection | undefined;
   revision: number;
-  callback: string | undefined;
+  callback: string | null | undefined;
+  oauthFailed: boolean;
   save: Save;
   cancel: () => void;
 };
-export function ConnectionForm({ connection, revision, callback, save, cancel }: Props) {
+export function ConnectionForm({
+  connection,
+  revision,
+  callback,
+  oauthFailed,
+  save,
+  cancel,
+}: Props) {
   const [url, setUrl] = useState(connection?.url ?? '');
   const [auth, setAuth] = useState<Credential['kind']>(connection?.auth ?? 'bearer');
   const [tested, setTested] = useState<Tool[]>();
@@ -363,8 +372,15 @@ export function ConnectionForm({ connection, revision, callback, save, cancel }:
                 OAuth callback URL
                 <input readOnly value={callback ?? ''} />
               </label>
-              {!callback && (
-                <p className="failure">Callback URL unavailable. Refresh OAuth settings.</p>
+              {callback === null && (
+                <p className="failure">Open Hive at its configured OAuth address to sign in.</p>
+              )}
+              {callback === undefined && (
+                <p className={oauthFailed ? 'failure' : 'muted-note'}>
+                  {oauthFailed
+                    ? 'Choose Refresh OAuth settings under Personal Codex access to try again.'
+                    : 'Loading OAuth settings…'}
+                </p>
               )}
             </>
           )}

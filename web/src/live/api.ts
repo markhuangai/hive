@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 import { CompanySchema } from '../features/organization/company';
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
@@ -114,7 +115,7 @@ export async function request<T>(
   )
     throw new AccessFailure('reconciliation-required', true);
   const suppliedOperation = typeof body?.operationId === 'string' ? body.operationId : undefined;
-  const operationId = settlement ? crypto.randomUUID() : (suppliedOperation ?? crypto.randomUUID());
+  const operationId = settlement ? randomUUID() : (suppliedOperation ?? randomUUID());
   const parentOperationId = pending;
   const event = (outcome: string, level: 'info' | 'warn', reason = '') => {
     console[level](
@@ -206,7 +207,7 @@ export async function setupCompany(
   rootManagerName: string,
 ): Promise<LiveSnapshot> {
   const key = 'hive.company-setup';
-  const operationId = z.uuid().parse(sessionStorage.getItem(key) ?? crypto.randomUUID());
+  const operationId = z.uuid().parse(sessionStorage.getItem(key) ?? randomUUID());
   sessionStorage.setItem(key, operationId);
   const result = await submitSetup(companyName, rootManagerName, operationId);
   sessionStorage.removeItem(key);
@@ -239,7 +240,7 @@ export async function signOut(): Promise<void> {
   await request('/api/sign-out', z.object({ status: z.literal('signed-out') }), {});
 }
 async function mintForSubject(subject: 'owner' | AgentId): Promise<MintedCredential> {
-  const operationId = crypto.randomUUID();
+  const operationId = randomUUID();
   if (recoveryUnavailable()) throw new AccessFailure('recovery-storage', true);
   if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', true);
   try {

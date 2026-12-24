@@ -79,14 +79,14 @@ async fn fresh_instance_reports_uninitialized_identity() {
         .await
         .unwrap();
     assert_eq!(method.status(), 405);
-    let wrong_host = service
+    let alternate_host = service
         .client
         .get(service.url("/"))
         .header("Host", "evil.invalid")
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_host.status(), 403);
+    assert_eq!(alternate_host.status(), 200);
     let invalid = service
         .post("/api/enroll", json!({"code":"invalid","password":"short"}))
         .await;
@@ -1972,4 +1972,148 @@ async fn schema_one_upgrades_with_the_existing_owner_session_and_mcp_credential(
     assert_eq!(current["ownerId"], identity["ownerId"]);
     mcp.cancel().await.unwrap();
     service.stop();
+}
+
+#[tokio::test]
+async fn published_address_serves_portal_and_rejects_foreign_writes() {
+    let service = Service::start().await;
+    let host = "192.168.1.253:4183";
+    for path in ["/", "/api/session"] {
+        let response = service
+            .client
+            .get(service.url(path))
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path} on the published IP");
+    }
+    mcp_credential(&service).await;
+    let sign_in = || {
+        service
+            .client
+            .post(service.url("/api/sign-in"))
+            .header("Host", host)
+            .json(&json!({"password":test_password()}))
+    };
+    assert_eq!(
+        sign_in()
+            .header("Origin", format!("http://{host}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for origin in [
+        "http://foreign.example:4183",
+        "https://192.168.1.253:4183",
+        "http://192.168.1.253:8183",
+        "null",
+    ] {
+        assert_eq!(
+            sign_in()
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        sign_in()
+            .bearer_auth("invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        sign_in()
+            .header("Origin", format!("http://{host}"))
+            .header("Origin", "http://foreign.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn bearer_clients_use_the_published_port_without_a_browser_origin() {
+    let mut service = Service::start().await;
+    let token = mcp_credential(&service).await;
+    let setup = service.post("/api/company",json!({"companyName":"Northstar Studio","rootManagerName":"Rowan","operationId":uuid::Uuid::new_v4()})).await;
+    assert_eq!(setup.status(), 200);
+    let client = reqwest::Client::new();
+    let operation = uuid::Uuid::new_v4();
+    let create = || {
+        client
+            .post(service.url("/api/tickets"))
+            .header("Host", "hive.test:8183")
+            .bearer_auth(&token)
+            .header("x-operation-id", operation.to_string())
+            .json(&json!({"operationId":operation, "body":"Published request"}))
+    };
+    assert_eq!(
+        create()
+            .header("Cookie", "hive.sid=invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        create()
+            .header("Origin", "http://elsewhere.test:8183")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(create().send().await.unwrap().status(), 200);
+    for path in ["/mcp", "/runner/", "/v1/messages"] {
+        let response = client
+            .post(service.url(path))
+            .header("Host", "hive.test:8183")
+            .header(
+                "Origin",
+                if path == "/mcp" {
+                    "http://other.test"
+                } else {
+                    "http://hive.test:8183"
+                },
+            )
+            .header(
+                "X-Forwarded-Host",
+                service.base.trim_start_matches("http://"),
+            )
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "{path}");
+    }
+    // The loopback OAuth issuer port must not restrict independent bearer MCP clients.
+    service
+        .restart_with(&std::collections::HashMap::from([(
+            "HIVE_COMPOSE_PORT".into(),
+            "1".into(),
+        )]))
+        .await;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(service.url("/mcp")).auth_header(token),
+    );
+    let mcp = ().serve(transport).await.unwrap();
+    let result = mcp
+        .call_tool(CallToolRequestParams::new("identity"))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true));
+    mcp.cancel().await.unwrap();
 }

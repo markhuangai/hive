@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useState } from 'react';
 import { z } from 'zod';
 import { TicketSchema, TicketRevisionSchema, type Ticket } from '../features/tickets/ticket';
@@ -79,7 +80,7 @@ export function useAgentWork(agentId: AgentId | undefined) {
     void write.save(
       StartInput.parse({
         ticketKey: ticket.key,
-        operationId: crypto.randomUUID(),
+        operationId: randomUUID(),
         agentId,
         actionId: ticket.actionId,
         actionKind: ticket.actionKind,

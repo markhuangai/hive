@@ -78,7 +78,7 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
         local_transport: false,
         pool: pool.clone(),
         origins: Arc::new(origins),
-        loopback_http: true,
+        loopback_oauth: true,
         instance_id: "test".into(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -92,7 +92,7 @@ async fn default_loopback_port_is_accepted_by_the_request_handler() {
         ("localhost:80", "http://localhost", 200),
         ("127.0.0.1:80", "http://127.0.0.1", 200),
         ("127.0.0.1:81", "http://127.0.0.1", 403),
-        ("127.0.0.1:81", "http://127.0.0.1:81", 403),
+        ("127.0.0.1:81", "http://127.0.0.1:81", 200),
     ] {
         let request = Request::get("/api/session")
             .header("Host", host)
@@ -189,7 +189,7 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
             "http://localhost".into(),
             "https://hive.example".into(),
         ]),
-        loopback_http: false,
+        loopback_oauth: false,
         instance_id: "test".into(),
         passwords: Arc::new(tokio::sync::Semaphore::new(4)),
     };
@@ -210,8 +210,8 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
     );
     for logout_first in [false, true] {
         let login = Request::post("/api/sign-in")
-            .header("Host", "localhost")
-            .header("Origin", "http://localhost")
+            .header("Host", "hive.example")
+            .header("Origin", "https://hive.example")
             .header("Content-Type", "application/json")
             .body(Body::from(
                 serde_json::json!({"password":password.as_str()}).to_string(),
@@ -228,13 +228,13 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
             .to_owned();
         gate.armed.store(true, Ordering::SeqCst);
         let read = Request::get("/api/identity")
-            .header("Host", "localhost")
+            .header("Host", "hive.example")
             .header("Cookie", &cookie)
             .body(Body::empty())
             .unwrap();
         let logout = Request::post("/api/sign-out")
-            .header("Host", "localhost")
-            .header("Origin", "http://localhost")
+            .header("Host", "hive.example")
+            .header("Origin", "https://hive.example")
             .header("Cookie", &cookie)
             .body(Body::empty())
             .unwrap();
@@ -280,7 +280,7 @@ async fn concurrent_sign_out_wins_over_a_loaded_session_read() {
             0
         );
         let read = Request::get("/api/identity")
-            .header("Host", "localhost")
+            .header("Host", "hive.example")
             .header("Cookie", cookie)
             .body(Body::empty())
             .unwrap();
@@ -345,7 +345,7 @@ fn cancelled_password_requests_retain_the_worker_permit() {
                 local_transport: false,
                 pool: pool.clone(),
                 origins: Arc::new(vec!["http://localhost".into()]),
-                loopback_http: true,
+                loopback_oauth: true,
                 instance_id: "test".into(),
                 passwords: permits.clone(),
             };

@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { AccessFailure, request } from './api';
@@ -86,7 +87,7 @@ export function RemoteRunners() {
     try {
       const receipt = await request('/api/runners', Receipt, {
         ...edit,
-        operationId: crypto.randomUUID(),
+        operationId: randomUUID(),
       });
       if (edit.action === 'enroll') setIssued(receipt);
     } catch (error) {

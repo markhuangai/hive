@@ -1,3 +1,4 @@
+use axum::http::{HeaderMap, header, uri::Authority};
 use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
 use url::Url;
@@ -20,7 +21,7 @@ pub enum Command {
     Recovery(crate::recovery::Command),
     /// Probe the live listener and owner store from inside the container.
     Health {
-        #[arg(long, default_value = "127.0.0.1:4183", env = "HIVE_LISTEN")]
+        #[arg(long, default_value = "0.0.0.0:4183", env = "HIVE_LISTEN")]
         listen: SocketAddr,
         #[arg(long, env = "HIVE_COMPOSE_PORT", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "public_origin")]
         compose_port: Option<u16>,
@@ -33,11 +34,11 @@ pub enum Command {
         container: bool,
         #[arg(long, default_value = "./hive-data", env = "HIVE_DATA_DIR")]
         data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:4183", env = "HIVE_LISTEN")]
+        #[arg(long, default_value = "0.0.0.0:4183", env = "HIVE_LISTEN")]
         listen: SocketAddr,
         #[arg(long, value_parser = public_origin)]
         public_origin: Vec<String>,
-        /// Bridge listener behind a loopback-only Compose publication at this port.
+        /// Legacy loopback OAuth port. Ordinary HTTP and MCP clients use the published address.
         #[arg(long, env = "HIVE_COMPOSE_PORT", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "public_origin")]
         compose_port: Option<u16>,
     },
@@ -106,8 +107,78 @@ pub fn allowed_request(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Transport {
+    Http,
+    Https,
+}
+
+// The proxy preserves the original Host. Forwarded host names never select
+// an issuer or worker. A TLS hint can only tighten cookie handling.
+pub fn request_transport(
+    headers: &HeaderMap,
+    origins: &[String],
+    pinned: bool,
+    require_origin: bool,
+) -> Option<Transport> {
+    if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+    {
+        return None;
+    }
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let authority = host.parse::<Authority>().ok()?;
+    if authority.host().is_empty() || host.contains(['@', ',']) || host.ends_with(':') {
+        return None;
+    }
+    let origin = match headers.get(header::ORIGIN) {
+        Some(value) => Some(value.to_str().ok()?),
+        None if require_origin => return None,
+        None => None,
+    };
+    let secure = headers
+        .get("x-forwarded-proto")
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"https"))
+        || origins.iter().any(|o| {
+            o.strip_prefix("https://")
+                .is_some_and(|h| host.eq_ignore_ascii_case(h))
+        });
+    let scheme = if secure { "https" } else { "http" };
+    let expected = Url::parse(&format!("{scheme}://{host}"))
+        .ok()?
+        .origin()
+        .ascii_serialization();
+    if origin.is_some_and(|value| value != expected) {
+        return None;
+    }
+    if pinned && !allowed_request(host, origin, require_origin, origins) {
+        return None;
+    }
+    Some(if secure {
+        Transport::Https
+    } else {
+        Transport::Http
+    })
+}
+
+fn loopback(listen: SocketAddr) -> SocketAddr {
+    match listen {
+        SocketAddr::V4(a) if a.ip().is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], listen.port()))
+        }
+        SocketAddr::V6(a) if a.ip().is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, listen.port()))
+        }
+        _ => listen,
+    }
+}
+
 pub fn browser_address(bound: SocketAddr, compose_port: Option<u16>) -> SocketAddr {
-    compose_port.map_or(bound, |port| SocketAddr::from(([127, 0, 0, 1], port)))
+    match compose_port {
+        Some(port) => SocketAddr::from(([127, 0, 0, 1], port)),
+        None if bound.ip().is_unspecified() => loopback(bound),
+        None => bound,
+    }
 }
 
 pub async fn health(
@@ -115,7 +186,7 @@ pub async fn health(
     port: Option<u16>,
     origin: Option<String>,
 ) -> crate::RuntimeResult {
-    let local = SocketAddr::from(([127, 0, 0, 1], listen.port()));
+    let local = loopback(listen);
     let host = origin.map_or_else(
         || browser_address(local, port).to_string(),
         |origin| origin.trim_start_matches("https://").to_owned(),
@@ -140,4 +211,17 @@ pub async fn health(
         return Err("store-not-ready".into());
     }
     Ok(())
+}
+
+#[test]
+fn standalone_defaults_to_all_interfaces_and_probes_loopback() {
+    let Command::Serve { listen, .. } = Cli::parse_from(["hive", "serve"]).command else {
+        unreachable!();
+    };
+    assert_eq!(listen, SocketAddr::from(([0, 0, 0, 0], 4183)));
+    assert_eq!(loopback(listen), SocketAddr::from(([127, 0, 0, 1], 4183)));
+    let ipv6 = "[::]:8183".parse().unwrap();
+    assert_eq!(loopback(ipv6), "[::1]:8183".parse().unwrap());
+    let explicit = "192.0.2.1:8183".parse().unwrap();
+    assert_eq!(loopback(explicit), explicit);
 }

@@ -4,6 +4,8 @@ status: proposed
 
 # Run a private Hive server and one automatically paired Claude worker
 
+[ADR 0019](0019-operator-networking.md) supersedes the listener, portal access and publication defaults below.
+
 An operator who wants one worker on the same host currently has to provision a recovery key, run the relay, enroll the owner and register the worker. In the portable installation the Rust process owns provider connections and keeps the operator's plaintext settings in a writable directory. HTTPS is preferred; explicitly configured HTTP is allowed only for portable providers. Only the supervisor can reach the private worker socket and read its enrollment file. The worker receives a separate credential for each assignment.
 
 ```mermaid

@@ -11,7 +11,7 @@ cargo build --release --locked
 ./target/release/hive serve --data-dir ./hive-data
 ```
 
-The service binds to `127.0.0.1:4183`. It serves the embedded UI, browser API and `/mcp` from the same listener. The executable needs no Node, build tree or external frontend files at runtime.
+The service defaults to `0.0.0.0:4183`, including after an upgrade. For host-only access pass `--listen 127.0.0.1:4183`. It serves the embedded UI, browser API and `/mcp` from the same listener. The executable needs no Node, build tree or external frontend files at runtime.
 
 ## Claim the instance
 
@@ -29,7 +29,7 @@ Create an MCP credential in the UI and store the secret securely. Configure your
 
 ## Work with tickets
 
-Use the owner session or one bearer credential on the ticket API. Every HTTP write, including bearer requests, needs an `Origin` matching the configured service origin. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
+Use the owner session or one bearer credential on the ticket API. Browser writes require an `Origin` matching the request scheme, hostname and port. Cookie-free bearer clients may omit it. Any supplied Origin must match. Send a matching UUID in the HTTP `x-operation-id` header and JSON `operationId` on every write. MCP writes take the UUID in their arguments. Supply `ticketKey` to MCP where the HTTP path uses `{key}`. The service determines authorship.
 
 | HTTP | MCP | Caller and input |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ Owners can read all attempts and tool calls with `GET /api/runtime`. Add either 
 
 ## Remote access and recovery
 
-Put TLS on a reverse proxy. Keep the service listener reachable only by that proxy and trusted host processes. Configure an exact HTTPS public origin with `--public-origin https://hive.example`; this enables Secure cookies. Preserve the public Host header. The service does not trust forwarded headers and requires a matching Origin on browser writes. Native MCP clients may omit Origin. Outside the dedicated loopback-published Compose network, a non-loopback listener requires a configured public origin. Protect the data directory with host filesystem permissions.
+The default listener can expose Hive publicly. Plain HTTP can disclose passwords, sessions and bearer tokens. [Restrict the listener or use an HTTPS reverse proxy](../docs/self-hosting.md#choose-how-to-expose-hive). Preserve Host and overwrite X-Forwarded-Proto with `https` for TLS requests. Hive sets Secure cookies for those requests and for configured HTTPS authorities. Use `--public-origin https://hive.example` for remote OAuth or remote workers. Protect the data directory with host filesystem permissions.
 
 Stop Hive and back up the complete data directory, including any SQLite WAL files, before an upgrade. Migration failure prevents the listener from starting. A prior binary refuses a newer schema. To roll back a schema upgrade, restore a compatible backup while the service is stopped and use its matching binary. Do not edit migration records to make a binary start.
 

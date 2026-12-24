@@ -256,7 +256,7 @@ try {
     image: ${server}
     pull_policy: never
     ports: !override ["127.0.0.1:${port}:4183"]
-    environment: { HIVE_COMPOSE_PORT: "${port}", SSL_CERT_FILE: /provider.pem }
+    environment: { SSL_CERT_FILE: /provider.pem }
     volumes: ["./provider.pem:/provider.pem:ro"]
   hive-runner:
     image: ${runner}

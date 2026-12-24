@@ -193,6 +193,7 @@ test('changing the endpoint clears credential inputs, and HTTP is explicit', asy
     <ConnectionForm
       connection={connection}
       callback={callback}
+      oauthFailed={false}
       revision={3}
       save={save}
       cancel={cancel}
@@ -355,6 +356,7 @@ test('only a callback from the pending popup at the portal origin with its nonce
       <ConnectionForm
         connection={connection}
         callback={callback}
+        oauthFailed={false}
         revision={3}
         save={save}
         cancel={vi.fn()}
@@ -409,6 +411,7 @@ test('manual OAuth requires current issuer and token endpoint approval before ac
       <ConnectionForm
         connection={connection}
         callback={callback}
+        oauthFailed={false}
         revision={3}
         save={save}
         cancel={vi.fn()}

@@ -560,7 +560,7 @@ async function install(browser) {
   console.log('Starting isolated Compose project ' + name);
   service(base, 'up', '-d', ...(candidate ? ['--no-build', '--pull', 'never'] : [buildFlag]), '--wait', 'hive');
   assert.equal(service(base, 'port', 'hive', '4183'), '127.0.0.1:' + port);
-  assert.equal(await hostCheck({ Host: 'invalid.example' }), 403);
+  assert.equal(await hostCheck({ Host: 'invalid.example' }), 200);
   assert.equal(await hostCheck({ Origin: 'https://invalid.example' }), 403);
   assert.equal((await fetch(url + '/v1/start')).status, 404);
   service(

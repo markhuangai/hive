@@ -56,7 +56,7 @@ check_sample() {
   $h.read_only and $w.read_only and $h.cap_drop==["ALL"] and $w.cap_drop==["ALL"] and
   ($h.cap_add|sort)==["CHOWN","SETGID","SETUID"] and
   $h.entrypoint==["hive","--portable-container"] and $w.command==["--portable-container"] and
-  ($h.ports|length)==1 and $h.ports[0].host_ip=="127.0.0.1" and $h.ports[0].published=="4183" and
+  ($h.ports|length)==1 and $h.ports[0].host_ip==null and $h.ports[0].published=="4183" and
   $h.ports[0].target==4183 and $w.ports==null and
   $w.depends_on["hive-server"].condition=="service_healthy" and
   ([$h.volumes[], $w.volumes[]] | all(.type=="bind")) and
