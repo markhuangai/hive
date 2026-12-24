@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 import { CompanyIdSchema } from '../organization/company';
 
@@ -21,7 +22,7 @@ export const AgentSchema = z.discriminatedUnion('kind', [
 export type Agent = z.infer<typeof AgentSchema>;
 
 export function newAgentId(): AgentId {
-  return AgentIdSchema.parse(`agent-${crypto.randomUUID()}`);
+  return AgentIdSchema.parse(`agent-${randomUUID()}`);
 }
 
 export function getInitials(name: string): string {

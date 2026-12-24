@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Organization } from '../features/organization/reporting';
 import { useAgentWork } from './agentWork';
@@ -235,7 +236,7 @@ export function RootTickets({
         if (!pending.input && draft.trim())
           void send({
             body: draft.trim(),
-            operationId: crypto.randomUUID(),
+            operationId: randomUUID(),
             ticketKey: selected?.key ?? null,
           });
       }}
@@ -296,7 +297,7 @@ export function RootTickets({
                   void send({
                     ticketKey: c.ticketKey,
                     clarificationId: c.id,
-                    operationId: crypto.randomUUID(),
+                    operationId: randomUUID(),
                     body: answer.trim(),
                   });
               }}

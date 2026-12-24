@@ -4,6 +4,8 @@ status: accepted
 
 # Establish owner access through one packaged service
 
+[ADR 0019](0019-operator-networking.md) supersedes the listener, portal access and publication defaults below.
+
 [ADR 0012](0012-live-runtime.md) supersedes the prototype, IndexedDB and dual-build requirements below. Both independent coverage floors remain in force.
 
 The owner approved the complete React UI through PR #47 before the Rust phase. The first service slice establishes one owner independently of company initialization. A host-local single-use enrollment code and a database transaction prevent a remote visitor or concurrent enrollment from replacing that owner.

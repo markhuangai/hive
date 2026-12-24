@@ -23,5 +23,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0016 · Provider diagnostics and execution traceability](0016-provider-diagnostics.md)
 - [0017 · Parallelize CI and build each container image once](0017-parallel-ci-and-build-once-images.md)
 - [0018 · Share MCP connections and start each attempt in a fresh environment](0018-mcp-and-agent-environments.md)
+- [0019 · Let operators control network exposure](0019-operator-networking.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

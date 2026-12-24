@@ -35,7 +35,7 @@ FIELDS = {
     "timestamp", "level", "target", "event", "outcome", "reason", "operationId",
     "requestId", "parentOperationId", "sessionPresent", "instanceId", "sequence", "elapsedMs", "transport", "routeFamily",
     "ownerId", "status", "committed", "attempt", "appVersion", "schemaVersion",
-    "uiBuild", "address", "allowedOrigins", "secureCookie", "inactivitySeconds",
+    "uiBuild", "address", "allowedOrigins", "protocolOrigins", "secureCookie", "inactivitySeconds",
     "previousExpiryUnix", "resultingExpiryUnix", "rowsMatched",
     "principalKind", "principalId", "companyId", "agentId", "boardId", "prefix",
     "credentialId", "previousManagerId", "resultingManagerId", "expectedRevision",

@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import {
   AuthKind,
@@ -86,7 +87,7 @@ function HeaderFields() {
           className="btn btn-sm"
           disabled={rows.length >= 16}
           onClick={() => {
-            setRows([...rows, crypto.randomUUID()]);
+            setRows([...rows, randomUUID()]);
           }}
         >
           Add header
@@ -364,7 +365,7 @@ export function ConnectionForm({ connection, revision, callback, save, cancel }:
                 <input readOnly value={callback ?? ''} />
               </label>
               {!callback && (
-                <p className="failure">Callback URL unavailable. Refresh OAuth settings.</p>
+                <p className="failure">Open Hive at its configured OAuth address to sign in.</p>
               )}
             </>
           )}

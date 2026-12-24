@@ -55,20 +55,29 @@ with tempfile.TemporaryDirectory() as root:
             assert result.returncode and b"unwritable" in result.stderr and not data.exists()
         finally:
             entry.chmod(prior)
-    base = ""
+    # Exercise standalone startup without an issuer or a Compose port hint.
+    env = os.environ.copy()
+    env.pop("HIVE_COMPOSE_PORT", None)
+    listen = "0.0.0.0:0"
     for index, password in enumerate([secret, secret, replacement]):
         config.write_text(original.replace(secret, password))
         log = path / f"startup-{index}"
         with log.open("wb") as output:
-            service = subprocess.Popen([binary, "serve", "--config", config, "--data-dir", data, "--listen",
-                                        base.removeprefix("http://") or "127.0.0.1:0"], stderr=output)
+            service = subprocess.Popen([binary, "serve", "--config", config, "--data-dir", data,
+                                        "--listen", listen], env=env, stderr=output)
         try:
             for _ in range(250):
                 assert service.poll() is None, "portable server exited before startup"
                 events = [json.loads(line) for line in log.read_text().split("\n")[:-1]]
                 ready = next((e for e in events if e["event"] == "listening"), None)
                 if ready:
-                    base = "http://" + ready["address"]
+                    host, port = ready["address"].split(":")
+                    assert host == listen.split(":")[0] and int(port) > 0
+                    if index == 0:
+                        subprocess.run([binary, "health", "--listen", ready["address"]],
+                                       env=env, check=True, timeout=10)
+                        listen = f"127.0.0.1:{port}"
+                    base = "http://" + listen
                     break
                 time.sleep(0.04)
             else:

@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
 import type { CompanyId } from '../features/organization/company';
@@ -297,7 +298,7 @@ export function useControls<T>(
     setNotice('');
     try {
       if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', false);
-      const operationId = crypto.randomUUID();
+      const operationId = randomUUID();
       const payload = await build(operationId);
       const runtimeTarget =
         path === '/api/runtime'

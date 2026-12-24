@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 import type { Readiness } from '../../live/start';
 import { AgentIdSchema, type Agent } from '../agents/agent';
@@ -494,7 +495,7 @@ export interface TicketDetail {
 }
 
 export function newOperationId(): OperationId {
-  return OperationIdSchema.parse(`op-${crypto.randomUUID()}`);
+  return OperationIdSchema.parse(`op-${randomUUID()}`);
 }
 
 export function formatActorName(actor: Actor, agents: readonly Agent[]): string {

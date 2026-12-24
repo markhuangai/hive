@@ -67,7 +67,7 @@ pub(crate) fn issuer<'a>(app: &'a AppState, headers: &HeaderMap) -> Option<&'a s
     app.portable.as_ref()?;
     let host = headers.get(header::HOST)?.to_str().ok()?;
     app.origins.iter().map(String::as_str).find(|o| {
-        (o.starts_with("https://") || app.loopback_http)
+        (o.starts_with("https://") || app.loopback_oauth)
             && o.split_once("://").is_some_and(|(_, h)| {
                 h == host || (o.starts_with("http://") && host.strip_suffix(":80") == Some(h))
             })
@@ -327,6 +327,15 @@ async fn settings(
     session: Session,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
+    if issuer(&app, &headers).is_none() && !headers.contains_key(header::AUTHORIZATION) {
+        let owner = api::owner(&session, &app).await?;
+        return Ok(api::success(
+            json!({"callbackUrl":null, "clients":[]}),
+            Some(owner),
+            false,
+            "oauth-unavailable",
+        ));
+    }
     let owner = portal_owner(&app, &session, &headers).await?;
     let clients=sqlx::query_as::<_,(String,i64)>("SELECT family_id,min(created_at)/1000000 FROM oauth_tokens WHERE subject=? AND client_id=? AND revoked_at IS NULL AND refresh_expires_at>unixepoch()*1000000 GROUP BY family_id ORDER BY min(created_at) DESC").bind(&owner).bind(CODEX).fetch_all(&app.pool).await.map_err(Failure::storage)?.into_iter().map(|(id,created_at)|json!({"id":id,"createdAt":created_at})).collect::<Vec<_>>();
     let callback = format!(

@@ -6,13 +6,15 @@ Run a company with a team of AI agents. One Linux host keeps the company records
 
 On a private Linux x86-64 host with Docker Engine 28+, Compose 2.24.4+ and Landlock, save [docker-compose.yml](docker-compose.yml) in an empty folder. Use a matched release that supports first-boot configuration or [build both images locally](docs/self-hosting.md#try-this-checkout).
 
+**Before starting**, check which networks can reach your Docker host. The supplied file publishes HTTP port 4183 on all interfaces, including public ones. Plain HTTP exposes passwords, sessions and tokens in transit. [Restrict the port or put Hive behind an HTTPS proxy](docs/self-hosting.md#choose-how-to-expose-hive).
+
 Hive generates a password in `./config/config.yaml` on first startup. To choose your own password, [prepare that file before starting](docs/self-hosting.md#private-server-and-claude-worker). The server runs as `1000:1000` by default, even when you start Compose as root. If you use a non-root account, check `id -u` and `id -g`. If either differs from 1000, [set both IDs before starting](docs/self-hosting.md#private-server-and-claude-worker) so you can read the password.
 
 ```sh
 docker compose up -d --wait
 ```
 
-Open [Hive](http://127.0.0.1:4183), sign in with the portal password from your local YAML file, and name the company and root manager. Keep both directories between runs. Hive stores settings in `./config/` and the company, worker pairing and verified Claude CLI in `./data/`. The server and Claude worker start together. Existing companies should [keep their original layout](docs/self-hosting.md#existing-and-manual-installations).
+Open [Hive locally](http://127.0.0.1:4183) or use your server’s address (for example, `http://192.168.1.253:4183`), sign in with the portal password from your local YAML file, and name the company and root manager. Keep both directories between runs. Hive stores settings in `./config/` and the company, worker pairing and verified Claude CLI in `./data/`. The server and Claude worker start together. Existing companies should [keep their original layout](docs/self-hosting.md#existing-and-manual-installations).
 
 Choose **Talk to** on the board to open your first Work ticket. The browser, [ticket API and MCP tools](server/README.md#work-with-tickets) work without a provider account.
 

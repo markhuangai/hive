@@ -2,6 +2,24 @@
 
 Use Linux with a local Docker Engine, Docker Compose v2.24.4 or newer, Bash and a private host account. Keep the Compose project name stable and use a separate directory for each company.
 
+## Choose how to expose Hive
+
+**Check access before starting or upgrading.** The sample publishes `4183:4183` and standalone `hive serve` now listens on `0.0.0.0:4183`. Anyone who can reach the port can reach the sign-in page, including over public interfaces. Restrict access using Docker publication and firewall rules. Plain HTTP exposes passwords, cookies and bearer tokens to anyone able to observe the traffic. Use HTTPS across untrusted networks.
+
+Open the server address in your browser, for example `http://192.168.1.253:4183`. Use the same base URL for the ticket API and append `/mcp` for bearer MCP. No hostname list or duplicate port setting is needed. Browser writes must come from the same origin. A token client without cookies can omit Origin on bearer endpoints.
+
+For host-only access use `hive serve --listen 127.0.0.1:4183` or save this as `docker-compose.override.yml` beside the sample.
+
+```yaml
+services:
+  hive-server:
+    ports: !override ["127.0.0.1:4183:4183"]
+```
+
+To publish a different port instead, use `ports: !override ["8183:4183"]` and open port 8183. Keep `!override` so Compose replaces the original mapping. Check the effective ports with `docker compose config` before starting.
+
+For proxy-only access, join Traefik and the server to a shared Docker network and use `ports: !reset []` in the override. Terminate TLS at Traefik and route the whole site to `http://hive-server:4183`. Preserve Host including any nonstandard port and the browser’s Origin. Have the proxy overwrite X-Forwarded-Proto with `https` for TLS requests so Hive marks session cookies Secure. Keep the backend private. No portal flags or certificates in Hive are needed. See [the networking decision](adr/0019-operator-networking.md).
+
 ## Private server and Claude worker
 
 For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kernel with Landlock. Use a local Linux filesystem that supports Unix ownership, file locks and sockets. Use a release that supports first-boot configuration or [build a local pair](#try-this-checkout). [Existing companies](#existing-and-manual-installations) must keep their original storage layout.
@@ -28,7 +46,7 @@ For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kern
    docker compose up -d --wait
    ```
 
-3. For another host, first run `ssh -N -L 127.0.0.1:4183:127.0.0.1:4183 user@server` on your laptop. Open [Hive](http://127.0.0.1:4183), enter the portal secret in **Password**, and name your company and manager. Changing the secret and restarting the server signs out all browser sessions. Runner and API credentials remain independent.
+3. Open [Hive locally](http://127.0.0.1:4183) or at [your published address](#choose-how-to-expose-hive), enter the portal secret in **Password**, and name your company and manager. Changing the secret and restarting the server signs out all browser sessions. Runner and API credentials remain independent.
 4. In **Settings**, enter a provider URL, protocol and key. Choose **Load models** to preview the connection before saving, then select the exact IDs agents may use. You can save without loading models. See [Test a portable provider](#test-a-portable-provider) for URL construction and troubleshooting.
 5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. A valid binding save enables scheduling unless you explicitly turn it off. Choose Automatic or Manual. For the root manager, authorize an enrolled runner in **Tool permissions**. When you create a team manager or SME, Hive preselects the eligible runners. Clear any you want to exclude, then confirm the remaining selection once. **Set spending limits upstream.** A fresh instance cannot start any native work until the owner authorizes the runtime. A missing model, changed key or changed destination can disable work until reviewed.
 
@@ -54,7 +72,7 @@ If a save is unconfirmed, keep the tab open. Check the configuration directory p
 
 The runner downloads Claude Code 2.1.347 and verifies the signed manifest on first start. It rechecks the cached binary without downloading on restart. Check **Settings** for Local Claude to come online after server health passes. Keep the worker directory across restarts. If pairing is lost, revoke **Local Claude**, choose **Replace local pairing** and restart the worker. Inspect `docker compose logs --no-log-prefix hive-runner` for isolation and verification failures. For `claude-download-failed`, check network access and availability of the pinned release. For `claude-integrity-failed`, check the signed files and cache permissions. A damaged cache requires a clean CLI directory. Preserve the worker link and company data. Review [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance).
 
-For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. The supplied private Compose publication serves the local installation only. To keep the local worker and add remote runners, append `--public-origin https://hive.example.org` to the server command, keeping `--container` and substituting your HTTPS origin. Use a TLS reverse proxy preserving the Host header for `/runner/`, `/v1/messages` and `/v1/responses`. With a public origin Hive sets secure cookies, so use HTTPS for portal access too. Keep the default SSH setup for a local worker alone. MCP and API clients retain separate bearer credentials.
+For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. To keep the local worker and add remote runners, append `--public-origin https://hive.example.org` to the server command, keeping `--container` and substituting your HTTPS origin. Use a TLS reverse proxy preserving the Host header for `/runner/`, `/v1/messages` and `/v1/responses`. Hive also marks portal cookies Secure on that configured authority. MCP and API clients retain separate bearer credentials.
 
 ### Authorize personal Codex
 
@@ -69,7 +87,7 @@ Run `codex mcp login hive`. In the browser, check that you started this login, v
 
 This grants administrative access through Hive owner tools, including permission to manage agents and approve runners. External MCP tools remain available only to managed attempts. Existing bearer clients can continue to use their own credentials.
 
-HTTP is a local exception for loopback access, including the default loopback Compose publication. Use the same host spelling throughout login. Remote access requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
+For OAuth, HTTP is limited to loopback. If you remap the loopback port for OAuth, set `HIVE_COMPOSE_PORT` to that port. Use the same host spelling throughout login. Remote OAuth requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
 
 ### Connect an external MCP server
 
@@ -138,8 +156,6 @@ services:
   hive-server:
     image: hive-local-$revision:server
     pull_policy: never
-    environment:
-      HIVE_COMPOSE_PORT: "4184"
     ports: !override ["127.0.0.1:4184:4183"]
   hive-runner:
     image: hive-local-$revision:claude
@@ -260,21 +276,7 @@ The browser, API and Streamable HTTP MCP all use this one port. Mint a credentia
 
 ### Remote access
 
-The container binds its bridge interface. Compose publishes only host loopback. Keep the dedicated network private. The local HTTP mode accepts the published port and exact loopback Host and Origin values. Never expose this mode on an external interface.
-
-For remote access, terminate TLS on a trusted reverse proxy that forwards the original Host and Origin to loopback. Route the entire service including `/mcp`. Set the exact HTTPS origin for Hive and its health check. For example, save this as a local Compose override outside the checkout, replacing the example host in both commands.
-
-```yaml
-services:
-  hive:
-    environment:
-      HIVE_COMPOSE_PORT: !reset null
-    command: ["serve", "--public-origin", "https://hive.example"]
-    healthcheck:
-      test: ["CMD", "hive", "health", "--public-origin", "https://hive.example"]
-```
-
-Append `-f /path/to/tls.yaml` after the other Compose files in each invocation. Open the public HTTPS origin. This enables Secure cookies and checks the public authority. A direct non-loopback listener also requires an HTTPS origin unless the operator explicitly selects the Compose loopback publication.
+The compatibility templates still publish only on host loopback. Keep their storage and service names. To expose the manual service, point a local HTTPS proxy at that loopback port or replace the `hive` service’s port mapping. Follow [the same proxy and firewall guidance](#choose-how-to-expose-hive). Existing HTTPS origins remain usable. Keep explicit origins for protocols that require them, including remote workers.
 
 ## Native worker prerequisites
 

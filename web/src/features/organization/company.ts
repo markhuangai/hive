@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
 
 export const CompanyIdSchema = z.string().startsWith('company-').brand<'CompanyId'>();
@@ -11,5 +12,5 @@ export const CompanySchema = z.object({
 export type Company = z.infer<typeof CompanySchema>;
 
 export function newCompanyId(): CompanyId {
-  return CompanyIdSchema.parse(`company-${crypto.randomUUID()}`);
+  return CompanyIdSchema.parse(`company-${randomUUID()}`);
 }

@@ -1,3 +1,4 @@
+import { v4 as randomUUID } from 'uuid';
 import { useCallback, useState } from 'react';
 import { z } from 'zod';
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
@@ -144,7 +145,7 @@ export function useAgentStartMode(agentId?: AgentId, bindingSavePending = false)
           ? null
           : {
               mode,
-              operationId: crypto.randomUUID(),
+              operationId: randomUUID(),
               expectedRevision: saved.revision,
             },
       );

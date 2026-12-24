@@ -26,7 +26,7 @@ pub struct AppState {
     pub local_transport: bool,
     pub pool: SqlitePool,
     pub origins: Arc<Vec<String>>,
-    pub loopback_http: bool,
+    pub loopback_oauth: bool,
     pub instance_id: Arc<str>,
     pub passwords: Arc<Semaphore>,
 }
@@ -145,8 +145,40 @@ pub(crate) fn success(
     response
 }
 
+// A missing Origin is only meaningful for a client using a bearer-capable
+// handler. Session endpoints (including sign-in, before a cookie exists)
+// always require it on writes. Supplied origins are checked in observe.
+async fn require_browser_origin(request: Request, next: Next) -> Response {
+    if !request.method().is_safe() && !request.headers().contains_key(header::ORIGIN) {
+        return Failure::new(StatusCode::FORBIDDEN, "origin-denied").into_response();
+    }
+    next.run(request).await
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/session", get(session_state))
+        .route("/api/enroll", post(enroll))
+        .route("/api/sign-in", post(sign_in))
+        .route("/api/sign-out", post(sign_out))
+        .route("/api/identity", get(identity))
+        .route("/api/company", post(setup_company))
+        .route(
+            "/api/organization",
+            get(organization).post(edit_organization),
+        )
+        .route(
+            "/api/agent-credential",
+            get(read_agent_credential).post(mint_agent_credential),
+        )
+        .route(
+            "/api/agent-credential/revoke",
+            post(revoke_agent_credential),
+        )
+        .route("/api/credential", get(credential).post(mint))
+        .route("/api/credential/settle", post(settle_mint))
+        .route("/api/credential/revoke", post(revoke))
+        .route_layer(middleware::from_fn(require_browser_origin))
         .route(
             "/api/registry",
             get(registry_read).merge(post(registry_save).layer(DefaultBodyLimit::max(1024 * 1024))),
@@ -199,27 +231,6 @@ pub fn routes() -> Router<AppState> {
             "/api/tickets/{key}/attachments/{id}",
             get(attachment_download),
         )
-        .route("/api/session", get(session_state))
-        .route("/api/enroll", post(enroll))
-        .route("/api/sign-in", post(sign_in))
-        .route("/api/sign-out", post(sign_out))
-        .route("/api/identity", get(identity))
-        .route("/api/company", post(setup_company))
-        .route(
-            "/api/organization",
-            get(organization).post(edit_organization),
-        )
-        .route(
-            "/api/agent-credential",
-            get(read_agent_credential).post(mint_agent_credential),
-        )
-        .route(
-            "/api/agent-credential/revoke",
-            post(revoke_agent_credential),
-        )
-        .route("/api/credential", get(credential).post(mint))
-        .route("/api/credential/settle", post(settle_mint))
-        .route("/api/credential/revoke", post(revoke))
         .layer(DefaultBodyLimit::max(8192))
 }
 
@@ -253,7 +264,7 @@ pub async fn renew_session(
     let id = session.id().unwrap().to_string();
     match refresh_session(&state.pool, &id).await {
         Ok((Some(previous), Some(resulting), 1)) => {
-            let mut cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
+            let cookie = tower_sessions::cookie::Cookie::build(("hive.sid", id))
                 .path(if state.portable.is_some() {
                     "/api"
                 } else {
@@ -261,12 +272,8 @@ pub async fn renew_session(
                 })
                 .http_only(true)
                 .same_site(tower_sessions::cookie::SameSite::Strict)
-                .secure(true)
                 .max_age(crate::INACTIVITY)
                 .build();
-            if state.loopback_http {
-                cookie.set_secure(None);
-            }
             response.headers_mut().append(
                 header::SET_COOKIE,
                 HeaderValue::from_str(&cookie.to_string()).expect("session cookie header"),
@@ -383,26 +390,25 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     );
     request.extensions_mut().insert(operation.clone());
     let path = request.uri().path();
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok());
+    let headers = request.headers();
+    let pinned = state.local_transport
+        || path.starts_with("/runner/")
+        || path.starts_with("/v1/")
+        || path.starts_with("/oauth/")
+        || path.starts_with("/.well-known/")
+        || path.starts_with("/api/oauth/");
     let exchange = state.portable.is_some()
         && matches!(path, "/oauth/token" | "/oauth/revoke")
-        && !request.headers().contains_key(header::COOKIE);
-    let mutation = !mcp
-        && !exchange
-        && !matches!(
-            *request.method(),
-            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-        );
+        && !headers.contains_key(header::COOKIE);
+    let bearer_client = path.starts_with("/api/")
+        && !pinned
+        && headers.contains_key(header::AUTHORIZATION)
+        && !headers.contains_key(header::COOKIE);
+    let require_origin = !request.method().is_safe() && !mcp && !exchange && !bearer_client;
+    let transport =
+        crate::config::request_transport(headers, &state.origins, pinned, require_origin);
     let mut session_failure = None;
-    let mut response = if !crate::config::allowed_request(host, origin, mutation, &state.origins) {
+    let mut response = if transport.is_none() {
         Failure::new(StatusCode::FORBIDDEN, "origin-denied").into_response()
     } else if mcp && ambiguous_credentials(request.headers()) {
         Failure::new(StatusCode::BAD_REQUEST, "ambiguous-credentials").into_response()
@@ -444,6 +450,18 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
         && response.headers().contains_key(header::SET_COOKIE)
     {
         retire_root_cookie(&mut response);
+    }
+    // Apply the same cookie policy to initial issuance, sliding renewal and
+    // deletion (including retirement of a pre-upgrade root cookie).
+    if transport == Some(crate::config::Transport::Https) {
+        for (name, value) in response.headers_mut().iter_mut() {
+            if name == header::SET_COOKIE && value.as_bytes().starts_with(b"hive.sid=") {
+                let mut cookie = value.as_bytes().to_vec();
+                cookie.extend_from_slice(b"; Secure");
+                *value = HeaderValue::from_bytes(&cookie).expect("valid session cookie");
+                value.set_sensitive(true);
+            }
+        }
     }
     if route == "/api/sign-in"
         && response.status().is_server_error()
