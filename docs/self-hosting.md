@@ -87,7 +87,19 @@ Run `codex mcp login hive`. In the browser, check that you started this login, v
 
 This grants administrative access through Hive owner tools, including permission to manage agents and approve runners. External MCP tools remain available only to managed attempts. Existing bearer clients can continue to use their own credentials.
 
-For OAuth, HTTP is limited to loopback. If you remap the loopback port for OAuth, set `HIVE_COMPOSE_PORT` to that port. Use the same host spelling throughout login. Remote OAuth requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
+Hive accepts HTTP OAuth issuer URLs only with loopback names or addresses. Hive checks the requested authority. A remote client can supply a loopback Host header, so this check cannot establish that the connection is local. For local HTTP OAuth, [restrict publication to loopback](#choose-how-to-expose-hive) or use an equivalent firewall rule. Use the same host spelling throughout login.
+
+For local OAuth on a remapped port, save this as `docker-compose.override.yml` beside the sample and use `http://localhost:4184/mcp`. Set the issuer port in the server container’s environment. An entry in Compose’s `.env` alone does not set it in the container. Ordinary portal and bearer access only need the port mapping.
+
+```yaml
+services:
+  hive-server:
+    ports: !override ["127.0.0.1:4184:4183"]
+    environment:
+      HIVE_COMPOSE_PORT: "4184"
+```
+
+Remote OAuth requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
 
 ### Connect an external MCP server
 
@@ -216,7 +228,7 @@ These steps apply to an installation created with the two-service Compose file. 
 
    Review the report for changes after the backup and check the effects of interrupted work. If necessary, start only the paused source server, resolve uncertain attempts in the portal, stop it and export a fresh report under a new name. Use the newest report and digest. Transfer the protected archive over a private channel, preserving ownership and permissions. Transfer the private `key-backup/` directory separately. Transfer the trusted digests independently.
 
-3. In a new target directory place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Run the target commands as the non-root destination account with Docker access. Export `USER_UID=$(id -u)` and `USER_GID=$(id -g)` before restore and keep those values for subsequent starts. Use the default target directory or substitute the chosen `HIVE_CONFIG_DIR` for `config` throughout the target commands. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
+3. In a new target directory without an existing override file, place `docker-compose.yml` and the transferred `archive/` and `key-backup/` directories. Use the same pinned image pair and a unique project name. Run the target commands as the non-root destination account with Docker access. Export `USER_UID=$(id -u)` and `USER_GID=$(id -g)` before restore and keep those values for subsequent starts. Use the default target directory or substitute the chosen `HIVE_CONFIG_DIR` for `config` throughout the target commands. If changing owners, preserve the original archive untouched. In the new private target directory, make a separate copy with `sudo cp -a /path/to/source/archive ./archive` and assign only that fresh copy to the destination with `sudo chown -R "$(id -u):$(id -g)" ./archive`. Repeat for `key-backup/` if the key belongs to another user. Keep both directories private (0700). Change only `portal.secret` in the target configuration to a new single-line value. Never edit the archived copy.
 
    ```bash
    set -eo pipefail
@@ -229,7 +241,13 @@ These steps apply to an installation created with the two-service Compose file. 
    fi
    chmod 600 config/config.yaml
    "${EDITOR:-vi}" config/config.yaml
-   target_hive=(docker compose -f docker-compose.yml run --rm -T --no-deps
+   # Keep the recovered server private during review and subsequent restarts.
+   printf '%s\n' 'services:' '  hive-server:' '    ports: !override ["127.0.0.1:4183:4183"]' > docker-compose.override.yml
+   target=(docker compose -f docker-compose.yml -f docker-compose.override.yml)
+   "${target[@]}" config --format json | jq -e '
+     .services["hive-server"].ports | length == 1 and
+     .[0].host_ip == "127.0.0.1" and .[0].published == "4183" and .[0].target == 4183'
+   target_hive=("${target[@]}" run --rm -T --no-deps
      -v "$PWD/archive:/snapshots:ro" hive-server --config /etc/hive/config.yaml)
    read -r -p 'Trusted manifest SHA-256 ' manifest
    read -r -p 'Trusted report SHA-256 ' report
@@ -246,10 +264,10 @@ These steps apply to an installation created with the two-service Compose file. 
      --source-isolated --effects-settled --confirm-access
    printf '%s\n' "$portal_secret" | "${target_hive[@]}" resume --report-sha256 "$report"
    unset portal_secret
-   docker compose -f docker-compose.yml up -d --wait hive-server
+   "${target[@]}" up -d --wait hive-server
    ```
 
-5. Sign in through the target SSH tunnel. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `docker compose -f docker-compose.yml up -d hive-runner` in the same target project. Reissue any needed agent, MCP and additional runner credentials. Keep the source offline.
+5. On your laptop, run `ssh -N -L 127.0.0.1:4183:127.0.0.1:4183 user@target` with the destination account and host. Sign in at `http://127.0.0.1:4183`. Check the company and ticket history. Under **Settings**, choose **Replace local pairing** for the revoked local worker. Run `"${target[@]}" up -d hive-runner` in the same target shell. Keep both Compose files in use until you deliberately change publication. Reissue any needed agent, MCP and additional runner credentials. Keep the source offline.
 
 6. Before enabling automation, reconcile external calls and later permission changes. Hive revokes restored secrets that changed after the snapshot. If a connection’s credentials or tool permissions changed, edit the restored connection to supply fresh credentials and review its disabled tools. Rotate withdrawn credentials at the upstream service. Repeat personal Codex login and external OAuth sign-in as needed. Review credentials and destinations, retry discovery, check each tool and explicitly re-enable reviewed connections. Recreate agent grants, exclusions, secret bindings, installers and setup. Review runner approvals and provider access before allowing new work.
 

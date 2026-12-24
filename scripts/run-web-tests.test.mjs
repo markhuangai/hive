@@ -217,7 +217,8 @@ for (const helper of ['runner', 'fixture']) {
       await symlink(join(root,'web/node_modules'),join(web,'node_modules'));
       const hive=join(root,'server/target/release/hive');
       if (failure === 'setup') {
-        await writeFile(binary, `#!/bin/sh\nexec "${hive}" serve --data-dir "$3" --listen 0.0.0.0:0\n`, {mode:0o700});
+        // The wrapper itself is a regular file, so Hive cannot use it as a data directory.
+        await writeFile(binary, `#!/bin/sh\nexec "${hive}" serve --data-dir "$0" --listen 127.0.0.1:0\n`, {mode:0o700});
       } else {
         await symlink(hive,binary);
       }

@@ -45,6 +45,19 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
     await page.goto(url + '/owner/settings');
     await expect(page.getByLabel('Hive MCP URL')).toHaveValue(url + '/mcp');
     await expect(page.getByText(/OAuth requires/)).toBeVisible();
+    const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
+    await registry.getByRole('button', { name: 'Add connection' }).click();
+    await registry.getByLabel('MCP authentication').selectOption('oauth');
+    const addressHint = registry.getByText(/Open Hive at its configured OAuth address/);
+    await expect(addressHint).toBeVisible();
+    await page.route('**/api/oauth', (route) => route.abort(), { times: 1 });
+    const refresh = page.getByRole('button', { name: 'Refresh OAuth settings' });
+    await refresh.click();
+    await expect(page.getByText('Could not load OAuth settings.')).toBeVisible();
+    await expect(addressHint).toHaveCount(0);
+    await expect(registry.getByText(/Refresh OAuth settings/)).toBeVisible();
+    await refresh.click();
+    await expect(addressHint).toBeVisible();
     await page.getByText('Account', { exact: true }).click();
     await page.getByRole('button', { name: 'Sign out', exact: true }).click();
     await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
@@ -95,7 +108,11 @@ test('TLS proxy with preserved Host and forwarded protocol keeps Secure cookies 
     await page.getByLabel('Password', { exact: true }).fill(password);
     const login = page.waitForResponse((r) => r.url().endsWith('/api/sign-in'));
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-    expect(await (await login).headerValue('set-cookie')).toMatch(/hive\.sid=[^;]+;[^\n]*Secure/i);
+    const issued = await (await login).headerValues('set-cookie');
+    expect(issued).toHaveLength(2);
+    for (const cookie of issued) {
+      expect(cookie.match(/; Secure/gi)).toHaveLength(1);
+    }
     await expect(page.getByLabel('Company name')).toBeVisible();
     const renewal = page.waitForResponse((r) => r.url().endsWith('/api/session'));
     await page.reload();

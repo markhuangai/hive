@@ -272,6 +272,7 @@ pub async fn renew_session(
                 })
                 .http_only(true)
                 .same_site(tower_sessions::cookie::SameSite::Strict)
+                .secure(true)
                 .max_age(crate::INACTIVITY)
                 .build();
             response.headers_mut().append(
@@ -451,16 +452,24 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     {
         retire_root_cookie(&mut response);
     }
-    // Apply the same cookie policy to initial issuance, sliding renewal and
-    // deletion (including retirement of a pre-upgrade root cookie).
-    if transport == Some(crate::config::Transport::Https) {
+    // Issuance and renewal default to Secure. Only validated HTTP requests
+    // need the exception. Deletions can originate from a bare request cookie,
+    // so apply the same transport policy to them as well.
+    if let Some(transport) = transport {
+        let secure = transport == crate::config::Transport::Https;
         for (name, value) in response.headers_mut().iter_mut() {
-            if name == header::SET_COOKIE && value.as_bytes().starts_with(b"hive.sid=") {
-                let mut cookie = value.as_bytes().to_vec();
-                cookie.extend_from_slice(b"; Secure");
-                *value = HeaderValue::from_bytes(&cookie).expect("valid session cookie");
-                value.set_sensitive(true);
+            if name != header::SET_COOKIE || !value.as_bytes().starts_with(b"hive.sid=") {
+                continue;
             }
+            let mut cookie = tower_sessions::cookie::Cookie::parse(
+                value.to_str().expect("ASCII session cookie"),
+            )
+            .expect("valid session cookie");
+            if cookie.secure().unwrap_or(false) != secure {
+                cookie.set_secure(secure.then_some(true));
+                *value = HeaderValue::from_str(&cookie.to_string()).expect("valid session cookie");
+            }
+            value.set_sensitive(true);
         }
     }
     if route == "/api/sign-in"

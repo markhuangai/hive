@@ -175,7 +175,8 @@ function OwnerSettings({ registry, save }: { registry: Registry; save: Save }) {
             <ConnectionForm
               save={save}
               revision={registry.revision}
-              callback={oauth.data?.callbackUrl ?? undefined}
+              callback={oauth.data?.callbackUrl}
+              oauthFailed={oauth.failed}
               connection={editing === 'new' ? undefined : editing}
               cancel={() => {
                 edit(undefined);

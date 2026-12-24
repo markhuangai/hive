@@ -318,8 +318,7 @@ async fn serve(
             "/"
         })
         .with_http_only(true)
-        // The response middleware sets Secure per request, including on renewal.
-        .with_secure(false)
+        .with_secure(true)
         .with_same_site(SameSite::Strict)
         .with_expiry(Expiry::OnInactivity(INACTIVITY));
     let browser = if state.portable.is_some() {
