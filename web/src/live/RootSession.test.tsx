@@ -504,7 +504,7 @@ test('reconnecting across disjoint windows allows paging back through the missin
   await expect.element(page.getByText('Reply 200')).toBeVisible();
 });
 
-test('an active run beyond the live window settles while its history is open', async () => {
+test('an active run beyond the live window settles even when a new run starts', async () => {
   const schedule = { ...proposal, state: 'active', runCount: 2 };
   const run = {
     schedule: proposal.id,
@@ -523,7 +523,14 @@ test('an active run beyond the live window settles while its history is open', a
           ],
         }),
       );
-    return Promise.resolve(Response.json({ ...empty, schedules: [schedule], runs: [run] }));
+    const next = { ...run, due: 200, outcome: 'working', reason: null, ticketKey: 'FIN-2' };
+    return Promise.resolve(
+      Response.json({
+        ...empty,
+        schedules: [{ ...schedule, runCount: outcome === 'working' ? 2 : 3 }],
+        runs: outcome === 'working' ? [run] : [next, run],
+      }),
+    );
   });
   await render(<RootSession {...props} page="schedules" />);
   await page.getByText('Run history (2)').click();
@@ -531,26 +538,66 @@ test('an active run beyond the live window settles while its history is open', a
   await expect.element(page.getByText(/working/)).toBeVisible();
   outcome = 'dismissed';
   window.dispatchEvent(new Event('hive:reconnected'));
+  await expect.element(page.getByRole('link', { name: 'FIN-2' })).toBeVisible();
   await expect.element(page.getByText('Resolved quietly')).toBeVisible();
+  expect(page.getByText(/working/).elements()).toHaveLength(1);
+});
+
+const reviewTicket = {
+  key: 'FIN-1',
+  turn: 1,
+  title: 'Traffic',
+  status: 'in-review',
+  assignee: 'Maya',
+  reviewer: 'Root',
+  outcome: null,
+  reason: null,
+  revision: null,
+  reviewAttemptId: null,
+  progress: null,
+  schedule: null,
+  deliveryTurn: null,
+};
+
+test('quiet completion updates an already loaded older ticket even after a lost history read', async () => {
+  let closed = false;
+  let reads = 0;
+  const done = { ...reviewTicket, status: 'done', outcome: 'dismissed', reason: 'Traffic held.' };
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+    if (typeof url === 'string' && url.startsWith('/api/root?before=')) {
+      if (closed && ++reads === 1) return Promise.reject(new Error('disconnected'));
+      return Promise.resolve(
+        Response.json({
+          ...empty,
+          messages: [{ turn: 1, role: 'assistant', body: 'Started work.' }],
+          tickets: [closed ? done : reviewTicket],
+        }),
+      );
+    }
+    return Promise.resolve(
+      Response.json({
+        ...empty,
+        hasEarlier: true,
+        messages: [{ turn: 100, role: 'assistant', body: 'Latest.' }],
+        tickets: closed ? [] : [reviewTicket],
+      }),
+    );
+  });
+  await render(<RootSession {...props} page="chat" />);
+  await page.getByRole('button', { name: 'Load earlier messages' }).click();
+  await expect.element(page.getByText('Started work.')).toBeVisible();
+  await expect.element(page.getByText('Review by Root', { exact: false })).toBeVisible();
+  closed = true;
+  window.dispatchEvent(new Event('hive:reconnected'));
+  await expect.element(page.getByText('Traffic held.')).toBeVisible();
+  await expect.element(page.getByRole('link', { name: 'FIN-1' })).toBeVisible();
+  await expect.element(page.getByText('Done', { exact: true })).toBeVisible();
+  expect(reads).toBe(2);
 });
 
 test('a retried review can leave the old page while running and return there with its summary', async () => {
   let phase = 'failed';
-  const ticket = {
-    key: 'FIN-1',
-    turn: 1,
-    title: 'Traffic',
-    status: 'in-review',
-    assignee: 'Maya',
-    reviewer: 'Root',
-    outcome: null,
-    reason: null,
-    revision: null,
-    reviewAttemptId: null,
-    progress: null,
-    schedule: null,
-    deliveryTurn: null,
-  };
+  const ticket = reviewTicket;
   vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
     if (typeof init?.body === 'string') phase = 'processing';
     if (typeof url === 'string' && url.startsWith('/api/root?before=')) {

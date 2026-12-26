@@ -147,6 +147,7 @@ export async function request<T>(
         path === '/api/providers/test' ||
           path === '/api/providers/models' ||
           path === '/api/providers/discover' ||
+          path === '/api/providers/shares/use' ||
           path === '/api/registry' ||
           path === '/api/oauth/sign-in'
           ? 25_000

@@ -640,7 +640,18 @@ async fn upgrade_preserves_external_work_until_root_replies() {
 }
 
 #[tokio::test]
-async fn upgrade_keeps_claimed_retry_but_retires_unclaimed_manual_and_restricted_chats() {
+async fn upgrade_keeps_retryable_claims_but_retires_unclaimed_manual_and_restricted_chats() {
+    for (status, reason) in [
+        ("failed", "no-submission"),
+        ("cancelled", "timeout"),
+        ("resolved", "owner-decision"),
+        ("retry", "owner-decision"),
+    ] {
+        check_claim_after_upgrade(status, reason).await;
+    }
+}
+
+async fn check_claim_after_upgrade(status: &str, reason: &str) {
     let mut c = workflow::Company::new().await;
     c.create().await;
     let claim = c.claim("Rowan", "NS-1").await;
@@ -648,16 +659,25 @@ async fn upgrade_keeps_claimed_retry_but_retires_unclaimed_manual_and_restricted
     c.create().await;
     let dir = tempfile::tempdir().unwrap();
     let pool = legacy_database(&mut c, &dir).await;
-    // The owner chose Retry but the next generation hasn't been picked up.
+    sqlx::migrate!().run_to(15, &pool).await.unwrap();
+    // A native attempt can still hold its claim before the owner selects Retry.
     let retry = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,
          status,reason,operation_id,started_at,lease_until,config,generation)
          SELECT ?,h.installation_id,a.actor,t.ticket_key,a.id,a.kind,a.attempt_id,a.slot,
-          'retry','owner-decision',?,unixepoch(),0,json_object('model','fixture'),1
+          ?,?,?,unixepoch(),0,json_object('model','fixture','connectionId',?),1
          FROM start_action_state a JOIN tickets t ON t.id=a.ticket_id CROSS JOIN hive_runtime h
          WHERE t.ticket_key='NS-1'",
-    ).bind(&retry).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+    )
+    .bind(&retry)
+    .bind(status)
+    .bind(reason)
+    .bind(Uuid::new_v4().to_string())
+    .bind(Uuid::new_v4().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO agent_start_modes SELECT root_agent_id,'manual',1 FROM companies")
         .execute(&pool)
         .await
@@ -685,8 +705,9 @@ async fn upgrade_keeps_claimed_retry_but_retires_unclaimed_manual_and_restricted
     );
     let current = sqlx::query_as::<_, (String, String, String)>(
         "SELECT t.ticket_key,a.attempt_id,a.runtime_attempt_id
-         FROM start_action_state a JOIN tickets t ON t.id=a.ticket_id WHERE a.startable",
+         FROM start_action_state a JOIN tickets t ON t.id=a.ticket_id WHERE a.slot=1 AND a.startable=?",
     )
+    .bind(status == "retry")
     .fetch_all(&pool)
     .await
     .unwrap();
@@ -695,7 +716,7 @@ async fn upgrade_keeps_claimed_retry_but_retires_unclaimed_manual_and_restricted
         [(
             "NS-1".into(),
             claim["executionAttemptId"].as_str().unwrap().into(),
-            retry,
+            retry.clone(),
         )]
     );
     for check in [
@@ -718,6 +739,26 @@ async fn upgrade_keeps_claimed_retry_but_retires_unclaimed_manual_and_restricted
             .unwrap()
             .is_none()
     );
+    pool.close().await;
+    reopen_upgraded(&mut c, dir).await;
+    let history = get(&c.service, "/api/runtime?ticketKey=NS-1").await;
+    let attempt = &history["attempts"][0];
+    assert_eq!(attempt["id"], retry);
+    assert_eq!(attempt["status"], status);
+    assert_eq!(attempt["reason"], reason);
+    assert_eq!(attempt["canRetry"], status != "retry");
+    if status != "retry" {
+        c.service
+            .post(
+                "/api/runtime",
+                json!({"operationId":Uuid::new_v4(),"attemptId":retry,"action":"retry","expectedGeneration":1}),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+        let retried = get(&c.service, "/api/runtime?ticketKey=NS-1").await;
+        assert_eq!(retried["attempts"][0]["status"], "retry");
+    }
 }
 
 #[tokio::test]
@@ -804,21 +845,7 @@ async fn upgrade_only_retires_standalone_root_threads_and_never_reuses_numbers()
 
     // Reopen the upgraded company and answer through the owner API.
     pool.close().await;
-    c.service.directory = dir;
-    let config = c.service.directory.path().join("config.yaml");
-    std::fs::write(
-        &config,
-        format!("portal:\n  secret: '{}'\n", test_password()),
-    )
-    .unwrap();
-    c.service
-        .restart_configured(&Default::default(), None, Some(&config))
-        .await;
-    c.service
-        .post("/api/sign-in", json!({"password":test_password()}))
-        .await
-        .error_for_status()
-        .unwrap();
+    reopen_upgraded(&mut c, dir).await;
     let waiting = c.get("Owner", "NS-3").await;
     let answer = c
         .act(
@@ -830,6 +857,26 @@ async fn upgrade_only_retires_standalone_root_threads_and_never_reuses_numbers()
         .await;
     assert_eq!(answer["ticket"]["state"]["status"], "todo");
     assert_eq!(c.create().await["ticket"]["key"], "NS-6");
+}
+
+async fn reopen_upgraded(c: &mut workflow::Company, dir: tempfile::TempDir) {
+    c.service.directory = dir;
+    let config = c.service.directory.path().join("config.yaml");
+    if !config.exists() {
+        std::fs::write(
+            &config,
+            format!("portal:\n  secret: '{}'\n", test_password()),
+        )
+        .unwrap();
+    }
+    c.service
+        .restart_configured(&Default::default(), None, Some(&config))
+        .await;
+    c.service
+        .post("/api/sign-in", json!({"password":test_password()}))
+        .await
+        .error_for_status()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -858,6 +905,8 @@ async fn upgrade_preserves_configured_root_and_the_review_history_of_a_delegated
     let config = dir.path().join("config.yaml");
     std::fs::copy(c.service.directory.path().join("config.yaml"), &config).unwrap();
     let pool = legacy_database(&mut c, &dir).await;
+    // Exercise an installation already upgraded to owner MCP setup.
+    sqlx::migrate!().run_to(15, &pool).await.unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
     for sql in [
         "SELECT * FROM source.portable_providers EXCEPT SELECT * FROM main.portable_providers",
@@ -882,15 +931,7 @@ async fn upgrade_preserves_configured_root_and_the_review_history_of_a_delegated
             .is_none()
     );
     pool.close().await;
-    c.service.directory = dir;
-    c.service
-        .restart_configured(&Default::default(), None, Some(&config))
-        .await;
-    c.service
-        .post("/api/sign-in", json!({"password":test_password()}))
-        .await
-        .error_for_status()
-        .unwrap();
+    reopen_upgraded(&mut c, dir).await;
     assert_eq!(
         get(&c.service, "/api/organization").await["snapshot"],
         organization["snapshot"]

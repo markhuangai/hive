@@ -150,7 +150,8 @@ class Registry:
             else:
                 assert after == before
 
-    def configure(self, agent):
+    def configure(self, agent, owner_tool):
+        self.owner_tool = owner_tool
         s = self.server
         url = f"http://127.0.0.1:{s.server_port}/mcp"
         original = s.tools[0]["description"]
@@ -198,7 +199,21 @@ class Registry:
             self.save("profile", 422, profile=dict(self.profile, bindings=[dict(secretId=file["id"], target=target)]))
         # Home and workspace are independent roots.
         self.profile["bindings"].append(dict(secretId=file["id"], target=".ssh"))
-        self.save("profile", profile=self.profile)
+        if self.previous_agent_tool:
+            self.save("profile", profile=self.profile)
+        else:
+            changes = [{"action": "installer", "name": "git", "enabled": True},
+                       {"action": "setup", "script": self.profile["setup"]}]
+            for grant in self.profile["connections"]:
+                changes.append({"action": "grant", "id": grant["id"], "enabled": True})
+                changes.extend({"action": "exclude", "id": grant["id"], "tool": tool, "excluded": True}
+                               for tool in grant["excluded"])
+            changes.extend(dict(b, action="bind") for b in self.profile["bindings"])
+            owner_tool("agent_environment_edit", {"operationId": uid(), "agentId": agent,
+                       "expectedRevision": self.read()["revision"], "changes": changes})
+            stored, = self.read()["profiles"]
+            assert stored["bindings"] == self.profile["bindings"]
+            assert stored["setup"] == self.profile["setup"]
 
     def check(self, worker, worker_tool, job, launch):
         s = self.server
@@ -242,7 +257,21 @@ class Registry:
         denied(arguments={"q": 5})
         # Withdraw a previously listed tool while this attempt is still active.
         listed = worker_tool(worker, "search_tools", {"query": "lookup79"})["tools"][0]
-        self.save("tool", id=self.connection, tool="lookup79", enabled=False, affected=[])
+        if self.previous_agent_tool:
+            self.save("tool", id=self.connection, tool="lookup79", enabled=False, affected=[])
+        else:
+            query = {"agentId": self.profile["agentId"], "connectionId": self.connection,
+                     "attemptId": job["attemptId"]}
+            page = self.owner_tool("agent_effective_access", query)
+            assert next(t for t in page["items"] if t["tool"] == "lookup0")["live"]
+            assert next(t for t in page["items"] if t["tool"] == "lookup1")["reason"] == "excluded"
+            # A no-op has a receipt but cannot fence the pending managed call.
+            edit = self.owner_tool("agent_environment_edit", {"operationId": uid(), "agentId": query["agentId"],
+                                   "expectedRevision": page["revision"],
+                                   "changes": [{"action": "installer", "name": "git", "enabled": True}]})
+            self.owner_tool("mcp_update", {"operationId": uid(), "id": self.connection,
+                            "expectedRevision": edit["revision"],
+                            "change": {"action": "enable", "tool": "lookup79", "enabled": False}})
         denied(toolId=listed["id"])
         assert not worker_tool(worker, "search_tools", {"query": "lookup79"})["tools"]
         assert not s.calls

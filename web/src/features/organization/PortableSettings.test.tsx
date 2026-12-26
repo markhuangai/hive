@@ -1,4 +1,4 @@
-import { test, expect } from 'vitest';
+import { test, expect, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-react';
 import { PortableSettings } from './PortableSettings';
@@ -816,4 +816,61 @@ test('path-only saved destination changes are distinct from a preserved same-ori
   await expect.element(field('Base URL')).toHaveValue(draft);
   await button('Confirm removal').click();
   expect(changes).toEqual([{ change: { kind: 'file', removeId: id }, expectedRevision: 2 }]);
+});
+
+test('sharing requires review of the complete destination and warns about HTTP', async () => {
+  await openEditor();
+  await page.getByText('Share a provider key with owner MCP').click();
+  await field('Approved base URL').fill(localBase);
+  await field('Key to share').fill(crypto.randomUUID());
+  await expect.element(page.getByText(/HTTP exposes this key/u)).toBeVisible();
+  await expect.element(button('Share for 10 minutes')).toBeDisabled();
+  await page.getByRole('checkbox', { name: /I approve/u }).click();
+  await expect.element(button('Share for 10 minutes')).toBeEnabled();
+  await field('Approved base URL').fill(localBase + '/other');
+  await expect.element(button('Share for 10 minutes')).toBeDisabled();
+});
+
+test('an approved share passes the preview and selected models from later pages to the provider editor', async () => {
+  const shareId = crypto.randomUUID(),
+    previewReceipt = crypto.randomUUID();
+  const preview = { previewReceipt, revision: 1, catalogReachable: true, inferenceTested: false };
+  const post = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(
+      Response.json({ revision: 1, items: [{ shareId, expiresAt: 1900000000 }] }),
+    )
+    .mockResolvedValueOnce(Response.json({ ...preview, items: ['First'], nextCursor: 'page2' }))
+    .mockResolvedValueOnce(Response.json({ ...preview, items: ['Second'], nextCursor: null }));
+  try {
+    const editor = await openEditor();
+    await page.getByText('Share a provider key with owner MCP').click();
+    await button('Refresh unused shares').click();
+    await button('Load shared models').click();
+    await field('New provider name').fill('Research');
+    await expect.element(button('Add from share')).toBeDisabled();
+    await page.getByRole('checkbox', { name: 'Second' }).click();
+    await button('Add from share').click();
+    expect(post.mock.calls[2]?.[1]?.body).toBe(
+      JSON.stringify({
+        action: 'discover',
+        shareId,
+        expectedRevision: 1,
+        previewReceipt,
+        cursor: 'page2',
+      }),
+    );
+    expect(editor.submissions).toEqual([
+      {
+        kind: 'share',
+        action: 'add',
+        shareId,
+        previewReceipt,
+        name: 'Research',
+        allowedModels: ['Second'],
+      },
+    ]);
+  } finally {
+    post.mockRestore();
+  }
 });

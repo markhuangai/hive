@@ -4,11 +4,11 @@ Hive grew out of the owner’s experience with Paperclip and n8n. Setting up a c
 
 Paperclip’s task assignments and n8n’s agent tools informed the design. [Paperclip delegation guide](https://github.com/paperclipai/paperclip/blob/master/docs/guides/board-operator/delegation.md) · [n8n AI Agent Tool](https://github.com/n8n-io/n8n-docs/blob/main/docs/integrations/builtin/cluster-nodes/sub-nodes/n8n-nodes-langchain.toolaiagent.md)
 
-[Talk to Root](self-hosting.md#talk-to-root) · [Root chat and scheduling decision](adr/0020-hosted-root.md)
+[Talk to Root](self-hosting.md#talk-to-root) · [Root chat and scheduling decision](adr/0021-hosted-root.md)
 
 [Architecture decisions](adr/README.md) · [Agent guide](../AGENTS.md)
 
-[Connect MCP servers](self-hosting.md#connect-an-external-mcp-server) · [Give an agent GitHub access](../installers/README.md#give-an-agent-github-access) · [Personal Codex login](self-hosting.md#authorize-personal-codex) · [Registry and environment decision](adr/0018-mcp-and-agent-environments.md)
+[Connect MCP servers](self-hosting.md#connect-an-external-mcp-server) · [Give an agent GitHub access](../installers/README.md#give-an-agent-github-access) · [Owner MCP setup](self-hosting.md#configure-the-company-through-owner-mcp) · [Personal Codex login](self-hosting.md#authorize-personal-codex) · [Registry and environment decision](adr/0018-mcp-and-agent-environments.md)
 
 [Self-hosting and recovery](self-hosting.md) · [Live UI journey map](live-parity.md) · [Runtime and recovery decision](adr/0012-live-runtime.md)
 

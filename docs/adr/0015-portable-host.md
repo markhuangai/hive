@@ -4,7 +4,7 @@ status: proposed
 
 # Run a private Hive server and one automatically paired Claude worker
 
-[ADR 0020](0020-hosted-root.md) describes how the server uses a direct provider for Root chat and reviews.
+[ADR 0021](0021-hosted-root.md) describes how the server uses a direct provider for Root chat and reviews.
 
 [ADR 0019](0019-operator-networking.md) supersedes the listener, portal access and publication defaults below.
 

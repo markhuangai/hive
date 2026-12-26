@@ -213,6 +213,15 @@ pub fn routes() -> Router<AppState> {
             post(discover).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/api/providers/test", post(test_provider))
+        .route(
+            "/api/providers/shares/use",
+            post(use_provider_share).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
+            "/api/providers/shares",
+            get(provider_shares)
+                .merge(post(share_provider).layer(DefaultBodyLimit::max(32 * 1024))),
+        )
         .route("/api/providers/model", post(model))
         .route("/api/providers/models", post(models))
         .route("/api/providers/pricing", post(pricing))
@@ -442,7 +451,10 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             authenticate_mcp(&state, bearer).await
         };
         match auth {
-            Ok(principal) => {
+            Ok((principal, proof)) => {
+                if let Some(proof) = proof {
+                    request.extensions_mut().insert(proof);
+                }
                 request.headers_mut().remove(header::AUTHORIZATION);
                 request.headers_mut().remove(header::COOKIE);
                 request.extensions_mut().insert(principal);
@@ -558,7 +570,7 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
 pub async fn authenticate_mcp(
     state: &AppState,
     bearer: Option<String>,
-) -> Result<Principal, Failure> {
+) -> Result<(Principal, Option<crate::oauth::OwnerProof>), Failure> {
     let bearer = Zeroizing::new(bearer.unwrap_or_default());
     let raw = bearer
         .as_str()
@@ -567,14 +579,22 @@ pub async fn authenticate_mcp(
         .map(|(_, value)| value)
         .filter(|v| db::valid_secret(v))
         .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
-    let row: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT owner_id,revoked_at FROM credentials WHERE digest=?")
+    let row: Option<(String, String, Option<i64>)> =
+        sqlx::query_as("SELECT owner_id,credential_id,revoked_at FROM credentials WHERE digest=?")
             .bind(db::digest(raw))
             .fetch_optional(&state.pool)
             .await
             .map_err(Failure::storage)?;
     match row {
-        Some((owner_id, None)) => Ok(Principal::Owner { owner_id }),
+        Some((owner_id, id, None)) => Ok((
+            Principal::Owner {
+                owner_id: owner_id.clone(),
+            },
+            Some(crate::oauth::OwnerProof::Bearer {
+                owner: owner_id,
+                id,
+            }),
+        )),
         Some(_) => Err(Failure::new(StatusCode::UNAUTHORIZED, "credential-revoked")),
         None => {
             let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
@@ -585,7 +605,9 @@ pub async fn authenticate_mcp(
             .await
             .map_err(Failure::storage)?;
             match row {
-                Some((owner_id, agent_id, None)) => Ok(Principal::Agent { owner_id, agent_id }),
+                Some((owner_id, agent_id, None)) => {
+                    Ok((Principal::Agent { owner_id, agent_id }, None))
+                }
                 Some(_) => Err(Failure::new(StatusCode::UNAUTHORIZED, "credential-revoked")),
                 None => Err(Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated")),
             }
@@ -1180,6 +1202,7 @@ impl FromRequestParts<AppState> for TicketCaller {
                     .map(str::to_owned),
             )
             .await?
+            .0
         };
         let operation = parts
             .extensions
@@ -1420,6 +1443,9 @@ async fn configure(
     input: Result<Json<providers::Edit>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(input) = input.map_err(|error| Failure::new(error.status(), "invalid-input"))?;
+    if !c.browser && !input.permits_bearer(app.portable.is_none()) {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "browser-required"));
+    }
     c.settings(
         providers::write(
             &c.pool,
@@ -1518,6 +1544,9 @@ async fn manage_runner(
     c: TicketCaller,
     Json(input): Json<crate::workers::Edit>,
 ) -> ApiResult {
+    if !c.browser && !matches!(input, crate::workers::Edit::Revoke { .. }) {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "browser-required"));
+    }
     c.settings(
         crate::workers::edit(
             app.portable
@@ -1563,6 +1592,54 @@ fn file_host<'a>(
         .as_deref()
         .filter(|_| c.browser && providers::owner(&c.principal).is_ok())
         .ok_or_else(|| Failure::new(StatusCode::FORBIDDEN, "owner-required"))
+}
+async fn provider_shares(State(app): State<AppState>, c: TicketCaller) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(
+        crate::portable::owner::shares(&c.pool, c.principal.owner_id(), None).await,
+        false,
+    )
+}
+async fn share_provider(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    session: Session,
+    input: Result<
+        Json<crate::portable::owner::ShareCommand>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> ApiResult {
+    let host = file_host(&app, &c)?;
+    let Json(command) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+    let id = session
+        .id()
+        .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
+    c.settings(
+        host.share(&c.pool, c.principal.owner_id(), &id.to_string(), command)
+            .await,
+        true,
+    )
+}
+async fn use_provider_share(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    session: Session,
+    input: Result<Json<crate::portable::owner::ShareUse>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let host = file_host(&app, &c)?;
+    let Json(command) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+    let actor = crate::oauth::OwnerProof::Portal {
+        owner: c.principal.owner_id().to_owned(),
+        session: session
+            .id()
+            .ok_or_else(|| Failure::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?
+            .to_string(),
+    };
+    let write = matches!(command, crate::portable::owner::ShareUse::Add { .. });
+    c.settings(
+        host.use_share(&c.pool, &actor, &c.operation, command).await,
+        write,
+    )
 }
 async fn save_file(
     State(app): State<AppState>,

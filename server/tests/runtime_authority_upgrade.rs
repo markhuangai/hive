@@ -90,7 +90,7 @@ async fn upgrade(db: &SqlitePool) {
             .fetch_one(db)
             .await
             .unwrap(),
-        15,
+        16,
     );
     for count in [
         "SELECT count(*) FROM runtime_authorizations",

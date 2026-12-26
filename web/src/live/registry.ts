@@ -63,7 +63,7 @@ export type RegistryChange =
   | { action: 'revoke' | 'refresh'; id: string }
   | { action: 'profile'; profile: Profile }
   | { action: 'tool'; id: string; tool: string; enabled: boolean; affected: AgentId[] }
-  | { action: 'enable'; id: string; enabled: boolean }
+  | { action: 'enable'; id: string; enabled: boolean; affected: AgentId[] }
   | ({ action: 'connection' } & Destination);
 export type Save = (change: RegistryChange, onRecovered?: () => void) => Promise<boolean>;
 

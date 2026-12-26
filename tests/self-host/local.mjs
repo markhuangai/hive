@@ -445,6 +445,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
     operationId: randomUUID(),
     action: 'revoke',
     id: local.id,
+    expectedEpoch: (await api('runners')).runners.find((row) => row.id === local.id).epoch,
   });
   compose('stop', 'hive-runner');
   compose('restart', 'hive-server');

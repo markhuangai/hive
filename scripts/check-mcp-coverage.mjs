@@ -8,7 +8,21 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // The mapping names test files only. Invocation evidence is derived from the
 // test helpers below so a new mapping cannot supply an arbitrary proof string.
 export const mcpToolCoverage = {
-  agent_credential_mint: 'server/tests/company_directory.rs',
+  agent_credential_read: 'server/tests/owner_setup.rs',
+  agent_effective_access: 'server/tests/owner_setup.rs',
+  agent_environment_edit: 'server/tests/owner_setup.rs',
+  agent_environment_read: 'server/tests/owner_setup.rs',
+  mcp_catalog: 'server/tests/owner_setup.rs',
+  mcp_test: 'server/tests/owner_setup.rs',
+  mcp_update: 'server/tests/owner_setup.rs',
+  operation_settle: 'server/tests/owner_setup.rs',
+  operation_status: 'server/tests/owner_setup.rs',
+  provider_discover: 'server/tests/owner_setup.rs',
+  provider_manage: 'server/tests/owner_setup.rs',
+  runner_inventory: 'server/tests/owner_setup.rs',
+  runner_revoke: 'server/tests/owner_setup.rs',
+  runtime_control: 'server/tests/owner_setup.rs',
+  runtime_history: 'server/tests/owner_setup.rs',
   agent_credential_revoke: 'server/tests/company_directory.rs',
   agent_start_mode_read: 'server/tests/mcp_coverage.rs',
   agent_start_mode_write: 'server/tests/mcp_coverage.rs',
@@ -57,6 +71,14 @@ function discoverTools() {
   const ownerSource = readFileSync(join(root, 'server/tests/owner_access.rs'), 'utf8');
   const block = ownerSource.split('let mut names = tools', 2)[1].split('let result = client', 2)[0];
   const ownerTools = [...block.matchAll(/^\s*"([a-z_]+)",?$/gm)].map((match) => match[1]);
+
+  const setup = readFileSync(join(root, 'server/src/mcp/owner.rs'), 'utf8');
+  const registrations = setup.split('inventory! {', 2)[1].split('}', 1)[0];
+  const additions = [...registrations.matchAll(/^\s*"([a-z0-9_]+)"\s*=>/gm)].map((m) => m[1]);
+  assert.equal(additions.length, 15, 'check the setup inventory and both owner modes');
+  assert.equal(ownerTools.length, 41, 'check the relay tool inventory');
+  ownerTools.push(...additions);
+  assert.equal(new Set(ownerTools).size, 49, 'check the portable tool inventory');
 
   const mcpSource = readFileSync(join(root, 'server/src/mcp.rs'), 'utf8');
   const listBlock = mcpSource
@@ -162,6 +184,16 @@ console.log(
 );
 
 if (process.argv.includes('--self-test')) {
+  for (const source of [
+    'let names = ["provider_manage"];',
+    '// client.call_tool(call("provider_manage", json!({})));',
+    'assert!(client.list_all_tools().await.unwrap().contains("provider_manage"));',
+  ]) {
+    assert.throws(
+      () => verifyCoverage(['provider_manage'], { provider_manage: mcpToolCoverage.provider_manage }, () => source),
+      /Coverage proof missing for provider_manage/,
+    );
+  }
   for (const source of [
     '# worker_tool(worker, "call_tool", {})',
     'run()  # worker_tool(worker, "call_tool", {})',

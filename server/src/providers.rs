@@ -247,6 +247,23 @@ pub struct Lookup {
     model: String,
 }
 
+impl Edit {
+    pub(crate) fn permits_bearer(&self, relay: bool) -> bool {
+        matches!(
+            self.change,
+            Change::Price(_)
+                | Change::Support { .. }
+                | Change::Direct { .. }
+                | Change::Binding { .. }
+                | Change::Off { .. }
+        ) || (relay
+            && matches!(
+                self.change,
+                Change::Grant { .. } | Change::EnvironmentGrant { .. } | Change::Remove { .. }
+            ))
+    }
+}
+
 pub fn owner(p: &Principal) -> Result<&str> {
     match p {
         Principal::Owner { owner_id } => Ok(owner_id),
@@ -1274,12 +1291,14 @@ pub async fn write(
         }
         _ => None,
     };
-    sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
-        .bind(&op)
-        .bind(revision)
-        .bind(intent)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,?,?,'pending')",
+    )
+    .bind(&op)
+    .bind(revision)
+    .bind(intent)
+    .execute(&mut *tx)
+    .await?;
     let mut affected = Vec::new();
     if let Some(k) = candidate {
         if k.ciphertext.split('.').count() != 5 || k.ciphertext.len() > 32768 {
@@ -1489,14 +1508,18 @@ async fn affected_attempts(
 pub async fn settle(pool: &SqlitePool, p: &Principal, id: Uuid) -> Result<Value> {
     owner(p)?;
     let id = id.to_string();
-    sqlx::query(
-        "INSERT INTO provider_writes VALUES(?,0, x'','cancelled') ON CONFLICT(operation_id) DO
-         UPDATE SET status='cancelled' WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM portable_pending)",
-    )
-    .bind(&id)
-    .execute(pool)
-    .await?;
+    cancel_write(&mut *pool.acquire().await?, &id).await?;
     receipt(pool, p, &id).await
+}
+pub(crate) async fn cancel_write(db: &mut SqliteConnection, id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,0, x'','cancelled') ON CONFLICT(operation_id) DO
+         UPDATE SET status='cancelled' WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM portable_pending WHERE operation_id=excluded.operation_id)",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

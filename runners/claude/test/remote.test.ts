@@ -484,6 +484,7 @@ test(
         await api('runners', {
           action: 'revoke',
           id,
+          expectedEpoch: (await inventory()).find((row) => row.id === id)!.epoch,
           operationId: randomUUID(),
         });
       }

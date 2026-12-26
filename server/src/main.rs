@@ -243,6 +243,9 @@ async fn serve(
     recovery::require_recovered(&pool).await?;
     // No in-flight external request survives the serving process. Its peer may
     // already have committed, so preserve the receipt and never redispatch.
+    sqlx::query("UPDATE registry_writes SET pending=0 WHERE pending=1")
+        .execute(&pool)
+        .await?;
     sqlx::query("UPDATE registry_calls SET status='uncertain' WHERE status='admitted'")
         .execute(&pool)
         .await?;

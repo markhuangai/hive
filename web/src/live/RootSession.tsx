@@ -134,7 +134,7 @@ function uniqueBy<T>(values: T[], key: (value: T) => string | number) {
 
 // Refresh only unsettled turns outside the live page. A retried review can
 // disappear briefly while running, then return a summary or close quietly.
-type Conversation = Snapshot & { watch?: number[] };
+type Conversation = Snapshot & { watch?: number[]; closing?: number[] };
 function combine(earlier: Conversation, latest: Conversation): Conversation {
   const first = latest.messages[0]?.turn;
   if (first === undefined) return latest;
@@ -143,10 +143,19 @@ function combine(earlier: Conversation, latest: Conversation): Conversation {
   for (const m of previous) {
     if (m.role === 'pending' || m.role === 'error') watch.add(m.turn);
   }
+  // A quiet completion has no new reply. Fetch its original card once it
+  // leaves the open list, retrying until that history page arrives.
+  const present = new Set(previous.map((m) => m.turn));
+  const current = new Set(latest.tickets.map((t) => t.key));
+  const closing = new Set([...(earlier.closing ?? []), ...(latest.closing ?? [])]);
+  for (const t of earlier.tickets) {
+    if (!t.schedule && t.status !== 'done' && present.has(t.turn) && !current.has(t.key))
+      closing.add(t.turn);
+  }
+  for (const turn of closing) watch.add(turn);
   // Use the previous ticket state so the poll that observes a completed
   // review also fetches its final reply, even if it left the open work list.
   if (earlier.tickets.some((t) => t.status === 'in-review' || t.status === 'waiting')) {
-    const present = new Set(previous.map((m) => m.turn));
     for (const turn of earlier.watch ?? []) {
       if (turn < first && !present.has(turn)) watch.add(turn);
     }
@@ -154,6 +163,7 @@ function combine(earlier: Conversation, latest: Conversation): Conversation {
   return {
     ...latest,
     watch: Array.from(watch),
+    closing: Array.from(closing),
     hasEarlier: earlier.hasEarlier,
     messages: [...previous, ...latest.messages],
     tickets: uniqueBy(
@@ -196,6 +206,7 @@ function useEarlierReplies(
             messages.push(...page.messages.filter((m) => ids.has(m.turn)));
             return {
               ...view,
+              closing: (view.closing ?? []).filter((turn) => !ids.has(turn)),
               messages: messages.sort((a, b) => a.turn - b.turn),
               tickets: uniqueBy(
                 [...page.tickets.filter((t) => t.status === 'done'), ...view.tickets],
@@ -272,9 +283,9 @@ function RunHistory({
     const rows = await readRuns(item.id, history.at(-1)?.due);
     setOlder({ count, rows: [...history, ...rows] });
   }
-  // Only one occurrence per schedule can be open. Skipped occurrences may
-  // push it off the recent page before the team or owner has finished.
-  const pending = history.find((r) => ['queued', 'working', 'approval'].includes(r.outcome));
+  // History is newest first. Refresh the oldest unsettled row first in
+  // case a new run started while the previous one closed off the live page.
+  const pending = history.findLast((r) => ['queued', 'working', 'approval'].includes(r.outcome));
   const due = pending?.due;
   useEffect(() => {
     if (due === undefined || runs.some((r) => r.due === due)) return;

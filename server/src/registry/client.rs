@@ -275,8 +275,12 @@ impl Credential {
         host: &Host,
         pool: &SqlitePool,
         url: &str,
+        access: Option<&super::owner::Probe<'_>>,
     ) -> Result<Vec<Tool>> {
         tokio::time::timeout(DEADLINE, async {
+            if let Some(guard) = access {
+                guard.check(pool).await?;
+            }
             let session = self.connect(host, pool, url).await?;
             let mut tools = vec![];
             let mut names = HashSet::new();
@@ -284,6 +288,9 @@ impl Credential {
             let mut params = None;
             let mut bytes = 0;
             loop {
+                if let Some(guard) = access {
+                    guard.check(pool).await?;
+                }
                 let page = session.peer.list_tools(params).await.map_err(|_| NETWORK)?;
                 for tool in page.tools {
                     let mut definition = serde_json::to_value(&tool).map_err(|_| INVALID)?;

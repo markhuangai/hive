@@ -107,10 +107,12 @@ CREATE TEMP TABLE standalone_root AS
       -- An unused Start selection or execution restriction alone is not a
       -- claim. Both cascade with an otherwise standalone conversation.
       AND NOT EXISTS(SELECT 1 FROM runtime_attempts r WHERE r.ticket_key=t.ticket_key AND r.status IN ('starting','running','cancelling','uncertain'))
-      -- Only the current claim and generation can have an outstanding
-      -- retry. A historical retry must not keep a finished conversation.
+      -- start_action_state matches the current claim, slot and generation.
+      -- Keep the claim both before and after the owner selects Retry.
       AND NOT EXISTS(SELECT 1 FROM start_action_state a WHERE a.ticket_id=t.id AND (
           (a.runtime_status='retry' AND a.runtime_reason='owner-decision')
+          OR (a.runtime_status IN ('failed','cancelled','resolved') AND EXISTS(
+              SELECT 1 FROM runtime_attempts r WHERE r.id=a.runtime_attempt_id AND r.tool IS NULL))
           -- Starting an owner review also claims a slot without a runtime.
           OR (a.external_pickup AND NOT (a.kind='review' AND a.actor=c.owner_id))
           OR a.external_in_progress))

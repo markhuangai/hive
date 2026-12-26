@@ -1,6 +1,6 @@
 # 0011 · Schedule and review live tickets in SQLite
 
-[ADR 0020](0020-hosted-root.md) extends this workflow for tickets commissioned in Root chat.
+[ADR 0021](0021-hosted-root.md) extends this workflow for tickets commissioned in Root chat.
 
 ## Context
 

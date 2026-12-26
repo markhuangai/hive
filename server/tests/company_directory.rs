@@ -264,10 +264,7 @@ async fn organization_edits_and_agent_directory_share_persisted_state() {
             .any(|agent| agent["id"] == ben)
     );
     for (name, args) in [
-        (
-            "agent_credential_mint",
-            json!({"agentId":bea,"operationId":uuid::Uuid::new_v4()}),
-        ),
+        ("agent_credential_read", json!({"agentId":bea})),
         (
             "agent_credential_revoke",
             json!({"agentId":ben,"credentialId":minted["id"]}),
@@ -515,16 +512,25 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
         .unwrap();
     let root = &snapshot["snapshot"]["organization"]["rootAgentId"];
     let mint = || {
-        call(
-            "agent_credential_mint",
+        service.post(
+            "/api/agent-credential",
             json!({"agentId":root,"operationId":uuid::Uuid::new_v4()}),
         )
     };
-    let issued = mcp
-        .call_tool(mint())
+    assert!(
+        mcp.call_tool(call(
+            "agent_credential_mint",
+            json!({"agentId":root,"operationId":uuid::Uuid::new_v4()})
+        ))
         .await
+        .is_err()
+    );
+    let issued = mint()
+        .await
+        .error_for_status()
         .unwrap()
-        .structured_content
+        .json::<Value>()
+        .await
         .unwrap();
     let revoke = || {
         call(
@@ -533,11 +539,12 @@ async fn setup_rolls_back_and_serializes_browser_and_mcp_competitors() {
         )
     };
     mcp.call_tool(revoke()).await.unwrap();
-    let replacement = mcp
-        .call_tool(mint())
+    let replacement = mint()
         .await
+        .error_for_status()
         .unwrap()
-        .structured_content
+        .json::<Value>()
+        .await
         .unwrap();
     assert!(mcp.call_tool(revoke()).await.is_err());
     let active = service

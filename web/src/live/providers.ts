@@ -173,6 +173,14 @@ export type Binding = z.infer<typeof BindingSchema>;
 export type Effort = z.infer<typeof Effort>;
 type NewKey = Pick<ProviderKey, 'id' | 'name' | 'version' | 'privateOwner'> & { value: string };
 export type ProviderChange =
+  | {
+      kind: 'share';
+      action: 'add';
+      shareId: string;
+      previewReceipt: string;
+      name: string;
+      allowedModels: string[];
+    }
   | { kind: 'file'; removeId: string }
   | ({
       kind: 'file';

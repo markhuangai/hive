@@ -22,16 +22,68 @@ function ConnectionTools({
   save: Save;
   edit: () => void;
 }) {
-  const [preview, setPreview] = useState<string>();
+  const [preview, setPreview] = useState<string | null>();
   const { enabled, id, name, url, tools, stale } = connection;
   const affected = registry.profiles
     .filter((profile) =>
       profile.connections.some(
-        (grant) => grant.id === id && preview !== undefined && !grant.excluded.includes(preview),
+        (grant) =>
+          grant.id === id &&
+          preview !== undefined &&
+          (preview === null || !grant.excluded.includes(preview)),
       ),
     )
     .map((profile) => profile.agentId)
     .sort();
+  const confirmation = preview !== undefined && !stale && (
+    <div className="notice" role="group" aria-label="Access preview">
+      {affected.length ? (
+        <>
+          <p>
+            {preview === null
+              ? 'These agents have grants for this connection. Enabled tools will be available on their next attempt, subject to exclusions.'
+              : 'These agents will inherit ' +
+                preview +
+                ' on their next attempt when this connection is active.'}
+          </p>
+          <ul>
+            {affected.map((agent) => (
+              <li key={agent}>
+                {registry.agents.find((item) => item.id === agent)?.name ?? agent}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p>No existing agent will gain access.</p>
+      )}
+      <p>Saved agent exclusions will stay in place.</p>
+      <div className="provider-actions">
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() =>
+            void save(
+              preview === null
+                ? { action: 'enable', id, enabled: true, affected }
+                : { action: 'tool', id, tool: preview, enabled: true, affected },
+            )
+          }
+        >
+          Confirm enable
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setPreview(undefined);
+          }}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
   return (
     <section className="settings-subsection" aria-label={name}>
       <div className="registry-row">
@@ -61,11 +113,16 @@ function ConnectionTools({
         <button
           type="button"
           className="btn btn-sm"
-          onClick={() => void save({ action: 'enable', id, enabled: !enabled })}
+          disabled={!enabled && stale}
+          onClick={() => {
+            if (enabled) void save({ action: 'enable', id, enabled: false, affected: [] });
+            else setPreview(null);
+          }}
         >
           {enabled ? 'Disable connection' : 'Enable connection'}
         </button>
       </div>
+      {preview === null && confirmation}
       <small>
         {tools.filter((tool) => tool.enabled).length} of {tools.length} tools enabled
       </small>
@@ -94,48 +151,7 @@ function ConnectionTools({
                 {tool.enabled ? 'Disable' : 'Enable'}
               </button>
             </div>
-            {preview === tool.name && (
-              <div className="notice" role="group" aria-label="Access preview">
-                {affected.length ? (
-                  <>
-                    <p>
-                      These agents will inherit {tool.name} on their next attempt when this
-                      connection is active.
-                    </p>
-                    <ul>
-                      {affected.map((agent) => (
-                        <li key={agent}>
-                          {registry.agents.find((item) => item.id === agent)?.name ?? agent}
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                ) : (
-                  <p>No existing agent will gain access.</p>
-                )}
-                <p>Saved agent exclusions will stay in place.</p>
-                <div className="provider-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() =>
-                      void save({ action: 'tool', id, tool: tool.name, enabled: true, affected })
-                    }
-                  >
-                    Confirm enable
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setPreview(undefined);
-                    }}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
+            {preview === tool.name && confirmation}
           </>
         )}
       </ToolList>
@@ -216,8 +232,9 @@ function OwnerSettings({ registry, save }: { registry: Registry; save: Save }) {
         <div className="settings-aside">
           <h2>Personal Codex access</h2>
           <p className="muted-note">
-            Authorize your own Codex with the portal password to use Hive owner tools. External
-            connections are available only to managed agents.
+            Existing owner credentials and personal Codex authorizations can configure providers,
+            grant external tools, edit setup scripts and assign stored secrets. Scripts can disclose
+            assigned secrets. Only managed agents can call the external tools.
           </p>
         </div>
         <div className="settings-panel">

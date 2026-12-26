@@ -244,7 +244,7 @@ pub async fn reserve(
         let registry = if portable.is_some() {
             match crate::registry::reserve(&mut pickup, agent_id).await {
                 Ok(pin) => pin,
-                Err(providers::Error("environment-changed" | "invalid-input")) => continue,
+                Err(error) if crate::registry::binding_denial(&error).is_some() => continue,
                 Err(e) => return Err(e),
             }
         } else {

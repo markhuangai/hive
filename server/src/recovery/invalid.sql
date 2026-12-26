@@ -1,12 +1,16 @@
 SELECT 1 FROM portable_pending
 UNION ALL SELECT 1 FROM registry_state WHERE revision < 0
     OR (key_hash IS NULL AND (EXISTS(SELECT 1 FROM registry_secrets)
-        OR EXISTS(SELECT 1 FROM registry_connections)))
+        OR EXISTS(SELECT 1 FROM registry_connections) OR EXISTS(SELECT 1 FROM provider_shares)))
     OR length(key_hash)<>32
+UNION ALL SELECT 1 FROM provider_shares s WHERE length(encrypted)<=28
+    OR NOT EXISTS(SELECT 1 FROM owners WHERE owner_id=s.owner_id)
+    OR (reservation IS NOT NULL AND NOT EXISTS(SELECT 1 FROM portable_pending WHERE operation_id=s.reservation))
+UNION ALL SELECT 1 FROM registry_writes WHERE pending OR length(intent)<>32
 UNION ALL SELECT 1 FROM registry_secrets WHERE version<1 OR length(ciphertext)<=28
 UNION ALL SELECT 1 FROM registry_calls WHERE length(input_digest)<>32 OR duration_ms<0
 UNION ALL SELECT 1 FROM hive_runtime WHERE paused AND (
-    EXISTS(SELECT 1 FROM registry_profiles)
+    EXISTS(SELECT 1 FROM provider_shares) OR EXISTS(SELECT 1 FROM registry_profiles)
     OR EXISTS(SELECT 1 FROM registry_connections WHERE enabled OR NOT stale)
     OR EXISTS(SELECT 1 FROM registry_calls WHERE status='admitted')
     OR EXISTS(SELECT 1 FROM oauth_pending)

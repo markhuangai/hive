@@ -571,22 +571,31 @@ async fn local_pairing_recovers_an_interrupted_publication_and_respects_revocati
     let receipt = replace(operation).await.unwrap();
     assert!(identity.is_file());
     let id = Uuid::parse_str(receipt["id"].as_str().unwrap()).unwrap();
-    let revoke = || {
+    let revoke = |expected_epoch| {
         workers::edit(
             None,
             &pool,
             &owner,
             workers::Edit::Revoke {
+                expected_epoch,
                 operation_id: Uuid::new_v4(),
                 id,
             },
             &op,
         )
     };
-    revoke().await.unwrap();
+    let epoch = workers::read(&pool, &owner).await.unwrap()["runners"][0]["epoch"]
+        .as_i64()
+        .unwrap();
+    revoke(epoch).await.unwrap();
     fs::remove_file(&identity).unwrap();
     fs::create_dir(&identity).unwrap();
     assert!(replace(Uuid::new_v4()).await.is_err());
-    revoke().await.unwrap();
+    assert_eq!(revoke(epoch).await.unwrap_err().0, "stale-epoch");
+    let replacement = workers::read(&pool, &owner).await.unwrap()["runners"][0]["epoch"]
+        .as_i64()
+        .unwrap();
+    assert!(replacement > epoch);
+    revoke(replacement).await.unwrap();
     assert!(workers::read(&pool, &owner).await.unwrap()["runners"][0]["revoked"] == true);
 }
