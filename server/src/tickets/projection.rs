@@ -494,6 +494,8 @@ impl Context<'_> {
             }));
         }
         let mut activities = vec![];
+        let mut required_keys = vec![];
+        let mut last_request = None;
         for h in sqlx::query_as::<_, History>(
             "SELECT * FROM ticket_activity WHERE ticket_id=? ORDER BY position",
         )
@@ -518,9 +520,22 @@ impl Context<'_> {
             detail["actor"] = json!(self.identity(&h.actor)?);
             detail["at"] = json!(utc(h.at_ms)?);
             detail["operationId"] = json!(h.operation_id);
+            // Child requests from one actor and operation form one stage. Build
+            // this index before paging so it survives long approval histories.
+            if detail["kind"] == "ticket-child-requested" {
+                let request = (h.actor, h.operation_id);
+                if last_request.as_ref() != Some(&request) {
+                    required_keys.clear();
+                    last_request = Some(request);
+                }
+                required_keys.push(detail["childTicketKey"].clone());
+            }
             activities.push(detail);
         }
         let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        if !required_keys.is_empty() {
+            data["requiredChildKeys"] = json!(required_keys);
+        }
         if self.owner()
             && let Some(edge) = data["ticket"].get("escalationLink")
             && let Some(handoff) = edge.get("handoff")
@@ -563,21 +578,26 @@ impl Context<'_> {
                     data["parent"] = self.summary(&link).await?;
                 }
             } else if self.allowed(&link).await? {
-                let detail: String = sqlx::query_scalar(
-                    "SELECT detail FROM ticket_activity WHERE ticket_id=? AND position=1",
+                let (detail, returned): (String, Option<String>) = sqlx::query_as(
+                    "SELECT detail, (SELECT decision->>'$.outcome' FROM review_rows
+                      WHERE ticket_id=a.ticket_id ORDER BY number DESC LIMIT 1)
+                     FROM ticket_activity a WHERE ticket_id=? AND position=1",
                 )
                 .bind(&link.id)
                 .fetch_one(&mut *self.db)
                 .await?;
                 let mut child =
                     json!({"ticket":self.summary(&link).await?,"origin":parse(&detail)?["origin"]});
+                if link.status == Status::Todo && returned.as_deref() == Some("changes-requested") {
+                    child["changesRequested"] = json!(true);
+                }
                 if link.kind == "work"
                     && link.status == Status::Done
                     && (self.owner() || self.actor() == link.requester_id)
                 {
                     let revision = &child["ticket"]["state"]["approvedRevisionId"];
-                    let (result,files):(String,String)=sqlx::query_as(
-                        "SELECT r.result, (SELECT json_group_array(json_object(
+                    let (result,evidence,files):(String,String,String)=sqlx::query_as(
+                        "SELECT r.result,r.evidence, (SELECT json_group_array(json_object(
                             'id',f.id,'name',f.name,'size',f.size,'digest',f.digest))
                             FROM json_each(a.detail,'$.attachmentIds') x JOIN ticket_attachments f
                             ON f.id=x.value AND f.ticket_key=?)
@@ -586,7 +606,7 @@ impl Context<'_> {
                          WHERE r.ticket_id=? AND r.id=?")
                         .bind(&link.ticket_key).bind(&link.id).bind(revision.as_str().ok_or(Error::Corrupt)?)
                         .fetch_one(&mut *self.db).await?;
-                    child["approvedWork"] = json!({"result":result,"attachments":parse(&files)?});
+                    child["approvedWork"] = json!({"result":result,"evidence":parse(&evidence)?,"attachments":parse(&files)?});
                 }
                 children.push(child);
             }

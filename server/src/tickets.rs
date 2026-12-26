@@ -28,7 +28,7 @@ pub use questions::Question;
 mod board;
 mod projection;
 pub(crate) mod scheduler;
-pub use board::Handoff;
+pub use board::{Children, Handoff};
 
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -71,6 +71,8 @@ pub enum Command {
     Delegate(Handoff),
     #[serde(rename = "ticket_child")]
     Child(Handoff),
+    #[serde(rename = "ticket_children")]
+    Children(Children),
     #[serde(rename = "ticket_read")]
     Read {
         ticket_key: String,
@@ -135,6 +137,7 @@ impl Command {
             Self::Work { .. } => "ticket.work",
             Self::Delegate(_) => "ticket.delegate",
             Self::Child(_) => "ticket.child",
+            Self::Children(_) => "ticket.children",
             Self::Clarify(_) => "ticket.clarify",
             Self::ClarificationClaim(_) => "ticket.clarification_claim",
             Self::Direction(_) => "ticket.direction",
@@ -166,6 +169,7 @@ impl Command {
             Self::ReviewDecide(i) => Some(i.operation_id),
             Self::Question(i) => Some(i.operation_id),
             Self::Dispatch(i) => Some(i.operation_id),
+            Self::Children(i) => Some(i.operation_id),
             Self::Delegate(i) | Self::Child(i) => Some(i.operation_id),
             Self::Create { operation_id, .. }
             | Self::Claim { operation_id, .. }
@@ -186,6 +190,7 @@ impl Command {
             Self::ReviewDecide(i) => Some(&i.ticket_key),
             Self::Question(i) => Some(&i.ticket_key),
             Self::Dispatch(i) => Some(&i.ticket_key),
+            Self::Children(i) => Some(&i.ticket_key),
             Self::Delegate(i) | Self::Child(i) => Some(&i.ticket_key),
             Self::Read { ticket_key, .. } | Self::MessageAppend { ticket_key, .. } => {
                 Some(ticket_key)
@@ -629,6 +634,7 @@ impl Context<'_> {
                     | Command::Submit(_)
                     | Command::Delegate(_)
                     | Command::Child(_)
+                    | Command::Children(_)
                     | Command::Clarify(_)
                     | Command::Question(_)
             ) && let Some(key) = cmd.key()
@@ -708,7 +714,7 @@ impl Context<'_> {
         match cmd {
             Command::Create { body, .. } => {
                 self.f.before = "absent";
-                let (key, message) = self
+                let board::Opened { key, message, .. } = self
                     .open(
                         board::NewTicket {
                             assignee: &self.org.root_agent_id.0,
@@ -757,6 +763,7 @@ impl Context<'_> {
             Command::ReviewDecide(i) => self.review_decide(i, ms).await,
             Command::Question(i) => self.question(i, ms).await,
             Command::Dispatch(i) => self.dispatch(i, ms).await,
+            Command::Children(input) => self.children(input, ms).await,
             Command::Delegate(input) | Command::Child(input) => {
                 self.handoff(input, matches!(cmd, Command::Child(_)), ms)
                     .await

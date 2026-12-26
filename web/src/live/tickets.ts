@@ -43,10 +43,12 @@ const detail = z
     blockers: z.array(TicketBlockerSchema),
     clarifications: z.array(TicketClarificationSchema),
     parent: TicketSchema.exactOptional(),
+    requiredChildKeys: z.array(TicketKeySchema).exactOptional(),
     children: z.array(
       z.object({
         ticket: TicketSchema,
         origin: TicketOriginSchema,
+        changesRequested: z.boolean().exactOptional(),
         approvedWork: ChildApprovedWorkSchema.exactOptional(),
       }),
     ),

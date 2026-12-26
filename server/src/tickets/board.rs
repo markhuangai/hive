@@ -1,4 +1,5 @@
 use super::*;
+use projection::Row;
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,6 +32,74 @@ pub struct Handoff {
     /// For child Work only. True releases your slot and waits for approval on this child.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blocking: bool,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct Children {
+    #[schemars(with = "String")]
+    pub operation_id: Uuid,
+    pub ticket_key: String,
+    /// Use the top-level orgRevision from ticket_read, even before the first submission.
+    expected_revision: i64,
+    /// Use ticket.activityCount from the same read.
+    expected_activity_count: i64,
+    /// Use ticket.messageCount from the same read.
+    expected_message_count: i64,
+    /// Use your current assignment claimId, matching ticket.state.executionAttemptId.
+    expected_attempt_id: String,
+    /// Required Work briefs in request order. Every child must be approved.
+    #[schemars(length(min = 1))]
+    children: Vec<ChildBrief>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars", inline)]
+struct ChildBrief {
+    #[schemars(with = "String")]
+    recipient_id: AgentId,
+    title: String,
+    outcome: String,
+    /// Nonblank acceptance criteria for this child's review.
+    #[schemars(length(min = 1))]
+    criteria: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_files: Vec<String>,
+}
+
+pub(super) struct Opened {
+    pub id: TicketId,
+    pub key: String,
+    pub message: String,
+}
+
+fn work_brief(
+    title: &str,
+    outcome: &str,
+    criteria: Option<&str>,
+    files: &[String],
+) -> Result<Value> {
+    if files.len() > 32
+        || files.iter().collect::<std::collections::HashSet<_>>().len() != files.len()
+        || files
+            .iter()
+            .any(|name| !crate::attachments::safe_name(name))
+    {
+        return Err(Error::Invalid("invalid-attachments"));
+    }
+    let mut brief = json!({
+        "title":text(title,"missing-title")?,
+        "outcome":text(outcome,"missing-outcome")?
+    });
+    if let Some(criteria) = criteria {
+        brief["criteria"] = json!(text(criteria, "missing-criteria")?);
+    }
+    if !files.is_empty() {
+        brief["requiredFiles"] = json!(files);
+    }
+    Ok(brief)
 }
 
 pub(super) struct NewTicket<'a> {
@@ -70,7 +139,7 @@ impl Action {
     }
 }
 impl Context<'_> {
-    pub(super) async fn open(&mut self, new: NewTicket<'_>, ms: i64) -> Result<(String, String)> {
+    pub(super) async fn open(&mut self, new: NewTicket<'_>, ms: i64) -> Result<Opened> {
         let board = self.board(self.agent(new.assignee)?)?.clone();
         self.f.stage = "allocate";
         let number: i64 = sqlx::query_scalar(
@@ -129,7 +198,11 @@ impl Context<'_> {
         self.activity(&ticket, &id("activity"), ms, detail).await?;
         self.enqueue(&ticket, &ticket.0, new.assignee, "assignment", ms)
             .await?;
-        Ok((key, message))
+        Ok(Opened {
+            id: ticket,
+            key,
+            message,
+        })
     }
     pub(super) async fn enqueue(
         &mut self,
@@ -327,54 +400,41 @@ impl Context<'_> {
         Ok((a.ticket_key, json!({"executionAttemptId":attempt})))
     }
 
-    pub(super) async fn handoff(
+    async fn handoff_parent(
         &mut self,
-        i: &Handoff,
-        child: bool,
-        ms: i64,
-    ) -> Result<(String, Value)> {
-        let row = self.find(&i.ticket_key).await?;
+        key: &str,
+        attempt: &str,
+        revision: i64,
+        activities: i64,
+        messages: i64,
+    ) -> Result<Row> {
+        let row = self.find(key).await?;
         self.f.before = row.status.label();
-        self.f.expected = i.expected_revision;
-        self.f.expected_activity = i.expected_activity_count;
-        self.f.expected_messages = i.expected_message_count;
-        if valid_id(&i.expected_attempt_id, "activity-") {
-            self.f.expected_attempt = i.expected_attempt_id.clone();
+        self.f.expected = revision;
+        self.f.expected_activity = activities;
+        self.f.expected_messages = messages;
+        if valid_id(attempt, "activity-") {
+            self.f.expected_attempt = attempt.to_owned();
         }
         self.f.observed = self.org.org_revision;
         if self.owner() || self.agent(self.actor())?.kind != AgentKind::Manager {
             return Err(Error::Forbidden);
         }
         if row.assignee_id != self.actor()
-            || row.attempt_id.as_deref() != Some(&i.expected_attempt_id)
+            || row.attempt_id.as_deref() != Some(attempt)
             || !row.active()
-            || i.expected_activity_count != row.activity_count
-            || i.expected_message_count != row.message_count
-            || i.expected_revision != self.org.org_revision
+            || activities != row.activity_count
+            || messages != row.message_count
+            || revision != self.org.org_revision
         {
             return Err(Error::Conflict("stale-assignment"));
         }
-        if (child || row.kind != "work") && !i.attachment_ids.is_empty()
-            || row.kind != "work" && !i.required_files.is_empty()
-            || i.required_files.len() > 32
-            || i.required_files
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                != i.required_files.len()
-            || i.required_files
-                .iter()
-                .any(|name| !crate::attachments::safe_name(name))
-        {
-            return Err(Error::Invalid("invalid-attachments"));
-        }
-        self.confirmed_files(&row.ticket_key, &i.attachment_ids)
-            .await?;
-        if i.blocking && !child {
-            return Err(Error::Invalid("invalid-input"));
-        }
+        Ok(row)
+    }
+
+    fn handoff_board(&mut self, row: &Row, recipient_id: &AgentId, child: bool) -> Result<BoardId> {
         let sender = self.agent(self.actor())?;
-        let recipient = self.agent(&i.recipient_id.0)?;
+        let recipient = self.agent(&recipient_id.0)?;
         let direct = recipient.manager_id.as_ref() == Some(&sender.id);
         let sibling = recipient.kind == AgentKind::Manager
             && recipient.id != sender.id
@@ -388,46 +448,125 @@ impl Context<'_> {
         }
         let board = self.board(recipient)?.id.clone();
         self.f.recipient = recipient.id.0.clone();
-        let mut brief = json!({
-        "title":text(&i.title,"missing-title")?,
-            "outcome":text(&i.outcome,"missing-outcome")?
-        });
-        if !message_text(&i.criteria).is_empty() {
-            brief["criteria"] = json!(text(&i.criteria, "missing-criteria")?);
+        Ok(board)
+    }
+
+    async fn open_child(
+        &mut self,
+        row: &Row,
+        recipient: &AgentId,
+        brief: Value,
+        ms: i64,
+    ) -> Result<Opened> {
+        let requester = self.actor().to_owned();
+        let body = brief["outcome"].as_str().ok_or(Error::Corrupt)?.to_owned();
+        self.open(
+            NewTicket {
+                assignee: &recipient.0,
+                requester: &requester,
+                body: &body,
+                brief: Some(brief),
+                parent: Some(&row.id),
+                question: None,
+            },
+            ms,
+        )
+        .await
+    }
+
+    async fn wait_for_children(
+        &mut self,
+        parent: &Row,
+        children: &[Opened],
+        ms: i64,
+    ) -> Result<()> {
+        let subjects: Vec<_> = children.iter().map(|c| c.id.0.as_str()).collect();
+        self.block(parent, &subjects, "child", ms).await?;
+        for child in children {
+            self.activity(&parent.id, &id("activity"), ms, json!({
+                "kind":"ticket-child-requested", "childTicketKey":child.key, "toStatus":"waiting"
+            })).await?;
         }
-        if !i.required_files.is_empty() {
-            brief["requiredFiles"] = json!(i.required_files);
+        Ok(())
+    }
+
+    pub(super) async fn children(&mut self, i: &Children, ms: i64) -> Result<(String, Value)> {
+        let row = self
+            .handoff_parent(
+                &i.ticket_key,
+                &i.expected_attempt_id,
+                i.expected_revision,
+                i.expected_activity_count,
+                i.expected_message_count,
+            )
+            .await?;
+        if i.children.is_empty() {
+            return Err(Error::Invalid("missing-children"));
         }
+        // Validate against one claim. No child becomes runnable before the entire
+        // request, its waits and the parent's receipt commit together.
+        let mut briefs = Vec::with_capacity(i.children.len());
+        for child in &i.children {
+            self.handoff_board(&row, &child.recipient_id, true)?;
+            briefs.push(work_brief(
+                &child.title,
+                &child.outcome,
+                Some(&child.criteria),
+                &child.required_files,
+            )?);
+        }
+        let mut opened = Vec::with_capacity(briefs.len());
+        for (child, brief) in i.children.iter().zip(briefs) {
+            opened.push(
+                self.open_child(&row, &child.recipient_id, brief, ms)
+                    .await?,
+            );
+        }
+        self.wait_for_children(&row, &opened, ms).await?;
+        let keys: Vec<_> = opened.into_iter().map(|c| c.key).collect();
+        Ok((row.ticket_key, json!({"createdChildKeys": keys})))
+    }
+
+    pub(super) async fn handoff(
+        &mut self,
+        i: &Handoff,
+        child: bool,
+        ms: i64,
+    ) -> Result<(String, Value)> {
+        let row = self
+            .handoff_parent(
+                &i.ticket_key,
+                &i.expected_attempt_id,
+                i.expected_revision,
+                i.expected_activity_count,
+                i.expected_message_count,
+            )
+            .await?;
+        if (child || row.kind != "work") && !i.attachment_ids.is_empty()
+            || row.kind != "work" && !i.required_files.is_empty()
+        {
+            return Err(Error::Invalid("invalid-attachments"));
+        }
+        self.confirmed_files(&row.ticket_key, &i.attachment_ids)
+            .await?;
+        if i.blocking && !child {
+            return Err(Error::Invalid("invalid-input"));
+        }
+        let board = self.handoff_board(&row, &i.recipient_id, child)?;
+        let criteria = message_text(&i.criteria);
+        let mut brief = work_brief(
+            &i.title,
+            &i.outcome,
+            (!criteria.is_empty()).then_some(criteria),
+            &i.required_files,
+        )?;
         if child {
-            let actor = self.actor().to_owned();
-            let body = brief["outcome"].as_str().ok_or(Error::Corrupt)?.to_owned();
-            let (key, message) = self
-                .open(
-                    NewTicket {
-                        assignee: &i.recipient_id.0,
-                        requester: &actor,
-                        body: &body,
-                        brief: Some(brief),
-                        parent: Some(&row.id),
-                        question: None,
-                    },
-                    ms,
-                )
-                .await?;
+            let opened = self.open_child(&row, &i.recipient_id, brief, ms).await?;
             if i.blocking {
-                let work = self.find(&key).await?;
-                self.block(&row, &work.id.0, "child", ms).await?;
-                self.activity(
-                    &row.id,
-                    &id("activity"),
-                    ms,
-                    json!({
-                        "kind":"ticket-child-requested","childTicketKey":key,"toStatus":"waiting"
-                    }),
-                )
-                .await?;
+                self.wait_for_children(&row, std::slice::from_ref(&opened), ms)
+                    .await?;
             }
-            return Ok((key, json!({"messageId":message})));
+            return Ok((opened.key, json!({"messageId":opened.message})));
         }
         if let Some(saved) = &row.brief {
             brief = parse(saved)?;

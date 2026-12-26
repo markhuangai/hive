@@ -29,6 +29,306 @@ fn approve(a: &Value) -> Value {
     t
 }
 
+fn children(c: &Company, claim: &Value, who: &[&str]) -> Value {
+    let briefs: Vec<_> = who
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            json!({
+                "recipientId":c.ids[name], "title":format!("Estimate {n}"),
+                "outcome":format!("Price item {n}"), "criteria":format!("Cite source {n}")
+            })
+        })
+        .collect();
+    json!({
+        "operationId": Uuid::new_v4(), "ticketKey": claim["ticket"]["key"],
+        "expectedAttemptId":claim["executionAttemptId"], "expectedRevision":c.revision,
+        "expectedActivityCount":claim["ticket"]["activityCount"],
+        "expectedMessageCount":claim["ticket"]["messageCount"], "children":briefs
+    })
+}
+
+#[tokio::test]
+async fn required_children_wait_for_every_approved_revision() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let claim = c.claim("Maya", "NS-1").await;
+    let args = children(&c, &claim, &["Ben", "Bea", "Dana", "Ben", "Bea"]);
+    let opened = c.mcp("Maya", "ticket_children", args.clone()).await;
+    let keys = json!(["FIN-1", "FIN-2", "BIL-1", "FIN-3", "FIN-4"]);
+    assert_eq!(opened["createdChildKeys"], keys);
+    assert_eq!(opened["requiredChildKeys"], keys);
+    assert_eq!(opened["ticket"]["state"]["status"], "waiting");
+    assert_eq!(opened["blockers"].as_array().unwrap().len(), 5);
+    for (n, key) in keys.as_array().unwrap().iter().enumerate() {
+        let child = c.get("Maya", key.as_str().unwrap()).await;
+        assert_eq!(
+            child["ticket"]["brief"],
+            json!({
+                "title":format!("Estimate {n}"), "outcome":format!("Price item {n}"),
+                "criteria":format!("Cite source {n}")
+            })
+        );
+        assert_eq!(
+            child["ticket"]["assigneeAgentId"],
+            args["children"][n]["recipientId"]
+        );
+    }
+    let work = c.work("Maya").await;
+    assert_eq!(work["active"], 0);
+    assert_eq!(work["waiting"][0]["blockerCount"], 5);
+    c.service.restart().await;
+    // A waiting parent releases the shared manager slot for unrelated Work.
+    c.create().await;
+    c.handoff("Rowan", "NS-2", "Maya").await;
+    let unrelated = c.claim("Maya", "NS-2").await;
+    approve_work(&c, "Maya", "NS-2", &unrelated, "Rowan").await;
+    let replay = c.mcp("Maya", "ticket_children", args).await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(replay["createdChildKeys"], keys);
+    assert_eq!(replay["children"].as_array().unwrap().len(), 5);
+    // Two independent corrections. Both assignees can pick up their returned
+    // tickets before either has submitted the corrected result.
+    for (agent, key) in [("Ben", "FIN-1"), ("Bea", "FIN-2")] {
+        let a = c.claim(agent, key).await;
+        let rev = c.act(agent, key, "submit", submission(&a)).await;
+        let review = c.act("Maya", key, "review_start", target(&rev)).await;
+        let mut decision = approve(&review);
+        decision["decision"] = json!("request-changes");
+        decision["feedback"] = json!("Include the margin");
+        c.act("Maya", key, "review_decide", decision).await;
+    }
+    let returned = c.get("Owner", "NS-1").await;
+    assert_eq!(
+        returned["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|child| child["changesRequested"] == true)
+            .count(),
+        2
+    );
+    let ben = c.claim("Ben", "FIN-1").await;
+    let bea = c.claim("Bea", "FIN-2").await;
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 5);
+    assert_eq!(c.work("Ben").await["active"], 1);
+    assert_eq!(c.work("Bea").await["active"], 1);
+    c.call("Bea", "/FIN-1", Value::Null, 403).await;
+    for (agent, key, active) in [
+        ("Dana", "BIL-1", c.claim("Dana", "BIL-1").await),
+        ("Ben", "FIN-3", c.claim("Ben", "FIN-3").await),
+        ("Bea", "FIN-2", bea),
+    ] {
+        approve_work(&c, agent, key, &active, "Maya").await;
+    }
+    let fourth = c.claim("Bea", "FIN-4").await;
+    approve_work(&c, "Bea", "FIN-4", &fourth, "Maya").await;
+    let mut corrected = submission(&ben);
+    corrected["result"] = json!("Corrected margin 21%");
+    corrected["evidence"][0]["body"] = json!("Revenue less costs");
+    corrected["evidence"][1]["url"] = json!("https://example.com/revised");
+    let rev = c.act("Ben", "FIN-1", "submit", corrected).await;
+    assert_eq!(rev["revisionNumber"], 2);
+    let waiting = c.get("Maya", "NS-1").await;
+    assert_eq!(waiting["ticket"]["state"]["status"], "waiting");
+    assert!(!waiting.to_string().contains("Revenue less costs"));
+    assert!(!waiting.to_string().contains("https://example.com/revised"));
+    assert_eq!(
+        waiting["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|child| child["approvedWork"].is_object())
+            .count(),
+        4
+    );
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 1);
+    c.call("Maya", "/claim", json!({"ticketKey":"NS-1"}), 409)
+        .await;
+    c.call("Maya", "/NS-1/submit", submission(&claim), 409)
+        .await;
+    let review = c.act("Maya", "FIN-1", "review_start", target(&rev)).await;
+    let decision = approve(&review);
+    let mut stale = decision.clone();
+    stale["expectedRevisionNumber"] = json!(1);
+    c.call("Maya", "/FIN-1/review_decide", stale, 409).await;
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 1);
+    c.act("Maya", "FIN-1", "review_decide", decision.clone())
+        .await;
+    c.service.restart().await;
+    assert_eq!(
+        c.act("Maya", "FIN-1", "review_decide", decision).await["outcome"],
+        "replayed"
+    );
+    let resumed = c.claim("Maya", "NS-1").await;
+    assert_ne!(resumed["executionAttemptId"], claim["executionAttemptId"]);
+    assert_eq!(
+        resumed["ticket"]["originalReadyAt"],
+        claim["ticket"]["originalReadyAt"]
+    );
+    let latest = resumed["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["ticket"]["key"] == "FIN-1")
+        .unwrap();
+    assert_eq!(latest["approvedWork"]["result"], "Corrected margin 21%");
+    assert_eq!(latest["ticket"]["state"]["approvedRevisionNumber"], 2);
+    let sources = &latest["approvedWork"]["evidence"];
+    assert_eq!(sources[0]["body"], "Revenue less costs");
+    assert_eq!(sources[1]["url"], "https://example.com/revised");
+    assert_eq!(sources, &rev["revisions"][1]["evidence"]);
+    assert!(!latest["approvedWork"].to_string().contains("# total 17"));
+    assert_eq!(
+        resumed["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "ticket-child-approved" && a["toStatus"] == "todo")
+            .count(),
+        1
+    );
+    assert!(resumed["revisions"].as_array().unwrap().is_empty());
+    approve_work(&c, "Maya", "NS-1", &resumed, "Rowan").await;
+}
+
+async fn approve_work(c: &Company, who: &str, key: &str, claim: &Value, manager: &str) {
+    let rev = c.act(who, key, "submit", submission(claim)).await;
+    let review = c.act(manager, key, "review_start", target(&rev)).await;
+    let done = c.act(manager, key, "review_decide", approve(&review)).await;
+    assert_eq!(done["ticket"]["state"]["status"], "done");
+}
+
+#[tokio::test]
+async fn children_validate_the_whole_request_and_preserve_the_original_claim() {
+    let c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let claim = c.claim("Maya", "NS-1").await;
+    let mut args = children(&c, &claim, &["Ben", "Bea"]);
+    args.as_object_mut().unwrap().remove("ticketKey");
+    let path = "/NS-1/children";
+    for (field, value) in [
+        ("recipientId", json!(c.ids["Ada"])),
+        ("outcome", json!("  ")),
+        ("criteria", json!("  ")),
+        ("requiredFiles", json!(["../escape"])),
+        ("requiredFiles", json!(["a", "a"])),
+        ("title", json!("")),
+        ("blocking", json!(false)),
+    ] {
+        let mut invalid = args.clone();
+        invalid["children"][1][field] = value;
+        c.call("Maya", path, invalid, 422).await;
+    }
+    let mut missing = args.clone();
+    missing["children"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("criteria");
+    c.call("Maya", path, missing, 422).await;
+    let mut empty = args.clone();
+    empty["children"] = json!([]);
+    c.call("Maya", path, empty, 422).await;
+    for field in [
+        "expectedRevision",
+        "expectedMessageCount",
+        "expectedActivityCount",
+    ] {
+        let mut stale = args.clone();
+        stale[field] = json!(999);
+        c.call("Maya", path, stale, 409).await;
+    }
+    c.call("Ben", path, args.clone(), 403).await;
+    c.call("Owner", path, args.clone(), 403).await;
+    let unchanged = c.get("Maya", "NS-1").await;
+    assert_eq!(unchanged["children"], json!([]));
+    assert_eq!(unchanged["blockers"], json!([]));
+    assert_eq!(unchanged["ticket"]["state"], claim["ticket"]["state"]);
+    let opened = c.call("Maya", path, args.clone(), 200).await;
+    assert_eq!(opened["createdChildKeys"], json!(["FIN-1", "FIN-2"]));
+    args["children"].as_array_mut().unwrap().reverse();
+    assert_eq!(
+        c.call("Maya", path, args, 409).await["code"],
+        "operation-id-conflict"
+    );
+    assert_eq!(c.get("Maya", "NS-1").await["children"], opened["children"]);
+}
+
+#[tokio::test]
+async fn nested_children_can_ask_for_help_and_reroute_reviews_before_concurrent_approvals() {
+    let mut c = Company::new().await;
+    c.create().await;
+    let root = c.claim("Rowan", "NS-1").await;
+    c.mcp(
+        "Rowan",
+        "ticket_children",
+        children(&c, &root, &["Maya", "Avery"]),
+    )
+    .await;
+    let manager = c.claim("Maya", "FIN-1").await;
+    c.act("Maya", "FIN-1", "child", c.brief(&manager, "Dana"))
+        .await;
+    c.mcp(
+        "Maya",
+        "ticket_children",
+        children(&c, &manager, &["Ben", "Bea"]),
+    )
+    .await;
+    let ben = c.claim("Ben", "FIN-2").await;
+    let question=c.act("Ben","FIN-2","clarify",json!({"expectedAttemptId":ben["executionAttemptId"],"question":"Which currency?","blocking":true,"routeKind":"brief"})).await;
+    let ask = c
+        .act(
+            "Maya",
+            "FIN-2",
+            "clarification_claim",
+            json!({"clarificationId":question["clarificationId"]}),
+        )
+        .await;
+    c.act("Maya","FIN-2","direction",json!({"expectedAttemptId":ask["executionAttemptId"],"clarificationId":question["clarificationId"],"action":"resolve","decision":"Use USD"})).await;
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 2);
+    let fresh = c.claim("Ben", "FIN-2").await;
+    let rev = c.act("Ben", "FIN-2", "submit", submission(&fresh)).await;
+    let old = c.act("Maya", "FIN-2", "review_start", target(&rev)).await;
+    c.edit_ben("Avery", 1).await;
+    c.call("Maya", "/FIN-2/review_decide", approve(&old), 403)
+        .await;
+    let sale = c.claim("Avery", "SAL-1").await;
+    approve_work(&c, "Avery", "SAL-1", &sale, "Rowan").await;
+    let first = c.act("Avery", "FIN-2", "review_start", target(&rev)).await;
+    let bea = c.claim("Bea", "FIN-3").await;
+    let other = c.act("Bea", "FIN-3", "submit", submission(&bea)).await;
+    let second = c.act("Maya", "FIN-3", "review_start", target(&other)).await;
+    tokio::join!(
+        c.act("Avery", "FIN-2", "review_decide", approve(&first)),
+        c.act("Maya", "FIN-3", "review_decide", approve(&second))
+    );
+    let resumed = c.claim("Maya", "FIN-1").await;
+    assert_eq!(
+        resumed["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "ticket-child-approved" && a["toStatus"] == "todo")
+            .count(),
+        1
+    );
+    assert_eq!(c.work("Rowan").await["waiting"][0]["blockerCount"], 1);
+    assert_eq!(c.work("Dana").await["next"]["key"], "BIL-1");
+    // A second stage must not revive earlier approvals or wait for independent work.
+    let later = c
+        .mcp(
+            "Maya",
+            "ticket_children",
+            children(&c, &resumed, &["Bea", "Dana"]),
+        )
+        .await;
+    assert_eq!(later["createdChildKeys"], json!(["FIN-4", "BIL-2"]));
+    assert_eq!(later["requiredChildKeys"], later["createdChildKeys"]);
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 2);
+}
+
 #[tokio::test]
 async fn only_same_ticket_delegation_requires_handoff_context() {
     let c = Company::new().await;

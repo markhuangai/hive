@@ -316,3 +316,85 @@ test('replaying a lost start does not focus a later active revision', async ({ p
   expect(starts[1]).toBe(starts[0]);
   await expect(conversation).toHaveAttribute('aria-selected', 'true');
 });
+
+test('required approvals survive reload and reset for the next stage', async ({ page, live }) => {
+  const c = await company(page, live);
+  const claim = async () => {
+    const { ticket } = ticketResult.parse(await c.act('Rowan', 'claim', 'NS-1'));
+    return {
+      expectedRevision: 4,
+      expectedAttemptId: ticket.state.executionAttemptId,
+      expectedActivityCount: ticket.activityCount,
+      expectedMessageCount: ticket.messageCount,
+    };
+  };
+  const finance = {
+    recipientId: c.ids.Maya,
+    title: 'Cost',
+    outcome: 'Estimate costs',
+    criteria: 'Cite invoices',
+  };
+  const sales = {
+    recipientId: c.ids.Avery,
+    title: 'Volume',
+    outcome: 'Forecast sales',
+    criteria: 'Cite orders',
+  };
+  await c.act('Rowan', 'children', 'NS-1', { ...(await claim()), children: [finance, sales] });
+  const submit = async (agent: 'Maya' | 'Avery', key: string) => {
+    const a = await c.act(agent, 'claim', key);
+    const revision = await c.act(agent, 'submit', key, {
+      expectedAttemptId: a.executionAttemptId,
+      result: 'Forecast 17',
+      evidence: [{ kind: 'note', body: 'Verified' }],
+    });
+    return {
+      expectedRevisionId: revision.revisionId,
+      expectedRevisionNumber: revision.revisionNumber,
+    };
+  };
+  const decide = async (
+    key: string,
+    target: Awaited<ReturnType<typeof submit>>,
+    changes = false,
+  ) => {
+    const review = await c.act('Rowan', 'review_start', key, target);
+    await c.act('Rowan', 'review_decide', key, {
+      ...target,
+      expectedReviewAttemptId: review.executionAttemptId,
+      ...(changes
+        ? { decision: 'request-changes', feedback: 'Include sources' }
+        : { decision: 'approve' }),
+    });
+  };
+  await decide('FIN-1', await submit('Maya', 'FIN-1'));
+  const first = await submit('Avery', 'SAL-1');
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  const group = page.getByRole('region', { name: 'Required work' });
+  await expect(group).toContainText('1 of 2 approved');
+  await expect(group).toContainText('In Review');
+  await decide('SAL-1', first, true);
+  await page.reload();
+  await expect(group).toContainText('Changes requested');
+  await expect(group).toContainText('1 of 2 approved');
+  await expect(
+    page.getByRole('region', { name: 'Waiting on blockers' }).getByRole('link'),
+  ).toHaveText('Approval of SAL-1');
+  await group.getByRole('link', { name: 'Child deliverable SAL-1' }).click();
+  await expect(page.getByTestId('ticket-assignee')).toHaveText('Avery');
+  await decide('SAL-1', await submit('Avery', 'SAL-1'));
+  await page.goto(live.url + '/owner/tickets/NS-1');
+  await expect(group).toContainText('2 of 2 approved');
+  await expect(group).toContainText('Approved · Revision 2');
+  await expect(page.getByTestId('ticket-state')).toHaveText('To Do');
+  const resumed = await claim();
+  await c.act('Rowan', 'child', 'NS-1', { ...resumed, ...sales });
+  await c.act('Rowan', 'children', 'NS-1', { ...resumed, children: [finance, sales] });
+  await page.reload();
+  await expect(group).toContainText('0 of 2 approved');
+  await expect(group.getByRole('link')).toHaveText([
+    'Child deliverable FIN-2',
+    'Child deliverable SAL-3',
+  ]);
+  await expect(page.getByRole('link', { name: 'Child deliverable SAL-2' })).toBeVisible();
+});

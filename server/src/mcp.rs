@@ -182,6 +182,10 @@ impl ServerHandler for Identity {
                 "ticket_child",
                 "Open Work for a sibling manager or direct report. Use ticket_read.orgRevision for expectedRevision. Set blocking=true to pause this assignment until the child is approved. End your turn then. On resumption read children[].approvedWork for the approved result and file references. Omit blocking for independent work. On stale-assignment, reread the ticket and verify the claim and both counts.",
             ),
+            typed_tool::<crate::tickets::Children>(
+                "ticket_children",
+                "As a manager, create required Work tickets for direct reports or sibling managers in one operation. Use current ticket_read counts and orgRevision. Supply acceptance criteria per child. Each child is reviewed separately. On success end this turn. When all are approved, resume the parent and use children[].approvedWork for synthesis. Use ticket_child for independent work.",
+            ),
             ticket_tool(
                 "ticket_list",
                 "List root requests in issued order",
@@ -480,6 +484,7 @@ impl ServerHandler for Identity {
             | "ticket_question"
             | "ticket_dispatch"
             | "ticket_child"
+            | "ticket_children"
             | "ticket_list"
             | "ticket_read"
             | "ticket_create"

@@ -1119,6 +1119,7 @@ async fn real_mcp_client_loses_access_on_the_next_call_after_revocation() {
             "runtime_history",
             "ticket_board",
             "ticket_child",
+            "ticket_children",
             "ticket_claim",
             "ticket_clarification_answer",
             "ticket_clarification_claim",

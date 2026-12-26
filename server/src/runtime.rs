@@ -602,7 +602,7 @@ impl Scope {
     pub fn request_config(&self) -> (&Binding, &[String]) {
         (&self.config.binding, &self.config.tools)
     }
-    pub fn tools(kind: &str, root: bool) -> Vec<&'static str> {
+    pub fn tools(kind: &str, root: bool, manager_work: bool) -> Vec<&'static str> {
         let mut tools = vec!["ticket_read"];
         match kind {
             "assignment" => {
@@ -613,6 +613,9 @@ impl Scope {
                     "ticket_submit",
                     "ticket_question",
                 ]);
+                if manager_work {
+                    tools.push("ticket_children");
+                }
                 if root {
                     tools.push("ticket_message_append")
                 }

@@ -1377,6 +1377,7 @@ async fn ticket_action(
         "question" => "ticket_question",
         "dispatch" => "ticket_dispatch",
         "child" => "ticket_child",
+        "children" => "ticket_children",
         _ => return Err(Failure::new(StatusCode::NOT_FOUND, "unknown-action")),
     };
     if args

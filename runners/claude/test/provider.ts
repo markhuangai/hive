@@ -43,7 +43,7 @@ type Step = {
   nullEvent?: boolean;
   oversizedStream?: boolean;
   stall?: boolean;
-  hold?: boolean;
+  hold?: boolean | 'last';
   stopReason?: string;
 };
 const dir = process.argv[2];
@@ -114,6 +114,14 @@ function fill(input: unknown, messages: Messages): unknown {
   const ticket = action.ticket?.ticket;
   const placeholders: Record<string, unknown> = {
     $ticketKey: action.ticketKey,
+    $approvedResults: action.ticket?.children
+      ?.map((child: { approvedWork?: { result: string } }) => child.approvedWork?.result)
+      .join(', '),
+    $approvedSources: action.ticket?.children
+      ?.map((child: { approvedWork?: { evidence: { body?: string }[] } }) =>
+        child.approvedWork?.evidence?.[0]?.body,
+      )
+      .join(', '),
     $agentId: action.agentId,
     $claimId: action.claimId,
     $actionId: action.actionId,
@@ -492,7 +500,8 @@ const server = createServer(
     }
     if (current.stall) return;
     if (current.hold) {
-      while (!res.destroyed && !existsSync(join(dir, 'release'))) await delay(20);
+      const release = join(dir, current.hold === 'last' ? 'release-last' : 'release');
+      while (!res.destroyed && !existsSync(release)) await delay(20);
       if (res.destroyed) return;
     }
     if (current.delayMs) await delay(current.delayMs);
