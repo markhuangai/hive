@@ -21,6 +21,8 @@ const providerCall = z.object({
   effort: z.string().nullable(),
   tools: z.array(z.string()),
   keyMatched: z.boolean(),
+  greeting: z.boolean().optional(),
+  override: z.boolean().optional(),
 });
 
 const linkedReplyReceipt = z.object({
@@ -49,7 +51,7 @@ type Step =
   | { capabilities: null }
   | { tool: string; input: Record<string, unknown> }
   | { text: string }
-  | { status: number; location?: string; text?: string }
+  | { status: number; location?: string; text?: string; param?: string }
   | { stall: true };
 
 export async function startListingProvider(path: string, auth: 'bearer' | 'x-api-key') {

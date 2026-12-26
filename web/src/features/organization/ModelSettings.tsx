@@ -326,8 +326,8 @@ export function ModelSettings({ connection, catalog, save }: Props) {
                   <small>Verified by the provider. Refresh from Agent Detail.</small>
                 ) : (
                   <small>
-                    Declare only levels supported by this exact model and destination. Leave all
-                    unchecked for Provider default only.
+                    Record the levels this model supports. Agents can still select any level for the
+                    provider.
                   </small>
                 )}
                 <div className="provider-actions">

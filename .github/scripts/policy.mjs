@@ -11,22 +11,39 @@ export function history(tags) {
   return [...tags].sort(semver.rcompare);
 }
 
+function releaseTag(versions, version) {
+  const stable = versions.find((tag) => !semver.prerelease(tag));
+  if (stable) {
+    const nextMajor = semver.major(stable) + 1;
+    if (semver.major(version) > nextMajor)
+      throw Error(`v${version} skips a major release after ${stable}. Publish a stable v${nextMajor} release first.`);
+  }
+  return 'v' + version;
+}
+
 export function candidate(tags, base) {
   if (!semver.valid(base) || semver.prerelease(base) || semver.valid(base) !== base)
     throw Error('Invalid release base');
-  const latest = history(tags)[0];
-  if (!latest || semver.gt(base, latest)) {
-    if (!latest || !latest.startsWith('v' + base + '-rc.')) return 'v' + base + '-rc.0';
-  }
+  const versions = history(tags);
+  const latest = versions[0];
+  if (!latest || (semver.gt(base, latest) && !latest.startsWith('v' + base + '-rc.')))
+    return releaseTag(versions, base + '-rc.0');
   const next = semver.inc(latest, semver.prerelease(latest) ? 'prerelease' : 'prepatch', 'rc');
   if (!next || !semver.gt(next, latest)) throw Error('Release version exhausted');
-  return 'v' + next;
+  return releaseTag(versions, next);
 }
 
-export function promotion(tags, source) {
-  if (history(tags)[0] !== source || !semver.prerelease(source))
+export function promotion(tags, source, target) {
+  const versions = history(tags);
+  const latest = versions[0];
+  if (!latest || !semver.prerelease(latest) || (source !== latest && source !== latest.slice(1)))
     throw Error('Only the latest advancing candidate can be promoted');
-  return source.split('-')[0];
+  const version = typeof target === 'string' && target.replace(/^v/, '');
+  if (!version || semver.valid(version) !== version || semver.prerelease(version))
+    throw Error('Enter a stable version such as 1.0.0 or v1.0.0');
+  if (!semver.gt(version, latest))
+    throw Error('Stable version must be higher than the latest release candidate');
+  return releaseTag(versions, version);
 }
 
 export function changed(cwd, baseline, source) {

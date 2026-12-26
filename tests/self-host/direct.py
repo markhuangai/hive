@@ -460,18 +460,18 @@ def restricted_effort_case(source, discover, agent_id):
     assert source.requests[calls_before:] == [listing_call, listing_call]
 
     binding = {"kind": "direct", "agentId": agent_id, "connectionId": connection_id, "model": models[0],
-               "effort": "max", "maxTurns": 2, "seconds": 60}
+               "effort": "none", "maxTurns": 2, "seconds": 60}
     stale = dict(binding, operationId=ops["stale"], expectedRevision=receipt["revision"])
     assert call("/api/providers", stale, 409, parent=ops["refresh"])["code"] == "stale-revision"
     denied = dict(binding, operationId=ops["reject"], expectedRevision=refreshed["revision"])
     assert call("/api/providers", denied, 422, parent=ops["refresh"])["code"] == "unsupported-effort"
     assert discovery_state() == after_refresh
-    fix = dict(denied, operationId=ops["correct"], effort="high")
+    fix = dict(denied, operationId=ops["correct"], effort="max")
     assert call("/api/providers", fix, parent=ops["reject"]) == {
         "operationId": ops["correct"], "revision": revision + 3}
     actual = next(b for b in call("/api/providers")["bindings"] if b["agentId"] == agent_id)
     assert actual["enabled"] and actual["connectionId"] == connection_id
-    assert actual["model"] == models[0] and actual["effort"] == "high"
+    assert actual["model"] == models[0] and actual["effort"] == "max"
     assert not call("/api/runtime")["attempts"]
     assert not any(row["approved"] for row in call("/api/tool-policy")["authorizations"])
     assert source.requests[calls_before:] == [listing_call, listing_call]
@@ -574,13 +574,12 @@ def check_effort_capture(events, summary, case):
         fields(row, ownerId=owner, companyId=company, agentId=agent, connectionId=connection,
                destinationRevision=destination, model=refresh_rows[0][0], omittedModelCount=0,
                expectedRevision=revision + 2, observedRevision=revision + 2)
-    fields(denied, level="WARN", effort="max", committed=False)
-    fields(fixed, level="INFO", effort="high", resultingRevision=revision + 3, committed=True)
-    # The retained producer output alone shows why the attempt was rejected and which
-    # supported choice corrected it. An omitted field did not replace the prior declaration.
+    fields(denied, level="WARN", effort="none", committed=False)
+    fields(fixed, level="INFO", effort="max", resultingRevision=revision + 3, committed=True)
+    # The high-only report survives refresh. Claude can use max but not OpenAI's none.
     model, = [row for row in retained_refresh if row[0] == denied["model"]]
     assert model[2:] == ["omitted", "provider", []]
-    assert denied["effort"] not in model[1] and fixed["effort"] in model[1]
+    assert model[1] == ["high"] and fixed["effort"] not in model[1]
 
 
 def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rotation, rotation_secret,
@@ -693,8 +692,8 @@ def discovery_capture(log, level, hidden, requests, failed, saves, rejected_rota
         assert any(before < missing["sequence"] < after
                    for before, after in partial_summary["instances"][missing["instanceId"]]["gaps"])
     if effort_case is not None:
-        print("Retained provider logs show the restriction survived refresh, stale settings were rejected, "
-              "and a supported effort corrected the selection without inference.", flush=True)
+        print("Retained provider logs show that stale settings and a cross-provider effort were rejected, "
+              "and an unlisted Claude effort was saved without inference.", flush=True)
 
 
 def discovery_acceptance(tls, case, level="info"):
@@ -1041,7 +1040,8 @@ def setup(harness):
                "enabled": True, "seconds": 60, "maxTurns": 4 if mode == "search-both" else 3 if mode in ("fetch-overlap", "fetch-sequential", "search-overlap", "search-sequential", "search-client", "search-hosted") else 2,
                "operationId": uid(),
                "expectedRevision": call("/api/providers")["revision"]}
-    call("/api/providers", dict(binding, effort="high"), 422)
+    wrong_provider = "none" if harness == "claude" else "max"
+    assert call("/api/providers", dict(binding, effort=wrong_provider), 422)["code"] == "unsupported-effort"
     call("/api/providers", dict(binding, model="exact.B"), 409)
     registration, worker = enroll("One")
     assert not call("/api/runners")["canReplaceLocal"]

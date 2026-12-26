@@ -334,6 +334,7 @@ const server = createServer(
     req.setEncoding('utf8');
     for await (const chunk of req) body += chunk;
     const data = body ? JSON.parse(body) : {};
+    const prompt = responses ? data.input : data.messages;
     const model = lookup ? decodeURIComponent(path.split('/').at(-1)!) : data.model;
     const authorization = req.headers.authorization;
     const bearer = authorization?.match(/^Bearer (.+)$/)?.[1];
@@ -376,6 +377,17 @@ const server = createServer(
             chat ? tool.function?.name : (tool.name ?? tool.type),
         ),
         keyMatched,
+        ...(data.stream === false
+          ? {
+              greeting:
+                req.method === 'POST' &&
+                Array.isArray(prompt) &&
+                prompt.length === 1 &&
+                prompt[0]?.role === 'user' &&
+                prompt[0]?.content === 'Hi',
+              override: 'output_config' in data || 'reasoning' in data,
+            }
+          : {}),
         freshVerified: body.includes('fresh-session-verified'),
         sessionVerified: body.includes('session-binding-verified'),
         ...(chat && data.messages?.at(-1)?.content === 'invalid-input'
@@ -550,8 +562,15 @@ const server = createServer(
             type: 'message',
             id: 'msg_' + id,
             role: 'assistant',
-            content: [{ type: 'output_text', text: 'OK' }],
+            content: [
+              { type: 'output_text', text: data.stream === false ? (current.text ?? 'OK') : 'OK' },
+            ],
           };
+      if (data.stream === false) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id, status: 'completed', output: [item] }));
+        return;
+      }
       res.writeHead(status, { 'content-type': 'text/event-stream' });
       const event = (type: string, extra: object) =>
         res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...extra }) + '\n\n');

@@ -437,10 +437,14 @@ impl Host {
         }
     }
     pub async fn upstream(&self, name: &str, proof: &[u8]) -> Result<Upstream> {
-        let settings = self.settings.read().await;
-        settings.unchanged()?;
-        settings
-            .document
+        self.settings.read().await.upstream(name, proof)
+    }
+}
+
+impl Settings {
+    pub(crate) fn upstream(&self, name: &str, proof: &[u8]) -> Result<Upstream> {
+        self.unchanged()?;
+        self.document
             .providers
             .iter()
             .find(|p| p.name == name && p.verifier() == proof)
@@ -1796,7 +1800,7 @@ impl Host {
             .bind(sqlx::types::Json(&ids))
             .execute(&mut *tx)
             .await?;
-            stop_invalid(&mut tx, id, rev, p.protocol).await?;
+            stop_invalid(&mut tx, id, rev).await?;
             sqlx::query_scalar("UPDATE hive_runtime SET revision=revision+1 RETURNING revision")
                 .fetch_one(&mut *tx)
                 .await?
@@ -1883,7 +1887,7 @@ async fn install_selected(
             .await?;
     }
     capabilities::install(db, &id, rev, p.protocol, rows).await?;
-    stop_invalid(db, &id, rev, p.protocol).await?;
+    stop_invalid(db, &id, rev).await?;
     Ok(id)
 }
 
@@ -1911,7 +1915,7 @@ impl BindingWithdrawal {
                 "This binding stopped when the saved model was withdrawn. Choose an allowed model and save again."
             }
             Self::EffortWithdrawn => {
-                "This binding stopped when the saved thinking level was withdrawn. Choose a supported level or Provider default and save again."
+                "Automation stopped after a past thinking level change. Review and save to enable it again."
             }
             Self::DestinationChanged => {
                 "The saved provider destination changed or was removed. Review it and save a valid binding."
@@ -1933,44 +1937,15 @@ pub(crate) async fn binding_withdrawal(
     .flatten())
 }
 
-async fn stop_invalid(
-    db: &mut SqliteConnection,
-    id: &str,
-    rev: i64,
-    protocol: Protocol,
-) -> Result<()> {
-    let bindings=sqlx::query_as::<_,(String,String,Option<String>,i64,bool,Option<sqlx::types::Json<Vec<String>>>,Option<bool>)>(
-        "SELECT b.agent_id,b.model,b.effort,b.destination_revision,
-         EXISTS(SELECT 1 FROM eligible_models e WHERE e.connection_id=b.connection_id AND e.model=b.model),m.levels,m.verified
-         FROM portable_bindings b LEFT JOIN model_capabilities m ON m.connection_id=b.connection_id AND
-         m.destination_revision=b.destination_revision AND m.model=b.model WHERE b.connection_id=? AND b.enabled")
-        .bind(id).fetch_all(&mut *db).await?;
-    for (agent, model, effort, destination, eligible, levels, verified) in bindings {
-        let effective = capabilities::resolve(
-            protocol,
-            &model,
-            levels
-                .as_ref()
-                .zip(verified)
-                .map(|(l, v)| (l.as_slice(), v)),
-        );
-        let reason = if destination != rev {
-            Some(BindingWithdrawal::DestinationChanged)
-        } else if !eligible {
-            Some(BindingWithdrawal::ModelWithdrawn)
-        } else if effort.is_some_and(|v| !effective.levels.contains(&v)) {
-            Some(BindingWithdrawal::EffortWithdrawn)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            // Retain the selected effort; the owner, not a refresh, decides whether to reactivate.
-            sqlx::query("UPDATE portable_bindings SET enabled=0,invalidated_reason=? WHERE agent_id=? AND enabled")
-                .bind(reason.cause()).bind(agent)
-                .execute(&mut *db)
-                .await?;
-        }
-    }
+async fn stop_invalid(db: &mut SqliteConnection, id: &str, rev: i64) -> Result<()> {
+    // Metadata changes alone never disable automation. Retain past invalidations until an owner saves.
+    sqlx::query(
+        "UPDATE portable_bindings AS b SET enabled=0,
+         invalidated_reason=CASE WHEN b.destination_revision<>?2 THEN 'provider-destination-changed'
+                                 ELSE 'provider-model-withdrawn' END
+         WHERE b.connection_id=?1 AND b.enabled AND (b.destination_revision<>?2 OR NOT EXISTS(
+           SELECT 1 FROM eligible_models e WHERE e.connection_id=b.connection_id AND e.model=b.model))"
+    ).bind(id).bind(rev).execute(db).await?;
     Ok(())
 }
 

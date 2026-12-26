@@ -69,7 +69,7 @@ impl Adapter {
                 format!("http://localhost/v1/{path}"),
             )
             .bearer_auth(self.service.trim());
-        if path == "pricing" {
+        if matches!(path, "pricing" | "test") {
             req = req.timeout(Duration::from_secs(17));
         }
         if let Some(input) = body {

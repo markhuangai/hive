@@ -135,7 +135,11 @@ async function rejection(response: IncomingMessage, key: string, failure: Provid
         failure.category = 'tools-with-reasoning';
       } else if (error?.param === 'model') failure.category = 'invalid-model';
       else if (error?.param === 'tools') failure.category = 'invalid-tools';
-      else if (['reasoning_effort', 'output_config.effort', 'thinking'].includes(error?.param))
+      else if (
+        ['reasoning_effort', 'reasoning.effort', 'output_config.effort', 'thinking'].includes(
+          error?.param,
+        )
+      )
         failure.category = 'invalid-thinking';
     } catch {
       failure.category = 'provider-rejected';
@@ -144,21 +148,23 @@ async function rejection(response: IncomingMessage, key: string, failure: Provid
   return failure;
 }
 
-type DiscoveryLog = (fields: ReturnType<ResponseCapture['fields']>, status: number) => void;
-async function listing<T>(
+type CaptureLog = (fields: ReturnType<ResponseCapture['fields']>, status: number) => void;
+async function readProviderJson<T>(
   response: IncomingMessage,
   key: string,
   validate: (value: unknown) => T,
-  log?: DiscoveryLog,
+  log?: CaptureLog,
+  kind: 'listing' | 'test' = 'listing',
 ) {
   const capture = new ResponseCapture();
+  const limit = kind === 'test' ? 256 * 1024 : 1024 * 1024;
   try {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of response) {
       capture.push(chunk);
       size += chunk.length;
-      if (size > 1024 * 1024) throw new ProviderFailure('model-page-limit');
+      if (size > limit) throw new ProviderFailure('model-page-limit');
       chunks.push(chunk);
     }
     const parsed = validate(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -167,7 +173,11 @@ async function listing<T>(
   } catch (cause) {
     capture.truncated ||= !response.complete;
     const error = new ProviderFailure(
-      cause instanceof ProviderFailure ? cause.message : 'invalid-model-metadata',
+      kind === 'test'
+        ? 'test-no-reply'
+        : cause instanceof ProviderFailure
+          ? cause.message
+          : 'invalid-model-metadata',
       response.statusCode,
     );
     error.diagnostic = capture.fields(key);
@@ -181,8 +191,15 @@ export function send(
   path: string,
   signal: AbortSignal,
   body?: Buffer,
-  beta?: string,
-  after?: string,
+  {
+    beta,
+    after,
+    responseType = 'text/event-stream',
+  }: {
+    beta?: string | undefined;
+    after?: string | undefined;
+    responseType?: 'text/event-stream' | 'application/json';
+  } = {},
 ): Promise<IncomingMessage> {
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/$/, '') + path;
@@ -209,8 +226,7 @@ export function send(
         if (
           success &&
           (!body ||
-            res.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ===
-              'text/event-stream')
+            res.headers['content-type']?.split(';')[0]?.trim().toLowerCase() === responseType)
         ) {
           resolve(res);
           return;
@@ -247,11 +263,7 @@ export function send(
   });
 }
 
-export async function capabilities(
-  vault: Vault,
-  input: z.infer<typeof lookup>,
-  log?: DiscoveryLog,
-) {
+export async function capabilities(vault: Vault, input: z.infer<typeof lookup>, log?: CaptureLog) {
   const key = await vault.open(input);
   const response = await send(
     input,
@@ -259,7 +271,7 @@ export async function capabilities(
     '/v1/models/' + encodeURIComponent(input.model),
     AbortSignal.timeout(5000),
   );
-  const data = await listing(
+  const data = await readProviderJson(
     response,
     key,
     (value) => {
@@ -288,7 +300,7 @@ const page = z.object({
   last_id: model.nullish(),
 });
 
-export async function listModels(vault: Vault, raw: unknown, log?: DiscoveryLog) {
+export async function listModels(vault: Vault, raw: unknown, log?: CaptureLog) {
   const input = catalogRequest.parse(raw);
   const key = await vault.open(input);
   const messages = input.protocol === 'messages';
@@ -298,10 +310,9 @@ export async function listModels(vault: Vault, raw: unknown, log?: DiscoveryLog)
     messages ? '/v1/models' : '/models',
     AbortSignal.timeout(5000),
     undefined,
-    undefined,
-    input.cursor ?? undefined,
+    { after: input.cursor ?? undefined },
   );
-  return listing(
+  return readProviderJson(
     response,
     key,
     (value) => {
@@ -318,4 +329,111 @@ export async function listModels(vault: Vault, raw: unknown, log?: DiscoveryLog)
     },
     log,
   );
+}
+
+const testRequest = authorization
+  .extend({
+    agentId: id,
+    operationId: z.uuid(),
+    connectionId: z.uuid(),
+    protocol: z.enum(['messages', 'responses']),
+    model,
+    effort: z.enum([...effort.options, 'none', 'minimal']).nullable(),
+  })
+  .refine((v) => v.context.privateOwner === null || v.context.privateOwner === v.agentId)
+  .refine((v) =>
+    v.protocol === 'messages'
+      ? v.effort === null || effort.safeParse(v.effort).success
+      : v.effort !== 'max',
+  );
+
+const assistantMessage = z.object({
+  type: z.literal('message'),
+  role: z.literal('assistant'),
+  content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
+});
+
+function hasReply(data: unknown, messages: boolean) {
+  const text = (item: unknown) => {
+    const message = assistantMessage.safeParse(item);
+    return (
+      message.success &&
+      message.data.content.some(
+        (block) => block.type === (messages ? 'text' : 'output_text') && block.text?.trim(),
+      )
+    );
+  };
+  if (messages) return text(data);
+  const response = z
+    .object({ status: z.literal('completed'), output: z.array(z.unknown()) })
+    .safeParse(data);
+  return response.success && response.data.output.some(text);
+}
+
+// Keep the greeting fixed and return only a result code over the private socket.
+export async function testProvider(
+  vault: Vault,
+  raw: unknown,
+  log: (level: 'info' | 'debug' | 'error', fields: Record<string, unknown>) => void,
+) {
+  const input = testRequest.parse(raw);
+  const key = await vault.open(input);
+  const messages = input.protocol === 'messages';
+  const greeting = [{ role: 'user', content: 'Hi' }];
+  const body = {
+    model: input.model,
+    stream: false,
+    ...(messages
+      ? { messages: greeting, max_tokens: 1024 }
+      : { input: greeting, max_output_tokens: 1024, store: false }),
+    ...(input.effort === null
+      ? {}
+      : { [messages ? 'output_config' : 'reasoning']: { effort: input.effort } }),
+  };
+  const signal = AbortSignal.timeout(15000);
+  const { operationId, connectionId, protocol } = input;
+  const start = performance.now();
+  const fields = (providerStatus: number) => ({
+    operationId,
+    connectionId,
+    protocol,
+    providerStatus,
+    durationMs: Math.round(performance.now() - start),
+  });
+  log('info', { operationId, connectionId, protocol, outcome: 'dispatched' });
+  try {
+    const response = await send(
+      input,
+      key,
+      messages ? '/v1/messages' : '/responses',
+      signal,
+      Buffer.from(JSON.stringify(body)),
+      { responseType: 'application/json' },
+    );
+    await readProviderJson(
+      response,
+      key,
+      (data) => {
+        if (!hasReply(data, messages)) throw new ProviderFailure('test-no-reply');
+      },
+      (capture, status) => log('debug', { ...fields(status), ...capture, outcome: 'captured' }),
+      'test',
+    );
+    log('info', { ...fields(response.statusCode ?? 0), outcome: 'replied' });
+    return 'replied';
+  } catch (error) {
+    const failure = error instanceof ProviderFailure ? error : undefined;
+    const reason = signal.aborted
+      ? 'test-timeout'
+      : !failure || failure.message === 'unexpected-provider-response'
+        ? 'test-no-reply'
+        : (failure.category ?? failure.message);
+    log('error', {
+      ...fields(failure?.status ?? 0),
+      ...failure?.diagnostic,
+      reason,
+      outcome: 'failed',
+    });
+    return reason;
+  }
 }

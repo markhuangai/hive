@@ -70,7 +70,8 @@ async fn grants_are_per_identity_and_destination_even_after_rotation() {
         .await;
     }
     edit(&c, profile(rowan, private), 403).await;
-    edit(&c, profile(ben, private), 422).await;
+    // The level needs no metadata. Automation still requires a price.
+    edit(&c, profile(ben, private), 409).await;
     edit(
         &c,
         json!({"kind":"support","connectionId":endpoint,"model":"model-a","levels":["high"]}),
@@ -205,6 +206,49 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
         .unwrap();
     assert!(found["levels"].as_array().unwrap().contains(&json!("high")));
     assert_eq!(sends(), 2);
+    let before = state(&c).await;
+    let test = "/api/providers/test";
+    let probe = json!({"agentId":ben,"connectionId":connection,"keyId":shared,"model":"opc",
+        "effort":"max","expectedRevision":before["revision"]});
+    for (field, value, status) in [
+        ("expectedRevision", json!(0), 409),
+        ("agentId", json!(c.ids["Ada"]), 403),
+        ("keyId", json!(Uuid::new_v4()), 403),
+        ("effort", json!("none"), 422),
+        ("model", json!(".."), 422),
+        ("baseUrl", json!(ready["url"]), 422),
+        ("prompt", json!("different prompt"), 422),
+    ] {
+        let mut denied = probe.clone();
+        denied[field] = value;
+        assert_eq!(c.service.post(test, denied).await.status(), status);
+    }
+    let agent = reqwest::Client::new()
+        .post(c.service.url(test))
+        .header("Origin", &c.service.base)
+        .bearer_auth(&c.tokens["Ben"])
+        .json(&probe)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent.status(), 403);
+    assert_eq!(sends(), 2);
+    std::fs::write(
+        directory.join("script.json"),
+        r#"[{"text":"private response"},{"status":307},{"status":401}]"#,
+    )
+    .unwrap();
+    let result = c.service.post(test, probe.clone()).await;
+    assert_eq!(
+        result.json::<Value>().await.unwrap(),
+        json!({"replied":true})
+    );
+    for code in ["provider-redirect", "provider-authentication"] {
+        let response = c.service.post(test, probe.clone()).await;
+        assert_eq!(response.json::<Value>().await.unwrap()["code"], code);
+    }
+    assert_eq!(sends(), 5);
+    assert_eq!(state(&c).await, before);
     assert_eq!(c.work("Ben").await["now"], json!([]));
     edit(&c,json!({"kind":"price","connectionId":connection,"model":"model-a","rates":{"input":1,"output":2}}),200).await;
     let mut profile = json!({"kind":"binding","harness":"claude","agentId":ben,"connectionId":connection,"keyId":shared,"enabled":true,"maxTurns":2,"seconds":30,"budget":0.1,"model":"model-a","levels":["high"],"effort":"high"});
@@ -240,7 +284,7 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
     edit(&c,json!({"kind":"approve","id":shared,"connectionId":connection,"destinationRevision":revision}),200).await;
     profile["levels"] = json!(["none"]);
     profile["effort"] = json!("none");
-    edit(&c, profile.clone(), 422).await;
+    edit(&c, profile.clone(), 409).await;
     edit(
         &c,
         json!({"kind":"support","connectionId":connection,"model":"model-a","levels":["none"]}),
@@ -263,7 +307,7 @@ async fn discovery_and_binding_require_the_approved_agent_key_and_model() {
     edit(&c, profile, 200).await;
     assert!(state(&c).await["bindings"][0]["reason"].is_null());
     assert_eq!(c.service.post(model, lookup).await.status(), 409);
-    assert_eq!(sends(), 2);
+    assert_eq!(sends(), 5);
 }
 
 async fn denied_agent_settings(c: &Company, edits: [Value; 2], before: &Value) {

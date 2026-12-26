@@ -24,7 +24,7 @@ flowchart LR
   B -->|Submitted revision| G[Direct manager]
 ```
 
-The owner must explicitly select a key, approve its destination and grant access. A binding can request only declared or verified thinking levels. Provider metadata limits the declaration. The default omits the parameter. An ordinary edit applies on the next attempt. Lost access, key rotation and destination changes invalidate further uses of the saved authorization.
+The owner must explicitly select a key, approve its destination and grant access. A binding can request any thinking level defined for the selected provider. Model metadata is advisory because a gateway alias may omit capabilities or report them incorrectly. Provider default leaves the choice to the CLI. The owner can [test the selected settings](../self-hosting.md#test-a-portable-provider) through the host relay before saving. This fixed greeting uses the same authorized destination and key without starting an attempt or granting tool access. An ordinary edit applies on the next attempt. Lost access, key rotation and destination changes invalidate further uses of the saved authorization.
 
 Claude uses the SDK estimate. Chat Completions uses reported token counts and a price pinned at reservation. The same model name can have different prices at two providers. The owner selects a models.dev provider and model for the exact wire ID or supplies an override. Hive fetches the public catalog only on request. A failed refresh leaves saved prices intact. Missing rates block automation. Explicit zero is valid. A final request can exceed the estimate. If usage is unavailable or inconsistent, further inference stops.
 

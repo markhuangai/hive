@@ -46,8 +46,18 @@ const providers = [
     highOnly: false,
     expected: [...common, /^Max$/i],
   },
-  { protocol: 'responses', model: 'gpt-5.4', highOnly: false, expected: common },
-  { protocol: 'messages', model: 'claude-opus-4-7', highOnly: true, expected: [/^High$/i] },
+  {
+    protocol: 'responses',
+    model: 'gpt-5.4',
+    highOnly: false,
+    expected: [/^None$/i, /^Minimal$/i, ...common],
+  },
+  {
+    protocol: 'messages',
+    model: 'claude-opus-4-7',
+    highOnly: true,
+    expected: [...common, /^Max$/i],
+  },
 ] as const;
 
 function combo(page: Page, name: string) {

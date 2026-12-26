@@ -322,9 +322,7 @@ test('discarding stale automation limits restores the saved limit and distinguis
       capabilities: [{ ...capability, source: 'known-model', levels: ['high'] }],
     }),
   );
-  await expect
-    .element(page.getByText('Inferred from the known model ID, not reported by the provider.'))
-    .toBeVisible();
+  await expect.element(page.getByText('Inferred from the model ID · high')).toBeVisible();
   await field('Time limit in seconds').fill('75');
   await view.rerender(
     editor({
@@ -339,7 +337,7 @@ test('discarding stale automation limits restores the saved limit and distinguis
   await button('Discard automation draft').click();
   await expect.element(field('Time limit in seconds')).toHaveValue(90);
   await expect
-    .element(page.getByText('Unknown model support. Use Provider default.'))
+    .element(page.getByText('Thinking levels are unverified for this model.'))
     .toBeVisible();
   expect(save).not.toHaveBeenCalled();
   await button('Turn off automation').click();

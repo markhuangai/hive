@@ -253,7 +253,7 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
             job.harness === 'codex' ? '/responses' : '/v1/messages',
             signal,
             body,
-            req.headers['anthropic-beta']?.toString(),
+            { beta: req.headers['anthropic-beta']?.toString() },
           );
         } catch (error) {
           if (

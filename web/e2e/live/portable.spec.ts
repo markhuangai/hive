@@ -422,7 +422,14 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       await combobox('Model').selectOption(first);
       return combobox('Thinking level').getByRole('option');
     };
-    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'High']);
+    await expect(await chooseAgentModel()).toHaveText([
+      'Provider default',
+      'Low',
+      'Medium',
+      'High',
+      'Extra high',
+      'Max',
+    ]);
     expect(target.calls).toEqual([request]);
 
     target.state.replyIds = [first, middle, last];
@@ -441,7 +448,14 @@ test('portable picker saves only exact checked IDs from a 4096-model preview acr
       verified: true,
       source: 'provider',
     });
-    await expect(await chooseAgentModel()).toHaveText(['Provider default', 'High']);
+    await expect(await chooseAgentModel()).toHaveText([
+      'Provider default',
+      'Low',
+      'Medium',
+      'High',
+      'Extra high',
+      'Max',
+    ]);
     expect(target.calls).toEqual([request, request]);
   } finally {
     await target.close();
@@ -715,4 +729,81 @@ test('registry keeps reusable secrets out of reads and resumes a lost save by ID
   });
   for (const response of [save, receipt, current])
     expect((await response.text()).includes(value)).toBe(false);
+});
+
+test('root manager tests provider levels on an undiscovered alias without changing automation', async ({
+  page,
+  portable,
+}) => {
+  test.setTimeout(50_000);
+  const { service, config, runner } = portable;
+  await service.stop();
+  await writeFile(
+    config,
+    JSON.stringify({
+      portal: { secret: portable.password },
+      providers: ['messages', 'responses'].map((protocol) => ({
+        name: protocol,
+        protocol,
+        api_key: runner.key,
+        base_url: runner.url + '/gateway',
+        allowed_models: ['opc'],
+      })),
+    }),
+  );
+  await service.start();
+  await page.goto(service.url + '/owner/agents');
+  await page.getByRole('link', { name: 'Rowan', exact: true }).click();
+  const combo = (name: string) => page.getByRole('combobox', { name, exact: true });
+  const effort = combo('Thinking level');
+  const testButton = page.getByRole('button', { name: 'Test', exact: true });
+  const unchanged = await unchangedProviderState(page, portable);
+  const calls = [];
+  for (const [protocol, choices] of [
+    ['messages', ['low', 'medium', 'high', 'xhigh', 'max']],
+    ['responses', ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']],
+  ] as const) {
+    await combo('Provider').selectOption({ label: protocol });
+    await expect(effort).toHaveValue('');
+    await combo('Model').selectOption('opc');
+    await expect(effort.locator('option:enabled')).toHaveCount(choices.length + 1);
+    await expect(page.getByText(/may (cost|charge)/i)).toBeVisible();
+    for (const level of ['', ...choices]) {
+      await effort.selectOption(level);
+      await runner.script([{ text: 'Hello' }]);
+      await testButton.click();
+      await expect(page.getByText('Provider replied.')).toBeVisible();
+      calls.push({
+        path: protocol === 'messages' ? '/gateway/v1/messages' : '/gateway/responses',
+        keyMatched: true,
+        model: 'opc',
+        tools: [],
+        effort: level || null,
+        greeting: true,
+        override: Boolean(level),
+      });
+      expect(await runner.calls()).toMatchObject(calls);
+    }
+  }
+  await unchanged();
+  await runner.script([
+    { status: 401 },
+    { status: 422, param: 'reasoning.effort' },
+    { stall: true },
+  ]);
+  await testButton.click();
+  await expect(page.getByText(/rejected the selected key/)).toBeVisible();
+  await testButton.click();
+  await expect(page.getByText(/provider rejected the thinking setting/i)).toBeVisible();
+  await testButton.click();
+  await expect(page.getByText(/provider test timed out/i)).toBeVisible({ timeout: 20_000 });
+  expect(await runner.calls()).toHaveLength(calls.length + 3);
+  await unchanged();
+  const save = page.getByRole('button', { name: 'Save automation' });
+  await save.click();
+  await expect(page.getByRole('button', { name: 'Turn off automation' })).toBeVisible();
+  await service.stop();
+  await service.start();
+  await page.reload();
+  await expect(effort).toHaveValue('xhigh');
 });

@@ -1,8 +1,10 @@
 import { useRef, useState } from 'react';
+import { ThinkingLevel } from '../agents/ThinkingLevel';
 import type { Agent } from '../agents/agent';
 import {
   discoveryTarget,
   discoverPortable,
+  Levels,
   type Catalog,
   type Effort,
   type PortableAuth,
@@ -445,12 +447,7 @@ function Providers({ catalog, save, refresh }: Props) {
               />
             </label>
             <small>Prefer HTTPS. Keep the gateway prefix in the base URL, if required.</small>
-            {/^http:\/\//u.test(form.baseUrl) && (
-              <p className="notice portable-http-warning">
-                HTTP sends API keys, prompts and responses in cleartext. Use HTTPS unless you trust
-                the entire network path.
-              </p>
-            )}
+            <HttpWarning baseUrl={form.baseUrl} />
             <div className="provider-row">
               <label className="field">
                 API key
@@ -607,7 +604,7 @@ function Providers({ catalog, save, refresh }: Props) {
             {!refreshSaved && (
               <small>
                 Save applies only the checked model IDs. You can save without loading models. A
-                later saved refresh verifies the full catalog and thinking levels.
+                later saved refresh checks the full catalog and updates model information.
               </small>
             )}
             <div className="provider-actions">
@@ -785,6 +782,16 @@ function ModelPicker({
     </fieldset>
   );
 }
+function HttpWarning({ baseUrl }: { baseUrl: string }) {
+  if (!/^http:\/\//iu.test(baseUrl)) return null;
+  return (
+    <p className="notice portable-http-warning">
+      HTTP sends API keys, prompts and responses in cleartext. Use HTTPS unless you trust the entire
+      network path.
+    </p>
+  );
+}
+
 function Automation({
   catalog,
   save,
@@ -799,12 +806,13 @@ function Automation({
       id: b?.connectionId ?? '',
       model: b?.model ?? '',
       effort: savedEffort,
+      effortHarness: b?.harness ?? null,
       turns: String(b?.maxTurns ?? 10),
       seconds: String(b?.seconds ?? 300),
     },
     catalog.revision,
   );
-  const { id, model, effort, turns, seconds } = draft.value;
+  const { id, model, turns, seconds } = draft.value;
   const connection = catalog.connections.find((c) => c.id === id && c.enabled);
   const config = connection ? catalog.configured?.find((c) => c.id === id) : undefined;
   const harness =
@@ -815,6 +823,11 @@ function Automation({
         : b && id === b.connectionId
           ? b.harness
           : null;
+  // A saved provider can change protocol without changing its connection ID.
+  const effort =
+    connection && draft.value.effortHarness === harness
+      ? (Levels[connection.provider].find((level) => level === draft.value.effort) ?? null)
+      : null;
   const models =
     config?.eligibleModels ??
     config?.allowedModels.filter((m) => !config.models || config.models.includes(m)) ??
@@ -825,15 +838,13 @@ function Automation({
       c.destinationRevision === connection?.destinationRevision &&
       c.model === model,
   );
-  const levels = support?.levels ?? [];
   const stale = draft.stale;
   return (
     <form
       className="agent-form"
       onSubmit={(e) => {
         e.preventDefault();
-        if (stale || !models.includes(model) || (effort !== null && !levels.includes(effort)))
-          return;
+        if (stale || !models.includes(model)) return;
         void (async () => {
           if (
             await save(
@@ -899,28 +910,23 @@ function Automation({
           </select>
         </label>
       </div>
+      {connection && <HttpWarning baseUrl={connection.baseUrl} />}
+      <ThinkingLevel
+        provider={connection?.provider}
+        selection={{
+          agentId: agent.id,
+          connectionId: id,
+          model,
+          effort,
+          expectedRevision: draft.revision,
+        }}
+        disabled={stale || !models.includes(model) || catalog.paused}
+        onChange={(effort) => {
+          draft.change({ effort, effortHarness: harness });
+        }}
+      />
+      {model && <small>{supportLabel(support)}</small>}
       <div className="provider-row">
-        <label className="field">
-          Thinking level
-          <select
-            value={effort ?? ''}
-            onChange={(e) => {
-              draft.change({ effort: levels.find((l) => l === e.target.value) ?? null });
-            }}
-          >
-            <option value="">Provider default</option>
-            {effort && !levels.includes(effort) && (
-              <option value={effort} disabled>
-                {effort} · Unavailable
-              </option>
-            )}
-            {levels.map((l) => (
-              <option key={l} value={l}>
-                {l === 'xhigh' ? 'Extra high' : l.charAt(0).toUpperCase() + l.slice(1)}
-              </option>
-            ))}
-          </select>
-        </label>
         <label className="field">
           Maximum turns
           <input
@@ -955,7 +961,6 @@ function Automation({
           {b.reason === 'automation-off' ? 'Automation off.' : explainPortable(b.reason)}
         </p>
       )}
-      {model && <small>{supportLabel(support)}</small>}
       {harness && (
         <p className="muted-note">
           {runnerDescription(harness, protocolAvailability, inventoryFailed)}
@@ -972,7 +977,7 @@ function Automation({
             type="button"
             className="btn btn-sm"
             onClick={() => {
-              draft.review();
+              draft.review({ effort, effortHarness: harness });
             }}
           >
             Use latest settings revision
@@ -989,12 +994,7 @@ function Automation({
         </div>
       )}
       <div className="provider-actions">
-        <button
-          className="btn btn-primary"
-          disabled={
-            stale || !models.includes(model) || (effort !== null && !levels.includes(effort))
-          }
-        >
+        <button className="btn btn-primary" disabled={stale || !models.includes(model)}>
           Save automation
         </button>
         {b?.enabled && (
@@ -1013,9 +1013,8 @@ function Automation({
 
 function supportLabel(support: Catalog['capabilities'][number] | undefined) {
   if (support?.source === 'provider' || support?.verified)
-    return 'Thinking levels reported by the provider for this model.';
+    return 'Recorded model support · ' + (support.levels.join(', ') || 'No levels listed');
   if (support?.source === 'known-model')
-    return 'Inferred from the known model ID, not reported by the provider.';
-  if (support?.source === 'unknown-model') return 'Unknown model support. Use Provider default.';
-  return 'Thinking support not verified for this model. Refresh the saved catalog before choosing an explicit level.';
+    return 'Inferred from the model ID · ' + (support.levels.join(', ') || 'No levels listed');
+  return 'Thinking levels are unverified for this model.';
 }

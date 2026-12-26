@@ -3,7 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       source_rc:
-        description: Latest complete candidate (for example v0.1.0-rc.0)
+        description: Latest complete candidate (for example 0.1.1-rc.10, optional v prefix)
+        required: true
+        type: string
+      stable_version:
+        description: Stable version (for example 1.0.0, optional v prefix). Advance at most one major from the latest stable release.
         required: true
         type: string
 

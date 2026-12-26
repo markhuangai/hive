@@ -5,7 +5,14 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { assignment, instanceId, log } from './contract.ts';
 import { checkSocket, json, matches, parse } from './http.ts';
-import { catalogRequest, listModels, lookup, capabilities, ProviderFailure } from './provider.ts';
+import {
+  testProvider,
+  catalogRequest,
+  listModels,
+  lookup,
+  capabilities,
+  ProviderFailure,
+} from './provider.ts';
 import { environmentEnvelope, loadVault, validate } from './vault.ts';
 import { pricing } from './pricing.ts';
 import { providerSession } from './gateway.ts';
@@ -119,6 +126,12 @@ async function listen() {
               operationId: body.context.operationId,
               digest: createHash('sha256').update(body.ciphertext).digest('hex'),
             });
+          }
+          case '/v1/test': {
+            const result = await testProvider(vault, data, (level, fields) => {
+              log(level, 'provider.test', { requestId, ...fields });
+            });
+            return json(res, 200, result);
           }
           case '/v1/models': {
             const input = catalogRequest.parse(data);
