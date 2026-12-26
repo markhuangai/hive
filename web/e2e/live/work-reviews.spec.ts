@@ -1,6 +1,61 @@
 import { test, expect } from './service';
 import { company, ticketResult } from './workflow';
 
+test('Overview renders submitted Markdown in the drawer and full page without loading images', async ({
+  page,
+  live,
+}) => {
+  const c = await company(page, live);
+  const claim = await c.act('Rowan', 'claim', 'NS-1');
+  const url = 'https://example.org/reports/quarterly';
+  const longLine = 'estimate_'.repeat(40);
+  await c.act('Rowan', 'submit', 'NS-1', {
+    expectedAttemptId: claim.executionAttemptId,
+    result: [
+      '**Keep the forecast.** See the [quarterly report](' + url + ').',
+      '# Assumptions',
+      '- **Orders** grew.\n- Costs held steady.',
+      '> Reconcile the `net` figures.',
+      '```text\n' + longLine + '\n```',
+      '![Chart](/report-image.png)',
+    ].join('\n\n'),
+    evidence: [{ kind: 'note', body: '**Original note**' }],
+  });
+  const images: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/report-image.png')) images.push(request.url());
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const review = page.getByRole('region', { name: 'Submissions and review' });
+  const citation = review.getByRole('link', { name: 'quarterly report' });
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.goto(live.url);
+    await page.getByRole('link', { name: /Preview NS-1/ }).click();
+    await page.getByRole('tab', { name: 'Overview' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+    await expect(citation).toHaveAttribute('href', url);
+    await expect(review.locator('strong', { hasText: 'Keep the forecast.' })).toBeVisible();
+    await expect(review.getByText('**Original note**')).toBeVisible();
+    await expect(review.locator('pre code')).toHaveText(longLine);
+    const drawer = page.locator('.drawer-scroll');
+    expect(await drawer.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+
+    await page.getByRole('link', { name: /Full page/ }).click();
+    await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
+    await expect(review.getByRole('heading', { name: 'Assumptions', level: 3 })).toBeVisible();
+    await expect(citation).toHaveAttribute('href', url);
+    await expect(citation).toHaveCSS('text-decoration-line', 'underline');
+    await expect(review.getByRole('listitem').filter({ hasText: /^Orders grew\.$/ })).toBeVisible();
+    await expect(review.locator('blockquote code')).toHaveText('net');
+    await expect(review.locator('img')).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      390,
+    );
+  }
+  expect(images).toEqual([]);
+});
+
 test('review updates in place without a recovery warning or waiting for a ticket refresh', async ({
   page,
   live,

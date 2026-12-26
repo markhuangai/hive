@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Organization } from '../organization/reporting';
+import { TicketMarkdown } from './TicketMarkdown';
 import {
   formatActorName,
   formatReviewStatusLabel,
@@ -210,7 +211,7 @@ export function ReviewControls({
                   </span>
                 )}
               </div>
-              <p className="revision-result">{rev.result}</p>
+              <TicketMarkdown>{rev.result}</TicketMarkdown>
               {rev.evidence.length > 0 && (
                 <div className="ticket-evidence">
                   <h4>Evidence</h4>

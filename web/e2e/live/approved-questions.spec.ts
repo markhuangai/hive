@@ -13,7 +13,8 @@ test('one Finance Question keeps drafts private until manager approval', async (
   });
   await c.act('Avery', 'dispatch', 'NS-1', { assistanceRequestId: q.assistanceRequestId });
   await c.handoff('Maya', 'Ben', 'FIN-1');
-  for (const [index, result] of ['Private draft', 'Total 17'].entries()) {
+  const answer = '**Total 17**';
+  for (const [index, result] of ['Private draft', answer].entries()) {
     const b = await c.act('Ben', 'claim', 'FIN-1');
     const r = await c.act('Ben', 'submit', 'FIN-1', {
       expectedAttemptId: b.executionAttemptId,
@@ -47,9 +48,13 @@ test('one Finance Question keeps drafts private until manager approval', async (
   }
   await page.goto(live.url + '/owner/tickets/NS-1');
   await page.reload();
+  const delivered = page.getByRole('region', { name: 'Delivered answers' });
+  await expect(delivered.locator('strong')).toHaveText(['Total 17']);
   await expect(page.getByText('Total 17', { exact: true })).toHaveCount(1);
   await expect(page.locator('body')).not.toContainText('Private worksheet');
   await expect(page.getByTestId('ticket-state')).toHaveText('To Do');
+  await page.getByRole('tab', { name: 'Conversation' }).click();
+  await expect(page.getByText(answer, { exact: true })).toBeVisible();
 });
 
 test('two independent waits release in order and only the approved answer resumes the oldest assignment', async ({
