@@ -308,6 +308,15 @@ async fn automation(
     who: &str,
     steps: Value,
 ) -> (Automation, sqlx::SqlitePool, std::path::PathBuf) {
+    automation_for(c, &[who], 1, steps).await
+}
+
+async fn automation_for(
+    c: &mut Company,
+    names: &[&str],
+    capacity: u16,
+    steps: Value,
+) -> (Automation, sqlx::SqlitePool, std::path::PathBuf) {
     let mut runner = Runner::start();
     let ready = runner.read();
     let dir = std::path::PathBuf::from(ready["env"]["HIVE_SOCKET_DIR"].as_str().unwrap());
@@ -325,16 +334,22 @@ async fn automation(
     assert_eq!(initial["runnerAvailable"], true);
     let key = Uuid::new_v4();
     let connection = Uuid::new_v4();
-    let agent = &c.ids[who];
     for change in [
         runner.envelope(&initial, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":"openai","protocol":"responses","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
-        json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
         json!({"kind":"price","connectionId":connection,"model":"gpt-5.4","rates":{"input":1,"output":2}}),
-        json!({"kind":"binding","harness":"codex","agentId":agent,"connectionId":connection,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
     ] {
         edit(c, change, 200).await;
+    }
+    for who in names {
+        let agent = &c.ids[who];
+        for change in [
+            json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
+            json!({"kind":"binding","harness":"codex","agentId":agent,"connectionId":connection,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
+        ] {
+            edit(c, change, 200).await;
+        }
     }
     let registration = c
         .service
@@ -347,14 +362,16 @@ async fn automation(
         .await
         .unwrap();
     let codex=std::fs::canonicalize("../runners/claude/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex").unwrap();
-    let worker = native::Worker::start(
-        root.path(),
-        registration["token"].as_str().unwrap(),
-        "codex",
-        &codex,
-    );
+    let credential = registration["token"].as_str().unwrap();
+    let worker = if capacity == 1 {
+        native::Worker::start(root.path(), credential, "codex", &codex)
+    } else {
+        native::Worker::with_capacity(root.path(), credential, "codex", &codex, capacity)
+    };
     let runner_id = registration["id"].as_str().unwrap().to_owned();
-    runtime_authority::approve(c, &runner_id, agent, "codex").await;
+    for who in names {
+        runtime_authority::approve(c, &runner_id, &c.ids[who], "codex").await;
+    }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -372,6 +389,202 @@ async fn automation(
         pool,
         dir,
     )
+}
+
+#[tokio::test]
+async fn automatic_children_share_five_slots_and_resume_the_parent_only_after_review() {
+    let mut c = Company::new().await;
+    let agents = ["Ben", "Bea", "Jia", "Sam", "Ari", "Kim", "Maya"];
+    for &name in &agents[2..6] {
+        let id = format!("agent-{}", Uuid::new_v4());
+        c.service
+            .post(
+                "/api/organization",
+                json!({
+                    "expectedRevision":c.revision,
+                    "change":{"kind":"sme","managerId":c.ids["Maya"],"agentId":id,
+                        "name":name,"role":"","responsibilities":"Forecasts"}
+                }),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+        c.ids.insert(name, id);
+        c.revision += 1;
+    }
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let briefs: Vec<_> = agents[..6].iter().map(|who| json!({
+        "recipientId":c.ids[who],"title":format!("{who} forecast"),"outcome":"Price one item","criteria":"Cite the order"
+    })).collect();
+    let submit = |result: &str| {
+        json!({"tool":"ticket_submit","input":{
+            "operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId",
+            "result":result,"evidence":[{"kind":"note","body":"Checked costs"}]
+        }})
+    };
+    let mut synthesize = submit("$approvedResults");
+    synthesize["input"]["evidence"][0]["body"] = json!("$approvedSources");
+    let mut steps = json!({"NS-1":[
+        {"tool":"ticket_children","input":{"operationId":"$operationId","ticketKey":"$ticketKey",
+            "expectedAttemptId":"$claimId","expectedRevision":"$orgRevision",
+            "expectedActivityCount":"$activityCount","expectedMessageCount":"$messageCount","children":briefs}},
+        synthesize
+    ]});
+    for n in 1..=6 {
+        let mut step = submit(&format!("Estimate {n}"));
+        step["input"]["evidence"][0]["body"] = json!(format!("Order {n}"));
+        step["hold"] = if n == 6 { json!("last") } else { json!(true) };
+        steps[format!("FIN-{n}")] = json!([step, {"tool":"ticket_review_decide","input":{
+            "operationId":"$operationId","ticketKey":"$ticketKey","expectedReviewAttemptId":"$claimId",
+            "expectedRevisionId":"$revisionId","expectedRevisionNumber":"$revisionNumber","decision":"approve"
+        }}]);
+    }
+    let (_runner, pool, dir) = automation_for(&mut c, &agents, 5, steps).await;
+    let requests = || {
+        std::fs::read_to_string(dir.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    timeout(Duration::from_secs(25), async {
+        while requests() < 6 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("planning and five concurrent native provider requests");
+    let running = sqlx::query_scalar::<_, String>(
+        "SELECT ticket_key FROM runtime_attempts WHERE status='running' ORDER BY ticket_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(running, ["FIN-1", "FIN-2", "FIN-3", "FIN-4", "FIN-5"]);
+    assert_eq!(
+        c.get("Owner", "FIN-6").await["ticket"]["state"]["status"],
+        "todo"
+    );
+    assert_eq!(c.work("Maya").await["active"], 0);
+    std::fs::write(dir.join("release"), "").unwrap();
+    timeout(Duration::from_secs(25), async {
+        while requests() < 8 || !sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE tool='ticket_review_decide' AND status='completed')"
+        ).fetch_one(&pool).await.unwrap() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("the manager reviews a completed child while the sixth is active");
+    assert_eq!(
+        c.get("Owner", "FIN-6").await["ticket"]["state"]["status"],
+        "in-progress"
+    );
+    assert_eq!(
+        c.get("Owner", "NS-1").await["ticket"]["state"]["status"],
+        "waiting"
+    );
+    std::fs::write(dir.join("release-last"), "").unwrap();
+    timeout(Duration::from_secs(45), async {
+        while c.work("Rowan").await["next"]["key"] != "NS-1" {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the synthesized parent reaches its supervisor");
+    let parent = c.get("Rowan", "NS-1").await;
+    assert_eq!(
+        parent["revisions"][0]["result"],
+        "Estimate 1, Estimate 2, Estimate 3, Estimate 4, Estimate 5, Estimate 6"
+    );
+    assert_eq!(
+        parent["revisions"][0]["evidence"][0]["body"],
+        "Order 1, Order 2, Order 3, Order 4, Order 5, Order 6"
+    );
+    let attempts = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT action_kind, count(*), count(DISTINCT claim_id) FROM runtime_attempts
+         WHERE agent_id=? GROUP BY action_kind ORDER BY action_kind",
+    )
+    .bind(&c.ids["Maya"])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [("assignment".into(), 2, 2), ("review".into(), 6, 6)]
+    );
+    assert_eq!(requests(), 14);
+}
+
+#[tokio::test]
+async fn large_approved_evidence_does_not_block_native_synthesis() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let claim = c.claim("Maya", "NS-1").await;
+    let briefs: Vec<_> = (1..=5).map(|n| json!({
+        "recipientId":c.ids["Ben"],"title":format!("Item {n}"),"outcome":"Price it","criteria":"Cite the orders"
+    })).collect();
+    let group = c
+        .act(
+            "Maya",
+            "NS-1",
+            "children",
+            json!({
+                "expectedRevision":c.revision,"expectedAttemptId":claim["executionAttemptId"],
+                "expectedActivityCount":claim["ticket"]["activityCount"],
+                "expectedMessageCount":claim["ticket"]["messageCount"],"children":briefs
+            }),
+        )
+        .await;
+    // Each real MCP submission fits the transport limit. Together just the
+    // five evidence arrays exceed the 12 MiB native launch limit.
+    let evidence =
+        vec![json!({"kind":"note","body":format!("Order receipt {}", "x".repeat(8178))}); 320];
+    for key in group["createdChildKeys"].as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        let claim = c.claim("Ben", key).await;
+        let rev = c.mcp("Ben","ticket_submit",json!({
+            "operationId":Uuid::new_v4(),"ticketKey":key,"expectedAttemptId":claim["executionAttemptId"],
+            "result":format!("Estimate {key}"),"evidence":evidence
+        })).await;
+        let mut target = json!({"expectedRevisionId":rev["revisionId"],"expectedRevisionNumber":1});
+        let review = c.act("Maya", key, "review_start", target.clone()).await;
+        target["expectedReviewAttemptId"] = review["executionAttemptId"].clone();
+        target["decision"] = json!("approve");
+        c.act("Maya", key, "review_decide", target).await;
+    }
+    let page = c
+        .try_mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"NS-1","historyPage":0}),
+        )
+        .await
+        .expect("the first page must fit the MCP transport before native pickup");
+    assert_eq!(page["ticket"]["state"]["status"], "todo");
+    let bytes = page.to_string().len();
+    assert!(
+        bytes < 12 * 1024 * 1024,
+        "first page alone uses {bytes} bytes"
+    );
+    let steps = json!([
+        {"tool":"ticket_read","input":{"ticketKey":"$ticketKey","evidenceCursor":"$approvedCursor"}},
+        {"tool":"ticket_submit","expectedToolOutput":"Order receipt x","input":{
+            "operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId",
+            "result":"$approvedResults","evidence":[{"kind":"note","body":"Read FIN-1 evidence"}]
+        }}
+    ]);
+    let (_runner, _, _) = automation(&mut c, "Maya", steps).await;
+    assert_eq!(settled(&c).await["status"], "completed");
+    let parent = c.get("Rowan", "NS-1").await;
+    assert_eq!(parent["ticket"]["state"]["status"], "in-review");
+    assert_eq!(
+        parent["revisions"][0]["result"],
+        "Estimate FIN-1, Estimate FIN-2, Estimate FIN-3, Estimate FIN-4, Estimate FIN-5"
+    );
+    assert_eq!(
+        parent["revisions"][0]["evidence"][0]["body"],
+        "Read FIN-1 evidence"
+    );
 }
 
 async fn settled(c: &Company) -> Value {
@@ -638,11 +851,8 @@ async fn clarification_route_does_not_direct_a_former_report_or_continue_after_a
     );
 }
 
-#[tokio::test]
-async fn clarification_route_respects_manual_selection() {
-    let mut c = finance_question().await;
-    escalate_route(&c).await;
-    let agent = &c.ids["Rowan"];
+async fn set_manual(c: &Company, who: &str) {
+    let agent = &c.ids[who];
     let edit = json!({"operationId":Uuid::new_v4(),"mode":"manual","expectedRevision":0});
     c.service
         .client
@@ -655,7 +865,13 @@ async fn clarification_route_respects_manual_selection() {
         .unwrap()
         .error_for_status()
         .unwrap();
+}
+
+async fn start_manual(c: &Company, who: &str, key: &str) {
+    let agent = &c.ids[who];
     let work = c.get("Owner", &format!("work/{agent}")).await;
+    assert!(work["next"].is_null());
+    assert_eq!(work["manual"][0]["key"], key);
     let selected = &work["manual"][0];
     let mut start = selected["start"].clone();
     start
@@ -665,7 +881,79 @@ async fn clarification_route_respects_manual_selection() {
     start["agentId"] = json!(agent);
     start["actionId"] = selected["actionId"].clone();
     start["actionKind"] = selected["actionKind"].clone();
-    c.act("Owner", "FIN-1", "start", start).await;
+    c.act("Owner", key, "start", start).await;
+}
+
+#[tokio::test]
+async fn failed_and_manual_children_need_individual_recovery_and_approval() {
+    let mut c = Company::new().await;
+    set_manual(&c, "Bea").await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let claim = c.claim("Maya", "NS-1").await;
+    c.act("Maya", "NS-1", "children", json!({
+        "expectedAttemptId":claim["executionAttemptId"],"expectedRevision":c.revision,
+        "expectedActivityCount":claim["ticket"]["activityCount"],"expectedMessageCount":claim["ticket"]["messageCount"],
+        "children":[{"recipientId":c.ids["Ben"],"title":"Costs","outcome":"Publish costs","criteria":"Show unit costs","requiredFiles":["cost.txt"]},
+            {"recipientId":c.ids["Bea"],"title":"Units","outcome":"Count units","criteria":"Reconcile orders"}]
+    })).await;
+    let steps = json!([
+        {"tool":"exec_command","input":{"cmd":"printf 42 > cost.txt"}},
+        {"tool":"attachment_publish","input":{"operationId":"$operationId","path":"cost.txt"}},
+        {"text":"Stopped before submitting."}
+    ]);
+    let (_runner, _, _) = automation(&mut c, "Ben", steps).await;
+    let failed = settled(&c).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["reason"], "no-submission");
+    assert_eq!(c.work("Maya").await["waiting"][0]["blockerCount"], 2);
+    c.call("Bea", "/claim", json!({"ticketKey":"FIN-2"}), 409)
+        .await;
+    start_manual(&c, "Bea", "FIN-2").await;
+    let bea = c.claim("Bea", "FIN-2").await;
+    let file = c.get("Owner", "FIN-1/attachments").await["attachments"][0].clone();
+    assert_eq!(file["name"], "cost.txt");
+    let path = format!("/FIN-1/attachments/{}", file["id"].as_str().unwrap());
+    assert_eq!(c.send("Bea", &path, Value::Null).await.status(), 403);
+    let ben = c.get("Ben", "FIN-1").await;
+    let mut input = json!({"expectedAttemptId":ben["ticket"]["state"]["executionAttemptId"],
+        "result":"Verified 42","evidence":[{"kind":"note","body":"Reconciled"}]});
+    assert_eq!(
+        c.call("Ben", "/FIN-1/submit", input.clone(), 409).await["code"],
+        "attachment-unconfirmed"
+    );
+    input["attachmentIds"] = json!([file["id"]]);
+    let units = json!({"expectedAttemptId":bea["executionAttemptId"],"result":"Six",
+        "evidence":[{"kind":"note","body":"Counted"}]});
+    for (who, key, submission, remaining) in
+        [("Bea", "FIN-2", units, 2), ("Ben", "FIN-1", input, 1)]
+    {
+        let rev = c.act(who, key, "submit", submission).await;
+        assert_eq!(
+            c.work("Maya").await["waiting"][0]["blockerCount"],
+            remaining
+        );
+        let mut decision =
+            json!({"expectedRevisionId":rev["revisionId"],"expectedRevisionNumber":1});
+        let review = c.act("Maya", key, "review_start", decision.clone()).await;
+        decision["expectedReviewAttemptId"] = review["executionAttemptId"].clone();
+        decision["decision"] = json!("approve");
+        c.act("Maya", key, "review_decide", decision).await;
+    }
+    let synthesis = c.claim("Maya", "NS-1").await;
+    let receipt = &synthesis["children"][0]["approvedWork"]["attachments"][0];
+    for field in ["id", "name", "size", "digest"] {
+        assert_eq!(receipt[field], file[field]);
+    }
+    assert_eq!(c.send("Maya", &path, Value::Null).await.status(), 403);
+}
+
+#[tokio::test]
+async fn clarification_route_respects_manual_selection() {
+    let mut c = finance_question().await;
+    escalate_route(&c).await;
+    set_manual(&c, "Rowan").await;
+    start_manual(&c, "Rowan", "FIN-1").await;
     let (_runner, _, dir) = automation(&mut c, "Rowan", json!([{}])).await;
     let result = settled(&c).await;
     assert_eq!(result["reason"], "no-submission");

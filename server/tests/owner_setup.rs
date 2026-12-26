@@ -82,7 +82,7 @@ async fn owner_tools_are_discoverable_without_a_cookie() {
         assert!(names.contains(&name), "missing {name}");
     }
     assert!(!names.contains(&"agent_credential_mint"));
-    assert_eq!(names.len(), 49);
+    assert_eq!(names.len(), 50);
     let setup = client
         .call_tool(call(
             "company_setup",
@@ -1222,7 +1222,7 @@ async fn schema_fourteen_grants_acquire_setup_without_reconnection() {
         .await;
     for credential in [&bearer, &access] {
         let client = connect(&service, credential).await;
-        assert_eq!(client.list_all_tools().await.unwrap().len(), 49);
+        assert_eq!(client.list_all_tools().await.unwrap().len(), 50);
         assert_eq!(
             invoke(&client, "mcp_catalog", json!({})).await["items"],
             json!([])

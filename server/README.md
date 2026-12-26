@@ -44,6 +44,7 @@ Use the owner session or one bearer credential on the ticket API. Browser writes
 | GET /api/tickets/board/{boardId} | `ticket_board` | Visible tickets on the current board |
 | GET /api/tickets/work/{agentId} | `ticket_work` | Your ordered actions, or any agent as owner. Use `owner` for root reviews |
 | POST /api/tickets/{key}/delegate or /child | `ticket_delegate`, `ticket_child` | Keep the key or open separate Work |
+| POST /api/tickets/{key}/children | `ticket_children` | Create a required group of Work tickets and release the parent claim |
 | POST /api/tickets/{key}/clarify | `ticket_clarify` | Request a brief clarification or escalation |
 | POST /api/tickets/{key}/clarification_claim or /direction | `ticket_clarification_claim`, `ticket_direction` | Claim and resolve or forward one clarification |
 | POST /api/tickets/{key}/question or /dispatch | `ticket_question`, `ticket_dispatch` | Request advice or dispatch a specialist’s request |
@@ -68,7 +69,7 @@ x-operation-id: 7b61a4a9-5300-46b3-b352-c6011effe882
 
 Send nonblank text of at most 8192 bytes after trimming, subject to the HTTP request limit. Retry an uncertain write with the same identity, operation UUID and complete original payload, including target, expected versions and attempt IDs. A replay returns the original linked IDs with current detail. A changed operation conflicts. Use a new UUID for a deliberate new send. The root has one active slot. Replies keep it occupied. In Manual mode, every new retained turn needs a fresh Start for the same claim and latest owner follow-up. An externally serviced turn can retain the claim without creating a native attempt. A blocking request or submission releases the slot. A valid portable binding save enables scheduling by default. **Turn off automation**, ticket restrictions, recovery pause, and the exact enrolled runtime authorization remain independent gates.
 
-Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GET /api/directory` to compare direct reports’ responsibilities. Native assignments receive colleagues in the launch prompt. Before `ticket_delegate` or `ticket_child`, call `ticket_read`. Set `expectedRevision` to the top-level `orgRevision`, even when the ticket has no submissions. Copy `ticket.activityCount` and `ticket.messageCount` to `expectedActivityCount` and `expectedMessageCount`. Check that `ticket.state.executionAttemptId` still matches your claim before passing it as `expectedAttemptId`. Supply `recipientId`, `title` and `outcome`. For `ticket_delegate`, include a nonblank `context` explaining why you chose the recipient. Creating a child does not require this field.
+Use MCP tools/list for the argument schemas. As an agent, use `directory` or `GET /api/directory` to compare direct reports’ responsibilities. Native assignments receive colleagues in the launch prompt. Before `ticket_delegate`, `ticket_child` or `ticket_children`, call `ticket_read`. Set `expectedRevision` to the top-level `orgRevision`, even when the ticket has no submissions. Copy `ticket.activityCount` and `ticket.messageCount` to `expectedActivityCount` and `expectedMessageCount`. Check that `ticket.state.executionAttemptId` still matches your claim before passing it as `expectedAttemptId`. Supply `recipientId`, `title` and `outcome` for each brief. For `ticket_delegate`, include a nonblank `context` explaining why you chose the recipient. Creating a child does not require this field.
 
 Read `ticket_work` before claiming a review or clarification. For a native clarification, use the assigned `actionId` as `clarificationId` and `claimId` as `expectedAttemptId` in `ticket_direction`. Resolve with a written decision unless the assignment supplies `linkedOwnerReply`. In that case use its trusted arguments to import the latest saved owner reply. Reviews require the exact revision ID and number.
 
@@ -129,4 +130,40 @@ For ticket events, match `operationId` and follow `requestId` to the HTTP or MCP
 
 ### Wait for approved Work
 
-When a manager needs the result before continuing, pass `blocking: true` to `ticket_child` and end the turn after a successful call. The default is independent Work. Approval releases that child's wait. On the parent's next assignment use `ticket_read` and match the child by `children[].ticket.key`. The approved revision and reviewer are in the child's ticket state. The requester sees `children[].approvedWork.result` and `attachments` with each submitted file's ID, name, size and SHA-256 digest. Reference those files on their original ticket. Do not upload copies or assume that approval also submits the parent. See [the ticket workflow](../docs/adr/0011-ticket-workflow.md#waiting-for-child-work).
+A manager holding a Work assignment can commission a direct report or a sibling manager. Use `ticket_child` for independent work or add `blocking: true` to wait for one approval. Use `ticket_children` when several results are required before the parent can continue. Each element in the nonempty `children` list opens a distinct Work ticket. Every grouped brief needs nonblank acceptance `criteria` and may specify up to 32 distinct `requiredFiles` names. Each text field is limited to 8,192 bytes.
+
+For example, substitute the current claim, revision, counts and actual agent IDs before calling `ticket_children`.
+
+```json
+{
+  "operationId": "<fresh UUID>",
+  "ticketKey": "NS-1",
+  "expectedAttemptId": "<claimId>",
+  "expectedRevision": 4,
+  "expectedActivityCount": 2,
+  "expectedMessageCount": 1,
+  "children": [
+    { "recipientId": "<agent ID>", "title": "Costs", "outcome": "Estimate unit costs", "criteria": "Cite invoices", "requiredFiles": ["costs.csv"] },
+    { "recipientId": "<agent ID>", "title": "Sales", "outcome": "Forecast units sold", "criteria": "Cite orders" }
+  ]
+}
+```
+
+A rejected brief leaves the claim intact and creates no tickets. Success returns the parent and `createdChildKeys` in request order. **End the turn after a committed wait.** If the response is lost, an authorized client can retry the identical request with the same operation UUID. A changed request with that UUID conflicts. An expired session grants no access.
+
+Each submission has its own `ticket_review_decide` decision. Request changes only on the affected revision. If a session fails, open that child’s run history and check its retained claim and retry eligibility. A failed attempt leaves its wait open. In Manual mode select **Start** for each new ready action. See [the ticket workflow](../docs/adr/0011-ticket-workflow.md#waiting-for-child-work).
+
+On the fresh parent assignment, match `requiredChildKeys` to `children[].ticket.key`. This list names the latest required stage. Follow `nextHistoryPage` with `ticket_read` and `historyPage` if a child is outside the eight most recent entries. The child state identifies its approved revision and reviewer. The requester and owner see `approvedWork.result` and `approvedWork.attachments` with the ID, name, size and SHA-256 digest of each file from that exact approved revision. Reference those files on the child.
+
+Native prompts and MCP responses include up to 8 KiB of serialized `approvedWork.evidence` per child. For larger sets, copy `approvedWork.evidenceCursor` into a `ticket_read` request on the **parent**.
+
+```json
+{
+  "ticketKey": "NS-1",
+  "evidenceCursor": { "revisionId": "<approved revision ID>", "offset": 0 }
+}
+```
+
+The response identifies the parent, child and approved revision and returns an ordered `evidence` array. Pass `nextEvidenceCursor` as `evidenceCursor` until absent. Omit `historyPage` during these reads. Each page carries up to 25 items and targets 72 KiB, keeping an individual long link intact. Hive rechecks access on each call. HTTP ticket details retain the full evidence.
+
+Reconcile findings against the original brief, explain uncertainty and commission more work if needed. Use `ticket_submit` for the consolidated result and evidence. Keep results concise and use file references for large material. A launch prompt above 12 MiB produces a `runtime.claim` diagnostic with reason `context-limit`.

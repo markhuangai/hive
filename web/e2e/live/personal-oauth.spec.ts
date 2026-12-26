@@ -130,7 +130,7 @@ test('personal Codex discovers owner OAuth on the portal-key server', async ({ r
       .parse(fixtureMcpReply(list.status(), list.headers()['content-type'], await list.body(), 2))
       .result.tools.map((t) => t.name);
     expect(tools).toContain('tool_policy_write');
-    expect(tools).toHaveLength(49);
+    expect(tools).toHaveLength(50);
     expect(tools).not.toContain('agent_credential_mint');
     expect(tools).toContain('mcp_catalog');
     const inventory = await request.post(hive.url + '/mcp', {

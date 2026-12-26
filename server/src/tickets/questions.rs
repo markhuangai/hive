@@ -116,7 +116,7 @@ impl Context<'_> {
             "operationId":self.op.id
         });
         if i.blocking {
-            self.block(&row, &request, "question", ms).await?;
+            self.block(&row, &[&request], "question", ms).await?;
             metadata["blockerId"] = json!(self.f.blocker);
         }
         sqlx::query(
@@ -213,7 +213,7 @@ impl Context<'_> {
         ))
     }
     async fn send_question(&mut self, req: Request, ms: i64) -> Result<String> {
-        let (key, _) = self
+        let board::Opened { key, .. } = self
             .open(
                 board::NewTicket {
                     assignee: &req.receiver,

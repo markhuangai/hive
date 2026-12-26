@@ -42,16 +42,41 @@ Before ranking in either scheduler branch or HTTP/MCP pickup, exclude unselected
 
 ## Waiting for child Work
 
-A manager can choose `blocking: true` when creating child Work. The requester then gives up its slot and waits for approval of that child. This avoids polling and allows the requester to handle a review or escalation while it waits. Independent children remain the default. A request for changes keeps the wait open. Approval and release of the matching wait share a transaction, including the normal check for any remaining blockers. The parent gets a fresh claim under its own start mode. It still needs its own submission and review.
+A manager can use [one request for several required children](../../server/README.md#wait-for-approved-work). Require acceptance criteria on each grouped brief. Validate every brief against the same active Work claim and organization snapshot. Commit all children, one named wait per child, one parent pause and the ordered receipt together. Repeating a single blocking handoff would lose the claim on the first call. Separate registration could leave the parent waiting on an incomplete list.
+
+**Before**, one required child released the manager’s slot. Independent children let the parent continue.
 
 ```mermaid
 flowchart LR
-  A[Manager commissions Work] -->|Independent| B[Parent continues]
-  A -->|Blocking| C[Parent waits]
-  C --> D[Child review]
-  D -->|Changes| E[Child revised]
-  E --> D
-  D -->|Approval clears last wait| F[Parent ready with approved result]
+  A[Manager] -->|Independent child| B[Parent continues]
+  A -->|One blocking child| C[Parent waits]
+  C --> D[Review child] -->|Approve| E[Parent ready]
 ```
 
-The requester and owner can see the approved Work result and the metadata of files on that exact submission through the parent. The files stay on the child. Scoped agents do not gain access to another ticket's tools, file contents or private Question drafts. Schema 12 extends the wait ledger, preserving existing IDs and ordering.
+**After**, both choices remain available. A group can exceed runner capacity. The existing queue applies ready time, Scale, start mode, authorization and free slots to work and reviews. A waiting parent uses no running session. The manager can take other assignments, answer clarifications or handle escalations. A child manager can open its own group.
+
+```mermaid
+flowchart TD
+  A[Manager creates required children] --> W[Parent waits]
+  A --> Q[Queue eligible work]
+  Q --> B[Specialist A]
+  Q --> C[Specialist B]
+  B --> R[Direct manager reviews each revision]
+  C --> R
+  R -->|Changes| X[Return only that ticket to its assignee]
+  X --> Q
+  R -->|Approve| D[Clear that named wait]
+  D --> G{Any blockers left?}
+  G -->|Yes| W
+  G -->|No| S[Fresh parent claim at original priority]
+  S --> T[Reconcile results and submit]
+  T --> U[Supervisor review]
+```
+
+A failure or change request leaves the wait open. Existing approvals survive corrections. The last approval and release share one writer transaction, so concurrent decisions cannot resume the parent twice. Resumption follows the parent's start mode. The parent needs its own submission and review.
+
+Ticket Detail groups the latest required work by the requesting actor and operation UUID recorded in the parent history. This preserves progress across restarts, distinguishes earlier stages even at identical timestamps and excludes independent tickets. The existing wait ledger controls eligibility. No additional group table or polling job is needed.
+
+The requester and owner can see the approved Work result, its supporting notes and links, and the file metadata from that exact submission through the parent. This lets the fresh manager session reconcile sources while its tools remain scoped to the parent. The files stay on the child. Scoped agents do not gain access to another ticket's tools, file contents or private Question drafts. Schema 12 extends the wait ledger, preserving existing IDs and ordering.
+
+Several valid submissions can exceed the native launch limit together. Counting eight children per history page alone cannot prevent this. Native prompts and MCP replies keep the result and file references, with a [parent-scoped evidence cursor](../../server/README.md#wait-for-approved-work) for large sets of notes and links. Each read matches the revision against the caller's current view of the parent before history paging. A cursor grants no additional access.

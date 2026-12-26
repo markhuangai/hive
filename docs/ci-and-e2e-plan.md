@@ -102,7 +102,7 @@ Maintain the coverage inventory in the [live UI journey map](live-parity.md). Ma
 
 ## 4. Complete MCP end-to-end coverage
 
-Exercise the 41 [relay owner tools](../server/tests/owner_access.rs) and all 49 [portable owner tools](../server/tests/owner_setup.rs) through authorized identities, plus the supported execution-scoped tools. Check the [MCP implementation](../server/src/mcp.rs) and [worker attachment operations](../runners/claude/src/local-tool.ts) when mapping cases.
+Exercise the 42 [relay owner tools](../server/tests/owner_access.rs) and all 50 [portable owner tools](../server/tests/owner_setup.rs) through authorized identities, plus the supported execution-scoped tools. Check the [MCP implementation](../server/src/mcp.rs) and [worker attachment operations](../runners/claude/src/local-tool.ts) when mapping cases.
 
 | Area | MCP tools |
 | --- | --- |
@@ -118,7 +118,7 @@ Exercise the 41 [relay owner tools](../server/tests/owner_access.rs) and all 49 
 | Automation | `agent_start_mode_read`, `agent_start_mode_write`, `ticket_start` |
 | Discovery | `ticket_list`, `ticket_read`, `ticket_board`, `ticket_work` |
 | Ticket operations | `ticket_create`, `ticket_claim`, `ticket_message_append`, `ticket_progress` |
-| Delegation | `ticket_delegate`, `ticket_child` |
+| Delegation | `ticket_delegate`, `ticket_child`, `ticket_children` |
 | Questions | `ticket_question`, `ticket_dispatch` |
 | Clarifications | `ticket_clarify`, `ticket_clarification_claim`, `ticket_direction`, `ticket_clarification_answer` |
 | Reviews | `ticket_submit`, `ticket_review_start`, `ticket_review_decide` |
