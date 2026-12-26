@@ -31,8 +31,7 @@ const schedule = z.object({
   id: z.uuid(),
   turn: z.int(),
   version: z.int(),
-  // Hive may have newer time-zone data than this browser.
-  details: ScheduleDetailsSchema.extend({ zone: z.string().min(1) }),
+  details: ScheduleDetailsSchema,
   state: z.enum(['pending', 'active', 'paused', 'finished', 'cancelled']),
   due: z.int().nullable(),
   runCount: z.int().nonnegative().optional(),
@@ -81,7 +80,7 @@ const snapshot = z.object({
 type Snapshot = z.infer<typeof snapshot>;
 type Schedule = z.infer<typeof schedule>;
 type Ticket = z.infer<typeof ticket>;
-type Save = (input: Action) => Promise<boolean>;
+type Save = (input: Action) => Promise<void>;
 type Props = {
   ownerId: string;
   page: 'chat' | 'schedules' | 'settings';
@@ -332,6 +331,9 @@ function RunHistory({
 function SchedulePanel({
   item,
   save,
+  busy,
+  editing,
+  edit,
   teams,
   runs,
   failure,
@@ -339,6 +341,9 @@ function SchedulePanel({
 }: {
   item: Schedule;
   save: Save;
+  busy: boolean;
+  editing: Schedule | null;
+  edit: (schedule: Schedule | null) => void;
   teams: ScheduleTeam[];
   runs: Snapshot['runs'];
   failure: React.ReactNode;
@@ -346,7 +351,6 @@ function SchedulePanel({
 }) {
   const [choice, select] = useState<{ version: number; value: Delivery }>();
   const delivery = choice?.version === item.version ? choice.value : item.details.delivery;
-  const [editing, edit] = useState<Schedule | null>(null);
   const { id, state, version, details } = item;
   const target = { kind: 'schedule', id, version } as const;
   const pending = state === 'pending';
@@ -391,6 +395,7 @@ function SchedulePanel({
         {editable && (
           <button
             className="btn-quiet"
+            disabled={busy}
             onClick={() => {
               edit({ ...item, details: { ...details, delivery } });
             }}
@@ -420,6 +425,7 @@ function SchedulePanel({
           {failure}
           <ScheduleEditor
             initial={editing.details}
+            busy={busy}
             teams={teams}
             fetchDates={fetchDates}
             onCancel={() => {
@@ -431,8 +437,6 @@ function SchedulePanel({
                 version: editing.version,
                 action: 'edit',
                 details: changes,
-              }).then((ok) => {
-                if (ok) edit(null);
               })
             }
           />
@@ -453,23 +457,38 @@ function Approval({
 }) {
   const [detail, setDetail] = useState<TicketDetail | null>(null);
   const [failed, fail] = useState(false);
+  const retry = useRef<(() => void) | null>(null);
   const review = useReview(organization.companyId, item.key, (saved) => {
     if (saved) setDetail(saved);
     refresh();
   });
   useEffect(() => {
     let current = true;
-    void readTicket(item.key)
-      .then((value) => {
-        if (current) setDetail(value);
-      })
-      .catch(() => {
-        if (current) fail(true);
-      });
+    function load() {
+      retry.current = null;
+      void readTicket(item.key)
+        .then((value) => {
+          if (!current) return;
+          setDetail(value);
+          fail(false);
+        })
+        .catch(() => {
+          if (!current) return;
+          fail(true);
+          retry.current = load;
+        });
+    }
+    load();
     return () => {
       current = false;
+      retry.current = null;
     };
   }, [item.key, item.reviewAttemptId]);
+  // A successful conversation refresh supplies a new item. Only retry a
+  // failed read, leaving slow requests and loaded submissions alone.
+  useEffect(() => {
+    retry.current?.();
+  }, [item]);
   if (
     !detail ||
     detail.ticket.state.status !== 'in-review' ||
@@ -541,6 +560,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const [failure, setFailure] = useState('');
   const [unsettled, retry] = useState(() => pendingRoot(storageKey));
   const [saving, setSaving] = useState<Action | null>(null);
+  const [editing, edit] = useState<Schedule | null>(null);
   const [offline, setOffline] = useState(false);
   const requests = useRef({ reading: false, writing: false, generation: 0 });
   const refresh = useCallback(() => {
@@ -577,7 +597,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   async function send(pending: RootCommand) {
     const { input: command, operationId } = pending;
     const state = requests.current;
-    if (state.writing || (unsettled && operationId !== unsettled.operationId)) return false;
+    if (state.writing || (unsettled && operationId !== unsettled.operationId)) return;
     state.writing = true;
     state.reading = false;
     state.generation++;
@@ -590,7 +610,12 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       setFailure('');
       setOffline(false);
       retry(null);
-      return true;
+      // The original save and a retry of its receipt settle the same edit.
+      if (command.kind === 'schedule' && command.action === 'edit') {
+        edit((current) =>
+          current?.id === command.id && current.version === command.version ? null : current,
+        );
+      }
     } catch (error) {
       const expired = error instanceof AccessFailure && error.code === 'unauthenticated';
       const uncertain = expired || (error instanceof AccessFailure && error.unconfirmed);
@@ -604,7 +629,6 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
             ? ''
             : reasoning(error instanceof AccessFailure ? error.code : 'connection-failed'),
       );
-      return false;
     } finally {
       state.writing = false;
       setSaving(null);
@@ -663,6 +687,9 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       key={s.id}
       item={s}
       save={save}
+      busy={busy}
+      editing={editing?.id === s.id ? editing : null}
+      edit={edit}
       teams={teams}
       runs={runs.get(s.id) ?? []}
       failure={error}

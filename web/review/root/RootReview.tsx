@@ -29,8 +29,16 @@ export function RootReview() {
   const controls = {
     open,
     dispatch: (action: Parameters<typeof updateReview>[1]) => {
-      setNow(new Date());
+      const time = new Date();
+      setNow(time);
+      if (
+        action.type === 'save' &&
+        action.schedule.status === 'Active' &&
+        !occurrences(action.schedule.details, time, 1).length
+      )
+        return false;
       dispatch(action);
+      return true;
     },
   };
   useEffect(() => {

@@ -104,14 +104,16 @@ CREATE TEMP TABLE standalone_root AS
       AND NOT EXISTS(SELECT 1 FROM clarifications q WHERE q.owner_key=t.ticket_key
           OR (q.ticket_id=t.id AND (q.owner_key IS NOT NULL OR q.resolution IS NULL)))
       AND EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=t.id AND m.owner_id=c.owner_id AND m.position=1)
-      AND NOT EXISTS(SELECT 1 FROM runtime_ticket_blocks b WHERE b.ticket_key=t.ticket_key)
+      -- An unused Start selection or execution restriction alone is not a
+      -- claim. Both cascade with an otherwise standalone conversation.
       AND NOT EXISTS(SELECT 1 FROM runtime_attempts r WHERE r.ticket_key=t.ticket_key AND r.status IN ('starting','running','cancelling','uncertain'))
       -- Only the current claim and generation can have an outstanding
       -- retry. A historical retry must not keep a finished conversation.
       AND NOT EXISTS(SELECT 1 FROM start_action_state a WHERE a.ticket_id=t.id AND (
           (a.runtime_status='retry' AND a.runtime_reason='owner-decision')
-          OR a.external_pickup OR a.external_in_progress
-          OR EXISTS(SELECT 1 FROM manual_starts s WHERE s.action_id=a.id)))
+          -- Starting an owner review also claims a slot without a runtime.
+          OR (a.external_pickup AND NOT (a.kind='review' AND a.actor=c.owner_id))
+          OR a.external_in_progress))
       AND NOT EXISTS(SELECT 1 FROM registry_calls g JOIN runtime_attempts r ON r.id=g.attempt_id WHERE r.ticket_key=t.ticket_key AND g.status IN ('admitted','uncertain'));
 INSERT INTO retired_root_numbers SELECT issuer_id,number FROM standalone_root;
 CREATE TEMP TABLE standalone_attempts AS
@@ -144,12 +146,12 @@ END;
 CREATE TRIGGER log_root_schedule AFTER INSERT ON root_schedules BEGIN
     INSERT INTO change_log(kind,subject) VALUES('root.schedule',NEW.id);
 END;
--- Recovery must distinguish an owner restriction from advancing the clock.
+-- The origin turn can be present in an older backup before the schedule exists.
 CREATE TRIGGER log_root_schedule_update AFTER UPDATE ON root_schedules BEGIN
     INSERT INTO change_log(kind,subject) VALUES(
         CASE WHEN NEW.state='cancelled' THEN 'root.schedule.cancelled'
              WHEN OLD.details<>NEW.details OR NEW.state='paused' THEN 'root.schedule.restricted'
-             ELSE 'root.schedule' END,NEW.id);
+             ELSE 'root.schedule' END,json_array(NEW.id,NEW.turn));
 END;
 CREATE TRIGGER log_root_preference AFTER UPDATE ON root_preferences BEGIN
     INSERT INTO change_log(kind,subject) VALUES(

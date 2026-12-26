@@ -78,11 +78,11 @@ export function RootTickets({
   const key = page ? route.ticketKey : (drawer?.key ?? null);
   const active = detail?.ticket.key === key ? detail : null;
   const selected = active?.ticket ?? tickets.find((t) => t.key === key) ?? null;
-  const currentBoard =
-    (page || filter) && active
-      ? organization.boards.find((b) => b.id === active.ticket.boardId)
-      : selectedBoard;
+  const currentBoard = active
+    ? organization.boards.find((b) => b.id === active.ticket.boardId)
+    : selectedBoard;
   const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
+  const selectedManager = organization.agents.find((a) => a.id === selectedBoard.ownerAgentId);
   const review = useReview(organization.companyId, key, (saved) => {
     if (!saved) {
       refresh();
@@ -424,7 +424,7 @@ export function RootTickets({
         </WorkspaceLink>
       </section>
     );
-  if (!currentBoard || !currentManager)
+  if (!currentBoard || !currentManager || !selectedManager)
     return (
       <section className="unavailable">
         <h1>Board not found</h1>
@@ -433,16 +433,16 @@ export function RootTickets({
         </p>
       </section>
     );
-  const selection = { board: currentBoard, manager: currentManager };
   const shared = {
     workspace,
-    selection,
+    selection: { board: selectedBoard, manager: selectedManager },
     workspaceKind: 'owner' as const,
     activeActor: owner,
     actionError: null,
   };
   const detailProps = {
     ...shared,
+    selection: { board: currentBoard, manager: currentManager },
     reviewBusy: review.busy,
     startedAttempt: review.startedAttempt,
     onStartReview: review.save,
@@ -564,9 +564,11 @@ export function RootTickets({
           notice={null}
           {...(agent ? { filteredAgent: agent, actions: work.actions, loading: !work.loaded } : {})}
           tickets={
-            filter || (rootView && hostedRoot)
+            filter
               ? boardTickets
-              : boardTickets.filter((t) => t.boardId === selectedBoard.id).sort(compareTicketOrder)
+              : boardTickets
+                  .filter((t) => (rootView && hostedRoot) || t.boardId === selectedBoard.id)
+                  .sort(compareTicketOrder)
           }
           agents={organization.agents}
           selectedDrawerTicketId={drawer?.kind === 'preview' ? (selected?.id ?? null) : null}

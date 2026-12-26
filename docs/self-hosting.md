@@ -88,7 +88,9 @@ If you lose the connection while sending a request, use **Retry** in the same br
 
 The server must be running when work is due. Missed and overlapping occurrences are skipped, including while an earlier ticket awaits approval. A skipped month has no run on a missing date such as February 31. A clock change skips nonexistent local times and runs a repeated local time once. The browser can stay closed.
 
-**Before upgrading**, [take a backup](#take-a-live-backup) and keep your settings separately. Schema 15 starts the chat empty and removes only standalone legacy owner-to-Root conversations on portable installations. Delegated, linked and blocked tickets, unanswered questions, pending retries, manual starts and unresolved runtime work keep their history and ticket numbers. Use an isolated directory when [checking a restore](#recover-to-an-empty-volume). Relay-only installations keep their board and ticket workflow. See [ADR 0020](adr/0020-hosted-root.md).
+**Before upgrading**, [take a backup](#take-a-live-backup) and keep your settings separately. Schema 15 starts the chat empty and removes standalone legacy owner-to-Root conversations on portable installations. This includes unclaimed requests, unanswered owner follow-ups and submissions awaiting owner review. Save anything you still need from those conversations before upgrading.
+
+If you selected **Start** on an unclaimed standalone request or blocked execution on it, the upgrade removes that choice with the request. Delegated and linked tickets, tickets waiting on a workflow blocker or clarification, pending retries and unresolved runtime work keep their history and ticket numbers. Use an isolated directory when [checking a restore](#recover-to-an-empty-volume). Relay-only installations keep their board and ticket workflow. See [ADR 0020](adr/0020-hosted-root.md).
 
 ### Authorize personal Codex
 

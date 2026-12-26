@@ -270,15 +270,18 @@ test('a restored preview keeps quiet results accessible after cancellation', asy
   await expect.element(page.getByRole('button')).not.toBeInTheDocument();
 });
 
-test('an older browser can still read chat and review other schedules with an unknown zone', async () => {
+test('a browser missing a server time zone can still read chat and edit the schedule', async () => {
   const foreign = {
     ...proposal,
     id: crypto.randomUUID(),
     details: { ...proposal.details, title: 'Regional report', zone: 'Region/Recently_Added' },
   };
-  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-    Response.json({ ...empty, messages, schedules: [foreign, proposal] }),
-  );
+  const edits: unknown[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+    if (url === '/api/root/preview') return Promise.resolve(Response.json({ dates: [1893456000] }));
+    if (typeof init?.body === 'string') edits.push(JSON.parse(init.body));
+    return Promise.resolve(Response.json({ ...empty, messages, schedules: [foreign, proposal] }));
+  });
   await render(<RootSession {...props} page="chat" />);
   await expect.element(page.getByLabelText('Message Root')).toBeEnabled();
   const region = page.getByRole('region', { name: 'Regional report' });
@@ -292,6 +295,42 @@ test('an older browser can still read chat and review other schedules with an un
         .getByRole('button', { name: 'Confirm schedule' }),
     )
     .toBeEnabled();
+  await region.getByRole('button', { name: 'Edit' }).click();
+  const editor = page.getByRole('dialog');
+  await editor.getByLabelText('Name', { exact: true }).fill('Regional sales');
+  await expect.element(editor.getByText(/2030.* UTC$/)).toBeVisible();
+  await editor.getByRole('button', { name: 'Save changes' }).click();
+  expect(edits[0]).toMatchObject({
+    action: 'edit',
+    details: { title: 'Regional sales', zone: foreign.details.zone },
+  });
+});
+
+test('failed schedule previews can be retried without losing edits or reporting a past date', async () => {
+  let available = false;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+    if (url === '/api/root/preview')
+      return Promise.resolve(
+        available
+          ? Response.json({ dates: [1893456000] })
+          : Response.json({ code: 'unavailable' }, { status: 503 }),
+      );
+    return Promise.resolve(Response.json({ ...empty, messages, schedules: [proposal] }));
+  });
+  await render(<RootSession {...props} page="chat" />);
+  await page.getByRole('button', { name: 'Edit' }).click();
+  const editor = page.getByRole('dialog');
+  const name = editor.getByLabelText('Name', { exact: true });
+  await name.fill('New traffic report');
+  await expect
+    .element(editor.getByRole('alert'))
+    .toHaveTextContent('Hive could not check the dates.');
+  const save = editor.getByRole('button', { name: 'Save changes' });
+  await expect.element(save).toBeDisabled();
+  available = true;
+  await editor.getByRole('button', { name: 'Retry preview' }).click();
+  await expect.element(save).toBeEnabled();
+  await expect.element(name).toHaveValue('New traffic report');
 });
 
 test('a preview and an edit distinguish two Finance managers by board prefix', async () => {

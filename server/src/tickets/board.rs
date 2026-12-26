@@ -456,6 +456,17 @@ impl Context<'_> {
             brief["requiredFiles"] = json!(required);
         }
         let context = text(&i.context, "invalid-context")?;
+        // Reporting lines may have changed since this ticket was delegated.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM root_handoffs WHERE ticket_id=? AND agent=?)",
+        )
+        .bind(&row.id)
+        .bind(&i.recipient_id.0)
+        .fetch_one(&mut *self.db)
+        .await?
+        {
+            return Err(Error::Invalid("invalid-recipient"));
+        }
         sqlx::query(
             "INSERT INTO root_handoffs(ticket_id,depth,agent)
              SELECT ticket_id,depth+1,? FROM root_handoffs WHERE ticket_id=? ORDER BY depth DESC LIMIT 1",

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Dispatch, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { TicketKey } from '../../src/features/tickets/handoffs';
 import { Icon } from '../../src/features/tickets/root/Marks';
 import { ScheduleCard, ScheduleEditor } from '../../src/features/tickets/root/ScheduleCard';
@@ -23,7 +23,7 @@ export type Overlay =
 
 export interface Controls {
   open: (overlay: Overlay | null) => void;
-  dispatch: Dispatch<Parameters<typeof updateReview>[1]>;
+  dispatch: (action: Parameters<typeof updateReview>[1]) => boolean;
 }
 
 export function TicketPanel({
@@ -126,7 +126,7 @@ export function SchedulePanel({
   const openRun = runs.find((ticket) => ticket.stage.kind !== 'closed');
   const draft = status === 'Draft';
   const active = status === 'Active';
-  const next = draft || active ? upcoming(details, now)[0] : undefined;
+  const next = status !== 'Completed' ? upcoming(details, now)[0] : undefined;
   function save(status: Schedule['status']) {
     dispatch({ type: 'save', schedule: { ...schedule, status } });
   }
@@ -135,7 +135,7 @@ export function SchedulePanel({
       <ScheduleCard
         status={draft ? 'Preview' : status}
         details={details}
-        next={next}
+        next={draft || active ? next : undefined}
         {...(draft
           ? {
               onDelivery: (delivery) => {
@@ -209,6 +209,9 @@ export function SchedulePanel({
           </button>
         )}
       </ScheduleCard>
+      {(draft || status === 'Paused') && !next && (
+        <p role="alert">Edit this task to choose a date and time in the future.</p>
+      )}
       {openRun && (
         <button
           className="rc-progress"
@@ -280,8 +283,7 @@ export function ReviewDialog({
             teams={Object.keys(teams).map((name) => ({ name, label: name, managerId: null }))}
             preview={(details) => upcoming(details, now)}
             onSave={(details) => {
-              dispatch({ type: 'save', schedule: { ...schedule, details } });
-              close();
+              if (dispatch({ type: 'save', schedule: { ...schedule, details } })) close();
             }}
             onCancel={close}
           />
@@ -314,8 +316,10 @@ export function ReviewDialog({
       return (
         <div className="rc-form">
           <p>
-            Choose a sample outcome for <strong>{schedule.details.title}</strong>. This won’t change
-            the next scheduled time.
+            Choose a sample outcome for <strong>{schedule.details.title}</strong>.{' '}
+            {schedule.details.repeat === 'Once'
+              ? 'This will use the task’s only run.'
+              : 'This won’t change the next scheduled time.'}
           </p>
           <div className="rc-options">
             {scenarios

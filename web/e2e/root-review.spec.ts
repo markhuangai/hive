@@ -243,6 +243,67 @@ test('a manager working alone sends one summary, with no invented reviews or dup
   await expect(dialog).not.toContainText('Finance manager approved');
 });
 
+test('expired one-time tasks stay editable on confirmation, resume and save', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2030-01-01T10:00:00Z'));
+  const input = page.getByLabel('Message Root');
+  await input.fill('Tomorrow at 9 AM UTC, ask Finance to check invoices.');
+  await input.press('Enter');
+  const log = page.getByRole('log');
+  const confirm = log.getByRole('button', { name: 'Confirm schedule' });
+  await expect(confirm).toBeEnabled();
+  await page.clock.setFixedTime(new Date('2030-01-02T10:00:00Z'));
+  await confirm.click();
+  await expect(log.getByRole('alert')).toContainText('future');
+  await expect(log).toContainText('Preview');
+  const edit = log.getByRole('button', { name: 'Edit', exact: true });
+  const editor = page.getByRole('dialog');
+  const save = editor.getByRole('button', { name: 'Save changes' });
+  await edit.click();
+  await editor.getByLabel('Date', { exact: true }).fill('2030-01-03');
+  await save.click();
+  await confirm.click();
+  await log.getByRole('button', { name: 'Pause' }).click();
+  await page.clock.setFixedTime(new Date('2030-01-03T10:00:00Z'));
+  await log.getByRole('button', { name: 'Resume' }).click();
+  await expect(log.getByRole('alert')).toContainText('future');
+  await expect(log).toContainText('Paused');
+  await edit.click();
+  await editor.getByLabel('Date', { exact: true }).fill('2030-01-06');
+  await save.click();
+  await log.getByRole('button', { name: 'Resume' }).click();
+  await edit.click();
+  await editor.getByLabel('Date', { exact: true }).fill('2030-01-04');
+  await page.clock.setFixedTime(new Date('2030-01-04T10:00:00Z'));
+  await save.click();
+  await expect(editor.getByRole('alert')).toContainText('future');
+  await expect(log).toContainText('2030-01-06');
+});
+
+test('finishing a sample run leaves a newly scheduled one-time occurrence intact', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2030-01-01T10:00:00Z') });
+  const input = page.getByLabel('Message Root');
+  await input.fill('Every Monday at 9 AM UTC, ask Finance to check invoices.');
+  await input.press('Enter');
+  const log = page.getByRole('log');
+  await log.getByRole('button', { name: 'Confirm schedule' }).click();
+  await log.getByRole('button', { name: 'Try a run' }).click();
+  const editor = page.getByRole('dialog');
+  await editor.getByRole('button', { name: 'Start sample run' }).click();
+  await log.getByRole('button', { name: 'Edit', exact: true }).click();
+  await editor.getByLabel('Repeat').selectOption('Once');
+  await editor.getByLabel('Date', { exact: true }).fill('2030-01-02');
+  await editor.getByRole('button', { name: 'Save changes' }).click();
+  await page.clock.runFor(10000);
+  await expect(log).toContainText('Summary sent');
+  await expect(log).toContainText('Active');
+  await page.clock.fastForward(
+    new Date('2030-01-02T09:00:01Z').valueOf() - (await page.evaluate(() => Date.now())),
+  );
+  await expect(log).toContainText('FIN-2');
+});
+
 test('fortnightly work starts on the next matching weekday and keeps local time across daylight saving', async ({
   page,
 }) => {

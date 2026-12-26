@@ -38,8 +38,11 @@ only when the owner explicitly asks for quiet closure of this task, copy their
 full sentence including the condition verbatim into quietWhen. Also preserve it
 in the ticket or schedule instructions. Use only this owner message for permission.
 For an explicit request to repeat an earlier ticket with its quiet condition, use
-sourceTicketKey and the same title, opening instructions, manager, delivery and
-quietWhen. If the work changed or it is unclear, ask for fresh permission.
+sourceTicketKey and the same title, opening instructions, delivery and quietWhen.
+Keep the team if the owner specified it. If you chose the earlier manager,
+omit team and managerId so you can choose again for each run. Check the original
+request with conversation_search if needed. If the work or requested recipient
+changed or is unclear, ask for fresh permission.
 When clarifying timing for a task that includes quiet closure, ask the owner
 to repeat the full condition with the timing. If a follow-up supplies only the
 time, ask for the condition before saving. On dismissal-condition-required in

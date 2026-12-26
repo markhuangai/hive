@@ -320,6 +320,8 @@ button.rc-send:hover:not(:disabled) {
   min-height: 0;
 }
 .rc-task-fields {
+  border: 0;
+  min-width: 0;
   overflow-y: auto;
   margin: -5px -5px 0;
   padding: 5px 5px 16px;

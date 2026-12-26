@@ -4,6 +4,7 @@ import {
   describeTiming,
   deliveryOptions,
   ScheduleDetailsSchema,
+  zones,
   type ScheduleDetails,
 } from '../../src/features/tickets/root/schedule';
 import { deliveryOf, interpret, titleOf } from './calendar';
@@ -52,7 +53,9 @@ const scheduleSchema = z.object({
   id: z.int().positive(),
   status: z.enum(['Draft', 'Active', 'Paused', 'Canceled', 'Completed']),
   details: ScheduleDetailsSchema.refine(
-    (details) => details.team === null || teamSchema.safeParse(details.team).success,
+    (details) =>
+      zones.includes(details.zone) &&
+      (details.team === null || teamSchema.safeParse(details.team).success),
   ),
 });
 
@@ -211,6 +214,8 @@ function commission(
     stage: { kind: 'working', step: 0 },
   };
   state.tickets.push(ticket);
+  // Consume a one-time occurrence at dispatch, before the schedule can change.
+  if (schedule?.details.repeat === 'Once') schedule.status = 'Completed';
   if (!schedule) state.messages.push({ kind: 'ticket', key });
 }
 
@@ -247,8 +252,6 @@ function advance(state: ReviewState, ticket: Ticket) {
   ) {
     state.messages.push({ kind: 'ticket', key: ticket.key });
   }
-  const schedule = state.schedules.find((s) => s.id === ticket.schedule);
-  if (schedule?.details.repeat === 'Once') schedule.status = 'Completed';
 }
 
 function scheduleTask(state: ReviewState, details: ScheduleDetails) {

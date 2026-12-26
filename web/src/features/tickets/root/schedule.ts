@@ -45,13 +45,8 @@ export const ScheduleDetailsSchema = z.object({
   anchor: z.iso.datetime(),
   date: z.iso.date(),
   time: z.iso.time({ precision: -1 }),
-  zone: z.string().refine((value) => {
-    try {
-      return Boolean(new Intl.DateTimeFormat('en', { timeZone: value }));
-    } catch {
-      return false;
-    }
-  }),
+  // The server validates the zone and may have newer data than this browser.
+  zone: z.string().min(1),
 });
 export interface ScheduleTeam {
   name: string;

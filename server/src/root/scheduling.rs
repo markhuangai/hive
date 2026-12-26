@@ -59,14 +59,14 @@ pub(super) async fn create(
     normalize_brief(&mut details);
     resolve_target(db, &mut details).await?;
     if let Some(key) = source {
-        // A linked continuation can repeat an authorized task without
-        // transferring its permission to a different brief or recipient.
+        // An open team choice is resolved at each occurrence. A fixed
+        // recipient must match the manager of the original commission.
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM root_commissions c JOIN tickets t ON t.id=c.ticket_id
                 JOIN ticket_messages m ON m.ticket_id=c.ticket_id AND m.position=1
                 JOIN root_handoffs h ON h.ticket_id=c.ticket_id AND h.depth=1
              WHERE t.ticket_key=? AND c.turn<? AND c.quiet_when=? AND m.body=?
-               AND t.brief->>'$.title'=? AND h.agent=? AND c.delivery=?)",
+               AND t.brief->>'$.title'=? AND h.agent=coalesce(?,h.agent) AND c.delivery=?)",
         )
         .bind(key.as_str().ok_or(QUIET_REQUIRED)?)
         .bind(turn.id)

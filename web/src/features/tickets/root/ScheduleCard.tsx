@@ -138,6 +138,7 @@ function Choice<T extends string>({
 
 export function ScheduleEditor({
   initial,
+  busy = false,
   teams,
   preview,
   fetchDates,
@@ -145,6 +146,7 @@ export function ScheduleEditor({
   onCancel,
 }: {
   initial: ScheduleDetails;
+  busy?: boolean;
   teams: readonly ScheduleTeam[];
   preview?: (value: ScheduleDetails) => string[];
   fetchDates?: (value: ScheduleDetails) => Promise<string[]>;
@@ -153,9 +155,11 @@ export function ScheduleEditor({
 }) {
   const [draft, setDraft] = useState(initial);
   const parsed = ScheduleDetailsSchema.safeParse(draft);
-  const [serverDates, setDates] = useState<{ draft: ScheduleDetails; dates: string[] } | null>(
-    null,
-  );
+  const [serverDates, setDates] = useState<{
+    draft: ScheduleDetails;
+    dates: string[] | null;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (!fetchDates) return;
     let active = true;
@@ -167,24 +171,23 @@ export function ScheduleEditor({
             if (active) setDates({ draft, dates });
           })
           .catch(() => {
-            if (active) setDates({ draft, dates: [] });
+            if (active) setDates({ draft, dates: null });
           });
     }, 200);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [draft, fetchDates]);
+  }, [draft, fetchDates, retry]);
+  const result = serverDates?.draft === draft ? serverDates.dates : undefined;
   const checking = !!fetchDates && serverDates?.draft !== draft && parsed.success;
-  const dates = parsed.success
-    ? (preview?.(parsed.data) ?? (serverDates?.draft === draft ? serverDates.dates : []))
-    : [];
+  const dates = parsed.success ? (preview?.(parsed.data) ?? result ?? []) : [];
   const { repeat } = draft;
   function patch(changes: Partial<ScheduleDetails>) {
     setDraft({ ...draft, ...changes });
   }
   function save() {
-    if (parsed.success && dates.length) onSave(parsed.data);
+    if (!busy && parsed.success && dates.length) onSave(parsed.data);
   }
   return (
     <form
@@ -194,7 +197,7 @@ export function ScheduleEditor({
         save();
       }}
     >
-      <div className="rc-form rc-task-fields">
+      <fieldset className="rc-form rc-task-fields" disabled={busy}>
         <label>
           Name
           <input
@@ -353,6 +356,19 @@ export function ScheduleEditor({
         <div className="rc-dates">
           {checking ? (
             <span role="status">Checking dates…</span>
+          ) : result === null ? (
+            <>
+              <span role="alert">Hive could not check the dates.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDates(null);
+                  setRetry((count) => count + 1);
+                }}
+              >
+                Retry preview
+              </button>
+            </>
           ) : dates.length ? (
             <>
               <strong>{dates.length === 1 ? 'Next run' : 'Next three runs'}</strong>
@@ -371,13 +387,13 @@ export function ScheduleEditor({
         <p className="rc-note">
           Hive skips missed runs and waits for the previous ticket to close.
         </p>
-      </div>
+      </fieldset>
       <div className="rc-actions">
-        <button type="button" onClick={save} className="primary" disabled={!dates.length}>
+        <button type="button" onClick={save} className="primary" disabled={busy || !dates.length}>
           Save changes
         </button>
         <button type="button" className="btn-quiet" onClick={onCancel}>
-          Cancel
+          {busy ? 'Close' : 'Cancel'}
         </button>
       </div>
     </form>

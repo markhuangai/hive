@@ -28,45 +28,39 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
       const call = (name: string, args: Record<string, unknown>) => [
         { type: 'function_call', name, arguments: JSON.stringify(args), call_id: name },
       ];
-      const output = content.includes('event Review')
-        ? call('review_result', { decision: 'deliver', reason: 'Visits fell by 12%.' })
-        : content.includes('event Dispatch')
-          ? call('ticket_assign', {
-              team: 'Finance',
-              title: 'Compare visits',
-              instructions: 'Check weekly visits.',
-            })
-          : content.includes('Every Monday') && !content.includes('function_call_output')
-            ? [
-                {
-                  type: 'function_call',
-                  name: 'schedule_create',
-                  arguments: JSON.stringify({
-                    title: 'Traffic report',
-                    instructions: 'Check traffic and flag a drop.',
-                    repeat: 'Weekly',
-                    weekday: 'Monday',
-                    time: content.includes('Use 09:00') ? '09:00' : 'T0900',
-                  }),
-                  call_id: 'weekly',
-                },
-              ]
-            : [
-                {
-                  role: 'assistant',
-                  type: 'message',
-                  content: [
-                    {
-                      type: 'output_text',
-                      text: content.includes(String.raw`{\"error\":\"invalid-timing\"}`)
-                        ? 'Please confirm the time.'
-                        : content.includes('Every Monday')
-                          ? 'Please confirm this task.'
-                          : 'Which day should I use?',
-                    },
-                  ],
-                },
-              ];
+      function responseItems() {
+        if (content.includes('event Review'))
+          return call('review_result', { decision: 'deliver', reason: 'Visits fell by 12%.' });
+        if (content.includes('event Dispatch'))
+          return call('ticket_assign', {
+            team: 'Finance',
+            title: 'Compare visits',
+            instructions: 'Check weekly visits.',
+          });
+        if (!content.includes('function_call_output')) {
+          if (content.includes('Ask Sales for a forecast'))
+            return call('ticket_assign', {
+              team: 'Sales',
+              title: 'Forecast',
+              instructions: 'Forecast revenue.',
+            });
+          if (content.includes('Every Monday'))
+            return call('schedule_create', {
+              title: 'Traffic report',
+              instructions: 'Check traffic and flag a drop.',
+              repeat: 'Weekly',
+              weekday: 'Monday',
+              time: content.includes('Use 09:00') ? '09:00' : 'T0900',
+            });
+        }
+        const text = content.includes(String.raw`{\"error\":\"invalid-timing\"}`)
+          ? 'Please confirm the time.'
+          : content.includes('Every Monday')
+            ? 'Please confirm this task.'
+            : 'Which day should I use?';
+        return [{ role: 'assistant', type: 'message', content: [{ type: 'output_text', text }] }];
+      }
+      const output = responseItems();
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ status: 'completed', output }));
     });
@@ -116,9 +110,11 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     });
     expect(save.ok()).toBe(true);
     let releaseSave!: () => void;
-    const saved = new Promise<void>((resolve) => {
-      releaseSave = resolve;
-    });
+    const holdSave = () =>
+      new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+    let saved = holdSave();
     const saving = page.waitForRequest(
       (req) => req.method() === 'POST' && req.url().endsWith('/api/root'),
     );
@@ -187,8 +183,30 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await editor.getByLabel('Start date').fill('2099-01-12');
     await expect(editor).toContainText('Jan 12, 2099');
     await expect(editor).toContainText('Jan 26, 2099');
-    await editor.getByRole('button', { name: 'Save changes' }).click();
+    // Lose a committed edit response, then retry the original operation.
+    saved = holdSave();
+    loseReply = true;
+    const savingEdit = page.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/api/root'),
+    );
+    const saveEdit = editor.getByRole('button', { name: 'Save changes' });
+    await saveEdit.click();
+    await savingEdit;
+    try {
+      await expect.soft(editor.getByLabel('Start date')).toBeDisabled({ timeout: 1000 });
+    } finally {
+      releaseSave();
+    }
+    const retryEdit = editor.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retryEdit).toBeVisible();
+    await expect.soft(saveEdit).toBeDisabled({ timeout: 1000 });
+    await retryEdit.click();
+    await expect(editor).toHaveCount(0);
     await expect(card).toContainText('10:00 AM');
+    await card.getByRole('button', { name: 'Edit' }).click();
+    await editor.getByLabel('Time', { exact: true }).fill('11:00');
+    await saveEdit.click();
+    await expect(card).toContainText('11:00 AM');
     await card.getByRole('button', { name: 'Resume' }).click();
     await expect(card).toContainText('Active');
     await page.reload();
@@ -213,6 +231,9 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     expect(await (await page.request.get(live.url + '/api/tickets')).json()).toMatchObject({
       tickets: [],
     });
+    await chat.fill('Ask Sales for a forecast.');
+    await chat.press('Enter');
+    await expect(page.getByRole('link', { name: 'SAL-1', exact: true })).toBeVisible();
     const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'), { timeout: 5000 });
     try {
       db.exec("UPDATE root_schedules SET due=unixepoch() WHERE state='active'");
@@ -220,6 +241,27 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
       db.close();
     }
     await expect(page.getByRole('link', { name: 'FIN-1', exact: true })).toBeVisible();
+    const board = await page.context().newPage();
+    await board.goto(live.url + '/owner/tickets');
+    const previews = board.getByRole('link', { name: /Preview (SAL|FIN)-1 / });
+    await expect(previews).toHaveCount(2);
+    expect
+      .soft(
+        await previews.evaluateAll((links) =>
+          links.map((link) => link.getAttribute('data-ticket-card-id')),
+        ),
+      )
+      .toEqual(['SAL-1', 'FIN-1']);
+    await board.getByRole('link', { name: /Preview FIN-1 / }).click();
+    const drawer = board.getByRole('dialog', { name: 'Ticket preview' });
+    await expect.soft(drawer.getByTestId('ticket-board')).toHaveText('Maya’s board');
+    await expect(board.getByTestId('ticket-prefix')).toHaveText('NS');
+    await board.close();
+    let unavailable = true;
+    await page.route('**/api/tickets/FIN-1', async (route) => {
+      if (unavailable) return route.abort();
+      await route.continue();
+    });
     const claim = await teams.act('Maya', 'claim', 'FIN-1');
     await teams.act('Maya', 'submit', 'FIN-1', {
       expectedAttemptId: claim.executionAttemptId,
@@ -227,6 +269,9 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
       evidence: [{ kind: 'note', body: 'Analytics verified' }],
     });
     await expect(page.getByText('FIN-1 needs your approval. Visits fell by 12%.')).toBeVisible();
+    await expect(page.getByText('Open the ticket to review this result.')).toBeVisible();
+    unavailable = false;
+    await page.evaluate(() => window.dispatchEvent(new Event('hive:reconnected')));
     await expect(page.getByText('Analytics verified')).toBeVisible();
     const secondTab = await page.context().newPage();
     await secondTab.goto(page.url());
@@ -239,7 +284,7 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await card.getByText('Run history (1)').click();
     await expect(card).toContainText('approved');
     expect(await (await page.request.get(live.url + '/api/tickets')).json()).toMatchObject({
-      tickets: [{ key: 'FIN-1' }],
+      tickets: [{ key: 'FIN-1' }, { key: 'SAL-1' }],
     });
   } finally {
     provider.close();

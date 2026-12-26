@@ -308,6 +308,7 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
             change.kind.as_str(),
             "root.schedule.restricted" | "root.schedule.cancelled"
         ) {
+            let (id, turn): (Uuid, i64) = serde_json::from_str(&change.subject)?;
             let state = if change.kind == "root.schedule.cancelled" {
                 "cancelled"
             } else {
@@ -318,7 +319,22 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
                 WHERE id=? AND state IN ('active','paused','pending')",
             )
             .bind(state)
-            .bind(&change.subject)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            // The backup may contain only the accepted chat, before the
+            // schedule and its receipt committed. Replaying it could create
+            // a new active schedule. Only match turns from the shared backup.
+            count += sqlx::query(
+                "UPDATE root_turns SET finished=1,
+                    reply='The schedule changed after this backup and was not recreated.'
+                 WHERE id=? AND kind='chat' AND NOT finished AND fallback IS NULL
+                   AND EXISTS(SELECT 1 FROM change_log WHERE kind='root.turn'
+                       AND subject=CAST(root_turns.id AS TEXT) AND seq<=?)",
+            )
+            .bind(turn)
+            .bind(report.cutoff)
             .execute(&mut *tx)
             .await?
             .rows_affected();
