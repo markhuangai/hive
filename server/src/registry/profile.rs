@@ -5,11 +5,11 @@ const CHANGED: Error = Error("environment-changed");
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Profile {
-    agent_id: String,
+    pub(super) agent_id: String,
     pub connections: Vec<Grant>,
-    installers: Vec<String>,
-    bindings: Vec<Binding>,
-    setup: String,
+    pub(super) installers: Vec<String>,
+    pub(super) bindings: Vec<Binding>,
+    pub(super) setup: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,9 +19,9 @@ pub(super) struct Grant {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Binding {
-    secret_id: Uuid,
-    target: String,
+pub(super) struct Binding {
+    pub(super) secret_id: Uuid,
+    pub(super) target: String,
 }
 
 fn valid_path(target: &str) -> bool {
@@ -49,6 +49,11 @@ fn valid_path(target: &str) -> bool {
 
 impl Profile {
     pub async fn save(self, db: &mut SqliteConnection, revision: i64) -> Result<()> {
+        if let Some((_, current)) = Self::load(db, &self.agent_id).await?
+            && json!(current) == json!(self)
+        {
+            return Ok(());
+        }
         if self.connections.len() > 64
             || self.bindings.len() > 32
             || self.installers.len() > 2
@@ -119,7 +124,10 @@ impl Profile {
             }
             versions.insert(binding.secret_id, version);
         }
-        if paths.len() > 16 || variables.len() > 16 || bytes > 512 * 1024 {
+        if bytes > 512 * 1024 {
+            return Err(Error("file-bindings-too-large"));
+        }
+        if paths.len() > 16 || variables.len() > 16 {
             return Err(INVALID);
         }
         Ok(versions)
@@ -144,13 +152,29 @@ pub(crate) struct Pin {
     pub setup: bool,
 }
 pub(crate) async fn environment_ready(db: &mut SqliteConnection, agent: &str) -> Result<bool> {
+    Ok(binding_problem(db, agent).await?.is_none())
+}
+pub(super) async fn binding_problem(
+    db: &mut SqliteConnection,
+    agent: &str,
+) -> Result<Option<&'static str>> {
     let Some((_, profile)) = Profile::load(db, agent).await? else {
-        return Ok(true);
+        return Ok(None);
     };
     match profile.versions(db).await {
-        Ok(_) => Ok(true),
-        Err(Error("environment-changed" | "invalid-input")) => Ok(false),
-        Err(error) => Err(error),
+        Ok(_) => Ok(None),
+        Err(error) => binding_denial(&error).map(Some).ok_or(error),
+    }
+}
+
+// A bad profile only blocks the affected agent. Storage failures still
+// propagate so a worker never proceeds on an incomplete authorization read.
+pub(crate) fn binding_denial(error: &Error) -> Option<&'static str> {
+    match error.0 {
+        "environment-changed" => Some("broken-binding"),
+        "file-bindings-too-large" => Some("file-bindings-too-large"),
+        "invalid-input" => Some("invalid-binding"),
+        _ => None,
     }
 }
 

@@ -102,14 +102,18 @@ Maintain the coverage inventory in the [live UI journey map](live-parity.md). Ma
 
 ## 4. Complete MCP end-to-end coverage
 
-Exercise all 35 tools in the [owner-facing inventory](../server/tests/owner_access.rs) through authorized identities, plus the supported execution-scoped tools. Check the [MCP implementation](../server/src/mcp.rs) and [worker attachment operations](../runners/claude/src/local-tool.ts) when mapping cases.
+Exercise the 41 [relay owner tools](../server/tests/owner_access.rs) and all 49 [portable owner tools](../server/tests/owner_setup.rs) through authorized identities, plus the supported execution-scoped tools. Check the [MCP implementation](../server/src/mcp.rs) and [worker attachment operations](../runners/claude/src/local-tool.ts) when mapping cases.
 
 | Area | MCP tools |
 | --- | --- |
 | Identity | `identity`, `directory` |
 | Organization | `company_setup`, `organization_read`, `organization_edit` |
-| Credentials | `agent_credential_mint`, `agent_credential_revoke` |
+| Credentials | `agent_credential_read`, `agent_credential_revoke` |
 | Providers | `provider_settings`, `provider_configure` |
+| Registry | `mcp_catalog`, `mcp_test`, `mcp_update` |
+| Agent setup | `agent_environment_read`, `agent_environment_edit`, `agent_effective_access` |
+| Provider management | `provider_discover`, `provider_manage` |
+| Monitoring and recovery | `runner_inventory`, `runner_revoke`, `runtime_history`, `runtime_control`, `operation_status`, `operation_settle` |
 | Permissions | `tool_policy_read`, `tool_policy_write` |
 | Automation | `agent_start_mode_read`, `agent_start_mode_write`, `ticket_start` |
 | Discovery | `ticket_list`, `ticket_read`, `ticket_board`, `ticket_work` |

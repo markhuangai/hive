@@ -157,11 +157,91 @@ async fn active_provider(app: &AppState, headers: &HeaderMap) -> Result<Server, 
     provider(app, headers)
 }
 
+/// Server-created proof of the exact grant which authorized this request.
+/// Recheck it on the caller's transaction after waits and before publication.
+#[derive(Clone)]
+pub(crate) enum OwnerProof {
+    Portal {
+        owner: String,
+        session: String,
+    },
+    Bearer {
+        owner: String,
+        id: String,
+    },
+    Codex {
+        owner: String,
+        hash: String,
+        family: String,
+        resource: String,
+    },
+}
+impl OwnerProof {
+    pub fn owner(&self) -> &str {
+        match self {
+            Self::Portal { owner, .. } | Self::Bearer { owner, .. } | Self::Codex { owner, .. } => {
+                owner
+            }
+        }
+    }
+    pub async fn check(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+    ) -> Result<(), crate::providers::Error> {
+        use crate::providers::Error;
+        if sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+            .fetch_one(&mut *db)
+            .await?
+        {
+            return Err(Error("paused"));
+        }
+        let valid: bool = match self {
+            Self::Portal { owner, session } => {
+                return crate::portable::check_session(db, owner, session).await;
+            }
+            Self::Bearer { owner, id } => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM credentials
+                 WHERE credential_id=? AND owner_id=? AND revoked_at IS NULL)",
+                )
+                .bind(id)
+                .bind(owner)
+                .fetch_one(db)
+                .await?
+            }
+            Self::Codex {
+                owner,
+                hash,
+                family,
+                resource,
+            } => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM oauth_tokens t JOIN oauth_families f USING(family_id)
+                 WHERE t.subject=? AND t.client_id=? AND t.access_hash=? AND t.resource=?
+                 AND t.family_id=? AND t.scope='owner' AND t.revoked_at IS NULL
+                 AND f.revoked_at IS NULL AND t.refreshed_at IS NULL
+                 AND t.access_expires_at > unixepoch('subsec')*1000000)",
+            )
+            .bind(owner)
+            .bind(CODEX)
+            .bind(hash)
+            .bind(resource)
+            .bind(family)
+            .fetch_one(db)
+            .await?,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error("unauthenticated"))
+        }
+    }
+}
+
 pub async fn authenticate(
     app: &AppState,
     headers: &HeaderMap,
     bearer: Option<String>,
-) -> Result<Principal, Failure> {
+) -> Result<(Principal, Option<OwnerProof>), Failure> {
     let Some(token) = oauth_provider::bearer(bearer.as_deref()).filter(|v| {
         app.portable.is_some()
             && matches!(
@@ -181,9 +261,18 @@ pub async fn authenticate(
     if verified.client_id != CODEX || verified.require(&["owner"]).is_err() {
         return Err(denied());
     }
-    Ok(Principal::Owner {
-        owner_id: verified.subject,
-    })
+    let proof = OwnerProof::Codex {
+        owner: verified.subject.clone(),
+        family: verified.family_id.ok_or_else(denied)?,
+        resource: verified.resource,
+        hash: oauth_provider::token::digest(token),
+    };
+    Ok((
+        Principal::Owner {
+            owner_id: verified.subject,
+        },
+        Some(proof),
+    ))
 }
 
 async fn authorization(
@@ -237,7 +326,7 @@ async fn consent(
     Ok(protect(Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Authorize Codex · Hive</title>
 <style>body{{font:1rem/1.55 system-ui;margin:10vh auto;max-width:32rem;padding:1.5rem;color:#202722}}input,button{{font:inherit;padding:.65rem;border:1px solid #63706a;border-radius:.35rem}}button{{cursor:pointer;margin:1.25rem .5rem 0 0}}button[value=approve]{{background:#164f40;color:white}}input{{display:block;width:100%;box-sizing:border-box}}</style>
-<main><h1>Authorize Codex?</h1><p>Codex will have full owner access through Hive MCP. It can read and change tickets, manage agents and authorize runners. External MCP connections and stored secrets stay private.</p>
+<main><h1>Authorize Codex?</h1><p>Codex will have full owner access through Hive MCP. It can read and change tickets, manage agents and authorize runners. It can configure external MCP tools, providers, setup scripts and stored secret assignments. Scripts can disclose assigned secrets. Only you can issue credentials or enter secret values.</p>
 <p>Approve only if you started this login. The browser will return to <code>{}</code> on this computer.</p>
 <form method="post"><label>Portal password<input type="password" name="password" autocomplete="current-password" required></label>
 <button name="decision" value="approve">Authorize Codex</button><button name="decision" value="deny" formnovalidate>Cancel</button></form></main></html>"#,request.redirect_uri)).into_response()))

@@ -8,6 +8,7 @@ const Runner = z.object({
   id: z.uuid(),
   name: z.string(),
   revoked: z.boolean(),
+  epoch: z.int().nonnegative(),
   available: z.boolean(),
   capacity: z.int().nonnegative(),
   harness: z.enum(['claude', 'codex']).nullable(),
@@ -77,7 +78,9 @@ export function RemoteRunners() {
 
   async function change(
     edit:
-      { action: 'replace' } | { action: 'enroll'; name: string } | { action: 'revoke'; id: string },
+      | { action: 'replace' }
+      | { action: 'enroll'; name: string }
+      | { action: 'revoke'; id: string; expectedEpoch: number },
   ) {
     if (busy) return;
     setBusy(true);
@@ -242,7 +245,9 @@ export function RemoteRunners() {
                           type="button"
                           className="btn btn-sm"
                           disabled={busy}
-                          onClick={() => void change({ action: 'revoke', id: row.id })}
+                          onClick={() =>
+                            void change({ action: 'revoke', id: row.id, expectedEpoch: row.epoch })
+                          }
                         >
                           Revoke {row.name}
                         </button>

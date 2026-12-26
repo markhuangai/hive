@@ -1090,6 +1090,7 @@ dependencies = [
  "oauth-provider",
  "oauth-provider-sqlite",
  "oauth2",
+ "percent-encoding",
  "reqwest",
  "ring",
  "rmcp",

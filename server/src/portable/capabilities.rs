@@ -210,6 +210,18 @@ impl Previews {
         });
         Ok(handle)
     }
+    pub fn ids(&self, handle: Uuid, scope: &Scope, now: Instant) -> Result<Vec<String>> {
+        let preview = self
+            .0
+            .iter()
+            .find(|p| {
+                p.handle == handle
+                    && &p.scope == scope
+                    && now.saturating_duration_since(p.created) < TTL
+            })
+            .ok_or(Error("preview-expired"))?;
+        Ok(preview.rows.iter().map(|m| m.id.clone()).collect())
+    }
     pub fn selected(
         &mut self,
         handle: Uuid,

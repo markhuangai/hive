@@ -545,7 +545,7 @@ pub async fn write(
         Vec::new()
     };
     let rev = revision(&mut tx).await?;
-    sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
+    sqlx::query("INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,?,?,'committed')")
         .bind(&op)
         .bind(rev)
         .bind(intent)

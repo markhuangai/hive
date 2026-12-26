@@ -2,6 +2,8 @@
 
 An owner needs to connect a service once, limit each agent’s tools and give a developer enough access to push a branch. A shared CLI home can silently carry a login into the next assignment. Publishing every external tool directly can exhaust the runner’s 64-tool inventory before it receives its ticket tools.
 
+[Owner MCP setup](0020-owner-mcp-setup.md) extends the administrative interface and restricts credential issuance to the portal.
+
 ## Decision
 
 Extend the [portable host](0015-portable-host.md) and its matched [native workers](0014-native-runners.md). Keep the separate provider relay installation unchanged.

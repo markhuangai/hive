@@ -1,4 +1,5 @@
 pub(crate) mod capabilities;
+pub(crate) mod owner;
 use crate::{
     RuntimeResult, db,
     diagnostics::{Operation, runtime_event},
@@ -693,6 +694,13 @@ async fn reconcile(
             .find(|p| p.name == name && p.verifier() == verifier)
             .ok_or(Error("config-reference-mismatch"))?;
         let id = install_selected(db, &settings.document, p, &rows).await?;
+        if let Some((op, "committed")) = &settlement {
+            sqlx::query("UPDATE provider_writes SET connection_id=? WHERE operation_id=?")
+                .bind(&id)
+                .bind(op)
+                .execute(&mut *db)
+                .await?;
+        }
         if prior_id.is_some_and(|expected| id != expected) {
             return Err(Error("config-reference-mismatch"));
         }
@@ -853,27 +861,47 @@ impl Host {
         op: &Operation,
         owner: &str,
     ) -> Result<Value> {
+        self.save_checked(pool, edit, op, owner, None).await
+    }
+    async fn save_checked(
+        &self,
+        pool: &SqlitePool,
+        edit: Edit,
+        op: &Operation,
+        owner: &str,
+        guard: Option<owner::Save<'_>>,
+    ) -> Result<Value> {
         let mut live = self.settings.write().await;
         runtime_event!(op,tracing::Level::DEBUG,event="config.save",operationId=%edit.operation_id,stage="validation",expectedRevision=edit.expected_revision,outcome="started");
         live.unchanged()?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(g) = &guard {
+            g.actor.check(&mut tx).await?;
+        }
         let id = edit.operation_id.to_string();
         // Old manual writes retain RC.4's receipt format. A receipt-backed intent is also
         // owner-bound on replay, before consulting the intentionally ephemeral preview cache.
-        let body = if matches!(
-            &edit.change,
-            FileChange::Save {
-                preview_receipt: Some(_),
-                ..
-            }
-        ) {
-            serde_json::to_string(&(owner, &edit))
+        let intent = if let Some(g) = &guard {
+            g.intent.clone()
         } else {
-            serde_json::to_string(&edit)
+            let body = if matches!(
+                &edit.change,
+                FileChange::Save {
+                    preview_receipt: Some(_),
+                    ..
+                }
+            ) {
+                serde_json::to_string(&(owner, &edit))
+            } else {
+                serde_json::to_string(&edit)
+            };
+            db::digest(&Zeroizing::new(body.map_err(|_| Error("invalid-input"))?))
         };
-        let intent = db::digest(&Zeroizing::new(body.map_err(|_| Error("invalid-input"))?));
-        if let Some((previous, status, n)) = sqlx::query_as::<_, (Vec<u8>, String, i64)>(
-            "SELECT intent,status,revision FROM provider_writes WHERE operation_id=?",
+        if let Some((previous, status, n, connection)) = sqlx::query_as::<
+            _,
+            (Vec<u8>, String, i64, Option<String>),
+        >(
+            "SELECT intent,status,revision,connection_id FROM provider_writes WHERE operation_id=?",
         )
         .bind(&id)
         .fetch_optional(&mut *tx)
@@ -889,9 +917,15 @@ impl Host {
                     "cancelled-write"
                 }));
             }
+            if guard.is_some() {
+                return Ok(json!({"operationId":id,"revision":n,"connectionId":connection}));
+            }
             return Ok(json!({"operationId":id,"revision":n}));
         }
         revision(&mut tx, edit.expected_revision).await?;
+        if let Some(g) = &guard {
+            g.check(&mut tx).await?;
+        }
         let mut document = live.document.clone();
         let mut observations = None;
         let mut selection_report = vec![];
@@ -1077,12 +1111,15 @@ impl Host {
                 .bind(n)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
+            sqlx::query("INSERT INTO provider_writes(operation_id,revision,intent,status,connection_id) VALUES(?,?,?,'committed',?)")
                 .bind(&id)
                 .bind(n)
-                .bind(intent)
+                .bind(intent).bind(&connection_id)
                 .execute(&mut *tx)
                 .await?;
+            if let Some(g) = &guard {
+                g.check(&mut tx).await?;
+            }
             tx.commit().await?;
             connection_id
         } else {
@@ -1093,10 +1130,10 @@ impl Host {
                 .write_all(text.as_bytes())
                 .and_then(|_| stage.as_file().sync_all())
                 .map_err(|_| Error("config-sync"))?;
-            sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
+            sqlx::query("INSERT INTO provider_writes(operation_id,revision,intent,status,connection_id) VALUES(?,?,?,'pending',?)")
                 .bind(&id)
                 .bind(n)
-                .bind(intent)
+                .bind(intent).bind(&known_id)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("INSERT INTO portable_pending VALUES(1,?,?,?,?)")
@@ -1127,12 +1164,28 @@ impl Host {
                     .execute(&mut *tx).await?;
             }
             live.unchanged()?;
+            if let Some(g) = &guard {
+                g.check(&mut tx).await?;
+                if let Some(share) = g.share
+                    && sqlx::query("UPDATE provider_shares SET reservation=? WHERE id=? AND owner_id=? AND reservation IS NULL AND expires_at>unixepoch()")
+                        .bind(&id).bind(share.to_string()).bind(owner).execute(&mut *tx).await?.rows_affected()!=1{
+                    return Err(Error("share-unavailable"));
+                }
+            }
             tx.commit().await?;
             runtime_event!(op,tracing::Level::INFO,event="config.save",operationId=%id,parentOperationId=op.parent_id.as_deref(),
                 connectionId=known_id.as_deref(),
                 stage="publish",expectedRevision=edit.expected_revision,changedFields=changed.as_str(),
                 outcome="pending",committed=false);
             let publication: Result<String> = async {
+                // Serialize revocation with the final authorization and rename.
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                if let Some(g) = &guard {
+                    g.actor.check(&mut tx).await?;
+                    if let Some(share) = g.share {
+                        owner::check_share(&mut tx, owner, share, Some(&id)).await?;
+                    }
+                }
                 live.unchanged()?;
                 stage
                     .persist(&next.path)
@@ -1140,7 +1193,6 @@ impl Host {
                 File::open(parent)
                     .and_then(|f| f.sync_all())
                     .map_err(|_| Error("config-directory-sync"))?;
-                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 next.unchanged()?;
                 let settlement = reconcile(&mut tx, &next, false).await?;
                 let connection_id = match known_id.as_ref() {
@@ -1152,6 +1204,11 @@ impl Host {
                         published_connection(&mut tx, provider).await?
                     }
                 };
+                sqlx::query("UPDATE provider_writes SET connection_id=? WHERE operation_id=?")
+                    .bind(&connection_id)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
                 log_settlement(op, settlement);
                 Ok(connection_id)
@@ -1168,11 +1225,26 @@ impl Host {
             capture.withhold_all();
         }
         log_save(op, &id, &connection_id, n, &changed, &capture);
+        if guard.is_some() {
+            return Ok(json!({"operationId":id,"revision":n,"connectionId":connection_id}));
+        }
         Ok(json!({"operationId":id,"revision":n}))
     }
     pub async fn settle(&self, pool: &SqlitePool, id: Uuid, op: &Operation) -> Result<()> {
+        self.settle_checked(pool, id, op, None).await
+    }
+    pub(crate) async fn settle_checked(
+        &self,
+        pool: &SqlitePool,
+        id: Uuid,
+        op: &Operation,
+        actor: Option<&crate::oauth::OwnerProof>,
+    ) -> Result<()> {
         let mut live = self.settings.write().await;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(actor) = actor {
+            actor.check(&mut tx).await?;
+        }
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM portable_pending WHERE operation_id=?)",
         )
@@ -1412,7 +1484,8 @@ pub(crate) async fn check_session(
 struct DiscoveryRun<'a> {
     op: &'a Operation,
     owner: &'a str,
-    session: &'a str,
+    auth: owner::Authorization<'a>,
+    pool: &'a SqlitePool,
     id: Option<String>,
     expected: i64,
     draft: bool,
@@ -1436,7 +1509,7 @@ impl DiscoveryRun<'_> {
         let result = check_revision(&state, self.expected);
         self.company = Some(state.company_id);
         result?;
-        check_session(db, self.owner, self.session).await?;
+        self.auth.check(db, self.owner).await?;
         if sqlx::query_scalar::<_, bool>("SELECT providers_disabled FROM portable_store")
             .fetch_one(db)
             .await?
@@ -1548,6 +1621,15 @@ impl Host {
             }
             run.page = page;
             run.status = None;
+            {
+                let live = self.settings.read().await;
+                live.unchanged()?;
+                if live.file_hash != file_hash {
+                    return Err(Error("config-changed"));
+                }
+                let mut tx = run.pool.begin().await?;
+                run.check(&mut tx).await?;
+            }
             run.stage = "dispatch";
             run.dispatched = true;
             runtime_event!(run.op,tracing::Level::INFO,event="provider.discovery",operationId=%run.op.id,
@@ -1647,6 +1729,23 @@ impl Host {
         owner: &str,
         session: &str,
     ) -> Result<Value> {
+        self.discover_checked(
+            pool,
+            input,
+            op,
+            owner,
+            owner::Authorization::Session(session),
+        )
+        .await
+    }
+    async fn discover_checked(
+        &self,
+        pool: &SqlitePool,
+        input: Discovery,
+        op: &Operation,
+        owner: &str,
+        auth: owner::Authorization<'_>,
+    ) -> Result<Value> {
         let (id, expected) = match &input {
             Discovery::Saved {
                 id,
@@ -1660,7 +1759,8 @@ impl Host {
         let mut run = DiscoveryRun {
             op,
             owner,
-            session,
+            auth,
+            pool,
             id: id.map(|v| v.to_string()),
             expected,
             draft: input.is_draft(),
@@ -1808,10 +1908,18 @@ impl Host {
             run.expected
         };
         live.unchanged()?;
+        run.auth.check(&mut tx, run.owner).await?;
+        if let owner::Authorization::Refresh(_, operation) = run.auth
+            && sqlx::query("UPDATE provider_writes SET revision=?,status='committed' WHERE operation_id=? AND status='pending'").bind(revision).bind(operation.to_string()).execute(&mut *tx).await?.rows_affected()!=1{
+            return Err(Error("cancelled-write"));
+        }
         tx.commit().await?;
         let mut result = json!({"models":ids,"revision":revision});
         if run.draft {
-            let draft = run.id.is_none().then(Uuid::new_v4);
+            let draft = run
+                .id
+                .is_none()
+                .then(|| run.auth.share().unwrap_or_else(Uuid::new_v4));
             let scope = PreviewScope {
                 owner: run.owner.to_owned(),
                 id: run.id.clone(),

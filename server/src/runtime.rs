@@ -92,7 +92,8 @@ pub struct HistoryFilter {
     ticket_key: Option<String>,
 }
 
-#[derive(Deserialize, sqlx::Type)]
+#[derive(Deserialize, Serialize, sqlx::Type, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
 enum RunStatus {
@@ -136,6 +137,63 @@ pub async fn read(
     filter: HistoryFilter,
     op: &Operation,
 ) -> Result<Value> {
+    history_page(pool, p, filter, op, None).await
+}
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HistoryQuery {
+    agent_id: Option<String>,
+    ticket_key: Option<String>,
+    status: Option<RunStatus>,
+    #[schemars(with = "Option<String>")]
+    attempt_id: Option<Uuid>,
+    cursor: Option<String>,
+}
+pub(crate) async fn history(
+    pool: &SqlitePool,
+    p: &Principal,
+    q: HistoryQuery,
+    op: &Operation,
+) -> Result<Value> {
+    if let Some(id) = q.attempt_id {
+        if q.agent_id.is_some() || q.ticket_key.is_some() || q.status.is_some() {
+            return Err(Error("invalid-input"));
+        }
+        let mut tx = pool.begin().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM registry_calls WHERE attempt_id=?")
+                .bind(id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        let page = crate::mcp::owner::Page::new(("calls", id, count), q.cursor.as_deref())?;
+        let rows=sqlx::query_scalar::<_,Json<Value>>("SELECT json_object('operationId',operation_id,'connectionId',connection_id,'status',status,'durationMs',duration_ms) FROM registry_calls WHERE attempt_id=? ORDER BY rowid LIMIT 26 OFFSET ?").bind(id.to_string()).bind(page.offset as i64).fetch_all(&mut *tx).await?;
+        return page.finish(
+            rows.into_iter().map(|j| j.0),
+            json!({"attemptId":id,"total":count}),
+        );
+    }
+    history_page(
+        pool,
+        p,
+        HistoryFilter {
+            agent_id: q.agent_id,
+            ticket_key: q.ticket_key,
+            status: q.status,
+            before: None,
+        },
+        op,
+        Some(q.cursor),
+    )
+    .await
+}
+async fn history_page(
+    pool: &SqlitePool,
+    p: &Principal,
+    filter: HistoryFilter,
+    op: &Operation,
+    query: Option<Option<String>>,
+) -> Result<Value> {
     let owner = providers::owner(p)?;
     let rule = filter.rule()?;
     let mut tx = pool.begin().await?;
@@ -144,6 +202,21 @@ pub async fn read(
     )
     .fetch_one(&mut *tx)
     .await?;
+    let page = if let Some(cursor) = query {
+        let version:(i64,i64)=sqlx::query_as("SELECT revision,(SELECT coalesce(max(seq),0) FROM change_log WHERE kind IN ('runtime_attempts.insert','runtime_attempts.update')) FROM hive_runtime").fetch_one(&mut *tx).await?;
+        Some(crate::mcp::owner::Page::new(
+            (
+                "history",
+                version,
+                &filter.agent_id,
+                &filter.ticket_key,
+                &filter.status,
+            ),
+            cursor.as_deref(),
+        )?)
+    } else {
+        None
+    };
     const PAGE_SIZE: usize = 25;
     let cursor: Option<(i64, i64)> = if let Some(id) = filter.before {
         Some(
@@ -165,7 +238,7 @@ pub async fn read(
            WHERE (?1 IS NULL OR r.agent_id=?1) AND (?2 IS NULL OR r.ticket_key=?2)
              AND (?3 IS NULL OR r.status=?3)
              AND (?4 IS NULL OR (r.started_at,r.rowid)<(?4,?5))
-           ORDER BY r.started_at DESC,r.rowid DESC LIMIT ?6
+           ORDER BY r.started_at DESC,r.rowid DESC LIMIT ?6 OFFSET ?7
          ), focused AS (
            SELECT r.*,",
         retry_denial_sql!(),
@@ -173,10 +246,10 @@ pub async fn read(
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
          config->>'$.price' price,
-         (SELECT json_group_array(json_object('operationId',operation_id,'connectionId',connection_id,'status',status,'durationMs',duration_ms) ORDER BY rowid) FROM registry_calls WHERE attempt_id=r.id) external_calls,
+         (SELECT json_group_array(json_object('operationId',operation_id,'connectionId',connection_id,'status',status,'durationMs',duration_ms) ORDER BY rowid) FROM registry_calls WHERE ?8 AND attempt_id=r.id) external_calls,
          (SELECT json_group_array(json(CASE WHEN e.kind='provider.usage' THEN e.detail->'$.response'
                                              ELSE e.detail END) ORDER BY e.id)
-          FROM runtime_events e WHERE e.attempt_id=r.id AND
+          FROM runtime_events e WHERE ?8 AND e.attempt_id=r.id AND
             (e.kind='provider.response' OR (e.kind='provider.usage' AND e.detail->'$.response' IS NOT NULL))) provider_exchanges,
          (SELECT SUM(e.detail->>'$.usage.inputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') input_tokens,
          (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
@@ -195,13 +268,52 @@ pub async fn read(
         .bind(&filter.status)
         .bind(cursor.map(|c| c.0))
         .bind(cursor.map(|c| c.1))
-        .bind(if filter.agent_id.is_some() {
+        .bind(if page.is_some() || filter.agent_id.is_some() {
             PAGE_SIZE as i64 + 1
         } else {
             -1
         })
+        .bind(page.as_ref().map_or(0, |v| v.offset as i64))
+        .bind(page.is_none())
         .fetch_all(&mut *tx)
         .await?;
+    if let Some(page) = page {
+        let mut readiness = crate::tickets::start::readiness_for(
+            &mut tx,
+            filter.agent_id.as_deref(),
+            filter.ticket_key.as_deref(),
+        )
+        .await?;
+        let portable = crate::portable::active(&mut tx).await?;
+        tx.commit().await?;
+        if let Some(item) = &mut readiness {
+            let available = portable
+                || match Adapter::configured() {
+                    Some(a) => a
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.matches_recovery_key(pinned.as_deref())),
+                    None => false,
+                };
+            crate::tickets::start::finish_readiness(
+                item,
+                available,
+                Some((p, op, company.as_deref())),
+                &mut std::collections::HashSet::new(),
+            );
+        }
+        return page.finish(
+            attempts.iter().map(|row| {
+                let mut item = json!(row);
+                if let Some(v) = item.as_object_mut() {
+                    v.remove("externalCalls");
+                    v.remove("providerExchanges");
+                }
+                item
+            }),
+            json!({"readiness":readiness,"externalCalls":"query by attemptId"}),
+        );
+    }
     let next_cursor = if filter.agent_id.is_some() && attempts.len() > PAGE_SIZE {
         attempts.truncate(PAGE_SIZE);
         attempts.last().map(|run| &run.id)
@@ -265,28 +377,57 @@ pub async fn read(
         json!({"portable":portable,"paused":paused,"attempts":attempts,"nextCursor":next_cursor,"runnerAvailable":available,"readiness":readiness,"toolCalls":calls}),
     )
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Control {
+    #[schemars(with = "String")]
     operation_id: Uuid,
+    #[schemars(with = "String")]
     attempt_id: Uuid,
+    #[schemars(with = "ControlAction")]
     action: String,
+    #[schemars(required, with = "i64")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_generation: Option<i64>,
     #[serde(default)]
     note: String,
 }
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "lowercase")]
+enum ControlAction {
+    Retry,
+    Cancel,
+    Resolve,
+}
+
 pub async fn control(
     pool: &SqlitePool,
     p: &Principal,
     input: Control,
     operation: &Operation,
 ) -> Result<Value> {
+    control_checked(pool, p, input, operation, None).await
+}
+pub(crate) async fn control_checked(
+    pool: &SqlitePool,
+    p: &Principal,
+    input: Control,
+    operation: &Operation,
+    actor: Option<&crate::oauth::OwnerProof>,
+) -> Result<Value> {
     providers::owner(p)?;
     let op = input.operation_id.to_string();
     let id = input.attempt_id.to_string();
     let intent = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(actor) = actor {
+        actor.check(&mut tx).await?;
+        if input.expected_generation.is_none_or(|n| n < 0) || input.note.len() > 2048 {
+            return Err(Error("invalid-input"));
+        }
+    }
     if let Some((previous, revision)) = sqlx::query_as::<_, (Vec<u8>, i64)>(
         "SELECT intent,revision FROM provider_writes WHERE operation_id=?",
     )
@@ -379,12 +520,15 @@ pub async fn control(
         .bind(revision)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'committed')")
+    sqlx::query("INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,?,?,'committed')")
         .bind(&op)
         .bind(revision)
         .bind(intent)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = actor {
+        actor.check(&mut tx).await?;
+    }
     tx.commit().await?;
     if remote && next == "cancelling" {
         workers::release_relays(vec![id.clone()]);
@@ -585,6 +729,11 @@ impl Scope {
         }
         Ok(())
     }
+    // A reservation pins the profile, but the worker cannot use MCP until launch.
+    pub(crate) fn running(&self) -> bool {
+        self.status == "running"
+    }
+
     pub async fn check(&self, db: &mut SqliteConnection) -> Result<Value> {
         self.check_active(db).await?;
         self.check_provider(db).await
@@ -886,7 +1035,7 @@ pub(crate) async fn authenticate(
     let scope = Scope::authenticate(&mut tx, req.headers())
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if scope.status != "running"
+    if !scope.running()
         || !scope
             .matches_live(&mut tx, req.extensions().get::<workers::Worker>())
             .await
