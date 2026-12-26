@@ -44,6 +44,23 @@ test('manual promotion selects the stable tag and advances the next automatic ca
   assert.throws(() => promotion(['v2.0.0-rc.0'], '2.0.0-rc.0', '1.0.0'));
 });
 
+test('stable promotion cannot skip a major even when the latest candidate is in the next major', () => {
+  const tags = ['v0.1.0', 'v0.1.1-rc.10'];
+  assert.throws(() => promotion(tags, '0.1.1-rc.10', '3.0.0'), /major.*v0\.1\.0/);
+  const next = [...tags, 'v1.0.0-rc.0'];
+  assert.throws(() => promotion(next, 'v1.0.0-rc.0', 'v2.0.0'), /major.*v0\.1\.0/);
+  assert.equal(promotion(next, '1.0.0-rc.0', '1.0.0'), 'v1.0.0');
+});
+
+test('automatic candidates use the highest stable major for both overrides and RC increments', () => {
+  const tags = ['v9.9.0', 'v11.0.0-rc.0', 'v10.0.0'];
+  assert.equal(candidate(tags, '10.0.0'), 'v11.0.0-rc.1');
+  assert.equal(candidate(tags, '11.1.0'), 'v11.1.0-rc.0');
+  assert.throws(() => candidate(tags, '12.0.0'), /major.*v10\.0\.0/);
+  assert.throws(() => candidate([...tags, 'v12.0.0-rc.0'], '10.0.0'), /major.*v10\.0\.0/);
+  assert.equal(candidate([...tags, 'v11.0.0'], '12.0.0'), 'v12.0.0-rc.0');
+});
+
 test('allocate numeric candidates and only promote a complete, advancing pair', () => {
   const tags = ['v0.1.0-rc.10', 'v0.1.0-rc.9'];
   assert.equal(candidate([], '0.1.0'), 'v0.1.0-rc.0');

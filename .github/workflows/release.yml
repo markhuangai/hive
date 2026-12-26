@@ -7,7 +7,7 @@ on:
         required: true
         type: string
       stable_version:
-        description: Stable version to publish (for example 1.0.0, optional v prefix)
+        description: Stable version (for example 1.0.0, optional v prefix). Advance at most one major from the latest stable release.
         required: true
         type: string
 
