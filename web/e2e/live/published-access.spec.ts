@@ -48,7 +48,7 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
     const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
     await registry.getByRole('button', { name: 'Add connection' }).click();
     await registry.getByLabel('MCP authentication').selectOption('oauth');
-    const addressHint = registry.getByText(/Open Hive over HTTPS/);
+    const addressHint = registry.getByText(/Open Hive over HTTPS or at its local OAuth address/);
     await expect(addressHint).toBeVisible();
     await expect(registry.getByLabel('OAuth callback URL')).toHaveValue('');
     await expect(registry.getByRole('button', { name: 'Sign in' })).toBeDisabled();
@@ -66,6 +66,37 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
     await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
   } finally {
     await browser.close();
+    await hive.stop();
+  }
+});
+
+test('a configured public origin disables local OAuth and only suggests HTTPS', async ({
+  page,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'hive-oauth-public-'));
+  const config = join(home.path, 'config.yaml');
+  const password = randomUUID();
+  await writeFile(config, JSON.stringify({ portal: { secret: password } }), { mode: 0o600 });
+  const hive = new LiveService(home.path, config, 'https://hive.example.test');
+  try {
+    await hive.start();
+    await page.goto(hive.url);
+    await page.getByLabel('Password', { exact: true }).fill(password);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.getByLabel('Company name').fill('Northstar Studio');
+    await page.getByLabel('Root manager name').fill('Rowan');
+    await page.getByRole('button', { name: 'Create company' }).click();
+    await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+    await page.goto(hive.url + '/owner/settings');
+    const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
+    await registry.getByRole('button', { name: 'Add connection' }).click();
+    await registry.getByLabel('MCP authentication').selectOption('oauth');
+    await expect(registry.getByLabel('OAuth callback URL')).toHaveValue('');
+    await expect(registry.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+    await expect(registry.getByText('Open Hive over HTTPS to sign in.')).toBeVisible();
+    await expect(page.getByText(/local Hive URL|local OAuth address/)).toHaveCount(0);
+    expect(await page.evaluate(async () => (await fetch('/oauth/callback')).status)).toBe(403);
+  } finally {
     await hive.stop();
   }
 });

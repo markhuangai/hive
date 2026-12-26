@@ -198,6 +198,7 @@ type Props = {
   connection: Connection | undefined;
   revision: number;
   callback: string | null | undefined;
+  loopbackAvailable?: boolean;
   oauthFailed: boolean;
   save: Save;
   cancel: () => void;
@@ -206,6 +207,7 @@ export function ConnectionForm({
   connection,
   revision,
   callback: serverCallback,
+  loopbackAvailable,
   oauthFailed,
   save,
   cancel,
@@ -379,7 +381,9 @@ export function ConnectionForm({
                 <p className="failure">
                   {callbackMismatch
                     ? 'The OAuth callback does not match this Hive address. Check that the proxy preserves the host and protocol.'
-                    : 'Open Hive over HTTPS or at its local OAuth address to sign in.'}
+                    : loopbackAvailable
+                      ? 'Open Hive over HTTPS or at its local OAuth address to sign in.'
+                      : 'Open Hive over HTTPS to sign in.'}
                 </p>
               )}
               {callback === undefined && (

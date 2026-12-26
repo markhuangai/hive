@@ -496,6 +496,10 @@ pub(super) async fn complete(
             .map_err(fail)?,
     )
     .map_err(|_| fail(DENIED))?;
+    // A different portal cannot consume the initiating portal's pending sign-in.
+    if pending.callback != callback {
+        return Err(fail(DENIED));
+    }
     // Commit the one-use receipt before contacting the issuer. No retries
     // after an ambiguous response, and no database lock during network I/O.
     tx.commit().await.map_err(Failure::storage)?;
@@ -503,8 +507,7 @@ pub(super) async fn complete(
         .get("code")
         .filter(|s| valid(s))
         .ok_or_else(|| fail(DENIED))?;
-    if pending.callback != callback
-        || params.contains_key("error")
+    if params.contains_key("error")
         || params
             .get("iss")
             .map_or(pending.require_issuer, |v| v != &pending.issuer)

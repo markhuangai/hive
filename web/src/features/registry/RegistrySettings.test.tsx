@@ -272,10 +272,9 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   const clients = [{ id: clientId, createdAt: 1700000000 }];
   const receipt = z.object({ operationId: z.uuid(), expectedRevision: z.int() });
   vi.spyOn(globalThis, 'fetch').mockImplementation((path, init) => {
+    // A tab left open during a rollback receives the original settings shape.
     if (path === '/api/oauth')
-      return Promise.resolve(
-        Response.json({ clients, callbackUrl: callback, codexAvailable: true }),
-      );
+      return Promise.resolve(Response.json({ clients, callbackUrl: callback }));
     if (path === '/api/oauth/revoke') {
       clients.pop();
       return Promise.resolve(Response.json({ ok: true }));
@@ -298,6 +297,8 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   });
   await render(<RegistrySettings companyId={companyId} paused={false} />);
   await button('Add connection').click();
+  await combo('MCP authentication').selectOptions('oauth');
+  await expect.element(field('OAuth callback URL')).toHaveValue(callback);
   await button('Cancel').click();
   await button('Edit Library').click();
   await expect.element(field('Connection name')).toHaveValue('Library');
@@ -469,9 +470,7 @@ test('manual OAuth requires current issuer and token endpoint approval before ac
 test('a credential echo on test or save warns the owner to rotate the credential', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation((path, init) => {
     if (path === '/api/oauth')
-      return Promise.resolve(
-        Response.json({ clients: [], callbackUrl: callback, codexAvailable: true }),
-      );
+      return Promise.resolve(Response.json({ clients: [], callbackUrl: callback }));
     if (init?.method === 'GET') return Promise.resolve(Response.json(snapshot));
     return Promise.resolve(Response.json({ code: 'credential-echo' }, { status: 400 }));
   });

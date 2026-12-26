@@ -87,7 +87,7 @@ Run `codex mcp login hive`. In the browser, check that you started this login, v
 
 This grants administrative access through Hive owner tools, including permission to manage agents and approve runners. External MCP tools remain available only to managed attempts. Existing bearer clients can continue to use their own credentials.
 
-Hive accepts HTTP OAuth issuer URLs only with loopback names or addresses. Hive checks the requested authority. A remote client can supply a loopback Host header, so this check cannot establish that the connection is local. For local HTTP OAuth, [restrict publication to loopback](#choose-how-to-expose-hive) or use an equivalent firewall rule. Use the same host spelling throughout login.
+Hive accepts HTTP OAuth issuer URLs only with loopback names or addresses. Setting `--public-origin` disables HTTP loopback OAuth for both personal Codex and external MCP sign-in. Hive checks the requested authority. A remote client can supply a loopback Host header, so this check cannot establish that the connection is local. For local HTTP OAuth, [restrict publication to loopback](#choose-how-to-expose-hive) or use an equivalent firewall rule. Use the same host spelling throughout login.
 
 For local OAuth on a remapped port, save this as `docker-compose.override.yml` beside the sample and use `http://localhost:4184/mcp`. Set the issuer port in the server container’s environment. An entry in Compose’s `.env` alone does not set it in the container. Ordinary portal and bearer access only need the port mapping.
 

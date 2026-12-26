@@ -69,8 +69,14 @@ async fn portal_callback_uses_https_or_the_configured_loopback_port_only() {
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(settings["callbackUrl"], json!(callback), "{host}");
-        assert_eq!(settings["codexAvailable"], codex, "{host}");
+        // Older tabs use callbackUrl to decide whether the Codex list was read.
+        let legacy = if codex { callback } else { None };
+        assert_eq!(settings.get("callbackUrl"), Some(&json!(legacy)), "{host}");
+        assert_eq!(
+            settings.get("browserCallbackUrl"),
+            Some(&json!(callback)),
+            "{host}"
+        );
     }
     for path in ["/api/oauth/sign-in", "/api/oauth/complete"] {
         for origin in [

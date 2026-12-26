@@ -334,18 +334,24 @@ test('a hosted HTTPS portal dynamically registers a web client', async ({ reques
       maxRedirects: 0,
     });
     expect(redirect.status()).toBe(302);
-    const changed = await request.post(hive.url + '/api/oauth/complete', {
-      headers: {
-        Host: 'other.example.test',
-        Origin: 'https://other.example.test',
-        'X-Forwarded-Proto': 'https',
-        Cookie: cookie,
-      },
-      data: { query: new URL(fixture.state.callback).search.slice(1) },
-    });
+    const query = new URL(fixture.state.callback).search.slice(1);
+    const complete = (portal: string) =>
+      request.post(hive.url + '/api/oauth/complete', {
+        headers: {
+          Host: new URL(portal).host,
+          Origin: portal,
+          'X-Forwarded-Proto': 'https',
+          Cookie: cookie,
+        },
+        data: { query },
+      });
+    const changed = await complete('https://other.example.test');
     expect(changed.status()).toBe(409);
     expect(await changed.json()).toMatchObject({ code: 'oauth-sign-in-required' });
     expect(fixture.state.exchanges).toBe(0);
+    expect((await complete(origin)).status()).toBe(200);
+    expect((await complete(origin)).status()).toBe(409);
+    expect(fixture.state.exchanges).toBe(1);
     // End the very session that requested metadata before discovery can finish.
     let signedOut = false;
     fixture.state.discovery = async () => {

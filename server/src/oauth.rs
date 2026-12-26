@@ -349,8 +349,9 @@ async fn settings(
 ) -> Result<Response, Failure> {
     let owner = portal_owner(&app, &session, &headers).await?;
     let callback = callback.map(|Extension(BrowserCallback(url))| url);
-    let codex = issuer(&app, &headers).is_some();
-    let clients = if codex {
+    // Older tabs use callbackUrl to decide whether we could list Codex clients.
+    let legacy_callback = issuer(&app, &headers).map(|origin| format!("{origin}{CALLBACK}"));
+    let clients = if legacy_callback.is_some() {
         sqlx::query_as::<_, (String, i64)>(
             "SELECT family_id,min(created_at)/1000000 FROM oauth_tokens
              WHERE subject=? AND client_id=? AND revoked_at IS NULL AND refresh_expires_at>unixepoch()*1000000
@@ -368,7 +369,12 @@ async fn settings(
         Vec::new()
     };
     Ok(api::success(
-        json!({"callbackUrl":callback,"codexAvailable":codex,"clients":clients}),
+        json!({
+            "callbackUrl": legacy_callback,
+            "browserCallbackUrl": callback,
+            "loopbackAvailable": app.loopback_oauth && !app.origins.is_empty(),
+            "clients": clients,
+        }),
         Some(owner),
         false,
         if callback.is_some() {
