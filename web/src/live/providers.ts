@@ -268,6 +268,15 @@ export async function encodeChange(catalog: Catalog, change: ProviderChange, ope
     : { ...change, key: encrypted };
 }
 
+export type ProviderTest = Pick<Binding, 'agentId' | 'connectionId' | 'model' | 'effort'> & {
+  keyId?: string;
+  expectedRevision: number;
+};
+
+export function testProvider(selection: ProviderTest) {
+  return request('/api/providers/test', z.object({ replied: z.literal(true) }), selection);
+}
+
 export async function modelLevels(
   input: Pick<Binding, 'agentId' | 'keyId' | 'connectionId' | 'model'>,
 ) {

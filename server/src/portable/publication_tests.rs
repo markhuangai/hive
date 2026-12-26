@@ -1,4 +1,4 @@
-// All credentials/configuration are synthetic. No socket or provider is used by these cases.
+// All credentials and settings are synthetic. The provider test uses a loopback endpoint.
 // The browser tests exercise real listing GETs; here the same Post-GET cache boundary is
 // populated directly so we can deterministically exercise both crash/settlement windows.
 use super::*;
@@ -460,9 +460,7 @@ async fn explicit_save_confirms_only_the_observed_pick_without_growing_a_full_li
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-            stop_invalid(&mut tx, &id, dest, Protocol::Messages)
-                .await
-                .unwrap();
+            stop_invalid(&mut tx, &id, dest).await.unwrap();
             tx.commit().await.unwrap();
         }
         assert!(
@@ -646,12 +644,16 @@ async fn binding_save_enables_by_default_and_keeps_off_and_mode_independent() {
     f.save(&denied).await.unwrap();
     assert_eq!(
         state().await,
-        (MODEL.into(), Some("high".into()), false, "manual".into(), 1)
+        (MODEL.into(), Some("high".into()), true, "manual".into(), 1)
     );
-    assert_eq!(
-        submit(direct.clone()).await.unwrap_err().0,
-        "unsupported-effort"
-    );
+    submit(direct.clone()).await.unwrap();
+    for invalid in ["none", "minimal", "unknown"] {
+        direct["effort"] = json!(invalid);
+        assert_eq!(
+            submit(direct.clone()).await.unwrap_err().0,
+            "unsupported-effort"
+        );
+    }
     direct["effort"] = Value::Null;
     submit(direct).await.unwrap();
     assert_eq!(
@@ -663,7 +665,127 @@ async fn binding_save_enables_by_default_and_keeps_off_and_mode_independent() {
 }
 
 #[tokio::test]
-async fn effort_withdrawal_stays_distinct_from_intentional_off_until_a_valid_save() {
+async fn provider_test_uses_the_published_auth_and_model_without_saving() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    let f = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = f.request(None, None).await;
+    config["baseUrl"] = json!(format!("http://{}/prefix", listener.local_addr().unwrap()));
+    config["auth"] = json!("bearer");
+    f.save(&config).await.unwrap();
+    let (observed, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let log = f.dir.path().join("provider-test.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(File::create(&log).unwrap()))
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let app = Router::new().route(
+        "/prefix/v1/messages",
+        post(
+            move |headers: HeaderMap, Json(input): Json<Value>| async move {
+                observed.send((headers, input.clone())).unwrap();
+                let content = if input.get("output_config").is_some() {
+                    json!([{"type":"text","text":"hello fixture-capability-key"}])
+                } else {
+                    json!([{"type":"thinking","thinking":"no public reply fixture-capability-key"}])
+                };
+                Json(json!({"type":"message","role":"assistant","content":content}))
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let agent: String = sqlx::query_scalar("SELECT root_agent_id FROM companies")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let revision = f.revision().await;
+    let connection = f.id().await;
+    let check = async |model: &str, effort: Option<&str>| {
+        let input = serde_json::from_value(json!({"agentId":agent,"expectedRevision":revision,
+            "connectionId":connection,"model":model,"effort":effort}))
+        .unwrap();
+        providers::test_provider(&f.pool, Some(&f.host), input, &f.op).await
+    };
+    assert_eq!(check(EXTRA, None).await.unwrap_err().0, "model-not-allowed");
+    assert_eq!(
+        check(MODEL, Some("none")).await.unwrap_err().0,
+        "unsupported-effort"
+    );
+    assert!(calls.try_recv().is_err());
+    assert_eq!(
+        check(MODEL, Some("max")).await.unwrap(),
+        json!({"replied":true})
+    );
+    let (headers, body) = calls.try_recv().unwrap();
+    assert!(headers["authorization"] == format!("Bearer {}", f.provider().api_key));
+    assert!(!headers.contains_key("x-api-key"));
+    assert_eq!(
+        body,
+        json!({"model":MODEL,"messages":[{"role":"user","content":"Hi"}],
+        "max_tokens":1024,"stream":false,"output_config":{"effort":"max"}})
+    );
+    assert_eq!(check(MODEL, None).await.unwrap_err().0, "test-no-reply");
+    assert!(calls.try_recv().unwrap().1.get("output_config").is_none());
+    assert_eq!(f.revision().await, revision);
+
+    // Queue a withdrawal ahead of credential resolution while the original model is still eligible.
+    let mut withdrawal = f.request(Some(connection), None).await;
+    withdrawal["baseUrl"] = config["baseUrl"].clone();
+    withdrawal["auth"] = config["auth"].clone();
+    withdrawal["allowedModels"] = json!([]);
+    let guard = f.host.settings.read().await;
+    let save = f.save(&withdrawal);
+    let probe = check(MODEL, Some("max"));
+    tokio::pin!(save, probe);
+    tokio::select! {
+        biased;
+        _ = &mut save => panic!("save must wait for the settings lock"),
+        _ = &mut probe => panic!("test must wait for the pending save"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    drop(guard);
+    let (saved, result) = tokio::join!(save, probe);
+    saved.unwrap();
+    assert_eq!(result.unwrap_err().0, "stale-revision");
+    assert!(
+        calls.try_recv().is_err(),
+        "withdrawn model received a test request"
+    );
+
+    let raw = std::fs::read_to_string(log).unwrap();
+    assert!(!raw.contains(&f.provider().api_key));
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| e["event"] == "provider.test" && e["operationId"] == f.op.id)
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["outcome"] == "dispatched")
+            .count(),
+        2
+    );
+    for (outcome, level) in [("captured", "DEBUG"), ("failed", "ERROR")] {
+        let event = events.iter().find(|e| e["outcome"] == outcome).unwrap();
+        assert_eq!(event["level"], level);
+        assert_eq!(event["status"], 200);
+        assert!(event["durationMs"].is_u64());
+        assert!(
+            event["responseBody"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn effort_metadata_is_advisory_and_past_invalidations_remain_off() {
     let f = Fixture::new().await;
     let config = f.request(None, Some(vec![high(MODEL)])).await;
     f.save(&config).await.unwrap();
@@ -692,6 +814,12 @@ async fn effort_withdrawal_stays_distinct_from_intentional_off_until_a_valid_sav
             .unwrap();
         tx.commit().await.unwrap();
     }
+    let catalog = providers::read(&f.pool, &principal).await.unwrap();
+    assert_eq!(catalog["bindings"][0]["enabled"], true);
+    assert_eq!(catalog["bindings"][0]["reason"], "runner-offline");
+    // An upgrade must not silently re-enable previously stopped automation.
+    sqlx::query("UPDATE portable_bindings SET enabled=0,invalidated_reason='provider-effort-withdrawn' WHERE agent_id=?")
+        .bind(&agent).execute(&f.pool).await.unwrap();
     let catalog = providers::read(&f.pool, &principal).await.unwrap();
     assert_eq!(catalog["bindings"][0]["enabled"], false);
     assert_eq!(catalog["bindings"][0]["effort"], "high");
@@ -785,9 +913,7 @@ async fn model_withdrawal_and_destination_change_remain_distinct_until_explicit_
                 .await
                 .unwrap();
         replace_discovered(&mut tx, &id, models).await.unwrap();
-        stop_invalid(&mut tx, &id, revision, Protocol::Messages)
-            .await
-            .unwrap();
+        stop_invalid(&mut tx, &id, revision).await.unwrap();
         tx.commit().await.unwrap();
     };
     install_listing(&[MODEL, EXTRA]).await;

@@ -445,6 +445,45 @@ test('model discovery intersects Claude effort capabilities and returns no level
   }
 });
 
+test('provider tests correlate masked diagnostics and return only a result code', async (t) => {
+  const { call, context, key, seal, baseUrl, dir, logs } = await setup(t, true);
+  writeFileSync(
+    join(dir, 'script.json'),
+    JSON.stringify([
+      { text: 'Greeting ' + key },
+      { status: 422, param: 'output_config.effort', text: 'Unsupported ' + key },
+    ]),
+  );
+  const input = {
+    context,
+    ciphertext: await seal(key),
+    baseUrl,
+    agentId: randomUUID(),
+    connectionId: randomUUID(),
+    operationId: randomUUID(),
+    protocol: 'messages',
+    model: 'opc',
+    effort: 'max',
+  };
+  for (const result of ['replied', 'invalid-thinking']) {
+    input.operationId = randomUUID();
+    assert.deepEqual(await call('/v1/test', input), { status: 200, data: result });
+    const entries = logs()
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter((e) => e.event === 'provider.test' && e.operationId === input.operationId);
+    assert.equal(entries[0]?.outcome, 'dispatched');
+    const capture = entries.find((e) => e.responseBody);
+    const success = result === 'replied';
+    assert.equal(capture.level, success ? 'DEBUG' : 'ERROR');
+    assert.equal(capture.providerStatus, success ? 200 : 422);
+    assert.ok(capture.durationMs >= 0 && capture.responseBody.includes('[REDACTED]'));
+    assert.equal(capture.requestId, entries[0].requestId);
+    assert.equal(entries.at(-1).outcome, success ? 'replied' : 'failed');
+  }
+});
+
 test('private relay exposes no local execution controls', async (t) => {
   const { call, workers } = await setup(t);
   const id = randomUUID();

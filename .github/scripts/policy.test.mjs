@@ -7,6 +7,43 @@ import { join } from 'node:path';
 import * as policy from './policy.mjs';
 import { candidate, promotion, changed } from './policy.mjs';
 
+test('manual promotion selects the stable tag and advances the next automatic candidate', () => {
+  const tags = ['v0.1.0', 'v0.1.1-rc.9', 'v0.1.1-rc.10'];
+  for (const source of ['0.1.1-rc.10', 'v0.1.1-rc.10']) {
+    for (const target of ['1.0.0', 'v1.0.0']) {
+      const stable = promotion(tags, source, target);
+      assert.equal(stable, 'v1.0.0');
+      const next = candidate([...tags, stable], '0.1.0');
+      assert.equal(next, 'v1.0.1-rc.0');
+      assert.equal(candidate([...tags, stable, next], '0.1.0'), 'v1.0.1-rc.1');
+      assert.equal(candidate([...tags, stable], '1.1.0'), 'v1.1.0-rc.0');
+    }
+  }
+  for (const target of [
+    undefined,
+    null,
+    '',
+    '0.1.0',
+    '0.0.9',
+    'v0.1.1-rc.11',
+    '1.0.0+build',
+    '1.0',
+    '1.00.0',
+    'vv1.0.0',
+    '1.0.0\n',
+    '1.0.0/other',
+    '9007199254740992.0.0',
+  ]) {
+    assert.throws(() => promotion(tags, 'v0.1.1-rc.10', target));
+  }
+  for (const source of [undefined, 'v0.1.1', '0.1.1-rc.9', '0.1.1-rc.010', 'vv0.1.1-rc.10']) {
+    assert.throws(() => promotion(tags, source, '1.0.0'));
+  }
+  assert.throws(() => promotion([...tags, 'v1.0.0'], '0.1.1-rc.10', '1.0.0'));
+  assert.throws(() => promotion([...tags, tags[2]], '0.1.1-rc.10', '1.0.0'), /Ambiguous/);
+  assert.throws(() => promotion(['v2.0.0-rc.0'], '2.0.0-rc.0', '1.0.0'));
+});
+
 test('allocate numeric candidates and only promote a complete, advancing pair', () => {
   const tags = ['v0.1.0-rc.10', 'v0.1.0-rc.9'];
   assert.equal(candidate([], '0.1.0'), 'v0.1.0-rc.0');
@@ -14,9 +51,9 @@ test('allocate numeric candidates and only promote a complete, advancing pair', 
   assert.equal(candidate([...tags, 'v0.1.0'], '0.1.0'), 'v0.1.1-rc.0');
   assert.equal(candidate(tags, '1.0.0'), 'v1.0.0-rc.0');
   assert.throws(() => candidate(['v0.1.0-beta'], '0.1.0'));
-  assert.throws(() => promotion(tags, tags[1]));
-  assert.equal(promotion(tags, tags[0]), 'v0.1.0');
-  assert.throws(() => promotion([...tags, 'v0.1.0'], tags[0]));
+  assert.throws(() => promotion(tags, tags[1], '0.1.0'));
+  assert.equal(promotion(tags, tags[0], '0.1.0'), 'v0.1.0');
+  assert.throws(() => promotion([...tags, 'v0.1.0'], tags[0], '0.1.0'));
 });
 
 test('retain unshipped product changes across skipped heads', () => {
@@ -95,8 +132,8 @@ test('retain unshipped product changes across skipped heads', () => {
   git('update-ref', 'refs/tags/v0.1.0', product);
   git('update-ref', 'refs/tags/v0.1.1-rc.0', head);
   const history = git('tag', '--list').split('\n');
-  assert.throws(() => promotion(history, tag));
-  assert.equal(promotion(history, 'v0.1.1-rc.0'), 'v0.1.1');
+  assert.throws(() => promotion(history, tag, '0.1.1'));
+  assert.equal(promotion(history, 'v0.1.1-rc.0', '0.1.1'), 'v0.1.1');
   assert.equal(git('rev-parse', 'v0.1.0^{commit}'), product);
 });
 

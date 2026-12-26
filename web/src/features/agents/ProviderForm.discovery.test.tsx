@@ -11,7 +11,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-test('legacy model discovery retains last-known choices on failure and saves only reviewed limits and supported effort', async () => {
+test('legacy model discovery retains last-known choices on failure and keeps the selected effort when reported levels change', async () => {
   const agent = AgentSchema.parse({
     id: newAgentId(),
     companyId: newCompanyId(),
@@ -144,11 +144,8 @@ test('legacy model discovery retains last-known choices on failure and saves onl
   await expect.element(submit).toBeDisabled();
   await expect.element(list).toBeDisabled();
   await button('Review latest settings').click();
-  await expect
-    .element(page.getByText('Choose another thinking level or Provider default before saving.'))
-    .toBeVisible();
-  await expect.element(submit).toBeDisabled();
-  await effort.selectOptions('low');
+  await expect.element(effort).toHaveValue('xhigh');
+  await expect.element(submit).toBeEnabled();
   await submit.click();
   expect(save.mock.calls).toEqual([
     [
@@ -157,7 +154,7 @@ test('legacy model discovery retains last-known choices on failure and saves onl
         ...selection,
         model,
         harness: 'claude',
-        effort: 'low',
+        effort: 'xhigh',
         levels: ['low'],
         enabled: true,
         maxTurns: 17,

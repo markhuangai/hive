@@ -154,12 +154,27 @@ runtimeTest(
     await profile(page, 'Rowan');
     await page.getByLabel('Estimated spend (USD)').fill('2');
     await expect(page.getByLabel('Thinking level')).toHaveValue('none');
-    await expect(page.getByText(/choose another thinking level/i)).toBeVisible();
-    await expect(button('Save provider settings')).toBeDisabled();
-    await page.getByLabel('Thinking level').selectOption('');
+    await expect(button('Save provider settings')).toBeEnabled();
+    await runner.script([{ text: 'Hi' }]);
+    await button('Test').click();
+    await expect(page.getByText('Provider replied.')).toBeVisible();
+    expect(await runner.calls()).toMatchObject([
+      {
+        path: '/openai/v1/responses',
+        keyMatched: true,
+        tools: [],
+        model: binding.model,
+        effort: 'none',
+        greeting: true,
+      },
+    ]);
     await button('Save provider settings').click();
     await expect(page.getByText(/Confirmed revision/)).toBeVisible();
-    expect((await settings(page, live)).bindings[0]).toMatchObject({ effort: null, budget: 2 });
+    expect((await settings(page, live)).bindings[0]).toMatchObject({
+      effort: 'none',
+      budget: 2,
+      reason: null,
+    });
     await page.getByRole('link', { name: 'Settings' }).click();
     for (const url of [base + '/new', base]) {
       await button('Edit Analysis').click();
@@ -175,14 +190,14 @@ runtimeTest(
     await page.getByLabel('Agent key').selectOption(binding.keyId);
     await expect(page.getByLabel('Model ID')).toHaveValue(binding.model);
     await expect(page.getByLabel('Thinking level')).toHaveValue('');
-    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(7);
     await button('Save provider settings').click();
     await expect(page.getByText(/Confirmed revision/)).toBeVisible();
     expect((await settings(page, live)).bindings[0]).toMatchObject({
       effort: null,
       reason: 'automation-off',
     });
-    expect(await runner.calls()).toHaveLength(0);
+    expect(await runner.calls()).toHaveLength(1);
   },
 );
 
@@ -205,3 +220,55 @@ test('native API protocol shows the effective destination and filters harnesses'
   await page.getByLabel('CLI harness').selectOption('codex');
   await expect(options.filter({ hasText: 'Gateway' })).toHaveCount(1);
 });
+
+runtimeTest(
+  'a relay agent tests an unsaved level and saves it even after rejection',
+  async ({ page, live, runner }) => {
+    runtimeTest.setTimeout(50_000);
+    await company(page, live);
+    await page.goto(live.url);
+    await createShared(page, runner);
+    await page.getByRole('button', { name: 'Approve Company Claude' }).click();
+    await grant(page, 'Ben');
+    await profile(page, 'Ben');
+    await page.getByLabel('Saved connection').selectOption({ label: 'Company Claude' });
+    await page.getByLabel('Agent key').selectOption({ label: 'Company key · Organization' });
+    await page.getByLabel('Model ID').fill('opc');
+    const level = page.getByLabel('Thinking level');
+    await expect(level.locator('option:enabled')).toHaveCount(6);
+    await level.selectOption('max');
+    const before = await settings(page, live);
+    const check = page.getByRole('button', { name: 'Test', exact: true });
+    await runner.script([
+      { text: 'Hello' },
+      { status: 400, param: 'output_config.effort' },
+      { text: '' },
+      { stall: true },
+    ]);
+    await check.click();
+    await expect(page.getByText('Provider replied.')).toBeVisible();
+    await level.selectOption('low');
+    await expect(page.getByText('Provider replied.')).toHaveCount(0);
+    await check.click();
+    await expect(page.getByText(/provider rejected the thinking setting/i)).toBeVisible();
+    await check.click();
+    await expect(page.getByText(/no text reply/i)).toBeVisible();
+    await check.click();
+    await expect(page.getByText(/provider test timed out/i)).toBeVisible({ timeout: 20_000 });
+    expect(await runner.calls()).toMatchObject(
+      ['max', 'low', 'low', 'low'].map((effort) => ({
+        path: '/gateway/v1/messages',
+        model: 'opc',
+        effort,
+        greeting: true,
+        keyMatched: true,
+        tools: [],
+      })),
+    );
+    expect(await settings(page, live)).toEqual(before);
+    await page.getByRole('button', { name: 'Save provider settings' }).click();
+    await expect(page.getByText(/Saved with Company key/)).toBeVisible();
+    await page.reload();
+    await expect(level).toHaveValue('low');
+  },
+);

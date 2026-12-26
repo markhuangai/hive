@@ -15,13 +15,11 @@ import {
   type ProviderKey,
   type SaveProvider,
 } from '../../live/providers';
+import { ThinkingLevel } from './ThinkingLevel';
 import type { Agent } from './agent';
 
 const keyLabel = (key: ProviderKey) =>
   key.name + (key.privateOwner ? ' · Private' : ' · Organization');
-const effortLabel = (level: Effort) =>
-  level === 'xhigh' ? 'Extra high' : level.charAt(0).toUpperCase() + level.slice(1);
-
 export function ProviderForm({
   agent,
   catalog,
@@ -80,7 +78,6 @@ export function ProviderForm({
   const support = matches.find((item) => item.model === model.trim());
   const levels = discovered ?? support?.levels ?? [];
   const verified = discovered !== undefined || support?.verified;
-  const unavailable = effort !== null && !levels.includes(effort);
   const keys = catalog.keys.filter((key) => eligible(key, agent.id));
   const chosen = keys.find((item) => item.id === keyId);
   const authorized = !!connection?.enabled && !!chosen && approved(chosen, connection);
@@ -147,7 +144,7 @@ export function ProviderForm({
   }
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (draft.stale || unavailable || !authorized || !model.trim()) return;
+    if (draft.stale || !authorized || !model.trim()) return;
     if (Number(budget) <= 0) {
       setMessage('Estimated spend must be greater than zero.');
       return;
@@ -372,38 +369,25 @@ export function ProviderForm({
               </>
             )}
             {message && <small>{message}</small>}
-            <label className="field">
-              Thinking level
-              <select
-                value={effort ?? ''}
-                onChange={(event) => {
-                  draft.change({
-                    effort: levels.find((item) => item === event.target.value) ?? null,
-                  });
-                }}
-              >
-                <option value="">Provider default</option>
-                {unavailable && (
-                  <option disabled value={effort}>
-                    {effortLabel(effort)} · Unavailable
-                  </option>
-                )}
-                {levels.map((level) => (
-                  <option value={level} key={level}>
-                    {effortLabel(level)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {unavailable && (
-              <small>Choose another thinking level or Provider default before saving.</small>
-            )}
-            {!levels.length && (
+            <ThinkingLevel
+              provider={connection.provider}
+              selection={{
+                agentId: agent.id,
+                keyId,
+                connectionId,
+                model: model.trim(),
+                effort,
+                expectedRevision: draft.revision,
+              }}
+              disabled={draft.stale || !authorized || !catalog.runnerAvailable || catalog.paused}
+              onChange={(effort) => {
+                draft.change({ effort });
+              }}
+            />
+            {model.trim() && (
               <small>
-                Only Provider default is available.{' '}
-                {connection.provider === 'claude' && verified
-                  ? 'Use Look up model support to refresh the available levels.'
-                  : 'Set model support for this connection in Settings.'}
+                {verified ? 'Provider reports' : 'Model support in Settings'} ·{' '}
+                {levels.join(', ') || 'No levels listed'}
               </small>
             )}
             <div className="provider-row">
@@ -468,9 +452,7 @@ export function ProviderForm({
             <div className="provider-actions">
               <button
                 className="btn btn-primary"
-                disabled={
-                  draft.stale || unavailable || !authorized || !model.trim() || catalog.paused
-                }
+                disabled={draft.stale || !authorized || !model.trim() || catalog.paused}
               >
                 Save provider settings
               </button>

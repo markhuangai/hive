@@ -19,7 +19,7 @@ const messages: Readonly<Record<string, string>> = {
   'runner-incompatible': 'The required runner is incompatible. Check its build and harness.',
   'stale-generation': 'The attempt changed. Open the current run before retrying.',
   timeout: 'The run timed out.',
-  'unsupported-effort': 'Choose a supported thinking level for this model.',
+  'unsupported-effort': 'Choose a thinking level from this provider’s list.',
   'invalid-url': 'Enter an HTTPS base URL without credentials, a query or a fragment.',
   paused: 'Execution is paused for recovery. Review access before resuming on the host.',
   'attempt-uncertain': 'Check for work already performed and record the outcome before retrying.',
@@ -31,6 +31,15 @@ const messages: Readonly<Record<string, string>> = {
   'catalog-unavailable': 'The pricing catalog is unavailable. Try again or enter custom prices.',
   'tools-with-reasoning':
     'This provider route cannot combine function tools with reasoning. Configure a compatible gateway route or model.',
+  'connection-disabled': 'Enable the connection or choose another provider.',
+  'model-not-allowed': 'Choose an allowed model for this provider.',
+  'runner-timeout': 'The relay timed out. Check the relay and provider connection.',
+  'test-timeout':
+    'The provider test timed out. Check the connection or try a lower thinking level.',
+  'test-no-reply':
+    'The provider returned no text reply. Check the model, thinking level and protocol.',
+  'test-rejected': 'The provider rejected the request. Check the model and thinking level.',
+  'connection-failed': 'Could not reach Hive. Check the connection and try again.',
   'invalid-thinking': 'The provider rejected the thinking setting. Check supported effort levels.',
   'invalid-tools': 'The provider rejected the tool definitions. Check model tool support.',
   'invalid-model': 'The provider rejected the model ID. Check the selected model.',
@@ -53,7 +62,7 @@ const messages: Readonly<Record<string, string>> = {
   'provider-model-withdrawn':
     'The saved model is no longer available. Review the binding and save an available model.',
   'provider-effort-withdrawn':
-    'The saved thinking level is no longer supported. Review the binding and choose a supported level.',
+    'Automation stopped after a past thinking level change. Review and save to enable it again.',
   'provider-destination-changed':
     'The saved provider destination changed. Review the binding before enabling automation.',
   'unsupported-model': 'The provider does not support the selected model.',

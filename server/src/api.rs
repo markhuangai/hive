@@ -203,6 +203,7 @@ pub fn routes() -> Router<AppState> {
             "/api/providers/discover",
             post(discover).layer(DefaultBodyLimit::max(32 * 1024)),
         )
+        .route("/api/providers/test", post(test_provider))
         .route("/api/providers/model", post(model))
         .route("/api/providers/models", post(models))
         .route("/api/providers/pricing", post(pricing))
@@ -1414,6 +1415,20 @@ async fn configure(
 }
 async fn provider_receipt(c: TicketCaller, Path(id): Path<String>) -> ApiResult {
     c.settings(providers::receipt(&c.pool, &c.principal, &id).await, false)
+}
+async fn test_provider(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    input: Result<Json<providers::Probe>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    if !c.browser {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "owner-required"));
+    }
+    let Json(input) = input.map_err(|e| Failure::new(e.status(), "invalid-input"))?;
+    c.settings(
+        providers::test_provider(&c.pool, app.portable.as_deref(), input, &c.operation).await,
+        false,
+    )
 }
 async fn models(c: TicketCaller, Json(input): Json<providers::CatalogRequest>) -> ApiResult {
     c.settings(

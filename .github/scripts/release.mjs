@@ -142,16 +142,14 @@ async function select() {
 async function publish() {
   const stable = mode === 'stable';
   const all = tags();
-  const previous = all.length && receipt(all[0]).runId === runId ? all.slice(1) : all;
-  if (stable) {
-    assert.match(event.inputs.source_rc, /^v\d+\.\d+\.\d+-rc\.\d+$/);
-    assert.equal(previous[0], event.inputs.source_rc);
-  }
-  const rc = stable ? complete(event.inputs.source_rc) : null;
+  const resuming = all.length > 0 && receipt(all[0]).runId === runId;
+  const previous = resuming ? all.slice(1) : all;
   let record;
   const registryOnly = !stable && !process.env.ARCHIVE_SOURCE;
   if (stable) {
-    const tag = promotion(previous, rc.tag);
+    const tag = promotion(previous, event.inputs.source_rc, event.inputs.stable_version);
+    if (resuming) assert.equal(tag, all[0], 'Conflicting promotion reservation');
+    const rc = complete(previous[0]);
     const producer = api('actions/runs/' + rc.runId);
     assert.equal(producer.path, '.github/workflows/release-rc.yml');
     assert.equal(producer.conclusion, 'success');

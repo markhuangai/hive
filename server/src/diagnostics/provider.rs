@@ -62,9 +62,12 @@ impl Capture {
                     _ => match error["param"].as_str() {
                         Some("model") => "invalid-model",
                         Some("tools") => "invalid-tools",
-                        Some("reasoning_effort" | "output_config.effort" | "thinking") => {
-                            "invalid-thinking"
-                        }
+                        Some(
+                            "reasoning_effort"
+                            | "reasoning.effort"
+                            | "output_config.effort"
+                            | "thinking",
+                        ) => "invalid-thinking",
                         _ => "provider-rejected",
                     },
                 }

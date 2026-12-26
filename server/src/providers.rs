@@ -1,3 +1,6 @@
+mod probe;
+pub(crate) use probe::{Probe, test_provider};
+
 use crate::workers::Harness;
 use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation, pricing};
 use axum::http::StatusCode;
@@ -488,12 +491,7 @@ async fn capability(
         .bind(&c.id).bind(c.destination_revision).bind(model).fetch_optional(db).await?)
 }
 
-async fn validate(
-    db: &mut SqliteConnection,
-    b: &Binding,
-    c: &Connection,
-    writing: bool,
-) -> Result<()> {
+async fn validate(db: &mut SqliteConnection, b: &Binding, c: &Connection) -> Result<()> {
     match (b.harness, c.protocol) {
         (Some(Harness::Claude), Protocol::Messages)
         | (Some(Harness::Codex), Protocol::Responses) => {}
@@ -510,26 +508,8 @@ async fn validate(
         return Err(Error("invalid-limits"));
     }
     check_levels(&b.levels, &c.provider)?;
-    let known = capability(db, c, &b.model).await?;
-    let local;
-    let supported = if portable {
-        local = crate::portable::capabilities::resolve(
-            c.protocol,
-            &b.model,
-            known.as_ref().map(|r| (r.levels.as_slice(), r.verified)),
-        );
-        local.levels.as_slice()
-    } else {
-        known.as_ref().map_or(&[][..], |r| r.levels.as_slice())
-    };
-    if (writing && b.levels.iter().any(|level| !supported.contains(level)))
-        || b.effort
-            .as_ref()
-            .is_some_and(|level| !supported.contains(level))
-    {
-        return Err(Error("unsupported-effort"));
-    }
-    Ok(())
+    // Catalog entries describe model support. Only the protocol constrains the owner's choice.
+    check_levels(b.effort.as_slice(), &c.provider)
 }
 
 pub struct Access {
@@ -566,7 +546,7 @@ async fn admission(
     }
     if crate::portable::active(db).await? {
         crate::portable::settled(db).await?;
-        validate(db, b, &c, false).await?;
+        validate(db, b, &c).await?;
         if b.key_id != c.id || !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
             return Err(Error("model-not-allowed"));
         }
@@ -583,7 +563,7 @@ async fn admission(
     if state.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
         return Err(Error("recovery-key-mismatch"));
     }
-    validate(db, b, &c, false).await?;
+    validate(db, b, &c).await?;
     let price = Some(pricing::for_binding(db, b).await?);
     url(&c.base_url)?;
     Ok(Access {
@@ -1108,7 +1088,7 @@ async fn save(
                 enabled,
                 levels: Json(vec![]),
             };
-            validate(db, &b, &c, true).await?;
+            validate(db, &b, &c).await?;
             if !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
                 return Err(Error("model-not-allowed"));
             }
@@ -1155,7 +1135,7 @@ async fn save(
                 enabled,
                 levels: Json(levels),
             };
-            validate(db, &b, &c, true).await?;
+            validate(db, &b, &c).await?;
             if b.enabled {
                 pricing::for_binding(db, &b).await?;
             }

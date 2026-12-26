@@ -91,7 +91,12 @@ test('agent selection uses exact allowed models, resets stale choices and enable
   const changes: ProviderChange[] = [];
   await render(
     <PortableSettings
-      catalog={catalog}
+      catalog={{
+        ...catalog,
+        connections: catalog.connections.map((c) =>
+          c.id === id ? { ...c, baseUrl: localBase } : c,
+        ),
+      }}
       agent={agent}
       save={(change) => {
         changes.push(change);
@@ -104,6 +109,9 @@ test('agent selection uses exact allowed models, resets stale choices and enable
   await expect.element(page.getByRole('option', { name: 'Old' })).not.toBeInTheDocument();
   await expect.element(page.getByRole('option', { name: 'Model.B' })).not.toBeInTheDocument();
   await page.getByRole('combobox', { name: 'Model', exact: true }).selectOptions('Model.A');
+  const cleartext = page.getByText(/HTTP sends API keys, prompts and responses/u);
+  await expect.element(cleartext).toBeVisible();
+  await expect.element(button('Test')).toBeEnabled();
   await page.getByRole('combobox', { name: 'Thinking level', exact: true }).selectOptions('high');
   await expect.element(page.getByText(/Set spending limits/u)).toBeVisible();
   await expect.element(field('Enable paid automation')).not.toBeInTheDocument();
@@ -121,6 +129,7 @@ test('agent selection uses exact allowed models, resets stale choices and enable
     },
   ]);
   await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOptions('Other');
+  await expect.element(cleartext).not.toBeInTheDocument();
   await expect.element(field('Enable paid automation')).not.toBeInTheDocument();
   await expect.element(page.getByRole('combobox', { name: 'Model', exact: true })).toHaveValue('');
   await expect
@@ -464,6 +473,44 @@ function withBinding(portable: boolean) {
   });
 }
 
+test('a protocol change on the same provider resets saved and draft effort', async () => {
+  const initial = withBinding(true);
+  initial.bindings = initial.bindings.map((b) => ({ ...b, effort: 'high' }));
+  const editor = (value: typeof catalog) => (
+    <PortableSettings
+      catalog={value}
+      agent={agent}
+      refresh={() => {}}
+      save={() => Promise.resolve(false)}
+    />
+  );
+  const changed = CatalogSchema.parse({
+    ...initial,
+    revision: 2,
+    connections: initial.connections.map((c) =>
+      c.id === id ? { ...c, provider: 'openai', protocol: 'responses', destinationRevision: 2 } : c,
+    ),
+    bindings: initial.bindings.map((b) => ({
+      ...b,
+      enabled: false,
+      reason: 'provider-destination-changed',
+    })),
+  });
+  const view = await render(editor(initial));
+  const level = combo('Thinking level');
+  await expect.element(level).toHaveValue('high');
+  await level.selectOptions('medium');
+  await view.rerender(editor(changed));
+  await expect.element(level).toHaveValue('');
+  await button('Use latest settings revision').click();
+  await expect.element(level).toHaveValue('');
+  await level.selectOptions('minimal');
+  await expect.element(level).toHaveValue('minimal');
+  await view.unmount();
+  await render(editor(changed));
+  await expect.element(level).toHaveValue('');
+});
+
 test('agent limits use the pristine current snapshot but preserve a revision-pinned edit', async () => {
   const initial = withBinding(true);
   const sent: { change: ProviderChange; revision: number | undefined }[] = [];
@@ -552,7 +599,7 @@ test('portable binding distinguishes model withdrawal, effort withdrawal, destin
   await expect.element(notice).toBeVisible();
   await view.rerender(editor('provider-effort-withdrawn'));
   await expect
-    .element(page.getByText(/saved thinking level is no longer supported/u))
+    .element(page.getByText(/Automation stopped after a past thinking level change/u))
     .toBeVisible();
   await view.rerender(editor('provider-destination-changed'));
   await expect.element(page.getByText(/saved provider destination changed/u)).toBeVisible();

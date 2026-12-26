@@ -23,10 +23,16 @@ export function candidate(tags, base) {
   return 'v' + next;
 }
 
-export function promotion(tags, source) {
-  if (history(tags)[0] !== source || !semver.prerelease(source))
+export function promotion(tags, source, target) {
+  const latest = history(tags)[0];
+  if (!latest || !semver.prerelease(latest) || (source !== latest && source !== latest.slice(1)))
     throw Error('Only the latest advancing candidate can be promoted');
-  return source.split('-')[0];
+  const version = typeof target === 'string' && target.replace(/^v/, '');
+  if (!version || semver.valid(version) !== version || semver.prerelease(version))
+    throw Error('Enter a stable version such as 1.0.0 or v1.0.0');
+  if (!semver.gt(version, latest))
+    throw Error('Stable version must be higher than the latest release candidate');
+  return 'v' + version;
 }
 
 export function changed(cwd, baseline, source) {

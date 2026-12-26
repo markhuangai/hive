@@ -52,7 +52,7 @@ runtimeTest(
     await expect(page.getByLabel('Agent key')).toHaveValue('');
     await page.getByLabel('Agent key').selectOption(shared.id);
     await page.getByLabel('Model ID').fill('model-a');
-    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(1);
+    await expect(page.getByLabel('Thinking level').locator('option')).toHaveCount(6);
     expect(await runner.calls()).toHaveLength(0);
     await button('Look up model support').click();
     await expect(page.getByText('Model metadata received.')).toBeVisible();
@@ -249,7 +249,7 @@ runtimeTest(
 );
 
 runtimeTest(
-  'empty Claude support points to the action that can change it',
+  'Claude support remains advisory and scoped to the selected destination and key',
   async ({ page, live, runner }) => {
     const c = await company(page, live);
     await page.goto(live.url);
@@ -291,10 +291,9 @@ runtimeTest(
     const model = page.getByLabel('Model ID', { exact: true });
     const level = page.getByLabel('Thinking level');
     const options = level.locator('option');
-    const defaultOnly = ['Provider default'];
-    const allLevels = [...defaultOnly, 'Low', 'Medium', 'High', 'Extra high', 'Max'];
-    const settingsHint = page.getByText(/Set model support for this connection in Settings/);
-    const lookupHint = page.getByText(/Use Look up model support to refresh/);
+    const allLevels = ['Provider default', 'Low', 'Medium', 'High', 'Extra high', 'Max'];
+    const settingsHint = page.getByText(/Model support in Settings/);
+    const lookupHint = page.getByText(/Provider reports · No levels listed/);
     const noSupport = page.getByText('The provider reported no supported levels.');
     const lookup = button('Look up model support');
     const wireCall = { path: '/gateway/v1/models/model-a', keyMatched: true };
@@ -329,7 +328,7 @@ runtimeTest(
     await expect(noSupport).toBeVisible();
     await expect(lookupHint).toBeVisible();
     await expect(settingsHint).toHaveCount(0);
-    await expect(options).toHaveText(defaultOnly);
+    await expect(options).toHaveText(allLevels);
     await model.fill('unknown');
     await expect(settingsHint).toBeVisible();
     await model.fill('model-a');
@@ -339,7 +338,7 @@ runtimeTest(
     await expect(settingsHint).toBeVisible();
     await expect(lookupHint).toHaveCount(0);
     await expect(noSupport).toHaveCount(0);
-    await expect(options).toHaveText(defaultOnly);
+    await expect(options).toHaveText(allLevels);
     expect(await runner.calls()).toMatchObject([wireCall]);
     await page.getByLabel('Saved connection').selectOption({ label: 'Other Claude' });
     await model.fill('model-a');
@@ -360,7 +359,7 @@ runtimeTest(
     expect(await runner.calls()).toMatchObject([wireCall, wireCall]);
     await key.selectOption(shared.id);
     await expect(lookupHint).toBeVisible();
-    await expect(options).toHaveText(defaultOnly);
+    await expect(options).toHaveText(allLevels);
     await key.selectOption(personal.id);
     await expect(options).toHaveText(allLevels);
     await key.selectOption(shared.id);
@@ -380,12 +379,12 @@ runtimeTest(
     await runner.script([{ capabilities: null }]);
     await lookUpWith(shared.id);
     await expect(lookupHint).toBeVisible();
-    await expect(button('Save provider settings')).toBeDisabled();
-    await level.selectOption('');
+    await expect(level).toHaveValue('high');
+    await expect(button('Save provider settings')).toBeEnabled();
     await key.selectOption(personal.id);
     await expect(options).toHaveText(allLevels);
     await key.selectOption(shared.id);
-    await expect(options).toHaveText(defaultOnly);
+    await expect(options).toHaveText(allLevels);
     const saved = page.waitForResponse(
       (r) => r.url() === live.url + '/api/providers' && r.request().method() === 'POST',
     );
