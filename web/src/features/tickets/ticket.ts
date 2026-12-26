@@ -338,7 +338,8 @@ export const TicketActivitySchema = z.discriminatedUnion('kind', [
     revisionId: RevisionIdSchema,
     revisionNumber: z.number().int().positive(),
     deliveryId: DeliveryIdSchema.optional(),
-    toStatus: z.literal('done'),
+    toStatus: z.enum(['done', 'in-review']),
+    nextReviewer: ActorSchema.optional(),
   }),
   z.object({
     id: ActivityIdSchema,

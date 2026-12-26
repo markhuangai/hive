@@ -296,6 +296,49 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
     for change in &report.changes {
         // Never copy a later credential from the source. A changed credential
         // or tool policy requires a new owner decision on the restored host.
+        // A source restriction survives rollback. Never copy the newer
+        // prompt or grant execution based on the older task definition.
+        if change.kind == "root.preference.disabled" {
+            count += sqlx::query("UPDATE root_preferences SET automatic=0 WHERE automatic")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        if matches!(
+            change.kind.as_str(),
+            "root.schedule.restricted" | "root.schedule.cancelled"
+        ) {
+            let (id, turn): (Uuid, i64) = serde_json::from_str(&change.subject)?;
+            let state = if change.kind == "root.schedule.cancelled" {
+                "cancelled"
+            } else {
+                "pending"
+            };
+            count += sqlx::query(
+                "UPDATE root_schedules SET state=?,due=NULL,version=version+1
+                WHERE id=? AND state IN ('active','paused','pending')",
+            )
+            .bind(state)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            // The backup may contain only the accepted chat, before the
+            // schedule and its receipt committed. Replaying it could create
+            // a new active schedule. Only match turns from the shared backup.
+            count += sqlx::query(
+                "UPDATE root_turns SET finished=1,
+                    reply='The schedule changed after this backup and was not recreated.'
+                 WHERE id=? AND kind='chat' AND NOT finished AND fallback IS NULL
+                   AND EXISTS(SELECT 1 FROM change_log WHERE kind='root.turn'
+                       AND subject=CAST(root_turns.id AS TEXT) AND seq<=?)",
+            )
+            .bind(turn)
+            .bind(report.cutoff)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if change.kind == "registry.secret" {
             count += sqlx::query(
                 "UPDATE registry_secrets SET ciphertext=NULL,version=version+1

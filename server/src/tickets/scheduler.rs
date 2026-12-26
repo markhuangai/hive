@@ -40,6 +40,7 @@ async fn ready(db: &mut SqliteConnection, worker_id: &str) -> sqlx::Result<Vec<C
          JOIN authorized_runtime_workers w ON w.agent_id=a.actor AND w.runner_id=? AND w.harness=b.harness
          LEFT JOIN agent_start_modes m ON m.agent_id=a.actor
          WHERE a.startable AND NOT EXISTS(SELECT 1 FROM portable_pending)
+           AND NOT (a.actor=(SELECT root_agent_id FROM companies) AND EXISTS(SELECT 1 FROM root_commissions rc WHERE rc.ticket_id=t.id))
            AND NOT EXISTS(SELECT 1 FROM runtime_ticket_blocks p WHERE p.ticket_key=t.ticket_key)
            AND NOT EXISTS(SELECT 1 FROM runtime_attempts active
               WHERE active.status IN ('starting','running','cancelling','uncertain')
@@ -391,9 +392,7 @@ pub async fn reserve(
             // Give the next actor a warning without disclosing another
             // attempt's operation IDs, arguments, results or permissions.
             if sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM runtime_attempts r
-                 JOIN registry_calls c ON c.attempt_id=r.id
-                 WHERE r.ticket_key=? AND c.status IN ('admitted','uncertain'))",
+                "SELECT EXISTS(SELECT 1 FROM unconfirmed_ticket_calls WHERE ticket_key=?)",
             )
             .bind(&action.ticket_key)
             .fetch_one(&mut *pickup)

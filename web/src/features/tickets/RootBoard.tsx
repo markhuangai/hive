@@ -7,6 +7,7 @@ import type { BoardContext } from './board';
 import { TicketCard } from './TicketCard';
 
 interface RootBoardProps {
+  hostedRoot?: boolean;
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   selection: BoardContext;
@@ -43,6 +44,7 @@ export function RootBoard({
   headerAction,
   alerts,
   selectedDrawerTicketId,
+  hostedRoot = false,
   chatOpen,
   chatTriggerRef,
   restoreFocusTicketKey,
@@ -135,14 +137,18 @@ export function RootBoard({
               )}
             </div>
             <h2 id="board-title" className="sheet-board-title">
-              {filteredAgent ? 'Open work across teams' : manager.name + '’s board'}
+              {filteredAgent
+                ? 'Open work across teams'
+                : isRoot && hostedRoot
+                  ? 'Tickets'
+                  : manager.name + '’s board'}
             </h2>
           </div>
         </div>
 
         <div className="header-actions">
           {headerAction}
-          {isRoot && !filteredAgent && (
+          {isRoot && !hostedRoot && !filteredAgent && (
             <button
               ref={chatTriggerRef}
               type="button"

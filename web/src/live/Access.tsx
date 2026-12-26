@@ -11,6 +11,7 @@ import sansLicense from '@fontsource/ibm-plex-sans/LICENSE?url';
 import monoLicense from '@fontsource/ibm-plex-mono/LICENSE?url';
 import { createThemeSession } from '../theme';
 import { clearPendingTicket } from './tickets';
+import { clearPendingRoot, rootCommandKey } from './rootCommands';
 import { LiveWorkspace } from './Workspace';
 import {
   AccessFailure,
@@ -374,7 +375,10 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
                     setIssued(null);
                     void act(async () => {
                       await signOut();
-                      if (owner.company) clearPendingTicket(owner.ownerId, owner.company.id);
+                      if (owner.company) {
+                        clearPendingTicket(owner.ownerId, owner.company.id);
+                        clearPendingRoot(rootCommandKey(owner.ownerId, owner.company.id));
+                      }
                       setSession({ status: 'sign-in-required' });
                       setCredential(null);
                     }, 'Signed out.');
@@ -415,6 +419,7 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
             <LiveWorkspace
               menu={menu}
               ownerId={owner.ownerId}
+              hostedRoot={owner.hostedRoot}
               company={owner.company}
               onCompany={(company) => {
                 setupRevision.current += 1;

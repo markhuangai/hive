@@ -17,6 +17,8 @@ function attemptTarget(search: string) {
 }
 
 export type Route =
+  | { kind: 'chat'; workspace: WorkspaceKind }
+  | { kind: 'schedules'; workspace: WorkspaceKind }
   | { kind: 'board'; workspace: WorkspaceKind; agentId?: string }
   | { kind: 'rooms'; workspace: WorkspaceKind }
   | { kind: 'reviews'; workspace: WorkspaceKind }
@@ -35,7 +37,12 @@ function decodeSegment(segment: string): string {
   }
 }
 
-export function parseRoute(pathname: string, search = '', roomsEnabled = false): Route {
+export function parseRoute(
+  pathname: string,
+  search = '',
+  roomsEnabled = false,
+  hostedRoot = false,
+): Route {
   let end = pathname.length;
   while (end > 0 && pathname[end - 1] === '/') end -= 1;
   const normalized = pathname.slice(0, end) || '/';
@@ -70,14 +77,20 @@ export function parseRoute(pathname: string, search = '', roomsEnabled = false):
   }
   if (roomsEnabled && normalized === '/' && new URLSearchParams(search).get('view') === 'rooms')
     return { kind: 'rooms', workspace: 'owner' };
+  if (hostedRoot && normalized === '/owner/schedules')
+    return { kind: 'schedules', workspace: 'owner' };
+  if (hostedRoot && normalized === '/' && !new URLSearchParams(search).has('agentId'))
+    return { kind: 'chat', workspace: 'owner' };
   const agentId = normalized === '/' ? new URLSearchParams(search).get('agentId') : null;
   return { kind: 'board', workspace: 'owner', ...(agentId ? { agentId } : {}) };
 }
 
 export function formatRoute(route: Route): string {
+  if (route.kind === 'chat') return '/';
+  if (route.kind === 'schedules') return '/owner/schedules';
   if (route.kind === 'rooms') return '/?view=rooms';
   if (route.kind === 'board') {
-    return route.agentId ? '/?agentId=' + encodeURIComponent(route.agentId) : '/';
+    return route.agentId ? '/?agentId=' + encodeURIComponent(route.agentId) : '/owner/tickets';
   }
   if (route.kind === 'reviews') return `/${route.workspace}/reviews`;
   if (route.kind === 'settings' || route.kind === 'agents' || route.kind === 'teams')

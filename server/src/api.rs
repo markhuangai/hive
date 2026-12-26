@@ -163,6 +163,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sign-out", post(sign_out))
         .route("/api/identity", get(identity))
         .route("/api/company", post(setup_company))
+        .route("/api/root/runs", get(root_runs))
+        .route(
+            "/api/root/preview",
+            post(root_preview).layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/api/root",
+            get(root_read).merge(post(root_command).layer(DefaultBodyLimit::max(65536))),
+        )
         .route(
             "/api/organization",
             get(organization).post(edit_organization),
@@ -657,7 +666,7 @@ async fn identity(State(state): State<AppState>, session: Session) -> ApiResult 
         .await?
         .map(|snapshot| snapshot.company);
     Ok(success(
-        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company}),
+        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company,"hostedRoot":state.portable.is_some()}),
         Some(owner),
         false,
         if company.is_some() {
@@ -924,7 +933,7 @@ async fn sign_in(
         .await
         .map_err(|_| Failure::session(false))?;
     Ok(success(
-        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company}),
+        serde_json::json!({"status":"authenticated","ownerId":owner,"company":company,"hostedRoot":state.portable.is_some()}),
         Some(owner),
         true,
         "signed-in",
@@ -1736,4 +1745,43 @@ async fn registry_receipt(
         crate::registry::receipt(&c.pool, id, method == axum::http::Method::POST).await,
         false,
     )
+}
+
+async fn root_read(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Query(page): Query<crate::root::HistoryPage>,
+) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(crate::root::snapshot(&c.pool, page.before).await, false)
+}
+
+async fn root_runs(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Query(page): Query<crate::root::RunPage>,
+) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(crate::root::earlier_runs(&c.pool, page).await, false)
+}
+
+async fn root_command(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Json(input): Json<crate::root::Input>,
+) -> ApiResult {
+    file_host(&app, &c)?;
+    if input.operation_id().to_string() != c.operation.id {
+        return Err(Failure::new(StatusCode::BAD_REQUEST, "operation-mismatch"));
+    }
+    c.settings(crate::root::command(&c.pool, input).await, true)
+}
+
+async fn root_preview(
+    State(app): State<AppState>,
+    c: TicketCaller,
+    Json(details): Json<crate::root::Details>,
+) -> ApiResult {
+    file_host(&app, &c)?;
+    c.settings(crate::root::preview(&details), false)
 }

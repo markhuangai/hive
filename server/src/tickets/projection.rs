@@ -240,8 +240,8 @@ impl Context<'_> {
             .await?
         } else {
             sqlx::query_as::<_, Row>(
-                "SELECT * FROM ticket_rows WHERE company_id=? AND issuer_id=? AND parent_id IS
-             NULL ORDER BY number",
+                "SELECT * FROM ticket_rows WHERE company_id=? AND (issuer_id=? OR EXISTS (SELECT 1 FROM root_commissions c WHERE c.ticket_id=ticket_rows.id)) AND parent_id IS
+             NULL ORDER BY number,ticket_key",
             )
             .bind(&self.org.company_id.0)
             .bind(&self.org.board_id.0)

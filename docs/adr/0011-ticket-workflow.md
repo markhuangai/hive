@@ -1,5 +1,7 @@
 # 0011 · Schedule and review live tickets in SQLite
 
+[ADR 0021](0021-hosted-root.md) extends this workflow for tickets commissioned in Root chat.
+
 ## Context
 
 [Root conversations](0010-root-conversations.md) need to survive movement across teams. Two boards can both issue number 1. Separate HTTP and MCP clients can race to claim one action or retry a decision after losing the response.
