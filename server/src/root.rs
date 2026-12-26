@@ -105,12 +105,12 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
     let digest = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(previous) =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT digest FROM root_operations WHERE id=?")
+        sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT digest FROM root_operations WHERE id=?")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?
     {
-        if previous != digest {
+        if previous.ok_or(Error("operation-before-restore"))? != digest {
             return Err(Error("operation-id-conflict"));
         }
     } else {

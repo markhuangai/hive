@@ -432,7 +432,12 @@ test('session expiry on retry preserves the original operation through sign-in',
   await send(page);
   const retry = page.getByRole('button', { name: 'Retry send' });
   await expect(retry).toBeVisible();
-  await page.context().clearCookies();
+  // An in-flight board read can renew a cleared cookie. End the session
+  // on the server while leaving the tab and its unconfirmed operation intact.
+  const ended = await page.evaluate(
+    async () => (await fetch('/api/sign-out', { method: 'POST' })).ok,
+  );
+  expect(ended).toBe(true);
   await retry.click();
   await expect(page.getByText(/Sign in again to retry/)).toBeVisible();
   await page.reload();

@@ -107,6 +107,40 @@ test('a lost receipt blocks another send and retry reuses the original operation
   expect(writes[0]).toContain('Every Monday at 9 AM');
 });
 
+test('a retry after restore explains the original request and does not prepare a duplicate', async () => {
+  const writes: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+    if (typeof init?.body === 'string') {
+      writes.push(init.body);
+      if (writes.length === 1) return Promise.reject(new Error('response lost'));
+      return Promise.resolve(Response.json({ code: 'operation-before-restore' }, { status: 409 }));
+    }
+    return Promise.resolve(Response.json({ ...empty, messages, schedules: [proposal] }));
+  });
+  const ui = await render(<RootSession {...props} page="chat" />);
+  const chat = page.getByLabelText('Message Root');
+  await chat.fill('Check payroll now');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  const retry = page.getByRole('button', { name: 'Retry' });
+  await expect.element(retry).toBeVisible();
+  await ui.unmount();
+  await render(<RootSession {...props} page="chat" />);
+  const confirm = page.getByRole('button', { name: 'Confirm schedule' });
+  await expect.element(confirm).toBeDisabled();
+  await expect.element(page.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+  await retry.click();
+  await expect
+    .element(page.getByRole('alert'))
+    .toHaveTextContent(
+      'Hive accepted this request before the restore. Check the original installation before sending a new request.',
+    );
+  await expect.element(retry).not.toBeInTheDocument();
+  await expect.element(chat).toHaveValue('');
+  await expect.element(confirm).toBeEnabled();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual(writes[0]);
+});
+
 test('a rejected edit keeps the draft, shows the conflict in the dialog and never activates it', async () => {
   const changes: string[] = [];
   let current = proposal;

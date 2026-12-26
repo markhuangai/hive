@@ -21,7 +21,7 @@ async fn get(service: &Service, path: &str) -> Value {
         .unwrap()
 }
 
-async fn write(service: &Service, mut command: Value) -> Value {
+async fn post_command(service: &Service, mut command: Value) -> reqwest::Response {
     if command["operationId"].is_null() {
         command["operationId"] = json!(Uuid::new_v4());
     }
@@ -34,6 +34,11 @@ async fn write(service: &Service, mut command: Value) -> Value {
         .send()
         .await
         .unwrap()
+}
+
+async fn write(service: &Service, command: Value) -> Value {
+    post_command(service, command)
+        .await
         .error_for_status()
         .unwrap()
         .json()
@@ -2394,16 +2399,11 @@ async fn rejected_timing_still_requires_clarification_after_an_interrupted_excha
                 .contains('?')
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let op = Uuid::new_v4();
-        let retry = service
-            .client
-            .post(service.url("/api/root"))
-            .header("Origin", &service.base)
-            .header("x-operation-id", op.to_string())
-            .json(&json!({"kind":"retry","turn":result["messages"][1]["turn"],"operationId":op}))
-            .send()
-            .await
-            .unwrap();
+        let retry = post_command(
+            &service,
+            json!({"kind":"retry","turn":result["messages"][1]["turn"]}),
+        )
+        .await;
         assert_eq!(retry.status(), 409);
     }
 }
@@ -2820,9 +2820,11 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         io::Write,
         path::Path,
         process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
     };
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let gate = release.clone();
+    let fail_first = std::sync::Arc::new(AtomicBool::new(true));
     let service = company_with_key("responses", &Uuid::new_v4().to_string(), move |body| {
         let event = body["instructions"].as_str().unwrap();
         if event.contains("event Review") {
@@ -2834,7 +2836,17 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         if body["input"].to_string().contains("function_call_output") {
             return Json(reply("Scheduled.")).into_response();
         }
-        if body["input"].to_string().contains("Check expenses") {
+        let last = &body["input"].as_array().unwrap().last().unwrap()["content"];
+        if last == "Who is on duty?" || (last == "Check travel daily" && fail_first.swap(false, Ordering::SeqCst)) {
+            return Json(json!({"status":"failed"})).into_response();
+        }
+        if last == "Check travel daily" {
+            return Json(use_tool("schedule_create",json!({"title":"Travel","instructions":"Check travel","repeat":"Daily","time":"11:00"}))).into_response();
+        }
+        if last == "Check payroll now" {
+            return Json(use_tool("ticket_assign",json!({"team":"Finance","title":"Payroll","instructions":"Check payroll"}))).into_response();
+        }
+        if last.as_str().unwrap().starts_with("Check expenses") {
             let gate = gate.clone();
             return axum::body::Body::from_stream(futures_util::stream::once(async move {
                 gate.notified().await;
@@ -2852,7 +2864,8 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
     .await;
     let org = get(&service, "/api/organization").await;
     let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
+    let preference = json!({"kind":"preference","automatic":true,"operationId":Uuid::new_v4()});
+    write(&c.service, preference.clone()).await;
     write(
         &c.service,
         json!({"kind":"message","body":"Check sales daily at 09:00. Close quietly if unchanged.","zone":"UTC"}),
@@ -2895,11 +2908,20 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
             serde_json::from_slice(&result.stdout).unwrap()
         }
     };
-    // Both requests are accepted in the snapshot. Their schedule UUIDs only
-    // exist on the source after the provider is allowed to finish.
+    // Both errors are retryable at backup time. Only one later creates work.
+    async fn failed_turn(service: &Service, text: &str) -> i64 {
+        let accepted = write(service, json!({"kind":"message","body":text,"zone":"UTC"})).await;
+        let index = accepted["messages"].as_array().unwrap().len() - 1;
+        let failed = wait(service, |s| s["messages"][index]["role"] == "error").await;
+        failed["messages"][index]["turn"].as_i64().unwrap()
+    }
+    let unrelated = failed_turn(&service, "Who is on duty?").await;
+    let travel = failed_turn(&service, "Check travel daily").await;
+    // Root has accepted these three requests, but none has a receipt yet.
     for text in [
         "Check expenses daily at 10:00",
         "Check expenses again daily at 10:00",
+        "Check payroll now",
     ] {
         write(&service, json!({"kind":"message","body":text,"zone":"UTC"})).await;
     }
@@ -2922,6 +2944,34 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
     write(
         &service,
         json!({"kind":"schedule","action":"cancel","version":1,"id":draft["schedules"][0]["id"]}),
+    )
+    .await;
+    wait(&service, |s| {
+        s["messages"].as_array().unwrap().last().unwrap()["receipt"]["ticketKey"] == "FIN-2"
+    })
+    .await;
+    // This request arrived entirely after the backup. Its tab lost the reply.
+    let lost = json!({"kind":"message","body":"Check payroll now","zone":"UTC","operationId":Uuid::new_v4()});
+    write(&service, lost.clone()).await;
+    wait(&service, |s| {
+        s["messages"].as_array().unwrap().last().unwrap()["receipt"]["ticketKey"] == "FIN-3"
+    })
+    .await;
+    write(&service, json!({"kind":"retry","turn":travel})).await;
+    let travel_preview = |s: &Value| {
+        s["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["turn"] == travel)
+            .cloned()
+    };
+    let retried = wait(&service, |s| travel_preview(s).is_some()).await;
+    let trip = travel_preview(&retried).unwrap();
+    assert_eq!(trip["state"], "pending");
+    write(
+        &service,
+        json!({"kind":"schedule","action":"cancel","version":trip["version"],"id":trip["id"]}),
     )
     .await;
     write(
@@ -2987,6 +3037,22 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         prevented, 2,
         "recovery must prevent replay before Root restarts"
     );
+    let settled = sqlx::query_as::<_, (String, bool, bool, bool)>(
+        "SELECT body,finished,error IS NULL,reply IS NOT NULL FROM root_turns
+         WHERE kind='chat' AND body IN ('Check payroll now','Check travel daily','Who is on duty?')
+         ORDER BY body",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        settled,
+        vec![
+            ("Check payroll now".into(), true, true, true),
+            ("Check travel daily".into(), true, true, true),
+            ("Who is on duty?".into(), true, false, false),
+        ]
+    );
     pool.close().await;
     let mut recovered = Service::unstarted();
     recovered.directory = restored_dir;
@@ -3000,6 +3066,25 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         .unwrap();
     let preview = get(&recovered, "/api/root").await;
     assert_eq!(preview["schedules"].as_array().unwrap().len(), 1);
+    // A receipt in the backup still settles normally without repeating its write.
+    assert_eq!(write(&recovered, preference).await["automatic"], false);
+    let replay = post_command(&recovered, lost.clone()).await;
+    assert_eq!(replay.status(), 409);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["code"],
+        "operation-before-restore"
+    );
+    let unchanged = get(&recovered, "/api/root").await;
+    assert_eq!(unchanged["messages"], preview["messages"]);
+    assert_eq!(unchanged["tickets"], preview["tickets"]);
+    assert!(
+        !std::fs::read_to_string(&report)
+            .unwrap()
+            .contains("Check payroll now")
+    );
+    let stale = post_command(&recovered, json!({"kind":"retry","turn":travel})).await;
+    assert_eq!(stale.status(), 409);
+    write(&recovered, json!({"kind":"retry","turn":unrelated})).await;
     assert!(
         preview["messages"]
             .to_string()
@@ -3018,6 +3103,13 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
     assert_eq!(cancelled["schedules"][0]["state"], "cancelled");
     assert_eq!(cancelled["schedules"][0]["runCount"], 1);
     assert_eq!(cancelled["runs"], preview["runs"]);
+    let mut fresh = lost;
+    fresh["operationId"] = json!(Uuid::new_v4());
+    let accepted = write(&recovered, fresh).await;
+    assert_eq!(
+        accepted["messages"].as_array().unwrap().len(),
+        cancelled["messages"].as_array().unwrap().len() + 2
+    );
 }
 
 #[tokio::test]

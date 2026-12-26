@@ -6,7 +6,8 @@ CREATE TABLE root_preferences (
 INSERT INTO root_preferences(singleton) VALUES(1);
 CREATE TABLE root_operations (
     id TEXT PRIMARY KEY NOT NULL,
-    digest BLOB NOT NULL
+    -- NULL reserves an operation accepted on the source after the backup.
+    digest BLOB CHECK(length(digest)=32)
 );
 CREATE TABLE root_turns (
     id INTEGER PRIMARY KEY,
@@ -139,6 +140,9 @@ DELETE FROM tickets WHERE id IN (SELECT id FROM standalone_root);
 DROP TABLE standalone_attempts;
 DROP TABLE standalone_root;
 
+CREATE TRIGGER log_root_operation AFTER INSERT ON root_operations BEGIN
+    INSERT INTO change_log(kind,subject) VALUES('root.operation',NEW.id);
+END;
 CREATE TRIGGER log_root_turn AFTER INSERT ON root_turns BEGIN
     INSERT INTO change_log(kind,subject) VALUES('root.turn',NEW.id);
 END;

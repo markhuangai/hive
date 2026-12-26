@@ -388,6 +388,7 @@ function SchedulePanel({
         {pending ? (
           <button
             className="primary"
+            disabled={busy}
             onClick={() => void save({ ...target, action: 'confirm', delivery })}
           >
             Confirm schedule
@@ -395,6 +396,7 @@ function SchedulePanel({
         ) : (
           editable && (
             <button
+              disabled={busy}
               onClick={() =>
                 void save({ ...target, action: state === 'paused' ? 'resume' : 'pause' })
               }
@@ -415,7 +417,11 @@ function SchedulePanel({
           </button>
         )}
         {pending && (
-          <button className="btn-quiet" onClick={() => void save({ ...target, action: 'cancel' })}>
+          <button
+            className="btn-quiet"
+            disabled={busy}
+            onClick={() => void save({ ...target, action: 'cancel' })}
+          >
             Cancel
           </button>
         )}
@@ -546,6 +552,8 @@ function reasoning(code: string) {
       return 'Hive changed while Root was working. Check the latest details and try again.';
     case 'paused':
       return 'Hive is paused for recovery.';
+    case 'operation-before-restore':
+      return 'Hive accepted this request before the restore. Check the original installation before sending a new request.';
     default:
       return 'Root could not finish this request (' + code + ').';
   }
@@ -628,17 +636,19 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         );
       }
     } catch (error) {
-      const expired = error instanceof AccessFailure && error.code === 'unauthenticated';
+      const code = error instanceof AccessFailure ? error.code : 'connection-failed';
+      const expired = code === 'unauthenticated';
       const uncertain = expired || (error instanceof AccessFailure && error.unconfirmed);
       if (!uncertain) clearPendingRoot(storageKey, operationId);
       retry(uncertain ? pending : null);
-      if (!uncertain && command.kind === 'message') setDraft((value) => value || command.body);
+      if (!uncertain && code !== 'operation-before-restore' && command.kind === 'message')
+        setDraft((value) => value || command.body);
       setFailure(
         expired
           ? 'Sign in again to retry the original request. Reload this page to sign in.'
           : uncertain
             ? ''
-            : reasoning(error instanceof AccessFailure ? error.code : 'connection-failed'),
+            : reasoning(code),
       );
     } finally {
       state.writing = false;
@@ -658,7 +668,12 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
           : '');
   const error = problem && (
     <p role="alert" className="failure">
-      {problem} {unsettled && <button onClick={() => void send(unsettled)}>Retry</button>}
+      {problem}{' '}
+      {unsettled && (
+        <button disabled={Boolean(saving)} onClick={() => void send(unsettled)}>
+          Retry
+        </button>
+      )}
     </p>
   );
   if (!data) return error || <p role="status">Loading Root…</p>;
@@ -812,7 +827,10 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
                       {message.trace.durationMs} ms{' '}
                     </small>
                   )}
-                  <button onClick={() => void save({ kind: 'retry', turn: message.turn })}>
+                  <button
+                    disabled={busy}
+                    onClick={() => void save({ kind: 'retry', turn: message.turn })}
+                  >
                     Retry
                   </button>
                 </p>

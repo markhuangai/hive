@@ -428,6 +428,12 @@ impl Hive {
                     .bind(turn.id)
                     .execute(&mut *tx)
                     .await?;
+                // A backup may contain the request but predate the action.
+                // Record only its turn, never the private text or tool result.
+                sqlx::query("INSERT INTO change_log(kind,subject) VALUES('root.chat.action',?)")
+                    .bind(turn.id)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         tx.commit().await?;
