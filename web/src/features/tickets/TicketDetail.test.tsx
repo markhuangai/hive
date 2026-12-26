@@ -193,6 +193,36 @@ async function view(activeActor: Actor = owner, drawer = false) {
 }
 const button = (name: string) => page.getByRole('button', { name, exact: true });
 const tab = (name: string) => page.getByRole('tab', { name, exact: true });
+test('only the opening bold phrase is accented, and untrusted Markdown stays inert', async () => {
+  const result = [
+    '**Opening.** A **second** phrase.',
+    'Earlier text **later emphasis**.',
+    '**Another paragraph.** See [the report][source].',
+    '[unsafe](javascript:alert(1)) [relative](/admin) [credentials](https://user@example.org)',
+    '![Remote chart](https://example.org/chart.png)',
+    '<img src="/tracking.png" onerror="alert(1)">',
+    '[source]: https://example.org/report',
+  ].join('\n\n');
+  http({ ...source, revisions: [{ ...revision, result }] });
+  await view();
+  const review = page.getByRole('region', { name: 'Submissions and review' });
+  const link = review.getByRole('link', { name: 'the report' });
+  await expect.element(link).toHaveAttribute('href', 'https://example.org/report');
+  await expect.element(link).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect.element(link).toHaveAttribute('target', '_blank');
+  expect(review.element().querySelectorAll('a')).toHaveLength(1);
+  expect(review.element().querySelector('img')).toBeNull();
+  await expect.element(review).toMatchTextContent('unsafe relative credentials');
+  await expect.element(review).toMatchTextContent('Remote chart');
+  await expect.element(review).toMatchTextContent('<img src="/tracking.png" onerror="alert(1)">');
+  const color = (label: string) =>
+    getComputedStyle(review.getByText(label, { exact: true }).element()).color;
+  expect(color('Opening.')).toBe(color('the report'));
+  for (const label of ['second', 'later emphasis', 'Another paragraph.']) {
+    expect(color(label)).toBe(getComputedStyle(review.element()).color);
+  }
+});
+
 test('Overview prioritizes the decision, displays the approved receipt and loads runs only on demand', async () => {
   const paths = http(source);
   await view();
