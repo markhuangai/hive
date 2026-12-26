@@ -43,6 +43,9 @@ impl Company {
             .json::<Value>()
             .await
             .unwrap();
+        Self::with_teams(service, org).await
+    }
+    pub async fn with_teams(service: Service, org: Value) -> Self {
         let mut ids = HashMap::from([(
             "Rowan",
             org["organization"]["rootAgentId"]

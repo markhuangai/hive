@@ -19,6 +19,11 @@ export const ticketResult = z.object({
   }),
 });
 export async function company(page: Page, live: LiveService, portalPassword?: string) {
+  const teams = await companyWithTeams(page, live, portalPassword);
+  await teams.post('tickets', { body: 'Quote request' });
+  return teams;
+}
+export async function companyWithTeams(page: Page, live: LiveService, portalPassword?: string) {
   const password = portalPassword ?? randomUUID();
   await page.goto(live.url);
   if (!portalPassword) {
@@ -123,6 +128,5 @@ export async function company(page: Page, live: LiveService, portalPassword?: st
       context: 'Forecast experience',
     });
   }
-  await post('tickets', { body: 'Quote request' });
   return { post, tool, act, handoff, ids, tokens };
 }

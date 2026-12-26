@@ -296,6 +296,33 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
     for change in &report.changes {
         // Never copy a later credential from the source. A changed credential
         // or tool policy requires a new owner decision on the restored host.
+        // A source restriction survives rollback. Never copy the newer
+        // prompt or grant execution based on the older task definition.
+        if change.kind == "root.preference.disabled" {
+            count += sqlx::query("UPDATE root_preferences SET automatic=0 WHERE automatic")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        if matches!(
+            change.kind.as_str(),
+            "root.schedule.restricted" | "root.schedule.cancelled"
+        ) {
+            let state = if change.kind == "root.schedule.cancelled" {
+                "cancelled"
+            } else {
+                "pending"
+            };
+            count += sqlx::query(
+                "UPDATE root_schedules SET state=?,due=NULL,version=version+1
+                WHERE id=? AND state IN ('active','paused','pending')",
+            )
+            .bind(state)
+            .bind(&change.subject)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         if change.kind == "registry.secret" {
             count += sqlx::query(
                 "UPDATE registry_secrets SET ciphertext=NULL,version=version+1

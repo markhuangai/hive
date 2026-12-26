@@ -1,0 +1,82 @@
+.app:has(.root-session) {
+  height: 100dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.app-content:has(.root-session),
+.sheet-wrap:has(.root-session) {
+  min-height: 0;
+}
+.sheet.root-session {
+  padding: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.root-session .failure {
+  margin: 12px;
+}
+.root-editor {
+  background: var(--sheet);
+  color: var(--ink);
+  width: min(500px, 100% - 24px);
+  max-height: calc(100dvh - 28px);
+  border: 1px solid var(--border);
+  padding: 22px;
+  border-radius: 18px;
+  box-shadow: var(--drawer-shadow);
+}
+.root-editor[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.root-editor::backdrop {
+  background: var(--backdrop);
+}
+.root-editor h2,
+.root-preference h2 {
+  font-size: 18px;
+  margin-bottom: 14px;
+}
+.root-preference {
+  padding-block: 15px;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 18px;
+}
+.root-preference label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.root-preference input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+}
+.root-preference p,
+.root-runs p {
+  font-size: 14px;
+  color: var(--muted);
+}
+.root-schedules {
+  padding-block: 18px;
+}
+.root-schedules h1 {
+  font-size: 24px;
+}
+.root-runs {
+  flex-basis: 100%;
+  margin-top: 6px;
+}
+.root-runs summary {
+  padding-block: 6px;
+  cursor: pointer;
+  color: var(--accent);
+}
+.root-runs article {
+  padding-block: 10px;
+  border-top: 1px solid var(--rule);
+}
+.root-runs article p {
+  margin-bottom: 0;
+}

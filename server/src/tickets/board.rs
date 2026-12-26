@@ -154,11 +154,17 @@ impl Context<'_> {
     pub(super) async fn queue(&mut self, actor: &str) -> Result<Vec<Action>> {
         Ok(sqlx::query_as(
             "SELECT a.*,t.ticket_key FROM start_action_state a JOIN tickets t ON
-             t.id=a.ticket_id WHERE a.actor=? AND t.company_id=? ORDER BY a.ready_ms,
+             t.id=a.ticket_id WHERE a.actor=? AND t.company_id=?
+             AND NOT (? AND a.kind IN ('review','clarification')
+               AND EXISTS(SELECT 1 FROM root_commissions WHERE ticket_id=a.ticket_id))
+             ORDER BY a.ready_ms,
              t.number,t.ticket_key,a.kind,a.id",
         )
         .bind(actor)
         .bind(&self.org.company_id.0)
+        // Hosted actions never occupy a public pickup position. The owner
+        // must still be able to see and select manual starts.
+        .bind(self.root() && actor == self.actor() && self.op.transport != "hosted-root")
         .fetch_all(&mut *self.db)
         .await?)
     }
@@ -450,6 +456,14 @@ impl Context<'_> {
             brief["requiredFiles"] = json!(required);
         }
         let context = text(&i.context, "invalid-context")?;
+        sqlx::query(
+            "INSERT INTO root_handoffs(ticket_id,depth,agent)
+             SELECT ticket_id,depth+1,? FROM root_handoffs WHERE ticket_id=? ORDER BY depth DESC LIMIT 1",
+        )
+        .bind(&i.recipient_id.0)
+        .bind(&row.id)
+        .execute(&mut *self.db)
+        .await?;
         sqlx::query("UPDATE tickets SET board_id=?,assignee_id=?,status='todo',brief=? WHERE id=?")
             .bind(&board.0)
             .bind(&i.recipient_id.0)

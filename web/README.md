@@ -4,6 +4,23 @@ Rust serves the React app on the same origin as the API. Run the [packaged servi
 
 Use **Account** for identity, credential management and sign-out. **Reconnect** appears with recovery notices and is otherwise available in **Account**. On narrow screens, **Menu** opens workspace navigation. IBM Plex Sans and Mono ship with the embedded build. Their licenses are in **Account**.
 
+## Root chat
+
+[Set up the hosted manager](../docs/self-hosting.md#talk-to-root) to use the live [conversation](src/live/RootSession.tsx). The production [browser test](e2e/live/hosted-root.spec.ts) uses a temporary company and a local provider. The separate review build below is for rehearsing the interface.
+
+## Try Root chat and schedules locally
+
+Run `npm run review` from this directory and add `?view=root` to the printed loopback URL. This [React preview](review/root/RootReview.tsx) uses sample teams and scripted replies. Use sample text only. Your changes stay in this tab when session storage is available. No model, worker or Hive server receives a request.
+
+- Ask Root to **Check website traffic every Monday**. Send the example, select **Summary** or **Approval request**, check the dates in **Edit** and choose **Confirm schedule**. Root asks for missing details. The **Automatic scheduling** setting lets you opt into activating clear requests immediately.
+- Try a follow-up in the same conversation. Send **Ask Finance to review overdue invoices**, then “Do that every Monday.” Reply “9 AM” when Root asks for a time. The preview carries the brief and delivery choice forward. A confirmed schedule creates a fresh team ticket on each run.
+- Use **Try a run** to see a report. Choose **No significant change** to see how a quiet closure appears in **Run history**. This option depends on the example’s instructions. Active tasks also run on schedule while the preview tab stays open. The preview skips missed runs and overlapping tickets.
+- Send **Ask Finance to review overdue invoices** and open **Ticket history**. Follow the same ticket from Finance through Billing and back to Root. Request changes to see a new revision.
+
+The [scripted examples](review/root/work.ts) run only in the local preview. The live app uses the server’s [Root prompt and MCP tools](../server/README.md#hosted-root).
+
+Run `npx playwright test e2e/root-review.spec.ts` for the [browser checks](e2e/root-review.spec.ts).
+
 ## Review company plans and rooms locally
 
 With the web dependencies installed, run `npm run review` from this directory and open the printed loopback URL. The [review entry](review/main.tsx) builds separately from the owner portal. It uses fictional agents and scripted decisions. It stores the rehearsal in this tab's session storage and makes no Hive or model requests. Use sample text only.
@@ -13,7 +30,7 @@ With the web dependencies installed, run `npm run review` from this directory an
 - In **New room**, search for a name, team or responsibility, choose a result and click **Add**. Remove invitees using their pills. The moderator sits outside the directory. Participants use their assigned runners. No room controls change placement or capacity.
 - The optional owner-shell build uses `npm run build -- --mode rooms`. It adds **Rooms** at `/?view=rooms` alongside the normal board with an isolated five-slot example. It must only be used with an isolated test company. Switching rooms pauses the scripted exchange. The ordinary release excludes the review.
 
-Run `npx playwright test e2e/room-review.spec.ts` for the [review checks](e2e/room-review.spec.ts). They build a temporary copy and use a separate browser context per case. The hosted MCP changes, live scheduling and real model responses require the backend phase.
+Run `npx playwright test e2e/room-review.spec.ts` for the [review checks](e2e/room-review.spec.ts). They build a temporary copy and use a separate browser context per case. Rooms remain a separate rehearsal.
 
 ## Check it
 

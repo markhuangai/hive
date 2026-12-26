@@ -963,6 +963,8 @@ function Automation({
       )}
       {harness && (
         <p className="muted-note">
+          {agent.managerId === null &&
+            'Root chat and scheduled tasks run on the Hive server without a runner. For native ticket work only · '}
           {runnerDescription(harness, protocolAvailability, inventoryFailed)}
         </p>
       )}

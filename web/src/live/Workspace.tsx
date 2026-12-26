@@ -7,6 +7,7 @@ import { WorkspaceLink } from '../features/organization/WorkspaceLink';
 import type { RejectionReason } from '../features/organization/reporting';
 import type { TicketKey } from '../features/tickets/ticket';
 import { useTicketDelivery } from './tickets';
+import { RootSession } from './RootSession';
 import { RootTickets } from './RootTickets';
 import { OwnerReviews } from './Worklist';
 import { formatRoute, parseRoute, type Route } from '../routing';
@@ -25,6 +26,14 @@ import { useRunnerInventory } from './runners';
 
 const RoomPreview =
   import.meta.env.MODE === 'rooms' ? lazy(() => import('../../review/EmbeddedRooms')) : null;
+const rootDestinations = [
+  ['chat', 'Root chat', 'M20 11a8 8 0 0 1-8 8H9l-6 2 2-5a8 8 0 1 1 15-5ZM8 10h8M8 14h4'],
+  [
+    'schedules',
+    'Schedules',
+    'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18',
+  ],
+] as const;
 const destinations = [
   ['board', 'Board', 'M3 4h18v16H3zM9 4v16m6-16v16'],
   ['teams', 'Teams', 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4'],
@@ -37,11 +46,13 @@ const destinations = [
 export function LiveWorkspace({
   menu,
   ownerId,
+  hostedRoot,
   company,
   onCompany,
 }: {
   menu: RefObject<HTMLDialogElement | null>;
   ownerId: string;
+  hostedRoot: boolean;
   company: Company | null;
   onCompany: (company: Company) => void;
 }) {
@@ -52,7 +63,7 @@ export function LiveWorkspace({
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [route, setRoute] = useState<Route>(() =>
-    parseRoute(window.location.pathname, window.location.search, !!RoomPreview),
+    parseRoute(window.location.pathname, window.location.search, !!RoomPreview, hostedRoot),
   );
   const workers = useRunnerInventory(route.kind === 'agent' && !!company);
 
@@ -87,13 +98,15 @@ export function LiveWorkspace({
   useEffect(() => {
     const pop = () => {
       setFocus(null);
-      setRoute(parseRoute(window.location.pathname, window.location.search, !!RoomPreview));
+      setRoute(
+        parseRoute(window.location.pathname, window.location.search, !!RoomPreview, hostedRoot),
+      );
     };
     window.addEventListener('popstate', pop);
     return () => {
       window.removeEventListener('popstate', pop);
     };
-  }, [setFocus]);
+  }, [setFocus, hostedRoot]);
 
   function navigate(next: Route, focus: TicketKey | null = null) {
     menu.current?.close();
@@ -188,7 +201,7 @@ export function LiveWorkspace({
         : route.kind;
   const navigation = (
     <nav className="nav-group" aria-label="Workspace">
-      {destinations.map(([kind, label, path]) => (
+      {[...(hostedRoot ? rootDestinations : []), ...destinations].map(([kind, label, path]) => (
         <WorkspaceLink
           key={kind}
           to={{ kind, workspace: 'owner' }}
@@ -209,7 +222,7 @@ export function LiveWorkspace({
           >
             <path d={path} />
           </svg>
-          {label}
+          {hostedRoot && kind === 'board' ? 'Tickets' : label}
         </WorkspaceLink>
       ))}
     </nav>
@@ -229,8 +242,21 @@ export function LiveWorkspace({
             <RoomPreview key={company.id} companyId={company.id} />
           </Suspense>
         ) : (
-          <main className="sheet main-detail">
-            {route.kind === 'settings' ? (
+          <main className={route.kind === 'chat' ? 'sheet root-session' : 'sheet main-detail'}>
+            {hostedRoot &&
+              (route.kind === 'chat' ||
+                route.kind === 'schedules' ||
+                route.kind === 'settings') && (
+                <RootSession
+                  key={ownerId + company.id}
+                  ownerId={ownerId}
+                  page={route.kind}
+                  organization={organization}
+                  navigate={navigate}
+                />
+              )}
+            {route.kind === 'chat' || route.kind === 'schedules' ? null : route.kind ===
+              'settings' ? (
               <>
                 <ProviderSettings organization={organization} />
                 <RemoteRunners />
@@ -285,6 +311,7 @@ export function LiveWorkspace({
                   board.id +
                   (route.kind === 'board' ? (route.agentId ?? '') : '')
                 }
+                hostedRoot={hostedRoot}
                 selectedBoard={board}
                 delivery={delivery}
                 workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}

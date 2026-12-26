@@ -27,7 +27,11 @@ pub struct Identity {
     pub portable: Option<std::sync::Arc<crate::portable::Host>>,
 }
 
-fn tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
+pub(crate) fn tool(
+    name: &'static str,
+    description: &'static str,
+    schema: serde_json::Value,
+) -> Tool {
     Tool::new(
         name,
         description,

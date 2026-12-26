@@ -594,6 +594,17 @@ impl Context<'_> {
         if self.owner() || c.respondent != self.actor() {
             return Err(Error::Denied("wrong-respondent"));
         }
+        if self.root()
+            && self.op.transport != "hosted-root"
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM root_commissions WHERE ticket_id=?)",
+            )
+            .bind(&row.id)
+            .fetch_one(&mut *self.db)
+            .await?
+        {
+            return Err(Error::Denied("hosted-clarification-required"));
+        }
         Ok(c)
     }
     pub(super) async fn clarification_claim(

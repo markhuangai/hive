@@ -290,6 +290,11 @@ impl Settings {
     pub fn level(&self) -> &str {
         &self.document.logging.level
     }
+    pub(crate) fn permits_reply(&self, text: &str, upstream: &Upstream) -> bool {
+        self.document
+            .known_secrets(Some(&upstream.api_key))
+            .permits_text(text)
+    }
     pub fn matches_secret(&self, value: &str) -> bool {
         self.document.portal.secret == value
     }

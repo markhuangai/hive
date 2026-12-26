@@ -26,3 +26,4 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0019 · Let operators control network exposure](0019-operator-networking.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.
+- [0020 · Keep one Root conversation and schedule team work](0020-hosted-root.md)

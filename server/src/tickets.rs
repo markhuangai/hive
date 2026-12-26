@@ -26,6 +26,7 @@ mod questions;
 pub use questions::Dispatch;
 pub use questions::Question;
 mod board;
+pub(crate) mod commissioned;
 mod projection;
 pub(crate) mod scheduler;
 pub use board::Handoff;
@@ -859,7 +860,7 @@ pub(crate) async fn reporting_changed(
     let reviews: Vec<(String, String, String, i64, bool)> = sqlx::query_as(
         "SELECT a.ticket_id,a.id,a.actor,r.number,a.paused FROM ticket_actions a JOIN
              tickets t ON a.ticket_id=t.id JOIN revisions r ON a.id=r.id WHERE
-             t.assignee_id=? AND a.kind='review' AND a.actor<>?",
+             t.assignee_id=? AND a.kind='review' AND a.actor<>? AND NOT EXISTS (SELECT 1 FROM root_commissions c WHERE c.ticket_id=t.id)",
     )
     .bind(&agent.0)
     .bind(&manager)

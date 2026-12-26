@@ -69,6 +69,20 @@ UNION ALL SELECT 1 FROM tickets t JOIN boards b ON b.id=t.issuer_id
        OR t.parent_id=t.id OR NOT EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=t.id)
        OR NOT EXISTS(SELECT 1 FROM ticket_activity a WHERE a.ticket_id=t.id)
 UNION ALL SELECT 1 FROM ticket_counters c WHERE c.last_number<>(SELECT count(*) FROM tickets t WHERE t.issuer_id=c.board_id)
+    +(SELECT count(*) FROM retired_root_numbers n WHERE n.issuer_id=c.board_id)
+UNION ALL SELECT 1 FROM retired_root_numbers n LEFT JOIN ticket_counters c ON c.board_id=n.issuer_id
+    WHERE c.last_number IS NULL OR n.number>c.last_number OR n.issuer_id<>(SELECT board_id FROM companies)
+       OR EXISTS(SELECT 1 FROM tickets t WHERE t.issuer_id=n.issuer_id AND t.number=n.number)
+UNION ALL SELECT 1 FROM root_commissions c JOIN tickets t ON t.id=c.ticket_id JOIN companies co ON co.id=t.company_id
+    WHERE t.kind<>'work' OR t.parent_id IS NOT NULL OR t.requester_id<>co.root_agent_id
+       OR NOT EXISTS(SELECT 1 FROM root_handoffs h WHERE h.ticket_id=t.id AND h.depth=0 AND h.agent=co.root_agent_id)
+       OR t.assignee_id IS NOT (SELECT agent FROM root_handoffs h WHERE h.ticket_id=t.id ORDER BY depth DESC LIMIT 1)
+UNION ALL SELECT 1 FROM root_handoffs h GROUP BY h.ticket_id HAVING min(h.depth)<>0 OR max(h.depth)<>count(*)-1
+UNION ALL SELECT 1 FROM root_schedules s
+    WHERE s.team_id IS NOT json_extract(s.details,'$.managerId')
+       OR (s.team_id IS NULL)<>(json_extract(s.details,'$.team') IS NULL)
+UNION ALL SELECT 1 FROM root_runs r LEFT JOIN root_commissions c ON c.turn=r.turn
+    WHERE (r.outcome IN ('skipped','failed','queued'))<>(c.ticket_id IS NULL)
 UNION ALL SELECT 1 FROM ticket_blockers b
     WHERE (b.kind='child' AND NOT EXISTS(
             SELECT 1 FROM tickets t WHERE t.id=b.subject AND t.parent_id=b.ticket_id

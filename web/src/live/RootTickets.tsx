@@ -25,6 +25,7 @@ import {
 
 type Drawer = { kind: 'chat'; key: TicketKey | null } | { kind: 'preview'; key: TicketKey };
 interface Props {
+  hostedRoot?: boolean;
   selectedBoard: Workspace['board'];
   delivery: ReturnType<typeof useTicketDelivery>;
   workspace: Workspace;
@@ -39,6 +40,7 @@ function showDrawer(dialog: HTMLDialogElement | null) {
 }
 
 export function RootTickets({
+  hostedRoot = false,
   selectedBoard,
   delivery,
   workspace,
@@ -562,12 +564,13 @@ export function RootTickets({
           notice={null}
           {...(agent ? { filteredAgent: agent, actions: work.actions, loading: !work.loaded } : {})}
           tickets={
-            filter
+            filter || (rootView && hostedRoot)
               ? boardTickets
               : boardTickets.filter((t) => t.boardId === selectedBoard.id).sort(compareTicketOrder)
           }
           agents={organization.agents}
           selectedDrawerTicketId={drawer?.kind === 'preview' ? (selected?.id ?? null) : null}
+          hostedRoot={hostedRoot}
           chatOpen={drawer?.kind === 'chat'}
           chatTriggerRef={trigger}
           restoreFocusTicketKey={boardTickets.some((t) => t.key === focus) ? focus : null}

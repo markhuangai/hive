@@ -10,6 +10,7 @@ const SessionSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('sign-in-required') }),
   z.object({
     status: z.literal('authenticated'),
+    hostedRoot: z.boolean().default(false),
     ownerId: z.uuid(),
     company: CompanySchema.nullable(),
   }),
@@ -88,6 +89,8 @@ export async function request<T>(
   const sessionWrite =
     body &&
     !ticketWrite &&
+    path !== '/api/root' &&
+    path !== '/api/root/preview' &&
     path !== '/api/tool-policy' &&
     path !== '/api/runners' &&
     path !== '/api/providers' &&

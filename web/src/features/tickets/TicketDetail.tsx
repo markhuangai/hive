@@ -117,6 +117,8 @@ function describeActivity(
     case 'ticket-changes-requested':
       return `${actor} requested changes on revision ${String(activity.revisionNumber)} and returned ${ticketKey} to To Do`;
     case 'ticket-approved':
+      if (activity.nextReviewer)
+        return `${actor} approved revision ${String(activity.revisionNumber)} and sent it to ${formatActorName(activity.nextReviewer, organization.agents)} for review`;
       return `${actor} approved revision ${String(activity.revisionNumber)} — ${ticketKey} is Done`;
     case 'ticket-review-rerouted':
       return `${actor} rerouted revision ${String(activity.revisionNumber)} review from ${formatActorName(activity.previousReviewer, organization.agents)} to ${formatActorName(activity.newReviewer, organization.agents)}`;

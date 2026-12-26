@@ -690,6 +690,36 @@ async fn action_readiness(
             _ => Ok(target.view(ReadyStatus::InvalidBinding, Some(harness))),
         };
     }
+    if let Some(item) = action
+        && matches!(item.kind.as_str(), "review" | "clarification")
+        && let Some((available, failed, waiting)) = sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT a.available,u.error IS NOT NULL, u.reply IS NOT NULL
+             FROM hosted_root_actions a LEFT JOIN root_turns u ON u.subject=a.id WHERE a.id=?",
+        )
+        .bind(&item.id)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        let (status, message) = if failed {
+            (
+                ReadyStatus::Failed,
+                "Root could not finish this action. Retry in Root chat.",
+            )
+        } else if waiting {
+            (
+                ReadyStatus::WaitingForAnswer,
+                "Root is waiting for your answer in chat.",
+            )
+        } else if !available {
+            return Ok(target.view(ReadyStatus::AgentBusy, None));
+        } else {
+            (ReadyStatus::Queued, "Queued for Root on the Hive server.")
+        };
+        let mut view = target.view(status, None);
+        view["message"] = json!(message);
+        view["nextAction"] = json!("none");
+        return Ok(view);
+    }
     if !crate::registry::environment_ready(db, agent).await? {
         let mut view = target.view(ReadyStatus::InvalidBinding, Some(harness));
         view["message"] = json!(
