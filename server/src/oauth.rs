@@ -4,7 +4,7 @@ pub(crate) use outbound::{bind, browser_token, machine_token};
 
 use crate::api::{self, AppState, Failure, Principal};
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, OriginalUri, RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -22,6 +22,9 @@ type Server = Provider<SqliteStorage>;
 const CODEX: &str = "https://chatgpt.com/oauth/codex/client.json";
 const AUTHORIZE: &str = "/oauth/authorize";
 const CALLBACK: &str = "/oauth/callback";
+const CALLBACK_SCRIPT: &str = "/oauth/callback.js";
+const SIGN_IN: &str = "/api/oauth/sign-in";
+const COMPLETE: &str = "/api/oauth/complete";
 
 /// Only Codex's published native client is accepted. Never fetch arbitrary
 /// client_id URLs on the server or register a client supplied by the browser.
@@ -50,7 +53,7 @@ pub fn routes() -> Router<AppState> {
         .route("/.well-known/oauth-protected-resource", get(resource))
         .route(AUTHORIZE, get(consent).post(decide))
         .route(CALLBACK, get(outbound::callback_page))
-        .route("/oauth/callback.js", get(outbound::callback_script))
+        .route(CALLBACK_SCRIPT, get(outbound::callback_script))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(token))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -58,9 +61,28 @@ pub fn routes() -> Router<AppState> {
 pub fn portal() -> Router<AppState> {
     Router::new()
         .route("/api/oauth", get(settings))
-        .route("/api/oauth/sign-in", post(outbound::sign_in))
-        .route("/api/oauth/complete", post(outbound::complete))
+        .route(SIGN_IN, post(outbound::sign_in))
+        .route(COMPLETE, post(outbound::complete))
         .route("/api/oauth/revoke", post(revoke))
+}
+
+pub(crate) fn browser_flow(path: &str) -> bool {
+    matches!(path, SIGN_IN | COMPLETE | CALLBACK | CALLBACK_SCRIPT)
+}
+
+#[derive(Clone)]
+pub(crate) struct BrowserCallback(String);
+
+// The browser returns to the portal that started the flow. Only HTTP needs
+// the existing loopback exception. Hive's own issuer remains pinned separately.
+pub(crate) fn browser_callback(
+    app: &AppState,
+    headers: &HeaderMap,
+    origin: &str,
+) -> Option<BrowserCallback> {
+    app.portable.as_ref()?;
+    (origin.starts_with("https://") || issuer(app, headers) == Some(origin))
+        .then(|| BrowserCallback(format!("{origin}{CALLBACK}")))
 }
 
 pub(crate) fn issuer<'a>(app: &'a AppState, headers: &HeaderMap) -> Option<&'a str> {
@@ -314,10 +336,7 @@ async fn portal_owner(
     session: &Session,
     headers: &HeaderMap,
 ) -> Result<String, Failure> {
-    if app.portable.is_none()
-        || headers.contains_key(header::AUTHORIZATION)
-        || issuer(app, headers).is_none()
-    {
+    if app.portable.is_none() || headers.contains_key(header::AUTHORIZATION) {
         return Err(Failure::new(StatusCode::FORBIDDEN, "owner-required"));
     }
     api::owner(session, app).await
@@ -326,27 +345,37 @@ async fn settings(
     State(app): State<AppState>,
     session: Session,
     headers: HeaderMap,
+    callback: Option<Extension<BrowserCallback>>,
 ) -> Result<Response, Failure> {
-    if issuer(&app, &headers).is_none() && !headers.contains_key(header::AUTHORIZATION) {
-        let owner = api::owner(&session, &app).await?;
-        return Ok(api::success(
-            json!({"callbackUrl":null, "clients":[]}),
-            Some(owner),
-            false,
-            "oauth-unavailable",
-        ));
-    }
     let owner = portal_owner(&app, &session, &headers).await?;
-    let clients=sqlx::query_as::<_,(String,i64)>("SELECT family_id,min(created_at)/1000000 FROM oauth_tokens WHERE subject=? AND client_id=? AND revoked_at IS NULL AND refresh_expires_at>unixepoch()*1000000 GROUP BY family_id ORDER BY min(created_at) DESC").bind(&owner).bind(CODEX).fetch_all(&app.pool).await.map_err(Failure::storage)?.into_iter().map(|(id,created_at)|json!({"id":id,"createdAt":created_at})).collect::<Vec<_>>();
-    let callback = format!(
-        "{}{CALLBACK}",
-        issuer(&app, &headers).expect("checked portal origin")
-    );
+    let callback = callback.map(|Extension(BrowserCallback(url))| url);
+    let codex = issuer(&app, &headers).is_some();
+    let clients = if codex {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT family_id,min(created_at)/1000000 FROM oauth_tokens
+             WHERE subject=? AND client_id=? AND revoked_at IS NULL AND refresh_expires_at>unixepoch()*1000000
+             GROUP BY family_id ORDER BY min(created_at) DESC",
+        )
+        .bind(&owner)
+        .bind(CODEX)
+        .fetch_all(&app.pool)
+        .await
+        .map_err(Failure::storage)?
+        .into_iter()
+        .map(|(id, created_at)| json!({"id":id,"createdAt":created_at}))
+        .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     Ok(api::success(
-        json!({"callbackUrl":callback,"clients":clients}),
+        json!({"callbackUrl":callback,"codexAvailable":codex,"clients":clients}),
         Some(owner),
         false,
-        "oauth-read",
+        if callback.is_some() {
+            "oauth-read"
+        } else {
+            "oauth-unavailable"
+        },
     ))
 }
 

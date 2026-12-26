@@ -1,14 +1,14 @@
 //! Hive is a client here. Discovery and registration use rmcp, grant
 //! exchanges use oauth2. Keep the pending PKCE verifier and refresh token
 //! server-side across restarts, never in the browser's URL or storage.
-use super::{AppState, CALLBACK, Failure, api, issuer, portal_owner};
+use super::{AppState, BrowserCallback, Failure, api, portal_owner};
 use crate::{
     db,
     portable::Host,
     providers::Error,
     registry::{pinned_client, vault::Vault},
 };
-use axum::{Json, extract::State, http::HeaderMap, response::Response};
+use axum::{Extension, Json, extract::State, http::HeaderMap, response::Response};
 use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, HttpRequest,
     HttpResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope,
@@ -347,15 +347,13 @@ impl Start {
     }
 }
 
-fn callback(app: &AppState, headers: &HeaderMap) -> Result<String> {
-    Ok(format!("{}{CALLBACK}", issuer(app, headers).ok_or(DENIED)?))
-}
 fn session_hash(session: &Session) -> Result<Vec<u8>> {
     Ok(db::digest(&session.id().ok_or(DENIED)?.to_string()))
 }
 
 pub(super) async fn sign_in(
     State(app): State<AppState>,
+    Extension(BrowserCallback(callback)): Extension<BrowserCallback>,
     session: Session,
     headers: HeaderMap,
     input: std::result::Result<Json<Start>, axum::extract::rejection::JsonRejection>,
@@ -370,11 +368,11 @@ pub(super) async fn sign_in(
             .await
             .map_err(fail)?;
     }
-    let cb = callback(&app, &headers).map_err(fail)?;
-    let prepared = tokio::time::timeout(std::time::Duration::from_secs(30), input.prepare(cb))
-        .await
-        .map_err(|_| fail(DISCOVERY))?
-        .map_err(fail)?;
+    let prepared =
+        tokio::time::timeout(std::time::Duration::from_secs(30), input.prepare(callback))
+            .await
+            .map_err(|_| fail(DISCOVERY))?
+            .map_err(fail)?;
     let mut tx = app
         .pool
         .begin_with("BEGIN IMMEDIATE")
@@ -469,6 +467,7 @@ pub(super) struct Callback {
 
 pub(super) async fn complete(
     State(app): State<AppState>,
+    Extension(BrowserCallback(callback)): Extension<BrowserCallback>,
     session: Session,
     headers: HeaderMap,
     input: std::result::Result<Json<Callback>, axum::extract::rejection::JsonRejection>,
@@ -504,7 +503,7 @@ pub(super) async fn complete(
         .get("code")
         .filter(|s| valid(s))
         .ok_or_else(|| fail(DENIED))?;
-    if pending.callback != callback(&app, &headers).map_err(fail)?
+    if pending.callback != callback
         || params.contains_key("error")
         || params
             .get("iss")

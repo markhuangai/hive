@@ -78,6 +78,7 @@ export function testConnection(destination: Destination, expectedRevision: numbe
 
 export const OAuth = z.object({
   callbackUrl: z.url({ protocol: /^https?$/ }).nullable(),
+  codexAvailable: z.boolean(),
   clients: z.array(z.object({ id: z.string(), createdAt: z.int() })),
 });
 export function revokeClient(id: string) {

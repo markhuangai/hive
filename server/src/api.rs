@@ -393,24 +393,31 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     request.extensions_mut().insert(operation.clone());
     let path = request.uri().path();
     let headers = request.headers();
+    let browser_flow = crate::oauth::browser_flow(path);
     let pinned = state.local_transport
         || path.starts_with("/runner/")
         || path.starts_with("/v1/")
-        || path.starts_with("/oauth/")
         || path.starts_with("/.well-known/")
-        || path.starts_with("/api/oauth/");
+        || (!browser_flow && (path.starts_with("/oauth/") || path.starts_with("/api/oauth/")));
     let exchange = state.portable.is_some()
         && matches!(path, "/oauth/token" | "/oauth/revoke")
         && !headers.contains_key(header::COOKIE);
     let bearer_client = path.starts_with("/api/")
         && !pinned
+        && !browser_flow
         && headers.contains_key(header::AUTHORIZATION)
         && !headers.contains_key(header::COOKIE);
     let require_origin = !request.method().is_safe() && !mcp && !exchange && !bearer_client;
-    let transport =
-        crate::config::request_transport(headers, &state.origins, pinned, require_origin);
+    let origin = crate::config::request_origin(headers, &state.origins, pinned, require_origin);
+    let callback = if browser_flow || path == "/api/oauth" {
+        origin
+            .as_deref()
+            .and_then(|origin| crate::oauth::browser_callback(&state, headers, origin))
+    } else {
+        None
+    };
     let mut session_failure = None;
-    let mut response = if transport.is_none() {
+    let mut response = if origin.is_none() || (browser_flow && callback.is_none()) {
         Failure::new(StatusCode::FORBIDDEN, "origin-denied").into_response()
     } else if mcp && ambiguous_credentials(request.headers()) {
         Failure::new(StatusCode::BAD_REQUEST, "ambiguous-credentials").into_response()
@@ -441,6 +448,9 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
             }
         }
     } else {
+        if let Some(callback) = callback {
+            request.extensions_mut().insert(callback);
+        }
         let (response, cause) = crate::diagnostics::session_response(next.run(request)).await;
         session_failure = cause;
         response
@@ -456,8 +466,8 @@ pub async fn observe(State(state): State<AppState>, mut request: Request, next: 
     // Issuance and renewal default to Secure. Only validated HTTP requests
     // need the exception. Deletions can originate from a bare request cookie,
     // so apply the same transport policy to them as well.
-    if let Some(transport) = transport {
-        let secure = transport == crate::config::Transport::Https;
+    if let Some(origin) = origin {
+        let secure = origin.starts_with("https://");
         for (name, value) in response.headers_mut().iter_mut() {
             if name != header::SET_COOKIE || !value.as_bytes().starts_with(b"hive.sid=") {
                 continue;

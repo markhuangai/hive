@@ -239,7 +239,7 @@ function OwnerSettings({ registry, save }: { registry: Registry; save: Save }) {
               Revocation unconfirmed. Check the current authorizations.
             </p>
           )}
-          {oauth.data?.callbackUrl === null ? (
+          {oauth.data?.codexAvailable === false ? (
             <p className="muted-note">
               OAuth requires a configured HTTPS address or a local Hive URL. You can use a Hive
               bearer credential at this MCP URL.

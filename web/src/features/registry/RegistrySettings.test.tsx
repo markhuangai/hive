@@ -20,7 +20,7 @@ const rowan = newAgentId(),
 const connectionId = crypto.randomUUID();
 const file = crypto.randomUUID(),
   token = crypto.randomUUID();
-const callback = 'https://hive.test/oauth/callback';
+const callback = location.origin + '/oauth/callback';
 const url = 'https://search.test/mcp';
 const tools = Array.from({ length: 70 }, (_, i) => ({
   name: 'tool-' + String(i),
@@ -273,7 +273,9 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   const receipt = z.object({ operationId: z.uuid(), expectedRevision: z.int() });
   vi.spyOn(globalThis, 'fetch').mockImplementation((path, init) => {
     if (path === '/api/oauth')
-      return Promise.resolve(Response.json({ clients, callbackUrl: callback }));
+      return Promise.resolve(
+        Response.json({ clients, callbackUrl: callback, codexAvailable: true }),
+      );
     if (path === '/api/oauth/revoke') {
       clients.pop();
       return Promise.resolve(Response.json({ ok: true }));
@@ -467,7 +469,9 @@ test('manual OAuth requires current issuer and token endpoint approval before ac
 test('a credential echo on test or save warns the owner to rotate the credential', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation((path, init) => {
     if (path === '/api/oauth')
-      return Promise.resolve(Response.json({ clients: [], callbackUrl: callback }));
+      return Promise.resolve(
+        Response.json({ clients: [], callbackUrl: callback, codexAvailable: true }),
+      );
     if (init?.method === 'GET') return Promise.resolve(Response.json(snapshot));
     return Promise.resolve(Response.json({ code: 'credential-echo' }, { status: 400 }));
   });

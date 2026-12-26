@@ -327,6 +327,25 @@ test('a hosted HTTPS portal dynamically registers a web client', async ({ reques
     expect(fixture.state.registration).toBe(origin + '/oauth/callback');
     expect(fixture.state.applicationType).toBe('web');
     expect(start.status()).toBe(200);
+    // A second HTTPS portal can be valid on its own, but cannot finish this sign-in.
+    const { authorizationUrl } = z.object({ authorizationUrl: z.url() }).parse(await start.json());
+    const redirect = await request.get(authorizationUrl, {
+      ignoreHTTPSErrors: true,
+      maxRedirects: 0,
+    });
+    expect(redirect.status()).toBe(302);
+    const changed = await request.post(hive.url + '/api/oauth/complete', {
+      headers: {
+        Host: 'other.example.test',
+        Origin: 'https://other.example.test',
+        'X-Forwarded-Proto': 'https',
+        Cookie: cookie,
+      },
+      data: { query: new URL(fixture.state.callback).search.slice(1) },
+    });
+    expect(changed.status()).toBe(409);
+    expect(await changed.json()).toMatchObject({ code: 'oauth-sign-in-required' });
+    expect(fixture.state.exchanges).toBe(0);
     // End the very session that requested metadata before discovery can finish.
     let signedOut = false;
     fixture.state.discovery = async () => {
