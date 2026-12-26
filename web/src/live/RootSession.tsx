@@ -5,11 +5,13 @@ import { RootChat, RootReply } from '../features/tickets/root/RootChat';
 import { ScheduleCard, ScheduleEditor } from '../features/tickets/root/ScheduleCard';
 import {
   ScheduleDetailsSchema,
+  missingManager,
   type Delivery,
   type ScheduleDetails,
   type ScheduleTeam,
 } from '../features/tickets/root/schedule';
 import { ActivityIdSchema } from '../features/tickets/handoffs';
+import { BoardSchema } from '../features/tickets/board';
 import { TicketKeySchema, type TicketDetail, WorkProgressSchema } from '../features/tickets/ticket';
 import { ReviewControls, StartReview } from '../features/tickets/ReviewControls';
 import { WorkspaceLink } from '../features/organization/WorkspaceLink';
@@ -19,6 +21,7 @@ import { request, AccessFailure } from './api';
 import { readTicket, useReview } from './tickets';
 import {
   clearPendingRoot,
+  installationId,
   pendingRoot,
   rememberRoot,
   rootCommandKey,
@@ -51,20 +54,28 @@ const ticket = z.object({
   revision: z.string().nullable(),
   reviewAttemptId: ActivityIdSchema.nullable(),
 });
+const message = z.object({ turn: z.int(), body: z.string() });
 const snapshot = z.object({
+  installationId,
   hasEarlier: z.boolean().default(false),
   messages: z.array(
-    z.object({
-      turn: z.int(),
-      role: z.enum(['user', 'assistant', 'pending', 'error']),
-      body: z.string(),
-      trace: z
-        .object({ operationId: z.uuid(), status: z.int().nullable(), durationMs: z.int() })
-        .nullish(),
-    }),
+    z.discriminatedUnion('role', [
+      message.extend({ role: z.enum(['user', 'assistant', 'pending']) }),
+      message.extend({
+        role: z.literal('error'),
+        failureId: z.uuid(),
+        retryFor: z
+          .object({ kind: z.enum(['review', 'clarification']), ticketKey: TicketKeySchema })
+          .optional(),
+        trace: z
+          .object({ operationId: z.uuid(), status: z.int().nullable(), durationMs: z.int() })
+          .nullish(),
+      }),
+    ]),
   ),
   automatic: z.boolean(),
   schedules: z.array(schedule),
+  scheduleTeams: z.array(BoardSchema.pick({ ownerAgentId: true, teamName: true, prefix: true })),
   invalidSchedules: z.array(z.string()).default([]),
   tickets: z.array(ticket),
   runs: z.array(
@@ -136,6 +147,7 @@ function uniqueBy<T>(values: T[], key: (value: T) => string | number) {
 // disappear briefly while running, then return a summary or close quietly.
 type Conversation = Snapshot & { watch?: number[]; closing?: number[] };
 function combine(earlier: Conversation, latest: Conversation): Conversation {
+  if (earlier.installationId !== latest.installationId) return latest;
   const first = latest.messages[0]?.turn;
   if (first === undefined) return latest;
   const previous = earlier.messages.filter((m) => m.turn < first);
@@ -152,14 +164,14 @@ function combine(earlier: Conversation, latest: Conversation): Conversation {
     if (!t.schedule && t.status !== 'done' && present.has(t.turn) && !current.has(t.key))
       closing.add(t.turn);
   }
-  for (const turn of closing) watch.add(turn);
-  // Use the previous ticket state so the poll that observes a completed
-  // review also fetches its final reply, even if it left the open work list.
+  // A retry hides the old review error while Root works. Keep its turn
+  // until history loads successfully, even if the ticket has since closed.
   if (earlier.tickets.some((t) => t.status === 'in-review' || t.status === 'waiting')) {
     for (const turn of earlier.watch ?? []) {
-      if (turn < first && !present.has(turn)) watch.add(turn);
+      if (turn < first && !present.has(turn)) closing.add(turn);
     }
   }
+  for (const turn of closing) watch.add(turn);
   return {
     ...latest,
     watch: Array.from(watch),
@@ -201,7 +213,7 @@ function useEarlierReplies(
         .then((page) => {
           if (!current) return;
           setData((view) => {
-            if (view?.watch !== watch) return view;
+            if (view?.watch !== watch || view.installationId !== page.installationId) return view;
             const messages = view.messages.filter((m) => !ids.has(m.turn));
             messages.push(...page.messages.filter((m) => ids.has(m.turn)));
             return {
@@ -365,6 +377,7 @@ function SchedulePanel({
   const { id, state, version, details } = item;
   const target = { kind: 'schedule', id, version } as const;
   const pending = state === 'pending';
+  const unavailable = missingManager(details, teams);
   const editable = state !== 'finished' && state !== 'cancelled';
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -388,7 +401,7 @@ function SchedulePanel({
         {pending ? (
           <button
             className="primary"
-            disabled={busy}
+            disabled={busy || unavailable}
             onClick={() => void save({ ...target, action: 'confirm', delivery })}
           >
             Confirm schedule
@@ -396,7 +409,7 @@ function SchedulePanel({
         ) : (
           editable && (
             <button
-              disabled={busy}
+              disabled={busy || (state === 'paused' && unavailable)}
               onClick={() =>
                 void save({ ...target, action: state === 'paused' ? 'resume' : 'pause' })
               }
@@ -554,6 +567,8 @@ function reasoning(code: string) {
       return 'Hive is paused for recovery.';
     case 'operation-before-restore':
       return 'Hive accepted this request before the restore. Check the original installation before sending a new request.';
+    case 'installation-changed':
+      return 'This request came from a different installation. Review the restored conversation before trying again.';
     default:
       return 'Root could not finish this request (' + code + ').';
   }
@@ -579,7 +594,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const [failure, setFailure] = useState('');
   const [unsettled, retry] = useState(() => pendingRoot(storageKey));
   const [saving, setSaving] = useState<Action | null>(null);
-  const [editing, edit] = useState<Schedule | null>(null);
+  const [editing, edit] = useState<(Schedule & { installationId: string }) | null>(null);
   const [offline, setOffline] = useState(false);
   const requests = useRef({ reading: false, writing: false, generation: 0 });
   const refresh = useCallback(() => {
@@ -623,7 +638,11 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
     setSaving(command);
     try {
       rememberRoot(storageKey, pending);
-      const next = await request('/api/root', snapshot, { ...command, operationId });
+      const next = await request('/api/root', snapshot, {
+        ...command,
+        operationId,
+        installationId: pending.installationId,
+      });
       clearPendingRoot(storageKey, operationId);
       update(next);
       setFailure('');
@@ -648,14 +667,15 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
           ? 'Sign in again to retry the original request. Reload this page to sign in.'
           : uncertain
             ? ''
-            : reasoning(code),
+            : command.kind === 'retry' && code === 'stale-revision'
+              ? 'This retry no longer matches a failed request. Check the conversation before trying again.'
+              : reasoning(code),
       );
     } finally {
       state.writing = false;
       setSaving(null);
     }
   }
-  const save: Save = (input) => send({ input, operationId: randomUUID() });
   const busy = Boolean(saving || unsettled);
   const problem =
     failure ||
@@ -677,6 +697,8 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
     </p>
   );
   if (!data) return error || <p role="status">Loading Root…</p>;
+  const save: Save = (input) =>
+    send({ input, operationId: randomUUID(), installationId: data.installationId });
   if (page === 'settings')
     return (
       <section className="root-preference">
@@ -697,7 +719,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         </p>
       </section>
     );
-  const boards = organization.boards.filter((b) => b.ownerAgentId !== organization.rootAgentId);
+  const boards = data.scheduleTeams;
   const teams = boards.map(({ teamName, ownerAgentId, prefix }) => ({
     managerId: ownerAgentId,
     name: teamName,
@@ -710,12 +732,16 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const runs = groupBy(data.runs, (r) => r.schedule);
   const panel = (s: Schedule) => (
     <SchedulePanel
-      key={s.id}
+      key={data.installationId + s.id}
       item={s}
       save={save}
       busy={busy}
-      editing={editing?.id === s.id ? editing : null}
-      edit={edit}
+      editing={
+        editing?.id === s.id && editing.installationId === data.installationId ? editing : null
+      }
+      edit={(item) => {
+        edit(item && { ...item, installationId: data.installationId });
+      }}
       teams={teams}
       runs={runs.get(s.id) ?? []}
       failure={error}
@@ -829,9 +855,13 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
                   )}
                   <button
                     disabled={busy}
-                    onClick={() => void save({ kind: 'retry', turn: message.turn })}
+                    onClick={() =>
+                      void save({ kind: 'retry', turn: message.turn, failureId: message.failureId })
+                    }
                   >
-                    Retry
+                    {message.retryFor
+                      ? `Retry ${message.retryFor.kind} for ${message.retryFor.ticketKey}`
+                      : 'Retry'}
                   </button>
                 </p>
               ) : (

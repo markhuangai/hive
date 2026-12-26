@@ -708,6 +708,17 @@ impl Context<'_> {
         let ms = now_ms();
         match cmd {
             Command::Create { body, .. } => {
+                // A pre-upgrade browser can still retry a send whose ticket
+                // and receipt were retired. Never allocate a replacement.
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM retired_root_numbers WHERE operation_id=?)",
+                )
+                .bind(&self.op.id)
+                .fetch_one(&mut *self.db)
+                .await?
+                {
+                    return Err(Error::Conflict("operation-id-conflict"));
+                }
                 self.f.before = "absent";
                 let (key, message) = self
                     .open(

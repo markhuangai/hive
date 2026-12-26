@@ -5,12 +5,14 @@ const schedule = z.strictObject({ kind: z.literal('schedule'), id: z.uuid(), ver
 const action = z.union([
   z.strictObject({ kind: z.literal('message'), body: z.string().min(1), zone: z.string() }),
   z.strictObject({ kind: z.literal('preference'), automatic: z.boolean() }),
-  z.strictObject({ kind: z.literal('retry'), turn: z.int() }),
+  z.strictObject({ kind: z.literal('retry'), turn: z.int(), failureId: z.uuid() }),
   schedule.extend({ action: z.literal('edit'), details: ScheduleDetailsSchema }),
   schedule.extend({ action: z.literal('confirm'), delivery: z.enum(deliveryOptions) }),
   schedule.extend({ action: z.enum(['cancel', 'resume', 'pause']) }),
 ]);
-const command = z.strictObject({ operationId: z.uuid(), input: action });
+// Initial installations use 32 hex digits. Restore assigns a new UUID.
+export const installationId = z.union([z.uuid(), z.string().regex(/^[0-9a-f]{32}$/)]);
+const command = z.strictObject({ operationId: z.uuid(), installationId, input: action });
 export type RootAction = z.infer<typeof action>;
 export type RootCommand = z.infer<typeof command>;
 

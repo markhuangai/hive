@@ -18,7 +18,15 @@ const organization = {
   prefixes: [],
 };
 const props = { ownerId: crypto.randomUUID(), organization, navigate: vi.fn() };
-const empty = { messages: [], tickets: [], schedules: [], runs: [], automatic: false };
+const empty = {
+  installationId: crypto.randomUUID().replaceAll('-', ''),
+  messages: [],
+  tickets: [],
+  scheduleTeams: [],
+  schedules: [],
+  runs: [],
+  automatic: false,
+};
 const proposal = {
   id: crypto.randomUUID(),
   turn: 1,
@@ -139,6 +147,111 @@ test('a retry after restore explains the original request and does not prepare a
   await expect.element(confirm).toBeEnabled();
   expect(writes).toHaveLength(2);
   expect(writes[1]).toEqual(writes[0]);
+});
+
+test('an unconfirmed Retry stays bound to the selected failure when a restore reuses its turn', async () => {
+  const ledger = crypto.randomUUID();
+  const payroll = crypto.randomUUID();
+  const writes: string[] = [];
+  let failureId = ledger;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+    if (typeof init?.body === 'string') {
+      writes.push(init.body);
+      if (writes.length === 1) return Promise.reject(new Error('offline'));
+      if (writes.length === 2)
+        return Promise.resolve(Response.json({ code: 'stale-revision' }, { status: 409 }));
+      return Promise.resolve(Response.json(empty));
+    }
+    return Promise.resolve(
+      Response.json({
+        ...empty,
+        messages: [
+          { turn: 1, role: 'user', body: failureId === ledger ? 'Check ledger' : 'Check payroll' },
+          { turn: 1, role: 'error', body: 'provider-timeout', failureId },
+        ],
+      }),
+    );
+  });
+  const ui = await render(<RootSession {...props} page="chat" />);
+  const retry = page.getByRole('button', { name: 'Retry' });
+  await retry.click();
+  const pending = page.getByRole('alert').filter({ hasText: 'Hive could not confirm' });
+  await expect.element(pending).toBeVisible();
+  await ui.unmount();
+  failureId = payroll;
+  await render(<RootSession {...props} page="chat" />);
+  await expect.element(page.getByText('Check payroll')).toBeVisible();
+  await pending.getByRole('button', { name: 'Retry' }).click();
+  await expect.element(pending).not.toBeInTheDocument();
+  await expect.element(page.getByText(/This retry no longer matches/)).toBeVisible();
+  expect(writes[1]).toEqual(writes[0]);
+  expect(JSON.parse(writes[1] ?? '') as unknown).toMatchObject({ turn: 1, failureId: ledger });
+  await retry.click();
+  expect(JSON.parse(writes[2] ?? '') as unknown).toMatchObject({ turn: 1, failureId: payroll });
+});
+
+test('retry identifies the ticket and only reopens the selected review', async () => {
+  const failure = (turn: number, kind: string, ticketKey: string) => ({
+    turn,
+    role: 'error',
+    body: 'action-required',
+    failureId: crypto.randomUUID(),
+    retryFor: { kind, ticketKey },
+  });
+  const selected = failure(2, 'review', 'FIN-2');
+  const failures = [failure(1, 'review', 'FIN-1'), selected, failure(3, 'clarification', 'SAL-1')];
+  const writes: unknown[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+    if (typeof init?.body === 'string') writes.push(JSON.parse(init.body) as unknown);
+    const messages = writes.length ? failures.filter((f) => f !== selected) : failures;
+    return Promise.resolve(Response.json({ ...empty, messages }));
+  });
+  await render(<RootSession {...props} page="chat" />);
+  const retry = (name: string) => page.getByRole('button', { name, exact: true });
+  await retry('Retry review for FIN-2').click();
+  await expect.element(retry('Retry review for FIN-2')).not.toBeInTheDocument();
+  await expect.element(retry('Retry review for FIN-1')).toBeVisible();
+  await expect.element(retry('Retry clarification for SAL-1')).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ kind: 'retry', turn: 2, failureId: selected.failureId });
+});
+
+test('a saved confirmation keeps its source installation when the restored version matches', async () => {
+  const writes: string[] = [];
+  let installationId = empty.installationId;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+    if (typeof init?.body === 'string') {
+      writes.push(init.body);
+      if (writes.length === 1) return Promise.reject(new Error('offline'));
+      if (writes.length === 2)
+        return Promise.resolve(Response.json({ code: 'installation-changed' }, { status: 409 }));
+    }
+    return Promise.resolve(Response.json({ ...empty, installationId, schedules: [proposal] }));
+  });
+  const ui = await render(<RootSession {...props} page="schedules" />);
+  const confirm = page.getByRole('button', { name: 'Confirm schedule' });
+  await confirm.click();
+  await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await ui.unmount();
+  installationId = crypto.randomUUID();
+  await render(<RootSession {...props} page="schedules" />);
+  await expect.element(confirm).toBeDisabled();
+  await page.getByRole('button', { name: 'Retry' }).click();
+  expect(writes[1]).toEqual(writes[0]);
+  expect(JSON.parse(writes[1] ?? '') as unknown).toMatchObject({
+    action: 'confirm',
+    installationId: empty.installationId,
+  });
+  await expect
+    .element(page.getByRole('alert'))
+    .toHaveTextContent(
+      'This request came from a different installation. Review the restored conversation before trying again.',
+    );
+  await confirm.click();
+  expect(JSON.parse(writes[2] ?? '') as unknown).toMatchObject({
+    action: 'confirm',
+    installationId,
+  });
 });
 
 test('a rejected edit keeps the draft, shows the conflict in the dialog and never activates it', async () => {
@@ -367,7 +480,7 @@ test('failed schedule previews can be retried without losing edits or reporting 
   await expect.element(name).toHaveValue('New traffic report');
 });
 
-test('a preview and an edit distinguish two Finance managers by board prefix', async () => {
+test('a preview and an edit see a second Finance manager added in another tab', async () => {
   const west = newAgentId();
   const east = newAgentId();
   const boards = [west, east].map((ownerAgentId) => ({
@@ -386,9 +499,12 @@ test('a preview and an edit distinguish two Finance managers by board prefix', a
   vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
     if (url === '/api/root/preview') return Promise.resolve(Response.json({ dates: [1893456000] }));
     if (typeof init?.body === 'string') changes.push(JSON.parse(init.body));
-    return Promise.resolve(Response.json({ ...empty, messages, schedules: [finance] }));
+    return Promise.resolve(
+      Response.json({ ...empty, messages, scheduleTeams: boards, schedules: [finance] }),
+    );
   });
-  await render(<RootSession {...props} organization={{ ...organization, boards }} page="chat" />);
+  const stale = { ...organization, boards: boards.slice(0, 1) };
+  await render(<RootSession {...props} organization={stale} page="chat" />);
   await expect.element(page.getByText('Assign to the Finance (FNE) manager')).toBeVisible();
   await page.getByRole('button', { name: 'Edit' }).click();
   const team = page.getByRole('combobox', { name: 'Team' });
@@ -403,6 +519,27 @@ test('a preview and an edit distinguish two Finance managers by board prefix', a
   await team.selectOptions('Root chooses each run');
   await page.getByRole('button', { name: 'Save changes' }).click();
   expect(changes[1]).toMatchObject({ action: 'edit', details: { team: null, managerId: null } });
+});
+
+test('an unavailable fixed manager cannot look like a dynamic team choice', async () => {
+  const managerId = newAgentId();
+  const finance = { ...proposal, details: { ...proposal.details, team: 'Finance', managerId } };
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
+    Promise.resolve(
+      Response.json(
+        url === '/api/root/preview' ? { dates: [1893456000] } : { ...empty, schedules: [finance] },
+      ),
+    ),
+  );
+  await render(<RootSession {...props} page="schedules" />);
+  await expect.element(page.getByRole('button', { name: 'Confirm schedule' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Edit' }).click();
+  const team = page.getByRole('combobox', { name: 'Team' });
+  await expect.element(team).toHaveValue(managerId);
+  const save = page.getByRole('button', { name: 'Save changes' });
+  await expect.element(save).toBeDisabled();
+  await team.selectOptions('Root chooses each run');
+  await expect.element(save).toBeEnabled();
 });
 
 test('chat and schedule history load earlier pages on demand without losing the current chat', async () => {
@@ -460,7 +597,13 @@ test('retrying an older failure replaces the error with the eventual reply witho
     hasEarlier: true,
     messages: [{ turn: 100, role: 'assistant', body: 'Recent answer.' }],
   };
-  let old = { turn: 5, role: 'error', body: 'provider-timeout' };
+  const failure = {
+    turn: 5,
+    role: 'error',
+    body: 'provider-timeout',
+    failureId: crypto.randomUUID(),
+  };
+  let old: { turn: number; role: string; body: string } = failure;
   vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
     if (typeof init?.body === 'string') old = { turn: 5, role: 'pending', body: '' };
     if (typeof url === 'string' && url.startsWith('/api/root?before='))
@@ -629,15 +772,28 @@ test('quiet completion updates an already loaded older ticket even after a lost 
   expect(reads).toBe(2);
 });
 
-test('a retried review can leave the old page while running and return there with its summary', async () => {
+test('a retried review returns to the old page with its summary after a lost history read', async () => {
   let phase = 'failed';
+  let lost = false;
   const ticket = reviewTicket;
+  const failure = {
+    turn: 5,
+    role: 'error',
+    body: 'provider-timeout',
+    failureId: crypto.randomUUID(),
+  };
   vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
     if (typeof init?.body === 'string') phase = 'processing';
     if (typeof url === 'string' && url.startsWith('/api/root?before=')) {
+      if (phase === 'done' && !lost) {
+        lost = true;
+        return Promise.reject(new Error('disconnected'));
+      }
       const messages = [{ turn: 1, role: 'assistant', body: 'Started work.' }];
-      if (phase === 'failed') messages.push({ turn: 5, role: 'error', body: 'provider-timeout' });
-      if (phase === 'done') messages.push({ turn: 5, role: 'assistant', body: 'Visits fell.' });
+      if (phase === 'failed') messages.push(failure);
+      const before = Number(new URL(url, location.origin).searchParams.get('before'));
+      if (phase === 'done' && failure.turn < before)
+        messages.push({ turn: 5, role: 'assistant', body: 'Visits fell.' });
       return Promise.resolve(
         Response.json({
           ...empty,
@@ -663,6 +819,8 @@ test('a retried review can leave the old page while running and return there wit
   await page.getByRole('button', { name: 'Retry' }).click();
   await expect.element(page.getByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
   phase = 'done';
+  window.dispatchEvent(new Event('hive:reconnected'));
+  await expect.poll(() => lost).toBe(true);
   window.dispatchEvent(new Event('hive:reconnected'));
   await expect.element(page.getByText('Visits fell.')).toBeVisible();
   await expect.element(page.getByText('Done', { exact: true })).toBeVisible();

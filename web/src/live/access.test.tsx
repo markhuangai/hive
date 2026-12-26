@@ -48,8 +48,11 @@ test(
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.getByText('Account', { exact: true }).click();
     await expect.element(page.getByRole('heading', { name: 'Your Hive' })).toBeVisible();
+    // Sign-in shows the account before the credential read enables Reconnect.
+    const reconnect = page.getByRole('button', { name: 'Reconnect' });
+    await expect.element(reconnect).toBeEnabled();
     await userEvent.keyboard('{Tab}');
-    await expect.element(page.getByRole('button', { name: 'Reconnect' })).toHaveFocus();
+    await expect.element(reconnect).toHaveFocus();
     await userEvent.keyboard('{Escape}');
     await expect.element(page.getByText('Account', { exact: true })).toHaveFocus();
     await userEvent.keyboard('{Enter}');

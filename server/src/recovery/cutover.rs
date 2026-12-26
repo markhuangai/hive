@@ -346,7 +346,7 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
             // Settle both the worker queue and owner Retry without importing
             // later work or replacing a receipt already in the snapshot.
             count += sqlx::query(
-                "UPDATE root_turns SET finished=1,error=NULL,
+                "UPDATE root_turns SET finished=1,error=NULL,failure_id=NULL,
                     reply='Root handled this request after the backup. The work was not recreated. Check the original result before asking again.'
                  WHERE id=? AND kind='chat' AND (NOT finished OR error IS NOT NULL) AND fallback IS NULL
                    AND EXISTS(SELECT 1 FROM change_log WHERE kind='root.turn'

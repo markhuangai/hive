@@ -1771,7 +1771,7 @@ async fn root_command(
     Json(input): Json<crate::root::Input>,
 ) -> ApiResult {
     file_host(&app, &c)?;
-    if input.operation_id().to_string() != c.operation.id {
+    if input.operation_id.to_string() != c.operation.id {
         return Err(Failure::new(StatusCode::BAD_REQUEST, "operation-mismatch"));
     }
     c.settings(crate::root::command(&c.pool, input).await, true)

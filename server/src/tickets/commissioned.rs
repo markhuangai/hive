@@ -118,14 +118,31 @@ pub(crate) async fn run(
                 // Root may be the private reviewer. The owner-facing chat
                 // receives the public status, never drafts, evidence or feedback.
                 detail = json!({"ticket":detail["ticket"],"publicReview":detail["publicReview"]});
-            }
-            // Only this private tool may read another agent's checkpoint,
-            // and only for work commissioned by this Root.
-            if let Some(progress)=sqlx::query_scalar::<_,Json<Value>>(
-                "SELECT p.data FROM work_progress p JOIN root_commissions c ON c.ticket_id=p.ticket_id
-                 WHERE p.ticket_id=?"
-            ).bind(&row.id).fetch_optional(&mut *ctx.db).await?{
-                detail["progress"]=progress.0;
+            } else if let Some((commission, progress)) = sqlx::query_as::<
+                _,
+                (Json<Value>, Option<Json<Value>>),
+            >(
+                // A later schedule edit must not change the terms of this run.
+                // Only the private Root tool gets these and the team's checkpoint.
+                "SELECT json_object('managerId',h.agent,'team',b.team_name,
+                    'teamSelection',CASE WHEN u.kind='dispatch' THEN
+                        CASE WHEN u.body->>'$.managerId' IS NULL THEN 'per-run' ELSE 'fixed' END END,
+                    'delivery',c.delivery,'quietWhen',c.quiet_when,'outcome',c.outcome,'reason',c.reason),
+                    p.data
+                 FROM root_commissions c JOIN root_turns u ON u.id=c.turn
+                 JOIN root_handoffs h ON h.ticket_id=c.ticket_id AND h.depth=1
+                 JOIN boards b ON b.owner_agent_id=h.agent
+                 LEFT JOIN work_progress p ON p.ticket_id=c.ticket_id
+                 WHERE c.ticket_id=?",
+            )
+            .bind(&row.id)
+            .fetch_optional(&mut *ctx.db)
+            .await?
+            {
+                detail["commission"] = commission.0;
+                if let Some(progress) = progress {
+                    detail["progress"] = progress.0;
+                }
             }
             let warning: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM unconfirmed_ticket_calls WHERE ticket_key=?)",

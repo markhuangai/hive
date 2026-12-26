@@ -5,6 +5,7 @@ import {
   deliveryOptions,
   describeTiming,
   isInterval,
+  missingManager,
   repeats,
   weekdays,
   weeks,
@@ -70,7 +71,11 @@ export function ScheduleCard({
       <dl>
         <dt>New ticket</dt>
         <dd>
-          {team ? 'Assign to the ' + team + ' manager' : 'Root chooses a team manager each run'}
+          {missingManager(details, teams ?? [])
+            ? 'The selected manager is unavailable. Edit the task to choose a team.'
+            : team
+              ? 'Assign to the ' + team + ' manager'
+              : 'Root chooses a team manager each run'}
         </dd>
         <dt>Timing</dt>
         <dd>{describeTiming(details)}</dd>
@@ -154,6 +159,7 @@ export function ScheduleEditor({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState(initial);
+  const unavailable = missingManager(draft, teams);
   const parsed = ScheduleDetailsSchema.safeParse(draft);
   const [serverDates, setDates] = useState<{
     draft: ScheduleDetails;
@@ -187,7 +193,7 @@ export function ScheduleEditor({
     setDraft({ ...draft, ...changes });
   }
   function save() {
-    if (!busy && parsed.success && dates.length) onSave(parsed.data);
+    if (!busy && !unavailable && parsed.success && dates.length) onSave(parsed.data);
   }
   return (
     <form
@@ -236,6 +242,11 @@ export function ScheduleEditor({
             }}
           >
             <option value="">Root chooses each run</option>
+            {unavailable && draft.managerId && (
+              <option value={draft.managerId} disabled>
+                {draft.team} (manager unavailable)
+              </option>
+            )}
             {teams.map(({ managerId, name, label }) => (
               <option value={managerId ?? name} key={managerId ?? name}>
                 {label}
@@ -389,7 +400,12 @@ export function ScheduleEditor({
         </p>
       </fieldset>
       <div className="rc-actions">
-        <button type="button" onClick={save} className="primary" disabled={busy || !dates.length}>
+        <button
+          type="button"
+          onClick={save}
+          className="primary"
+          disabled={busy || unavailable || !dates.length}
+        >
           Save changes
         </button>
         <button type="button" className="btn-quiet" onClick={onCancel}>

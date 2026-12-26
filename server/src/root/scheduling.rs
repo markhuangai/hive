@@ -109,14 +109,15 @@ pub(super) async fn create(
 
 pub(super) async fn change(db: &mut SqliteConnection, edit: Edit) -> Result<Value> {
     let id = edit.id.to_string();
-    let (state, Json(mut details)): (String, Json<Details>) =
-        sqlx::query_as("SELECT state,details FROM root_schedules WHERE id=? AND version=?")
+    let (state, raw, team): (String, String, Option<String>) =
+        sqlx::query_as("SELECT state,details,team_id FROM root_schedules WHERE id=? AND version=?")
             .bind(&id)
             .bind(edit.version)
             .fetch_optional(&mut *db)
             .await?
             .ok_or(Error("stale-revision"))?;
     let now = db::now();
+    let (mut details, _) = parse_schedule(&raw, team.as_deref(), now)?;
     let updated = match (edit.action, state.as_str()) {
         (Change::Confirm, "pending") => {
             if let Some(delivery) = edit.delivery {
@@ -224,9 +225,9 @@ pub(super) async fn tick(pool: &SqlitePool, startup: bool) -> Result<()> {
     .fetch_all(&mut *tx)
     .await?;
     for (id, due, raw, team, owner_edited, recorded) in rows {
-        let Ok((details, next)) = parse_schedule(&raw, now) else {
+        let Ok((details, next)) = parse_schedule(&raw, team.as_deref(), now) else {
             if !recorded {
-                sqlx::query("INSERT INTO root_runs(schedule,due,outcome,reason) VALUES(?,?,'failed','Invalid schedule. Check the saved timing.')")
+                sqlx::query("INSERT INTO root_runs(schedule,due,outcome,reason) VALUES(?,?,'failed','Invalid schedule. Check the saved task and timing.')")
                     .bind(&id).bind(due).execute(&mut *tx).await?;
             }
             sqlx::query(

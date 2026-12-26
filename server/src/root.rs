@@ -20,42 +20,39 @@ use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Input {
+    pub operation_id: Uuid,
+    installation_id: String,
+    #[serde(flatten)]
+    command: Command,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub enum Input {
+enum Command {
     Message {
-        operation_id: Uuid,
         body: String,
         zone: String,
     },
     Preference {
-        operation_id: Uuid,
         automatic: bool,
     },
     Schedule {
-        operation_id: Uuid,
         #[serde(flatten)]
         edit: Box<scheduling::Edit>,
     },
     Retry {
-        operation_id: Uuid,
         turn: i64,
+        failure_id: Uuid,
     },
 }
-impl Input {
-    pub fn operation_id(&self) -> Uuid {
-        match self {
-            Self::Message { operation_id, .. }
-            | Self::Preference { operation_id, .. }
-            | Self::Retry { operation_id, .. }
-            | Self::Schedule { operation_id, .. } => *operation_id,
-        }
-    }
-}
+
 fn checked(text: &str) -> Result<&str> {
     let text = text.trim();
     if text.is_empty() || text.len() > 16384 || text.contains('\0') {
@@ -101,7 +98,7 @@ fn contains_clause(text: &str, quote: &str) -> bool {
 }
 
 pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
-    let id = input.operation_id().to_string();
+    let id = input.operation_id.to_string();
     let digest = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(previous) =
@@ -118,8 +115,14 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
         if state.paused {
             return Err(Error("paused"));
         }
-        match input {
-            Input::Message { body, zone, .. } => {
+        // A restored snapshot can reuse a turn number or schedule version.
+        // Settle existing receipts above, but never apply a first-seen command
+        // to a different installation than the one the owner saw.
+        if input.installation_id != state.installation_id {
+            return Err(Error("installation-changed"));
+        }
+        match input.command {
+            Command::Message { body, zone } => {
                 calendar::time_zone(&zone)?;
                 sqlx::query("INSERT INTO root_turns(kind,body,zone,created) VALUES('chat',?,?,?)")
                     .bind(checked(&body)?)
@@ -128,22 +131,23 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
                     .execute(&mut *tx)
                     .await?;
             }
-            Input::Schedule { edit, .. } => {
+            Command::Schedule { edit } => {
                 scheduling::change(&mut tx, *edit).await?;
             }
-            Input::Retry { turn, .. } => {
+            Command::Retry { turn, failure_id } => {
                 let updated = sqlx::query(
-                    "UPDATE root_turns SET error=NULL,finished=0
-                     WHERE id=? AND error IS NOT NULL AND kind!='dispatch'",
+                    "UPDATE root_turns SET error=NULL,failure_id=NULL,finished=0
+                     WHERE id=? AND failure_id=? AND kind!='dispatch'",
                 )
                 .bind(turn)
+                .bind(failure_id.to_string())
                 .execute(&mut *tx)
                 .await?;
                 if updated.rows_affected() != 1 {
                     return Err(Error("stale-revision"));
                 }
             }
-            Input::Preference { automatic, .. } => {
+            Command::Preference { automatic } => {
                 sqlx::query("UPDATE root_preferences SET automatic=?")
                     .bind(automatic)
                     .execute(&mut *tx)
@@ -160,8 +164,9 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
     snapshot(pool, None).await
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type, Serialize)]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 enum Kind {
     Chat,
     Dispatch,
@@ -201,12 +206,13 @@ async fn history(
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
             Option<Json<Value>>,
             Option<Json<Value>>,
         ),
     >(
         "SELECT * FROM (
-            SELECT u.id, u.kind, u.body, u.reply, u.error,
+            SELECT u.id, u.kind, u.body, u.reply, u.error, u.failure_id,
               CASE WHEN t.id IS NOT NULL THEN json_object('ticketKey',t.ticket_key)
                    WHEN s.id IS NOT NULL THEN json_object('scheduleId',s.id,'state',s.state)
                    WHEN u.kind='clarification' THEN json_object('clarificationId',u.subject)
@@ -236,30 +242,65 @@ async fn history(
     .fetch_all(db)
     .await?;
     let mut messages = vec![];
-    for (turn, kind, body, reply, error, receipt, trace) in turns {
+    for (turn, kind, body, reply, error, failure_id, receipt, trace) in turns {
         if kind == Kind::Chat {
             messages.push(json!({"turn":turn,"role":"user","body":body}));
         }
-        let (role, body) = match (reply, error) {
+        let (role, content) = match (reply, error) {
             (Some(reply), _) => ("assistant", reply),
             (_, Some(code)) => ("error", code),
             _ => ("pending", String::new()),
         };
-        messages.push(json!({"turn":turn,"role":role,"body":body,"receipt":receipt,"trace":trace}));
+        let mut message = json!({"turn":turn,"role":role,"body":content,"failureId":failure_id,"receipt":receipt,"trace":trace});
+        if role == "error" && matches!(kind, Kind::Review | Kind::Clarification) {
+            message["retryFor"] = json!({"kind":kind,"ticketKey":body});
+        }
+        messages.push(message);
     }
     Ok(messages)
 }
 
-fn parse_schedule(raw: &str, now: i64) -> Result<(Details, Option<i64>)> {
+pub(crate) fn parse_schedule(
+    raw: &str,
+    team_id: Option<&str>,
+    now: i64,
+) -> Result<(Details, Option<i64>)> {
     let details: Details = serde_json::from_str(raw).map_err(|_| Error("invalid-timing"))?;
+    // The displayed recipient and the dispatch target must agree. A saved
+    // quote stays valid only while it belongs to the saved instructions.
+    if details.manager_id.as_deref() != team_id
+        || details.team.is_some() != team_id.is_some()
+        || team_id.is_some_and(|id| !crate::organization::valid_id(id, "agent-"))
+    {
+        return Err(Error("invalid-input"));
+    }
+    if let Some(team) = &details.team {
+        checked(team)?;
+    }
+    validate_quiet(
+        &details.instructions,
+        &details.instructions,
+        details.quiet_when.as_deref(),
+    )?;
     let next = details.next(now)?;
     Ok((details, next))
 }
 
 async fn schedules(db: &mut SqliteConnection) -> Result<(Vec<Value>, Vec<String>)> {
-    let rows = sqlx::query_as::<_, (String, i64, String, String, i64, Option<i64>, i64)>(
-        "SELECT id,turn,details,state,version,due,
-            (SELECT count(*) FROM root_runs WHERE schedule=s.id) FROM root_schedules s
+    #[derive(sqlx::FromRow)]
+    struct Schedule {
+        id: String,
+        turn: i64,
+        details: String,
+        team_id: Option<String>,
+        state: String,
+        version: i64,
+        due: Option<i64>,
+        run_count: i64,
+    }
+    let rows = sqlx::query_as::<_, Schedule>(
+        "SELECT id,turn,details,team_id,state,version,due,
+            (SELECT count(*) FROM root_runs WHERE schedule=s.id) AS run_count FROM root_schedules s
          WHERE state!='cancelled' OR EXISTS(SELECT 1 FROM root_runs WHERE schedule=s.id)
          ORDER BY turn DESC",
     )
@@ -268,13 +309,21 @@ async fn schedules(db: &mut SqliteConnection) -> Result<(Vec<Value>, Vec<String>
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
     let now = db::now();
-    for (id, turn, raw, state, version, due, count) in rows {
-        let Ok((details, preview)) = parse_schedule(&raw, now) else {
-            invalid.push(id);
+    for row in rows {
+        let Ok((details, preview)) = parse_schedule(&row.details, row.team_id.as_deref(), now)
+        else {
+            invalid.push(row.id);
             continue;
         };
-        let next = if state == "pending" { preview } else { due };
-        valid.push(json!({"id":id,"turn":turn,"details":details,"state":state,"version":version,"due":next,"runCount":count}));
+        let next = if row.state == "pending" {
+            preview
+        } else {
+            row.due
+        };
+        valid.push(json!({
+            "id":row.id, "turn":row.turn, "details":details, "state":row.state,
+            "version":row.version, "due":next, "runCount":row.run_count
+        }));
     }
     Ok((valid, invalid))
 }
@@ -319,9 +368,11 @@ async fn run_history(
 
 pub async fn snapshot(pool: &SqlitePool, before: Option<i64>) -> Result<Value> {
     let mut tx = pool.begin().await?;
-    let automatic: bool = sqlx::query_scalar("SELECT automatic FROM root_preferences")
-        .fetch_one(&mut *tx)
-        .await?;
+    let (automatic, installation): (bool, String) = sqlx::query_as(
+        "SELECT automatic,installation_id FROM root_preferences CROSS JOIN hive_runtime",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let through = before.map_or(i64::MAX, |id| id.saturating_sub(1));
     let messages = history(&mut tx, Audience::Owner, through, "", PAGE).await?;
     let first = messages
@@ -336,6 +387,15 @@ pub async fn snapshot(pool: &SqlitePool, before: Option<i64>) -> Result<Value> {
     .fetch_one(&mut *tx)
     .await?;
     let (schedules, invalid) = schedules(&mut tx).await?;
+    // Read recipients in the same snapshot as the schedules. Another tab
+    // can create a team and schedule work before this tab sees that team.
+    let schedule_teams = sqlx::query_scalar::<_, Json<Value>>(
+        "SELECT json_object('ownerAgentId',owner_agent_id,'teamName',team_name,'prefix',prefix)
+         FROM boards WHERE owner_agent_id<>(SELECT root_agent_id FROM companies)
+         ORDER BY created_at,id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     let tickets = sqlx::query_scalar::<_, Json<Value>>(
         "SELECT json_object('turn',c.turn,'key',t.ticket_key,'title',t.brief->>'$.title',
             'status',t.status,'assignee',a.name,'reviewer',coalesce(r.name,CASE WHEN x.actor=co.owner_id THEN 'You' END),
@@ -371,7 +431,8 @@ pub async fn snapshot(pool: &SqlitePool, before: Option<i64>) -> Result<Value> {
     let runs = run_history(&mut tx, PAGE, None).await?;
     tx.commit().await?;
     Ok(
-        json!({"hasEarlier":has_earlier,"invalidSchedules":invalid,"runs":runs,"messages":messages,"automatic":automatic,"schedules":schedules,"tickets":tickets}),
+        json!({"installationId":installation,"hasEarlier":has_earlier,"invalidSchedules":invalid,"runs":runs,
+            "messages":messages,"automatic":automatic,"schedules":schedules,"scheduleTeams":schedule_teams,"tickets":tickets}),
     )
 }
 
@@ -426,11 +487,13 @@ async fn advance(state: &AppState) -> Result<()> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "UPDATE root_turns SET finished=1,reply=coalesce(?,fallback),
-         error=CASE WHEN fallback IS NULL THEN ? END WHERE id=? AND NOT finished
+         error=CASE WHEN fallback IS NULL THEN ? END,
+         failure_id=CASE WHEN fallback IS NULL THEN ? END WHERE id=? AND NOT finished
          AND (subject IS NULL OR EXISTS(SELECT 1 FROM hosted_root_actions a WHERE a.id=root_turns.subject AND a.available))",
     )
     .bind(reply)
     .bind(error)
+    .bind(error.map(|_| Uuid::new_v4().to_string()))
     .bind(turn.id)
     .execute(&mut *tx)
     .await?;

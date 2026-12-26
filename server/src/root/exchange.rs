@@ -60,6 +60,11 @@ fn decode(
     let mut text = vec![];
     let mut calls = vec![];
     for block in &blocks {
+        // Responses can mark the envelope complete while an individual
+        // output item is still partial. Validate the batch before dispatch.
+        if !messages && block.get("status").is_some_and(|s| s != "completed") {
+            return Err(INVALID);
+        }
         match block["type"].as_str() {
             Some("text") if messages => text.push(block["text"].as_str().ok_or(INVALID)?),
             Some("message") if !messages && block["role"] == "assistant" => {
@@ -80,6 +85,10 @@ fn decode(
             }
             _ => {}
         }
+    }
+    let has_tools = !calls.is_empty();
+    if messages && (value["stop_reason"] == "tool_use") != has_tools {
+        return Err(INVALID);
     }
     let text = text.join("\n");
     if calls.len() > 12 || !permits(&text) || (calls.is_empty() && checked(&text).is_err()) {

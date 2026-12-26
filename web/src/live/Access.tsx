@@ -156,6 +156,24 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
     };
   }, [refresh, showFailure]);
 
+  useEffect(() => {
+    if (session?.status !== 'authenticated' || !session.hostedRoot) return;
+    const endAccess = () => {
+      // Invalidate an older refresh and unmount private data. A pending
+      // command stays bound to the owner for recovery after sign-in.
+      revision.current += 1;
+      setSession({ status: 'sign-in-required' });
+      setCredential(null);
+      setIssued(null);
+      setNotice('');
+      showFailure(new AccessFailure('unauthenticated', false));
+    };
+    window.addEventListener('hive:root-access-ended', endAccess);
+    return () => {
+      window.removeEventListener('hive:root-access-ended', endAccess);
+    };
+  }, [session, showFailure]);
+
   async function act(work: () => Promise<void>, success: string | null) {
     if (busy) return;
     revision.current += 1;

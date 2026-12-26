@@ -19,6 +19,8 @@ CREATE TABLE root_turns (
     reply TEXT,
     fallback TEXT,
     error TEXT,
+    -- Turn numbers can be reused after restore. Retry targets one failure.
+    failure_id TEXT CHECK((failure_id IS NULL)=(error IS NULL)),
     finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1))
 );
 CREATE INDEX pending_root_turns ON root_turns(id) WHERE NOT finished;
@@ -85,15 +87,17 @@ CREATE TABLE root_approvals (
 );
 
 -- Only installations which host Root switch away from the ticket inbox.
--- Keep the issuer high-water mark and proof of each gap for backup validation.
+-- Reserve both the number and the original owner send, without keeping text.
 CREATE TABLE retired_root_numbers (
     issuer_id TEXT NOT NULL REFERENCES boards(id),
     number INTEGER NOT NULL CHECK(number>0),
+    operation_id TEXT NOT NULL UNIQUE,
     PRIMARY KEY(issuer_id,number)
 );
 CREATE TEMP TABLE standalone_root AS
-    SELECT t.id,t.ticket_key,t.issuer_id,t.number
+    SELECT t.id,t.ticket_key,t.issuer_id,t.number,m.operation_id
     FROM tickets t JOIN companies c ON c.id=t.company_id
+    JOIN ticket_messages m ON m.ticket_id=t.id AND m.owner_id=c.owner_id AND m.position=1
     WHERE EXISTS(SELECT 1 FROM portable_store)
       AND t.issuer_id=c.board_id AND t.board_id=c.board_id
       AND t.assignee_id=c.root_agent_id AND t.requester_id=c.owner_id
@@ -104,7 +108,6 @@ CREATE TEMP TABLE standalone_root AS
       AND NOT EXISTS(SELECT 1 FROM ticket_blockers b WHERE b.ticket_id=t.id AND b.resolved_ms IS NULL)
       AND NOT EXISTS(SELECT 1 FROM clarifications q WHERE q.owner_key=t.ticket_key
           OR (q.ticket_id=t.id AND (q.owner_key IS NOT NULL OR q.resolution IS NULL)))
-      AND EXISTS(SELECT 1 FROM ticket_messages m WHERE m.ticket_id=t.id AND m.owner_id=c.owner_id AND m.position=1)
       -- An unused Start selection or execution restriction alone is not a
       -- claim. Both cascade with an otherwise standalone conversation.
       AND NOT EXISTS(SELECT 1 FROM runtime_attempts r WHERE r.ticket_key=t.ticket_key AND r.status IN ('starting','running','cancelling','uncertain'))
@@ -116,9 +119,20 @@ CREATE TEMP TABLE standalone_root AS
               SELECT 1 FROM runtime_attempts r WHERE r.id=a.runtime_attempt_id AND r.tool IS NULL))
           -- Starting an owner review also claims a slot without a runtime.
           OR (a.external_pickup AND NOT (a.kind='review' AND a.actor=c.owner_id))
-          OR a.external_in_progress))
+          OR a.external_in_progress
+          -- Automatic external follow-ups have no manual Start. A progress
+          -- receipt after this claim's last reply proves work continued.
+          -- Compare receipt order because both writes can share a timestamp.
+          OR EXISTS(
+              SELECT 1 FROM work_progress p
+              JOIN ticket_receipts saved ON saved.owner_id=c.owner_id AND saved.principal_kind='agent'
+                  AND saved.principal_id=a.actor AND saved.operation_id=p.operation_id AND saved.ticket_id=p.ticket_id
+              JOIN ticket_receipts reply ON reply.ticket_id=a.ticket_id AND reply.message_id=a.root_reply_message_id
+              WHERE p.ticket_id=a.ticket_id AND p.agent_id=a.actor AND saved.rowid>reply.rowid
+                AND saved.action='ticket.progress' AND saved.intent->>'$.runtimeAttempt' IS NULL
+                AND saved.intent->>'$.ticket_progress.expectedAttemptId'=a.attempt_id)))
       AND NOT EXISTS(SELECT 1 FROM registry_calls g JOIN runtime_attempts r ON r.id=g.attempt_id WHERE r.ticket_key=t.ticket_key AND g.status IN ('admitted','uncertain'));
-INSERT INTO retired_root_numbers SELECT issuer_id,number FROM standalone_root;
+INSERT INTO retired_root_numbers SELECT issuer_id,number,operation_id FROM standalone_root;
 CREATE TEMP TABLE standalone_attempts AS
     SELECT id FROM runtime_attempts WHERE ticket_key IN (SELECT ticket_key FROM standalone_root);
 DELETE FROM registry_calls WHERE attempt_id IN standalone_attempts;
@@ -139,6 +153,14 @@ DELETE FROM ticket_activity WHERE ticket_id IN (SELECT id FROM standalone_root);
 DELETE FROM tickets WHERE id IN (SELECT id FROM standalone_root);
 DROP TABLE standalone_attempts;
 DROP TABLE standalone_root;
+
+-- An answer from chat or an escalation cancellation can settle a question
+-- outside its own Root turn. Retire an outstanding retry with the question.
+CREATE TRIGGER settle_root_clarification AFTER UPDATE OF resolution ON clarifications
+WHEN OLD.resolution IS NULL AND NEW.resolution IS NOT NULL BEGIN
+    UPDATE root_turns SET finished=1,error=NULL,failure_id=NULL
+    WHERE kind='clarification' AND subject=NEW.id AND (NOT finished OR error IS NOT NULL);
+END;
 
 CREATE TRIGGER log_root_operation AFTER INSERT ON root_operations BEGIN
     INSERT INTO change_log(kind,subject) VALUES('root.operation',NEW.id);

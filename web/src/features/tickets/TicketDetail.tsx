@@ -28,6 +28,7 @@ import { TicketPermission } from '../agents/ToolPermissions';
 import { RunHistory } from './RunHistory';
 import { WorkReadiness } from '../../live/WorkReadiness';
 import { HandoffFiles } from './HandoffFiles';
+import { TicketMarkdown } from './TicketMarkdown';
 import {
   EvidenceList,
   ReviewControls,
@@ -620,7 +621,7 @@ export function TicketDetail(props: TicketDetailProps) {
                           Approved by {formatActorName(delivery.approvedBy, organization.agents)}
                         </span>
                       </div>
-                      <p className="revision-result">{delivery.answer}</p>
+                      <TicketMarkdown>{delivery.answer}</TicketMarkdown>
                       <EvidenceList evidence={delivery.evidence} />
                     </li>
                   ))}

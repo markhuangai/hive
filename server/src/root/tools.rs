@@ -340,16 +340,9 @@ impl Hive {
                     clarification,
                     answer: arg("answer")?,
                 };
-                let result = commissioned::run(&mut tx, &op, turn.id, action)
+                commissioned::run(&mut tx, &op, turn.id, action)
                     .await
-                    .map_err(|e| Error(e.code()))?;
-                if turn.kind == Kind::Clarification {
-                    sqlx::query("UPDATE root_turns SET finished=1 WHERE id=?")
-                        .bind(turn.id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                result
+                    .map_err(|e| Error(e.code()))?
             }
             "schedule_create" if turn.kind == Kind::Chat => {
                 scheduling::create(&mut tx, turn, args).await?

@@ -16,6 +16,7 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
   const config = join(home.path, 'config.yaml');
   const live = new LiveService(home.path, config);
   const secret = randomUUID();
+  const east = 'agent-' + randomUUID();
   const seen: string[] = [];
   const provider = createServer((req, res) => {
     let content = '';
@@ -38,6 +39,16 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
             instructions: 'Check weekly visits.',
           });
         if (!content.includes('function_call_output')) {
+          if (content.includes('Have FNE check expenses'))
+            return call('schedule_create', {
+              title: 'Expenses',
+              instructions: 'Check expenses.',
+              team: 'Finance',
+              managerId: east,
+              repeat: 'Daily',
+              date: '2099-01-05',
+              time: '09:00',
+            });
           if (content.includes('Ask Sales for a forecast'))
             return call('ticket_assign', {
               team: 'Sales',
@@ -276,16 +287,55 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     const secondTab = await page.context().newPage();
     await secondTab.goto(page.url());
     await expect(secondTab.getByRole('button', { name: 'Start review' })).toBeVisible();
+    await secondTab.getByText('Account', { exact: true }).click();
+    await secondTab.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect(secondTab.getByLabel('Password', { exact: true })).toBeVisible();
+    await page.bringToFront();
+    await expect(page.getByText('Analytics verified')).toHaveCount(0);
+    await expect(card).toHaveCount(0);
+    await expect(chat).toHaveCount(0);
+    await page.getByLabel('Password', { exact: true }).fill(secret);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await expect(page.getByText('Analytics verified')).toBeVisible();
+    await secondTab.reload();
+    await expect(secondTab.getByRole('button', { name: 'Start review' })).toBeVisible();
     await page.getByRole('button', { name: 'Start review' }).click();
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
     await secondTab.getByRole('button', { name: 'Approve', exact: true }).click({ timeout: 10000 });
-    await secondTab.close();
     await expect(page.getByText('Done', { exact: true })).toBeVisible();
     await card.getByText('Run history (1)').click();
     await expect(card).toContainText('approved');
     expect(await (await page.request.get(live.url + '/api/tickets')).json()).toMatchObject({
       tickets: [{ key: 'FIN-1' }, { key: 'SAL-1' }],
     });
+
+    // Leave the first tab open with only FIN in its workspace directory.
+    await teams.post('organization', {
+      expectedRevision: 4,
+      change: {
+        kind: 'team',
+        managerId: teams.ids.Rowan,
+        name: 'Eli',
+        agentId: east,
+        role: '',
+        responsibilities: 'Expenses',
+        teamName: 'Finance',
+        prefix: 'FNE',
+      },
+    });
+    const otherChat = secondTab.getByLabel('Message Root', { exact: true });
+    await otherChat.fill('Have FNE check expenses daily at nine starting January 5, 2099.');
+    await otherChat.press('Enter');
+    const expenses = page.getByRole('region', { name: 'Expenses' });
+    await expect(expenses).toContainText('Assign to the Finance (FNE) manager');
+    await secondTab.close();
+    await expenses.getByRole('button', { name: 'Edit' }).click();
+    await expect(editor.getByRole('combobox', { name: 'Team' })).toHaveValue(east);
+    await editor.getByLabel('Time', { exact: true }).fill('10:00');
+    await saveEdit.click();
+    await expect(expenses).toContainText('10:00 AM');
+    await page.reload();
+    await expect(expenses).toContainText('Assign to the Finance (FNE) manager');
   } finally {
     provider.close();
     await live.stop();

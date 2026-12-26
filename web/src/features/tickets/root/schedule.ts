@@ -57,6 +57,10 @@ export interface ScheduleTeam {
 export type ScheduleDetails = z.infer<typeof ScheduleDetailsSchema>;
 export type Delivery = ScheduleDetails['delivery'];
 
+export function missingManager(details: ScheduleDetails, teams: readonly ScheduleTeam[]) {
+  return !!details.managerId && !teams.some((team) => team.managerId === details.managerId);
+}
+
 export function isInterval(repeat: ScheduleDetails['repeat']) {
   return repeat === 'Every few minutes' || repeat === 'Every few hours';
 }

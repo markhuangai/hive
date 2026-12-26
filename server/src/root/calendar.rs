@@ -169,11 +169,13 @@ impl Details {
             return Err(INVALID);
         }
         let zone = time_zone(&self.zone)?;
-        let anchor = self
-            .anchor
-            .parse::<Timestamp>()
-            .map_err(|_| INVALID)?
-            .as_second();
+        // Hive creates this timestamp in UTC. Jiff also accepts offsets and
+        // other spellings that cannot round-trip through the schedule editor.
+        let anchor = self.anchor.parse::<Timestamp>().map_err(|_| INVALID)?;
+        if self.anchor != anchor.to_string() {
+            return Err(INVALID);
+        }
+        let anchor = anchor.as_second();
         let target = DAYS
             .iter()
             .position(|v| *v == self.weekday)
