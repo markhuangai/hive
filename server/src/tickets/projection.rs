@@ -596,17 +596,29 @@ impl Context<'_> {
                     && (self.owner() || self.actor() == link.requester_id)
                 {
                     let revision = &child["ticket"]["state"]["approvedRevisionId"];
-                    let (result,evidence,files):(String,String,String)=sqlx::query_as(
-                        "SELECT r.result,r.evidence, (SELECT json_group_array(json_object(
+                    // Eight children can share a launch page. Keep large sources out
+                    // of both native prompts and MCP's duplicated JSON responses.
+                    let compact = self.reserved_action.is_some()
+                        || self.scope.is_some()
+                        || self.op.transport == "mcp";
+                    let (result,evidence,files):(String,Option<String>,String)=sqlx::query_as(
+                        "SELECT r.result,CASE WHEN ? AND length(CAST(r.evidence AS BLOB)) > 8192
+                            THEN NULL ELSE r.evidence END, (SELECT json_group_array(json_object(
                             'id',f.id,'name',f.name,'size',f.size,'digest',f.digest))
                             FROM json_each(a.detail,'$.attachmentIds') x JOIN ticket_attachments f
                             ON f.id=x.value AND f.ticket_key=?)
                          FROM revisions r JOIN ticket_activity a ON a.ticket_id=r.ticket_id
                             AND a.detail->>'$.kind'='ticket-submitted' AND a.detail->>'$.revisionId'=r.id
                          WHERE r.ticket_id=? AND r.id=?")
-                        .bind(&link.ticket_key).bind(&link.id).bind(revision.as_str().ok_or(Error::Corrupt)?)
+                        .bind(compact).bind(&link.ticket_key).bind(&link.id).bind(revision.as_str().ok_or(Error::Corrupt)?)
                         .fetch_one(&mut *self.db).await?;
-                    child["approvedWork"] = json!({"result":result,"evidence":parse(&evidence)?,"attachments":parse(&files)?});
+                    let mut work = json!({"result":result,"attachments":parse(&files)?});
+                    if let Some(evidence) = evidence {
+                        work["evidence"] = parse(&evidence)?;
+                    } else {
+                        work["evidenceCursor"] = json!({"revisionId":revision,"offset":0});
+                    }
+                    child["approvedWork"] = work;
                 }
                 children.push(child);
             }
@@ -632,6 +644,55 @@ impl Context<'_> {
         }
         data["children"] = json!(children);
         Ok(data)
+    }
+
+    pub(super) async fn child_evidence(
+        &mut self,
+        detail: &Value,
+        cursor: &EvidenceCursor,
+    ) -> Result<Value> {
+        // A cursor conveys no permission. Match it against this reader's current
+        // approved revision on this parent, before paging the child summaries.
+        let child = detail["children"]
+            .as_array()
+            .ok_or(Error::Corrupt)?
+            .iter()
+            .find(|child| {
+                child["approvedWork"]["evidenceCursor"]["revisionId"] == cursor.revision_id
+            })
+            .ok_or(Error::Forbidden)?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT item.value FROM revisions r, json_each(r.evidence) item
+             WHERE r.ticket_id=? AND r.id=? ORDER BY item.key LIMIT 26 OFFSET ?",
+        )
+        .bind(child["ticket"]["id"].as_str().ok_or(Error::Corrupt)?)
+        .bind(&cursor.revision_id)
+        .bind(cursor.offset)
+        .fetch_all(&mut *self.db)
+        .await?;
+        if rows.is_empty() {
+            return Err(Error::Invalid("invalid-evidence-cursor"));
+        }
+        let mut out = json!({
+            "ticketKey":detail["ticket"]["key"],"childTicketKey":child["ticket"]["key"],
+            "approvedRevisionId":cursor.revision_id
+        });
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        for row in rows {
+            bytes += row.len();
+            // Keep a single long link intact and guarantee forward progress.
+            if items.len() == 25 || (!items.is_empty() && bytes > 72 * 1024) {
+                out["nextEvidenceCursor"] = json!({
+                    "revisionId":cursor.revision_id,"offset":cursor.offset as usize + items.len()
+                });
+                break;
+            }
+            items.push(parse(&row)?);
+        }
+        self.f.evidence = items.len();
+        out["evidence"] = Value::Array(items);
+        Ok(out)
     }
 }
 

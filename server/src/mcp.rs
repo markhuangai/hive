@@ -194,7 +194,7 @@ impl ServerHandler for Identity {
             ),
             ticket_tool(
                 "ticket_read",
-                "Read a ticket and the current organization revision (orgRevision). Use historyPage 0 for latest history and nextHistoryPage for older entries.",
+                "Read a ticket and the current organization revision (orgRevision). Use historyPage 0 for latest history and nextHistoryPage for older entries. To read large approved child evidence, pass the parent ticketKey and approvedWork.evidenceCursor as evidenceCursor without historyPage. Continue with nextEvidenceCursor while present.",
                 &["ticketKey"],
                 false,
             ),
@@ -719,6 +719,8 @@ fn ticket_tool(
     }
     if name == "ticket_read" {
         fields["historyPage"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        fields["evidenceCursor"] =
+            rmcp::schemars::schema_for!(crate::tickets::EvidenceCursor).to_value();
     }
     if optional_key || required.contains(&"ticketKey") {
         fields["ticketKey"] = json!({"type":"string","pattern":"^[A-Z0-9]{1,4}-[1-9][0-9]*$"});

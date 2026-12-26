@@ -514,6 +514,79 @@ async fn automatic_children_share_five_slots_and_resume_the_parent_only_after_re
     assert_eq!(requests(), 14);
 }
 
+#[tokio::test]
+async fn large_approved_evidence_does_not_block_native_synthesis() {
+    let mut c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let claim = c.claim("Maya", "NS-1").await;
+    let briefs: Vec<_> = (1..=5).map(|n| json!({
+        "recipientId":c.ids["Ben"],"title":format!("Item {n}"),"outcome":"Price it","criteria":"Cite the orders"
+    })).collect();
+    let group = c
+        .act(
+            "Maya",
+            "NS-1",
+            "children",
+            json!({
+                "expectedRevision":c.revision,"expectedAttemptId":claim["executionAttemptId"],
+                "expectedActivityCount":claim["ticket"]["activityCount"],
+                "expectedMessageCount":claim["ticket"]["messageCount"],"children":briefs
+            }),
+        )
+        .await;
+    // Each real MCP submission fits the transport limit. Together just the
+    // five evidence arrays exceed the 12 MiB native launch limit.
+    let evidence =
+        vec![json!({"kind":"note","body":format!("Order receipt {}", "x".repeat(8178))}); 320];
+    for key in group["createdChildKeys"].as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        let claim = c.claim("Ben", key).await;
+        let rev = c.mcp("Ben","ticket_submit",json!({
+            "operationId":Uuid::new_v4(),"ticketKey":key,"expectedAttemptId":claim["executionAttemptId"],
+            "result":format!("Estimate {key}"),"evidence":evidence
+        })).await;
+        let mut target = json!({"expectedRevisionId":rev["revisionId"],"expectedRevisionNumber":1});
+        let review = c.act("Maya", key, "review_start", target.clone()).await;
+        target["expectedReviewAttemptId"] = review["executionAttemptId"].clone();
+        target["decision"] = json!("approve");
+        c.act("Maya", key, "review_decide", target).await;
+    }
+    let page = c
+        .try_mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"NS-1","historyPage":0}),
+        )
+        .await
+        .expect("the first page must fit the MCP transport before native pickup");
+    assert_eq!(page["ticket"]["state"]["status"], "todo");
+    let bytes = page.to_string().len();
+    assert!(
+        bytes < 12 * 1024 * 1024,
+        "first page alone uses {bytes} bytes"
+    );
+    let steps = json!([
+        {"tool":"ticket_read","input":{"ticketKey":"$ticketKey","evidenceCursor":"$approvedCursor"}},
+        {"tool":"ticket_submit","expectedToolOutput":"Order receipt x","input":{
+            "operationId":"$operationId","ticketKey":"$ticketKey","expectedAttemptId":"$claimId",
+            "result":"$approvedResults","evidence":[{"kind":"note","body":"Read FIN-1 evidence"}]
+        }}
+    ]);
+    let (_runner, _, _) = automation(&mut c, "Maya", steps).await;
+    assert_eq!(settled(&c).await["status"], "completed");
+    let parent = c.get("Rowan", "NS-1").await;
+    assert_eq!(parent["ticket"]["state"]["status"], "in-review");
+    assert_eq!(
+        parent["revisions"][0]["result"],
+        "Estimate FIN-1, Estimate FIN-2, Estimate FIN-3, Estimate FIN-4, Estimate FIN-5"
+    );
+    assert_eq!(
+        parent["revisions"][0]["evidence"][0]["body"],
+        "Read FIN-1 evidence"
+    );
+}
+
 async fn settled(c: &Company) -> Value {
     timeout(Duration::from_secs(25), async {
         loop {

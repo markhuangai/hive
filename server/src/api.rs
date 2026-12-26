@@ -1312,6 +1312,7 @@ async fn ticket_read(caller: TicketCaller, Path(ticket_key): Path<String>) -> Ap
         .run(Command::Read {
             ticket_key,
             history_page: None,
+            evidence_cursor: None,
         })
         .await
 }

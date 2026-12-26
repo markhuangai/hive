@@ -17,6 +17,7 @@ type Messages = { role: string; content: string | { text?: string }[] }[];
 
 type Step = {
   lookup?: string;
+  expectedToolOutput?: string;
   newsroom?: { marker: string; receipt: string; revision: number };
   capabilities?: unknown;
   page?: unknown;
@@ -114,6 +115,7 @@ function fill(input: unknown, messages: Messages): unknown {
   const ticket = action.ticket?.ticket;
   const placeholders: Record<string, unknown> = {
     $ticketKey: action.ticketKey,
+    $approvedCursor: action.ticket?.children?.[0]?.approvedWork?.evidenceCursor,
     $approvedResults: action.ticket?.children
       ?.map((child: { approvedWork?: { result: string } }) => child.approvedWork?.result)
       .join(', '),
@@ -406,6 +408,11 @@ const server = createServer(
     let current = step(
       String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
     );
+    if (current.expectedToolOutput) {
+      const last = data.input.findLast((item: { type: string }) => item.type === 'function_call_output');
+      if (!JSON.stringify(last?.output ?? '').includes(current.expectedToolOutput))
+        current = { status: 422, text: 'Missing tool result' };
+    }
     if (current.lookup) {
       const outputs = data.input.filter(
         (item: { type: string }) => item.type === 'function_call_output',

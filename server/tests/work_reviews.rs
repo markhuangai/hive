@@ -193,6 +193,102 @@ async fn required_children_wait_for_every_approved_revision() {
     approve_work(&c, "Maya", "NS-1", &resumed, "Rowan").await;
 }
 
+#[tokio::test]
+async fn evidence_pages_follow_the_approved_revision_and_parent_access() {
+    let c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    let parent = c.claim("Maya", "NS-1").await;
+    let group = c
+        .mcp(
+            "Maya",
+            "ticket_children",
+            children(&c, &parent, &["Ben"; 9]),
+        )
+        .await;
+    let first = c.claim("Ben", "FIN-1").await;
+    let draft = c.act("Ben", "FIN-1", "submit", submission(&first)).await;
+    let review = c.act("Maya", "FIN-1", "review_start", target(&draft)).await;
+    let mut changes = approve(&review);
+    changes["decision"] = json!("request-changes");
+    changes["feedback"] = json!("Include all orders");
+    c.act("Maya", "FIN-1", "review_decide", changes).await;
+
+    let claim = c.claim("Ben", "FIN-1").await;
+    let mut corrected = submission(&claim);
+    let mut notes: Vec<_> = (0..36)
+        .map(|n| {
+            json!({
+                "kind":"note","body":format!("Order {n} {}", "x".repeat(if n<25 {400} else {8000}))
+            })
+        })
+        .collect();
+    notes.push(json!({"kind":"link","label":"Invoices","url":"https://example.com/orders"}));
+    corrected["evidence"] = Value::Array(notes);
+    corrected["ticketKey"] = json!("FIN-1");
+    corrected["operationId"] = json!(Uuid::new_v4());
+    let rev = c.mcp("Ben", "ticket_submit", corrected).await;
+    let read = |cursor: Value| json!({"ticketKey":"NS-1","evidenceCursor":cursor});
+    let start = json!({"revisionId":rev["revisionId"],"offset":0});
+    assert!(
+        c.try_mcp("Maya", "ticket_read", read(start.clone()))
+            .await
+            .is_err()
+    );
+    let review = c.act("Maya", "FIN-1", "review_start", target(&rev)).await;
+    c.act("Maya", "FIN-1", "review_decide", approve(&review))
+        .await;
+
+    // The oldest child is off the first page. Its cursor must still work from
+    // the parent without opening up another ticket's tools.
+    let latest = c
+        .mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"NS-1","historyPage":0}),
+        )
+        .await;
+    assert_eq!(latest["requiredChildKeys"], group["createdChildKeys"]);
+    assert_eq!(latest["children"].as_array().unwrap().len(), 8);
+    let older = c
+        .mcp(
+            "Maya",
+            "ticket_read",
+            json!({"ticketKey":"NS-1","historyPage":latest["nextHistoryPage"]}),
+        )
+        .await;
+    let work = &older["children"][0]["approvedWork"];
+    assert!(work.get("evidence").is_none());
+    assert_eq!(work["evidenceCursor"], start);
+    let mut cursor = start.clone();
+    let mut received = Vec::new();
+    while !cursor.is_null() {
+        assert_eq!(cursor["offset"], received.len());
+        let part = c.mcp("Maya", "ticket_read", read(cursor)).await;
+        assert_eq!(part["childTicketKey"], "FIN-1");
+        assert_eq!(part["approvedRevisionId"], rev["revisionId"]);
+        let entries = part["evidence"].as_array().unwrap();
+        assert!(!entries.is_empty() && entries.len() <= 25);
+        assert!(part.to_string().len() < 74 * 1024);
+        received.extend_from_slice(entries);
+        cursor = part["nextEvidenceCursor"].clone();
+    }
+    assert_eq!(Value::Array(received), rev["revisions"][1]["evidence"]);
+    assert!(
+        c.try_mcp("Rowan", "ticket_read", read(start.clone()))
+            .await
+            .is_err()
+    );
+    for invalid in [
+        read(json!({"revisionId":draft["revisionId"],"offset":0})),
+        read(json!({"revisionId":rev["revisionId"],"offset":999})),
+        json!({"ticketKey":"FIN-1","evidenceCursor":start}),
+        json!({"ticketKey":"NS-1","historyPage":0,"evidenceCursor":start}),
+    ] {
+        assert!(c.try_mcp("Maya", "ticket_read", invalid).await.is_err());
+    }
+}
+
 async fn approve_work(c: &Company, who: &str, key: &str, claim: &Value, manager: &str) {
     let rev = c.act(who, key, "submit", submission(claim)).await;
     let review = c.act(manager, key, "review_start", target(&rev)).await;

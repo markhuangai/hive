@@ -153,4 +153,17 @@ A rejected brief leaves the claim intact and creates no tickets. Success returns
 
 Each submission has its own `ticket_review_decide` decision. Request changes only on the affected revision. If a session fails, open that child’s run history and check its retained claim and retry eligibility. A failed attempt leaves its wait open. In Manual mode select **Start** for each new ready action. See [the ticket workflow](../docs/adr/0011-ticket-workflow.md#waiting-for-child-work).
 
-On the fresh parent assignment, match `requiredChildKeys` to `children[].ticket.key`. This list names the latest required stage. Follow `nextHistoryPage` with `ticket_read` and `historyPage` if a child is outside the eight most recent entries. The child state identifies its approved revision and reviewer. The requester and owner see `approvedWork.result`, the supporting notes and links in `approvedWork.evidence`, and `approvedWork.attachments` with the ID, name, size and SHA-256 digest of each file from that exact approved revision. Reference those files on the child. Reconcile findings against the original brief, explain uncertainty and commission more work if needed. Use `ticket_submit` for the consolidated result and evidence. Keep results concise and use file references for large material. A launch prompt above 12 MiB produces a `runtime.claim` diagnostic with reason `context-limit`.
+On the fresh parent assignment, match `requiredChildKeys` to `children[].ticket.key`. This list names the latest required stage. Follow `nextHistoryPage` with `ticket_read` and `historyPage` if a child is outside the eight most recent entries. The child state identifies its approved revision and reviewer. The requester and owner see `approvedWork.result` and `approvedWork.attachments` with the ID, name, size and SHA-256 digest of each file from that exact approved revision. Reference those files on the child.
+
+Native prompts and MCP responses include up to 8 KiB of serialized `approvedWork.evidence` per child. For larger sets, copy `approvedWork.evidenceCursor` into a `ticket_read` request on the **parent**.
+
+```json
+{
+  "ticketKey": "NS-1",
+  "evidenceCursor": { "revisionId": "<approved revision ID>", "offset": 0 }
+}
+```
+
+The response identifies the parent, child and approved revision and returns an ordered `evidence` array. Pass `nextEvidenceCursor` as `evidenceCursor` until absent. Omit `historyPage` during these reads. Each page carries up to 25 items and targets 72 KiB, keeping an individual long link intact. Hive rechecks access on each call. HTTP ticket details retain the full evidence.
+
+Reconcile findings against the original brief, explain uncertainty and commission more work if needed. Use `ticket_submit` for the consolidated result and evidence. Keep results concise and use file references for large material. A launch prompt above 12 MiB produces a `runtime.claim` diagnostic with reason `context-limit`.

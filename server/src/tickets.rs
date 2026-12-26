@@ -30,6 +30,14 @@ mod projection;
 pub(crate) mod scheduler;
 pub use board::{Children, Handoff};
 
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct EvidenceCursor {
+    revision_id: String,
+    offset: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(
     rename_all = "snake_case",
@@ -78,6 +86,8 @@ pub enum Command {
         ticket_key: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         history_page: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evidence_cursor: Option<EvidenceCursor>,
     },
     #[serde(rename = "ticket_create")]
     Create { operation_id: Uuid, body: String },
@@ -542,9 +552,19 @@ impl Context<'_> {
             Command::Read {
                 ticket_key,
                 history_page,
+                evidence_cursor,
             } => {
                 let row = self.find(ticket_key).await?;
                 let mut detail = self.detail(&row).await?;
+                if let Some(cursor) = evidence_cursor {
+                    if history_page.is_some() {
+                        return Err(Error::Invalid("invalid-input"));
+                    }
+                    return Ok(Response {
+                        data: self.child_evidence(&detail, cursor).await?,
+                        outcome: "completed",
+                    });
+                }
                 // A scoped handoff can refresh the ticket but cannot call directory.
                 detail["orgRevision"] = json!(self.org.org_revision);
                 if let Some(page) = history_page.or(self.scope.map(|_| 0)) {

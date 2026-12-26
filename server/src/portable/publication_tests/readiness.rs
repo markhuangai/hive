@@ -124,6 +124,7 @@ async fn pending_portable_publication_and_retry_advice_share_the_exact_attempt_g
         Command::Read {
             ticket_key: ticket.into(),
             history_page: None,
+            evidence_cursor: None,
         },
     )
     .await
