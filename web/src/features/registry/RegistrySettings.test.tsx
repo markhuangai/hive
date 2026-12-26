@@ -329,8 +329,16 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   await expect.element(button('Enable connection')).toBeVisible();
   expect(writes[2]).toMatchObject({ action: 'enable', enabled: false });
   await button('Enable connection').click();
+  await expect.element(preview).toMatchTextContent('Rowan');
+  await expect.element(preview).toMatchTextContent('Ben');
+  expect(writes).toHaveLength(3);
+  await button('Confirm enable').click();
   await expect.element(button('Disable connection')).toBeEnabled();
-  expect(writes[3]).toMatchObject({ action: 'enable', enabled: true });
+  expect(writes[3]).toMatchObject({
+    action: 'enable',
+    enabled: true,
+    affected: [rowan, ben].sort(),
+  });
   await button('Disable tool-1').click();
   await expect.element(page.getByText('Confirmed revision 8.')).toBeVisible();
   expect(writes[4]).toMatchObject({ action: 'tool', tool: 'tool-1', enabled: false, affected: [] });

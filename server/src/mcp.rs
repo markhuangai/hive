@@ -1,3 +1,4 @@
+pub(crate) mod owner;
 use crate::{
     api::Principal,
     diagnostics::{Event, Operation},
@@ -247,16 +248,21 @@ impl ServerHandler for Identity {
                 serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             ),
             tool(
-                "agent_credential_mint",
-                "Create a named agent credential",
-                serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"operationId":{"type":"string","format":"uuid"}},"required":["agentId","operationId"],"additionalProperties":false}),
-            ),
-            tool(
                 "agent_credential_revoke",
                 "Revoke a named agent credential",
                 serde_json::json!({"type":"object","properties":{"agentId":{"type":"string"},"credentialId":{"type":"string","format":"uuid"}},"required":["agentId","credentialId"],"additionalProperties":false}),
             ),
         ];
+        if let Some(parts) = context.extensions.get::<Parts>()
+            && matches!(
+                parts.extensions.get::<Principal>(),
+                Some(Principal::Owner { .. })
+            )
+            && parts.extensions.get::<crate::runtime::Scope>().is_none()
+            && parts.extensions.get::<crate::oauth::OwnerProof>().is_some()
+        {
+            tools.extend(owner::definitions(self.portable.is_some()));
+        }
         if context
             .extensions
             .get::<Parts>()
@@ -323,6 +329,17 @@ impl ServerHandler for Identity {
         let scope = parts.extensions.get::<crate::runtime::Scope>();
         if scope.is_some_and(|s| !s.permits(&request.name)) {
             return Err(ErrorData::invalid_request("forbidden", None));
+        }
+        if owner::known(&request.name) {
+            let proof = parts
+                .extensions
+                .get::<crate::oauth::OwnerProof>()
+                .filter(|actor| {
+                    scope.is_none()
+                        && matches!(principal,Principal::Owner{owner_id} if owner_id==actor.owner())
+                })
+                .ok_or_else(|| ErrorData::invalid_request("owner-required", None))?;
+            return owner::dispatch(self, principal, proof, operation, request).await;
         }
         if matches!(request.name.as_ref(), "search_tools" | "call_tool") {
             let (Some(scope), Some(host)) = (scope, self.portable.as_deref()) else {
@@ -447,7 +464,6 @@ impl ServerHandler for Identity {
             | "organization_read"
             | "organization_edit"
             | "directory"
-            | "agent_credential_mint"
             | "agent_credential_revoke"
             | "ticket_board"
             | "ticket_work"
@@ -654,20 +670,6 @@ impl ServerHandler for Identity {
                             .map_err(|_| ErrorData::internal_error("serialization-failed", None))?,
                     )
                     .into())
-                }
-                "agent_credential_mint" => {
-                    let input: crate::organization::AgentCredentialInput = serde_json::from_value(
-                        serde_json::Value::Object(request.arguments.unwrap_or_default()),
-                    )
-                    .map_err(|_| ErrorData::invalid_params("invalid-input", None))?;
-                    let mut operation = operation.clone();
-                    operation.id = input.operation_id.to_string();
-                    let credential = crate::organization::mint_agent_credential(
-                        &self.pool, principal, input, &operation,
-                    )
-                    .await
-                    .map_err(domain_error)?;
-                    Ok(CallToolResult::structured(credential).into())
                 }
                 "agent_credential_revoke" => {
                     let input: crate::organization::AgentRevokeInput = serde_json::from_value(

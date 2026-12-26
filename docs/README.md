@@ -6,7 +6,7 @@ Paperclip’s task assignments and n8n’s agent tools informed the design. [Pap
 
 [Architecture decisions](adr/README.md) · [Agent guide](../AGENTS.md)
 
-[Connect MCP servers](self-hosting.md#connect-an-external-mcp-server) · [Give an agent GitHub access](../installers/README.md#give-an-agent-github-access) · [Personal Codex login](self-hosting.md#authorize-personal-codex) · [Registry and environment decision](adr/0018-mcp-and-agent-environments.md)
+[Connect MCP servers](self-hosting.md#connect-an-external-mcp-server) · [Give an agent GitHub access](../installers/README.md#give-an-agent-github-access) · [Owner MCP setup](self-hosting.md#configure-the-company-through-owner-mcp) · [Personal Codex login](self-hosting.md#authorize-personal-codex) · [Registry and environment decision](adr/0018-mcp-and-agent-environments.md)
 
 [Self-hosting and recovery](self-hosting.md) · [Live UI journey map](live-parity.md) · [Runtime and recovery decision](adr/0012-live-runtime.md)
 

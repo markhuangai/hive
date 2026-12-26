@@ -546,7 +546,8 @@ async fn authenticated_observations_do_not_poison_revoked_runner_snapshots() {
         serde_json::from_str::<Vec<String>>(&active).unwrap(),
         vec![observed.clone()]
     );
-    let revoke = json!({"action":"revoke","operationId":Uuid::new_v4(),"id":id});
+    let revoke =
+        json!({"action":"revoke","operationId":Uuid::new_v4(),"id":id,"expectedEpoch":epoch});
     assert_eq!(c.service.post("/api/runners", revoke).await.status(), 200);
     assert_eq!(poll().send().await.unwrap().status(), 401);
     let cleared = "SELECT token_digest IS NULL AND instance IS NULL AND lease_until=0

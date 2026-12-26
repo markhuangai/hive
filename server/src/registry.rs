@@ -4,12 +4,13 @@ pub(crate) use execution::dispatch;
 mod catalog;
 mod client;
 mod definitions;
+pub(crate) mod owner;
 mod profile;
 use catalog::{Connection, Discovery};
 use client::Credential;
 pub(crate) use client::pinned_client;
 use profile::Profile;
-pub(crate) use profile::{Pin, environment_ready, reserve};
+pub(crate) use profile::{Pin, binding_denial, environment_ready, reserve};
 pub(crate) mod vault;
 use crate::{portable::Host, providers::Error};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -64,6 +65,8 @@ enum Change {
     Enable {
         id: Uuid,
         enabled: bool,
+        #[serde(default)]
+        affected: Vec<String>,
     },
     Secret {
         id: Option<Uuid>,
@@ -145,21 +148,57 @@ pub async fn read(pool: &SqlitePool) -> Result<Value> {
 }
 
 pub async fn receipt(pool: &SqlitePool, id: Uuid, cancel: bool) -> Result<Value> {
-    if cancel {
-        sqlx::query("INSERT INTO registry_writes(operation_id) VALUES(?) ON CONFLICT DO NOTHING")
-            .bind(id.to_string())
-            .execute(pool)
-            .await?;
+    let value = operation(pool, id, cancel, None).await?;
+    match value["status"].as_str() {
+        Some("committed") => Ok(value),
+        Some("cancelled") => Err(Error("cancelled-write")),
+        Some("pending") => Err(Error("pending-write")),
+        _ => Err(Error("not-found")),
     }
-    let revision = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT revision FROM registry_writes WHERE operation_id=?",
+}
+pub(crate) async fn operation(
+    pool: &SqlitePool,
+    id: Uuid,
+    cancel: bool,
+    actor: Option<&crate::oauth::OwnerProof>,
+) -> Result<Value> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(actor) = actor {
+        actor.check(&mut tx).await?;
+    }
+    if cancel {
+        if sqlx::query_scalar::<_, bool>("SELECT paused FROM hive_runtime")
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(Error("paused"));
+        }
+        sqlx::query("INSERT INTO registry_writes(operation_id) VALUES(?) ON CONFLICT(operation_id) DO UPDATE SET pending=0 WHERE pending=1")
+            .bind(id.to_string()).execute(&mut *tx).await?;
+    }
+    let row: Option<(Option<i64>, bool, bool)> = sqlx::query_as(
+        "SELECT revision,pending,refresh_failed FROM registry_writes WHERE operation_id=?",
     )
     .bind(id.to_string())
-    .fetch_optional(pool)
-    .await?
-    .ok_or(Error("not-found"))?
-    .ok_or(Error("cancelled-write"))?;
-    Ok(json!({"revision":revision,"operationId":id}))
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let status = match row {
+        None => "absent",
+        Some((Some(_), _, _)) => "committed",
+        Some((None, true, _)) => "pending",
+        _ => "cancelled",
+    };
+    let mut result = write_receipt(id, row.and_then(|r| r.0), row.is_some_and(|r| r.2));
+    result["status"] = json!(status);
+    Ok(result)
+}
+fn write_receipt(operation: Uuid, revision: Option<i64>, refresh_failed: bool) -> Value {
+    let mut result = json!({"operationId":operation,"revision":revision});
+    if refresh_failed {
+        result["refreshFailed"] = json!(true);
+    }
+    result
 }
 
 async fn fence(db: &mut SqliteConnection, agent: &str) -> Result<()> {
@@ -236,9 +275,11 @@ pub async fn save(
     )
     .fetch_one(&mut *db)
     .await?;
-    sqlx::query("INSERT INTO registry_writes VALUES(?,?)")
+    let refresh_failed = discovery.as_ref().is_some_and(|d| d.failed);
+    sqlx::query("INSERT INTO registry_writes(operation_id,revision,refresh_failed) VALUES(?,?,?)")
         .bind(edit.operation_id.to_string())
         .bind(revision)
+        .bind(refresh_failed)
         .execute(&mut *db)
         .await
         .map_err(|_| Error("operation-conflict"))?;
@@ -268,7 +309,11 @@ pub async fn save(
             enabled,
             affected,
         } => catalog::toggle(db, id, Some(tool), enabled, affected).await?,
-        Change::Enable { id, enabled } => catalog::toggle(db, id, None, enabled, vec![]).await?,
+        Change::Enable {
+            id,
+            enabled,
+            affected,
+        } => catalog::toggle(db, id, None, enabled, affected).await?,
         Change::Profile { profile } => profile.save(db, revision).await?,
         Change::Secret {
             id,
@@ -327,5 +372,9 @@ pub async fn save(
         }
     }
     tx.commit().await?;
-    Ok(json!({"revision":revision,"operationId":edit.operation_id}))
+    Ok(write_receipt(
+        edit.operation_id,
+        Some(revision),
+        refresh_failed,
+    ))
 }

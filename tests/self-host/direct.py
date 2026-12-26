@@ -825,7 +825,7 @@ def discovery_guards(discover, body, edit, saved, a, b, unchanged, requests, sav
         ("providers-disabled", [("UPDATE portable_store SET providers_disabled=1", ())],
          [("UPDATE portable_store SET providers_disabled=0", ())]),
         ("pending-write",
-         [("INSERT INTO provider_writes SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (pending_id,)),
+         [("INSERT INTO provider_writes(operation_id,revision,intent,status) SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (pending_id,)),
           ("INSERT INTO portable_pending VALUES(1,?,randomblob(32),'.tmp-discovery-guard',1)", (pending_id,))],
          [("DELETE FROM portable_pending WHERE operation_id=?", (pending_id,)),
           ("DELETE FROM provider_writes WHERE operation_id=?", (pending_id,))]),
@@ -1046,7 +1046,7 @@ def setup(harness):
     registration, worker = enroll("One")
     assert not call("/api/runners")["canReplaceLocal"]
     other, denied = enroll("Two")
-    call("/api/runners", {"action":"revoke", "id":other["id"], "operationId":uid()})
+    call("/api/runners", {"action":"revoke", "expectedEpoch":0, "id":other["id"], "operationId":uid()})
     heartbeat = {"name": "One", "capacity": 1, "occupied": 0, "quarantined": 0, "active": [],
                  "reports": [], "harness": harness, "cliVersion": "1.0.0", "protocolVersion": 2,
                  "buildRevision": os.getenv("HIVE_BUILD_REVISION", "test")}
@@ -1071,7 +1071,9 @@ def setup(harness):
         assert after["connections"][0]["destinationRevision"] == before["connections"][0]["destinationRevision"]
         assert after["bindings"] == before["bindings"] and after["configured"] == before["configured"]
     if mode.startswith("registry"):
-        registry.configure(agent)
+        def owner_tool(name, arguments):
+            return worker_tool({"Authorization": "Bearer " + admin}, name, arguments, owner=True)
+        registry.configure(agent, owner_tool)
         if mode == "registry":
             registry.sign_out_during_discovery(password)
     job = call("/runner/v1/poll", heartbeat, runner=worker)["job"]
@@ -1081,6 +1083,12 @@ def setup(harness):
         assert "remainingTurns" in prompt["instructions"] and "ticket_submit" in prompt["instructions"]
     assert job["direct"] and job["budget"] is None and job["price"] is None
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
+    if mode == "registry":
+        access = registry.owner_tool("agent_effective_access", {
+            "agentId": agent, "connectionId": registry.connection, "attemptId": job["attemptId"]})
+        granted = next(t for t in access["items"] if t["tool"] == "lookup0")
+        assert granted["nextRun"] and granted["liveReason"] == "not-running"
+        assert all(t["live"] is False for t in access["items"])
     worker["Authorization"] = "Bearer " + job["token"]
     launch = call("/runner/v1/launch", {"attemptId":job["attemptId"], "instanceId":job["instance"]}, runner=worker)
     if mode.startswith("registry"):
@@ -1112,16 +1120,16 @@ def setup(harness):
     return worker, registration, agent, body, route
 
 
-def worker_tool(worker, name, arguments, *, discard=False):
+def worker_tool(worker, name, arguments, *, discard=False, owner=False):
     # Use the worker's actual MCP transport while the inference response is in flight.
-    auth = {**headers, **worker, "Accept": "application/json, text/event-stream",
+    auth = {**({} if owner else headers), **worker, "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json"}
 
     def rpc(method, params, number=None):
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
         if number is not None:
             payload["id"] = number
-        req = Request(base + "/runner/mcp", headers=auth, data=json.dumps(payload).encode())
+        req = Request(base + ("/mcp" if owner else "/runner/mcp"), headers=auth, data=json.dumps(payload).encode())
         with build_opener().open(req, timeout=4) as response:
             if number is None:
                 assert response.status == 202
@@ -1322,8 +1330,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 if mode == "registry":
                     active = call("/api/runtime")["attempts"][0]
                     assert active["status"] == "running"
+                    history = registry.owner_tool("runtime_history", {"agentId": agent})
+                    assert history["items"][0]["id"] == active["id"]
+                    assert registry.owner_tool("runtime_history", {"attemptId": active["id"]})["total"] == 5
                     file = registry.read()["secrets"][0]
                     registry.save("revoke", id=file["id"])
+                    access = registry.owner_tool("agent_effective_access", {"agentId": agent,
+                        "connectionId": registry.connection, "attemptId": active["id"]})
+                    assert not access["environmentReady"] and access["brokenBindings"][0]["reason"] == "revoked-secret"
+                    assert not any(row["live"] for row in access["items"])
                     cancelled = call("/api/runtime")["attempts"][0]
                     assert cancelled["status"] == "cancelling" and cancelled["reason"] == "environment-changed"
                     call("/runner/v1/prepare", {}, 401, runner)
@@ -1347,8 +1362,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert len(attempts) == 1 and attempts[0]["status"] == "uncertain"
                 intent = {"attemptId": attempts[0]["id"], "action": "retry"}
                 call("/api/runtime", dict(intent, operationId=uid()), 409)
-                call("/api/runtime", dict(intent, operationId=uid(), action="resolve",
-                                          note="Checked Search receipt before allowing another attempt."))
+                resolve = dict(intent, operationId=uid(), action="resolve",
+                               expectedGeneration=attempts[0]["generation"],
+                               note="Checked Search receipt before allowing another attempt.")
+                if mode == "registry":
+                    receipt = registry.owner_tool("runtime_control", resolve)
+                    assert registry.owner_tool("runtime_control", resolve) == receipt
+                else:
+                    call("/api/runtime", resolve)
                 assert call("/api/runtime")["attempts"][0]["status"] == "resolved"
                 vault = config.with_name("registry.key")
                 saved = vault.read_bytes()
@@ -1520,7 +1541,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         while not any(e.get("providerStatus") == 400 for e in map(json.loads, log.read_text().splitlines())):
                             assert time.monotonic() < deadline
                             time.sleep(0.01)
-                        call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"]})
+                        call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"],"expectedEpoch":int(runner["X-Hive-Epoch"])})
                         pending.result(timeout=5)
                     finally:
                         release.set()
@@ -1590,7 +1611,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 op = uid()
                 with sqlite3.connect(data/"hive.sqlite3") as db:
                     attempt = db.execute("SELECT id FROM runtime_attempts").fetchone()[0]
-                    db.execute("INSERT INTO provider_writes SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (op,))
+                    db.execute("INSERT INTO provider_writes(operation_id,revision,intent,status) SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime", (op,))
                     db.execute("INSERT INTO portable_pending VALUES(1,?,randomblob(32),'.tmp-test',1)", (op,))
                 cancel = {"operationId":uid(),"action":"cancel","attemptId":attempt}
                 before = call("/api/providers")["revision"]
@@ -1610,7 +1631,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     elif mode == "runtime-revoke":
                         runtime_permission(registration["id"], agent)
                     else:
-                        call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"]})
+                        call("/api/runners",{"operationId":uid(),"action":"revoke","id":registration["id"],"expectedEpoch":int(runner["X-Hive-Epoch"])})
                     try:
                         pending.result(timeout=5)
                         assert mode in ("revoke","runtime-revoke")
@@ -1726,7 +1747,7 @@ with tempfile.TemporaryDirectory() as tmp:
         other.write_bytes(changed)
         other.chmod(0o600)
         with sqlite3.connect(data/"hive.sqlite3") as db:
-            db.execute("INSERT INTO provider_writes SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime",(operation,))
+            db.execute("INSERT INTO provider_writes(operation_id,revision,intent,status) SELECT ?,revision+1,randomblob(32),'pending' FROM hive_runtime",(operation,))
             db.execute("INSERT INTO portable_pending VALUES(1,?,?,?,?)",(operation,hashlib.sha256(json.dumps([{"level":"info"},[{"name":"Main","protocol":"messages","base_url":endpoint,"api_key":key,"allowed_models":["exact.B"]}]],separators=(",",":")).encode()).digest(),staging.name,staging.stat().st_ino))
         cli("backup","--output",root/"pending",fail=True)
         if replace:
@@ -1770,7 +1791,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(list(backup.iterdir()))==2 and all(key.encode() not in f.read_bytes() for f in backup.iterdir())
     with serve():
         call("/api/sign-in",{"password":password})
-        call("/api/runners",{"operationId":uid(),"action":"revoke","id":r["id"]})
+        call("/api/runners",{"operationId":uid(),"action":"revoke","id":r["id"],"expectedEpoch":next(w["epoch"] for w in call("/api/runners")["runners"] if w["id"]==r["id"])})
     args=["--input",backup,"--manifest-sha256",snapshot["manifestSha256"]]
     report=root/"report"
     with sqlite3.connect(data/"hive.sqlite3") as db:

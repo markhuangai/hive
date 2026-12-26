@@ -49,24 +49,66 @@ struct Inventory {
 }
 
 pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
+    listing(pool, principal, None).await
+}
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InventoryQuery {
+    cursor: Option<String>,
+    #[schemars(with = "Option<String>")]
+    assignments_for: Option<Uuid>,
+}
+pub(crate) async fn inventory(
+    pool: &SqlitePool,
+    p: &Principal,
+    input: InventoryQuery,
+) -> Result<Value> {
+    listing(pool, p, Some(input)).await
+}
+async fn listing(
+    pool: &SqlitePool,
+    principal: &Principal,
+    query: Option<InventoryQuery>,
+) -> Result<Value> {
     providers::owner(principal)?;
     let mut tx = pool.begin().await?;
+    let mut page = None;
+    if let Some(q) = query {
+        let version:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM remote_runners),(SELECT coalesce(sum(epoch),0) FROM remote_runners),(SELECT coalesce(max(seq),0) FROM change_log WHERE ? AND kind IN ('runtime_attempts.insert','runtime_attempts.update'))").bind(q.assignments_for.is_some()).fetch_one(&mut *tx).await?;
+        let cursor = crate::mcp::owner::Page::new(
+            ("runners", version, q.assignments_for),
+            q.cursor.as_deref(),
+        )?;
+        if let Some(id) = q.assignments_for {
+            let items=sqlx::query_scalar::<_,sqlx::types::Json<Value>>("SELECT json_object('agentId',agent_id,'ticketKey',ticket_key,'attemptId',id) FROM runtime_attempts WHERE runner_id=? AND status IN ('starting','running','cancelling') ORDER BY rowid DESC LIMIT 26 OFFSET ?").bind(id.to_string()).bind(cursor.offset as i64).fetch_all(&mut *tx).await?;
+            return cursor.finish(items.into_iter().map(|v| v.0), json!({"runnerId":id}));
+        }
+        page = Some(cursor);
+    }
     let runners = sqlx::query_as::<_, Inventory>(
         "SELECT id,name,local_only,token_digest IS NULL revoked,
-        (SELECT json_group_array(a.name || ' · ' || r.ticket_key) FROM runtime_attempts r JOIN agents a ON a.id=r.agent_id WHERE r.runner_id=w.id AND r.status IN ('starting','running','cancelling')) assigned_agents,
+        (SELECT json_group_array(a.name || ' · ' || r.ticket_key) FROM runtime_attempts r JOIN agents a ON a.id=r.agent_id WHERE ?1 AND r.runner_id=w.id AND r.status IN ('starting','running','cancelling')) assigned_agents,
         token_digest IS NOT NULL AND lease_until>unixepoch() available,
         epoch,capacity,occupied,quarantined,compatible,harness,cli_version,build_revision,protocol_version,workspace,shell,claude,openai,
         (SELECT count(*) FROM runtime_attempts r WHERE r.runner_id=w.id AND r.runner_epoch=w.epoch
          AND r.status='starting') reserved,
-        (SELECT json_group_array(r.ticket_key) FROM runtime_attempts r WHERE r.runner_id=w.id
+        (SELECT json_group_array(r.ticket_key) FROM runtime_attempts r WHERE ?1 AND r.runner_id=w.id
          AND r.status IN ('starting','running','cancelling')) assignments
-        FROM remote_runners w ORDER BY w.rowid DESC",
-    )
+        FROM remote_runners w ORDER BY w.rowid DESC LIMIT ?2 OFFSET ?3",
+    ).bind(page.is_none()).bind(if page.is_some(){26}else{-1}).bind(page.as_ref().map_or(0,|p|p.offset as i64))
     .fetch_all(&mut *tx)
     .await?;
     let messages = capability(&mut tx, None, Harness::Claude, false, false).await?;
     let responses = capability(&mut tx, None, Harness::Codex, false, false).await?;
     tx.commit().await?;
+    if let Some(page) = page {
+        return page.finish(runners.into_iter().map(|r|{
+            let mut row=json!(r);
+            if let Some(v)=row.as_object_mut(){v.remove("assignments");v.remove("assignedAgents");}
+            row
+        }),json!({"protocolAvailability":{"messages":messages.label(),"responses":responses.label()}}));
+    }
     Ok(json!({"runners":runners,"protocolAvailability":{
         "messages":messages.label(),"responses":responses.label()
     }}))
@@ -80,9 +122,18 @@ pub async fn read(pool: &SqlitePool, principal: &Principal) -> Result<Value> {
     deny_unknown_fields
 )]
 pub enum Edit {
-    Enroll { operation_id: Uuid, name: String },
-    Replace { operation_id: Uuid },
-    Revoke { operation_id: Uuid, id: Uuid },
+    Enroll {
+        operation_id: Uuid,
+        name: String,
+    },
+    Replace {
+        operation_id: Uuid,
+    },
+    Revoke {
+        operation_id: Uuid,
+        id: Uuid,
+        expected_epoch: i64,
+    },
 }
 
 pub async fn edit(
@@ -92,6 +143,16 @@ pub async fn edit(
     input: Edit,
     op: &Operation,
 ) -> Result<Value> {
+    edit_checked(link, pool, principal, input, op, None).await
+}
+pub(crate) async fn edit_checked(
+    link: Option<&std::path::Path>,
+    pool: &SqlitePool,
+    principal: &Principal,
+    input: Edit,
+    op: &Operation,
+    guard: Option<&crate::oauth::OwnerProof>,
+) -> Result<Value> {
     providers::owner(principal)?;
     let key = match &input {
         Edit::Replace { operation_id }
@@ -100,6 +161,9 @@ pub async fn edit(
     };
     let intent = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(actor) = guard {
+        actor.check(&mut tx).await?;
+    }
     if let Some((id, prior)) = sqlx::query_as::<_, (String, Vec<u8>)>(
         "SELECT runner_id,intent FROM runner_changes WHERE operation_id=?",
     )
@@ -156,7 +220,9 @@ pub async fn edit(
             response["token"] = json!(credential.as_str());
             (id, "enrolled")
         }
-        Edit::Revoke { id, .. } => {
+        Edit::Revoke {
+            id, expected_epoch, ..
+        } => {
             let id = id.to_string();
             cleanup = sqlx::query_as::<_, (String, Vec<u8>)>(
                 "SELECT p.staging,w.token_digest FROM local_publication p JOIN remote_runners w ON w.id=p.runner_id WHERE w.id=? AND w.local_only AND w.token_digest IS NOT NULL",
@@ -167,6 +233,9 @@ pub async fn edit(
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?;
+            if revoked.map(|v| v.0) != Some(expected_epoch) {
+                return Err(Error("stale-epoch"));
+            }
             if sqlx::query(
                 "UPDATE remote_runners SET token_digest=NULL,instance=NULL,lease_until=0,
                 epoch=epoch+1,observed_until=0,observed_active='[]' WHERE id=? AND token_digest IS NOT NULL",
@@ -193,6 +262,9 @@ pub async fn edit(
         .bind(intent)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = guard {
+        actor.check(&mut tx).await?;
+    }
     tx.commit().await?;
     finish_relays(receipts, op);
     if let Some((staging, digest)) = cleanup {
@@ -1068,6 +1140,7 @@ async fn revoke_interrupted_local_publication_removes_only_its_private_staging_f
         Edit::Revoke {
             operation_id: Uuid::new_v4(),
             id: Uuid::parse_str(&id).unwrap(),
+            expected_epoch: 1,
         },
         &op,
     )

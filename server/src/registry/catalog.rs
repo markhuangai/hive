@@ -83,6 +83,23 @@ pub(super) struct Discovery {
     pub generation: i64,
 }
 impl Discovery {
+    // A transport failure for a saved connection commits the stale state.
+    // New connections and tests have no saved catalog to preserve.
+    pub(super) fn outcome(result: Result<Vec<Tool>>, generation: i64) -> Result<Self> {
+        match result {
+            Ok(tools) => Ok(Self {
+                tools,
+                failed: false,
+                generation,
+            }),
+            Err(_) if generation != 0 => Ok(Self {
+                tools: Vec::new(),
+                failed: true,
+                generation,
+            }),
+            Err(error) => Err(error),
+        }
+    }
     pub async fn prepare(
         host: &Host,
         pool: &SqlitePool,
@@ -153,19 +170,8 @@ impl Discovery {
             _ => return Ok(None),
         };
         tx.commit().await?;
-        let result = credential.discover(host, pool, url).await;
-        if result.is_err() && generation != 0 {
-            return Ok(Some(Self {
-                tools: vec![],
-                failed: true,
-                generation,
-            }));
-        }
-        Ok(Some(Self {
-            tools: result?,
-            failed: false,
-            generation,
-        }))
+        let result = credential.discover(host, pool, url, None).await;
+        Ok(Some(Self::outcome(result, generation)?))
     }
 }
 
@@ -246,6 +252,22 @@ pub(super) async fn refresh(db: &mut SqliteConnection, id: Uuid, result: Discove
     }
     Ok(())
 }
+pub(super) async fn impact(
+    db: &mut SqliteConnection,
+    id: Uuid,
+    tool: Option<&str>,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT p.agent_id FROM registry_profiles p,json_each(p.profile,'$.connections') g
+         WHERE g.value->>'$.id'=?1 AND (?2 IS NULL OR NOT EXISTS(
+            SELECT 1 FROM json_each(g.value,'$.excluded') WHERE value=?2
+         )) ORDER BY p.agent_id",
+    )
+    .bind(id.to_string())
+    .bind(tool)
+    .fetch_all(db)
+    .await?)
+}
 pub(super) async fn toggle(
     db: &mut SqliteConnection,
     id: Uuid,
@@ -254,30 +276,18 @@ pub(super) async fn toggle(
     affected: Vec<String>,
 ) -> Result<()> {
     let mut c = Connection::load(db, id).await?;
+    if c.stale && (enabled || tool.is_some()) {
+        return Err(Error("stale-catalog"));
+    }
+    if enabled && impact(db, id, tool.as_deref()).await? != affected {
+        return Err(Error("stale-preview"));
+    }
     if let Some(tool) = tool {
-        if c.stale {
-            return Err(Error("stale-catalog"));
-        }
         let entry = c
             .catalog
             .iter_mut()
             .find(|t| t.definition.name == tool)
             .ok_or(INVALID)?;
-        if enabled {
-            let agents = sqlx::query_scalar::<_, String>(
-                "SELECT p.agent_id FROM registry_profiles p,json_each(p.profile,'$.connections') g
-                 WHERE g.value->>'$.id'=? AND NOT EXISTS(
-                    SELECT 1 FROM json_each(g.value,'$.excluded') WHERE value=?
-                 ) ORDER BY p.agent_id",
-            )
-            .bind(id.to_string())
-            .bind(tool)
-            .fetch_all(&mut *db)
-            .await?;
-            if agents != affected {
-                return Err(Error("stale-preview"));
-            }
-        }
         if enabled != entry.enabled {
             entry.enabled = enabled;
             entry.version = Uuid::new_v4();

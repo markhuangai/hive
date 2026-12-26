@@ -228,7 +228,14 @@ export function useControls<T>(
 
   async function run(operation: Pending, payload?: Record<string, unknown>, cancel = false) {
     const { operationId, expectedRevision } = operation;
-    const file = path === '/api/providers' && payload?.kind === 'file';
+    const filePath =
+      path !== '/api/providers'
+        ? undefined
+        : payload?.kind === 'file'
+          ? '/api/providers/file'
+          : payload?.kind === 'share'
+            ? '/api/providers/shares/use'
+            : undefined;
     const confirmation = Receipt.refine(
       (value) =>
         value.operationId === operationId &&
@@ -236,9 +243,9 @@ export function useControls<T>(
     );
     try {
       const receipt = payload
-        ? await request(file ? '/api/providers/file' : path, confirmation, {
+        ? await request(filePath ?? path, confirmation, {
             ...payload,
-            ...(file ? { kind: undefined } : {}),
+            ...(filePath ? { kind: undefined } : {}),
             operationId,
             ...(expectedRevision === null ? {} : { expectedRevision }),
           })
@@ -279,7 +286,7 @@ export function useControls<T>(
         setError(
           path === '/api/registry'
             ? explainRegistry(error.code)
-            : file
+            : filePath
               ? explainPortable(error.code)
               : explain(error.code),
         );

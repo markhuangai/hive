@@ -515,7 +515,7 @@ async fn restart_only_publishes_the_receipt_evidence_if_its_exact_file_was_insta
         let op = Uuid::new_v4().to_string();
         let revision = f.revision().await + 1;
         let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
+        sqlx::query("INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,?,?,'pending')")
             .bind(&op)
             .bind(revision)
             .bind(vec![9u8; 32])
@@ -530,6 +530,15 @@ async fn restart_only_publishes_the_receipt_evidence_if_its_exact_file_was_insta
             .execute(&mut *tx)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO provider_shares(id,owner_id,encrypted,expires_at,reservation)
+                     SELECT ?,owner_id,randomblob(48),unixepoch()+600,? FROM owners",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&op)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO portable_pending_evidence(operation_id,provider_name,verifier,evidence,prior_connection_id) VALUES(?,?,?,?,?)")
             .bind(&op).bind(&p.name).bind(p.verifier()).bind(sqlx::types::Json(vec![refused(), high(EXTRA)]))
             .bind(id.to_string()).execute(&mut *tx).await.unwrap();
@@ -550,6 +559,20 @@ async fn restart_only_publishes_the_receipt_evidence_if_its_exact_file_was_insta
                 .await
                 .unwrap();
         assert_eq!(status, if published { "committed" } else { "cancelled" });
+        let connection: Option<String> =
+            sqlx::query_scalar("SELECT connection_id FROM provider_writes WHERE operation_id=?")
+                .bind(&op)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(connection, published.then(|| id.to_string()));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM provider_shares")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
         assert_eq!(f.id().await, id);
         assert_eq!(
             f.stored().await[0].1,
@@ -990,13 +1013,15 @@ async fn active_settings_settlement_keeps_an_interrupted_save_distinct_from_a_ne
     let parsed: Edit = serde_json::from_value(request.clone()).unwrap();
     let intent = db::digest(&serde_json::to_string(&parsed).unwrap());
     let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    sqlx::query("INSERT INTO provider_writes VALUES(?,?,?,'pending')")
-        .bind(operation.to_string())
-        .bind(revision + 1)
-        .bind(intent)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO provider_writes(operation_id,revision,intent,status) VALUES(?,?,?,'pending')",
+    )
+    .bind(operation.to_string())
+    .bind(revision + 1)
+    .bind(intent)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO portable_pending VALUES(1,?,?,?,?)")
         .bind(operation.to_string())
         .bind(staged_document.proof())

@@ -39,7 +39,7 @@ async fn enrollment_is_owner_only_and_revocation_survives_restart() {
     let replay = c.service.post(path, runner).await;
     assert_eq!(replay.status(), 200);
     assert!(replay.json::<Value>().await.unwrap().get("token").is_none());
-    let revoke = json!({"action":"revoke","operationId":Uuid::new_v4(),"id":id});
+    let revoke = json!({"action":"revoke","operationId":Uuid::new_v4(),"id":id,"expectedEpoch":0});
     let anonymous = reqwest::Client::new();
     for credential in [token, &c.tokens["Ben"]] {
         let response = anonymous
@@ -675,11 +675,11 @@ async fn node_worker_reports_installed_codex_and_drains() {
         }
     })
     .await;
-    if matches!(online, Ok(Some(_))) {
+    if let Ok(Some(ref live)) = online {
         c.service
             .post(
                 "/api/runners",
-                json!({"action":"revoke","operationId":Uuid::new_v4(),"id":registration["id"]}),
+                json!({"action":"revoke","operationId":Uuid::new_v4(),"id":registration["id"],"expectedEpoch":live["epoch"]}),
             )
             .await;
         timeout(Duration::from_secs(4), async {
