@@ -20,7 +20,7 @@ const rowan = newAgentId(),
 const connectionId = crypto.randomUUID();
 const file = crypto.randomUUID(),
   token = crypto.randomUUID();
-const callback = 'https://hive.test/oauth/callback';
+const callback = location.origin + '/oauth/callback';
 const url = 'https://search.test/mcp';
 const tools = Array.from({ length: 70 }, (_, i) => ({
   name: 'tool-' + String(i),
@@ -272,6 +272,7 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   const clients = [{ id: clientId, createdAt: 1700000000 }];
   const receipt = z.object({ operationId: z.uuid(), expectedRevision: z.int() });
   vi.spyOn(globalThis, 'fetch').mockImplementation((path, init) => {
+    // A tab left open during a rollback receives the original settings shape.
     if (path === '/api/oauth')
       return Promise.resolve(Response.json({ clients, callbackUrl: callback }));
     if (path === '/api/oauth/revoke') {
@@ -296,6 +297,8 @@ test('owner sees who inherits access, rejects a stale preview, retries a paused 
   });
   await render(<RegistrySettings companyId={companyId} paused={false} />);
   await button('Add connection').click();
+  await combo('MCP authentication').selectOptions('oauth');
+  await expect.element(field('OAuth callback URL')).toHaveValue(callback);
   await button('Cancel').click();
   await button('Edit Library').click();
   await expect.element(field('Connection name')).toHaveValue('Library');

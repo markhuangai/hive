@@ -76,10 +76,21 @@ export function testConnection(destination: Destination, expectedRevision: numbe
   });
 }
 
-export const OAuth = z.object({
-  callbackUrl: z.url({ protocol: /^https?$/ }).nullable(),
-  clients: z.array(z.object({ id: z.string(), createdAt: z.int() })),
-});
+const CallbackUrl = z.url({ protocol: /^https?$/ }).nullable();
+export const OAuth = z
+  .object({
+    callbackUrl: CallbackUrl,
+    browserCallbackUrl: CallbackUrl.optional(),
+    loopbackAvailable: z.boolean().default(false),
+    clients: z.array(z.object({ id: z.string(), createdAt: z.int() })),
+  })
+  // Older servers only supported browser sign-in at the Codex issuer.
+  .transform(({ callbackUrl, browserCallbackUrl = callbackUrl, loopbackAvailable, clients }) => ({
+    callbackUrl: browserCallbackUrl,
+    codexAvailable: callbackUrl !== null,
+    loopbackAvailable,
+    clients,
+  }));
 export function revokeClient(id: string) {
   return request('/api/oauth/revoke', z.object({ ok: z.literal(true) }), { id });
 }

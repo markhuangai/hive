@@ -86,7 +86,7 @@ Owners can read all attempts and tool calls with `GET /api/runtime`. Add either 
 
 ## Remote access and recovery
 
-The default listener can expose Hive publicly. Plain HTTP can disclose passwords, sessions and bearer tokens. [Restrict the listener or use an HTTPS reverse proxy](../docs/self-hosting.md#choose-how-to-expose-hive). Preserve Host and overwrite X-Forwarded-Proto with `https` for TLS requests. Hive sets Secure cookies for those requests and for configured HTTPS authorities. Use `--public-origin https://hive.example` for remote OAuth or remote workers. Protect the data directory with host filesystem permissions.
+The default listener can expose Hive publicly. Plain HTTP can disclose passwords, sessions and bearer tokens. [Restrict the listener or use an HTTPS reverse proxy](../docs/self-hosting.md#choose-how-to-expose-hive). Preserve Host and overwrite X-Forwarded-Proto with `https` for TLS requests. Hive sets Secure cookies for those requests and for configured HTTPS authorities. External MCP sign-in uses the HTTPS portal address automatically. Use `--public-origin https://hive.example` for remote personal Codex authorization or remote workers. Protect the data directory with host filesystem permissions.
 
 Stop Hive and back up the complete data directory, including any SQLite WAL files, before an upgrade. Migration failure prevents the listener from starting. A prior binary refuses a newer schema. To roll back a schema upgrade, restore a compatible backup while the service is stopped and use its matching binary. Do not edit migration records to make a binary start.
 

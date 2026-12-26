@@ -107,20 +107,14 @@ pub fn allowed_request(
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Transport {
-    Http,
-    Https,
-}
-
 // The proxy preserves the original Host. Forwarded host names never select
-// an issuer or worker. A TLS hint can only tighten cookie handling.
-pub fn request_transport(
+// an issuer or worker. Use the same normalized origin for browser callbacks.
+pub fn request_origin(
     headers: &HeaderMap,
     origins: &[String],
     pinned: bool,
     require_origin: bool,
-) -> Option<Transport> {
+) -> Option<String> {
     if headers.get_all(header::HOST).iter().count() != 1
         || headers.get_all(header::ORIGIN).iter().count() > 1
     {
@@ -154,11 +148,7 @@ pub fn request_transport(
     if pinned && !allowed_request(host, origin, require_origin, origins) {
         return None;
     }
-    Some(if secure {
-        Transport::Https
-    } else {
-        Transport::Http
-    })
+    Some(expected)
 }
 
 fn loopback(listen: SocketAddr) -> SocketAddr {

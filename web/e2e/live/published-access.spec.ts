@@ -1,10 +1,10 @@
 import { createServer } from 'node:https';
 import { request } from 'node:http';
 import { once } from 'node:events';
-import { tlsFixture } from './oauth-provider';
+import { startOAuthProvider, tlsFixture } from './oauth-provider';
 import { test, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { mkdtempDisposable, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtempDisposable, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LiveService } from './service';
@@ -48,8 +48,11 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
     const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
     await registry.getByRole('button', { name: 'Add connection' }).click();
     await registry.getByLabel('MCP authentication').selectOption('oauth');
-    const addressHint = registry.getByText(/Open Hive at its configured OAuth address/);
+    const addressHint = registry.getByText(/Open Hive over HTTPS or at its local OAuth address/);
     await expect(addressHint).toBeVisible();
+    await expect(registry.getByLabel('OAuth callback URL')).toHaveValue('');
+    await expect(registry.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+    expect(await page.evaluate(async () => (await fetch('/oauth/callback')).status)).toBe(403);
     await page.route('**/api/oauth', (route) => route.abort(), { times: 1 });
     const refresh = page.getByRole('button', { name: 'Refresh OAuth settings' });
     await refresh.click();
@@ -67,7 +70,38 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
   }
 });
 
-test('TLS proxy with preserved Host and forwarded protocol keeps Secure cookies without an issuer', async ({
+test('a configured public origin disables local OAuth and only suggests HTTPS', async ({
+  page,
+}) => {
+  await using home = await mkdtempDisposable(join(tmpdir(), 'hive-oauth-public-'));
+  const config = join(home.path, 'config.yaml');
+  const password = randomUUID();
+  await writeFile(config, JSON.stringify({ portal: { secret: password } }), { mode: 0o600 });
+  const hive = new LiveService(home.path, config, 'https://hive.example.test');
+  try {
+    await hive.start();
+    await page.goto(hive.url);
+    await page.getByLabel('Password', { exact: true }).fill(password);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.getByLabel('Company name').fill('Northstar Studio');
+    await page.getByLabel('Root manager name').fill('Rowan');
+    await page.getByRole('button', { name: 'Create company' }).click();
+    await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+    await page.goto(hive.url + '/owner/settings');
+    const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
+    await registry.getByRole('button', { name: 'Add connection' }).click();
+    await registry.getByLabel('MCP authentication').selectOption('oauth');
+    await expect(registry.getByLabel('OAuth callback URL')).toHaveValue('');
+    await expect(registry.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+    await expect(registry.getByText('Open Hive over HTTPS to sign in.')).toBeVisible();
+    await expect(page.getByText(/local Hive URL|local OAuth address/)).toHaveCount(0);
+    expect(await page.evaluate(async () => (await fetch('/oauth/callback')).status)).toBe(403);
+  } finally {
+    await hive.stop();
+  }
+});
+
+test('TLS proxy keeps Secure cookies and completes external OAuth without becoming a Codex issuer', async ({
   playwright,
 }) => {
   await using home = await mkdtempDisposable(join(tmpdir(), 'hive-proxy-'));
@@ -76,13 +110,22 @@ test('TLS proxy with preserved Host and forwarded protocol keeps Secure cookies 
   await writeFile(config, JSON.stringify({ portal: { secret: password } }), { mode: 0o600 });
   const hive = new LiveService(home.path, config);
   const { cert, key, pin } = await tlsFixture(home.path);
+  const providerDir = join(home.path, 'provider');
+  await mkdir(providerDir);
+  await using provider = await startOAuthProvider(providerDir);
+  let rewriteHost = false;
   const proxy = createServer({ cert, key }, (req, res) => {
     const upstream = request(
       hive.url,
       {
         method: req.method ?? 'GET',
         path: req.url ?? '/',
-        headers: { ...req.headers, 'x-forwarded-proto': 'https' },
+        headers: {
+          ...req.headers,
+          ...(rewriteHost ? { host: new URL(hive.url).host } : {}),
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'ignored.test',
+        },
       },
       (reply) => {
         res.writeHead(reply.statusCode ?? 502, reply.headers);
@@ -94,16 +137,20 @@ test('TLS proxy with preserved Host and forwarded protocol keeps Secure cookies 
     req.pipe(upstream);
   });
   const browser = await playwright.chromium.launch({
-    args: ['--ignore-certificate-errors-spki-list=' + pin],
+    args: [
+      '--no-proxy-server',
+      '--host-resolver-rules=MAP hive.test 127.0.0.1',
+      '--ignore-certificate-errors-spki-list=' + [pin, provider.pin].join(','),
+    ],
   });
   try {
-    await hive.start();
+    await hive.start({ SSL_CERT_FILE: provider.certFile });
     proxy.listen(0, '127.0.0.1');
     await once(proxy, 'listening');
     const address = proxy.address();
     if (!address || typeof address === 'string') throw new Error('Missing proxy port');
     const page = await browser.newPage();
-    const url = 'https://localhost:' + String(address.port);
+    const url = 'https://hive.test:' + String(address.port);
     expect((await page.goto(url))?.status()).toBe(200);
     await page.getByLabel('Password', { exact: true }).fill(password);
     const login = page.waitForResponse((r) => r.url().endsWith('/api/sign-in'));
@@ -121,12 +168,40 @@ test('TLS proxy with preserved Host and forwarded protocol keeps Secure cookies 
     );
     await expect(page.getByLabel('Company name')).toBeVisible();
     expect(
-      (
-        await page.request.get(url + '/.well-known/oauth-authorization-server', {
-          ignoreHTTPSErrors: true,
-        })
-      ).status(),
+      await page.evaluate(
+        async () => (await fetch('/.well-known/oauth-authorization-server')).status,
+      ),
     ).toBe(403);
+    await page.getByLabel('Company name').fill('Northstar Studio');
+    await page.getByLabel('Root manager name').fill('Rowan');
+    await page.getByRole('button', { name: 'Create company' }).click();
+    await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+    await page.goto(url + '/owner/settings');
+    const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
+    await registry.getByRole('button', { name: 'Add connection' }).click();
+    await registry.getByLabel('Connection name').fill('Search');
+    await registry.getByLabel('MCP URL').fill(provider.resource());
+    await registry.getByLabel('MCP authentication').selectOption('oauth');
+    const callback = registry.getByLabel('OAuth callback URL');
+    await expect(callback).toHaveValue(url + '/oauth/callback');
+    await expect(page.getByText(/OAuth requires a configured HTTPS address/)).toBeVisible();
+    const signIn = registry.getByRole('button', { name: 'Sign in' });
+    const refresh = page.getByRole('button', { name: 'Refresh OAuth settings' });
+    rewriteHost = true;
+    await refresh.click();
+    await expect(callback).toHaveValue('');
+    await expect(registry.getByText(/callback does not match this Hive address/)).toBeVisible();
+    await expect(signIn).toBeDisabled();
+    rewriteHost = false;
+    await refresh.click();
+    await expect(callback).toHaveValue(url + '/oauth/callback');
+    await signIn.click();
+    await expect(registry.getByText('Sign-in confirmed')).toBeVisible();
+    expect(provider.state.registration).toBe(url + '/oauth/callback');
+    expect(provider.state.applicationType).toBe('web');
+    expect(provider.state.exchanges).toBe(1);
+    await registry.getByRole('button', { name: 'Save connection' }).click();
+    await expect(registry.getByRole('button', { name: 'Disable lookup' })).toBeVisible();
   } finally {
     await browser.close();
     proxy.closeAllConnections();

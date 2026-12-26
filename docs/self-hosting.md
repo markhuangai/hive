@@ -87,7 +87,7 @@ Run `codex mcp login hive`. In the browser, check that you started this login, v
 
 This grants administrative access through Hive owner tools, including permission to manage agents and approve runners. External MCP tools remain available only to managed attempts. Existing bearer clients can continue to use their own credentials.
 
-Hive accepts HTTP OAuth issuer URLs only with loopback names or addresses. Hive checks the requested authority. A remote client can supply a loopback Host header, so this check cannot establish that the connection is local. For local HTTP OAuth, [restrict publication to loopback](#choose-how-to-expose-hive) or use an equivalent firewall rule. Use the same host spelling throughout login.
+Hive accepts HTTP OAuth issuer URLs only with loopback names or addresses. Setting `--public-origin` disables HTTP loopback OAuth for both personal Codex and external MCP sign-in. Hive checks the requested authority. A remote client can supply a loopback Host header, so this check cannot establish that the connection is local. For local HTTP OAuth, [restrict publication to loopback](#choose-how-to-expose-hive) or use an equivalent firewall rule. Use the same host spelling throughout login.
 
 For local OAuth on a remapped port, save this as `docker-compose.override.yml` beside the sample and use `http://localhost:4184/mcp`. Set the issuer port in the server container’s environment. An entry in Compose’s `.env` alone does not set it in the container. Ordinary portal and bearer access only need the port mapping.
 
@@ -99,11 +99,13 @@ services:
       HIVE_COMPOSE_PORT: "4184"
 ```
 
-Remote OAuth requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
+Remote personal Codex authorization requires HTTPS and the exact `--public-origin`. The proxy must preserve Host and serve the portal, `/api/`, `/mcp`, `/.well-known/` and `/oauth/` on that origin. Keep credentials, query strings, headers and bodies out of access logs. Codex receives the browser redirect on a temporary loopback port on the client machine.
 
 ### Connect an external MCP server
 
 In **Settings → MCP connections**, choose **Add connection** and enter a name and the Streamable HTTP endpoint as reached from the **server**. For example, `http://search:8080/mcp` requires a service named `search` on a network Hive can reach. Use a direct endpoint without embedded credentials, a query string, a fragment or redirects. Use HTTPS whenever possible. Explicit HTTP sends credentials, arguments and results in plaintext.
+
+For **Browser OAuth**, open Hive through your [HTTPS proxy](#choose-how-to-expose-hive). Hive uses that address, including any custom port, for the callback. For example, opening `https://hive.example.org:8443/owner/settings` gives `https://hive.example.org:8443/oauth/callback`. The proxy can forward HTTP to the container. Serve `/api/` and `/oauth/` on the same host as the portal and keep callback queries out of logs. No `--public-origin` is needed for this flow. Direct HTTP works only on the [configured loopback address and port](#authorize-personal-codex).
 
 | Authentication | What to configure |
 | --- | --- |

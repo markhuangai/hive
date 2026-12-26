@@ -198,6 +198,7 @@ type Props = {
   connection: Connection | undefined;
   revision: number;
   callback: string | null | undefined;
+  loopbackAvailable?: boolean;
   oauthFailed: boolean;
   save: Save;
   cancel: () => void;
@@ -205,7 +206,8 @@ type Props = {
 export function ConnectionForm({
   connection,
   revision,
-  callback,
+  callback: serverCallback,
+  loopbackAvailable,
   oauthFailed,
   save,
   cancel,
@@ -219,6 +221,9 @@ export function ConnectionForm({
   const login = useBrowserLogin();
   const [clientId, setClientId] = useState('');
   const browser = auth === 'oauth';
+  const callbackMismatch =
+    !!serverCallback && serverCallback !== location.origin + '/oauth/callback';
+  const callback = callbackMismatch ? null : serverCallback;
   const machine = auth === 'clientCredentials';
   const http = /^http:/iu.test(url.trim());
   const signInRequired = browser && !login.grant;
@@ -373,7 +378,13 @@ export function ConnectionForm({
                 <input readOnly value={callback ?? ''} />
               </label>
               {callback === null && (
-                <p className="failure">Open Hive at its configured OAuth address to sign in.</p>
+                <p className="failure">
+                  {callbackMismatch
+                    ? 'The OAuth callback does not match this Hive address. Check that the proxy preserves the host and protocol.'
+                    : loopbackAvailable
+                      ? 'Open Hive over HTTPS or at its local OAuth address to sign in.'
+                      : 'Open Hive over HTTPS to sign in.'}
+                </p>
               )}
               {callback === undefined && (
                 <p className={oauthFailed ? 'failure' : 'muted-note'}>

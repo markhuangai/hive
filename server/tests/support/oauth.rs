@@ -14,6 +14,92 @@ impl Drop for Peer {
 }
 
 #[tokio::test]
+async fn portal_callback_uses_https_or_the_configured_loopback_port_only() {
+    let mut hive = Service::unstarted();
+    let config = hive.directory.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!("portal:\n  secret: \"{}\"\n", test_password()),
+    )
+    .unwrap();
+    let env = std::collections::HashMap::from([("HIVE_COMPOSE_PORT".into(), "4183".into())]);
+    hive.restart_configured(&env, None, Some(&config)).await;
+    let login = hive
+        .post("/api/sign-in", json!({"password":test_password()}))
+        .await;
+    let cookie = login
+        .cookies()
+        .find(|c| c.name() == "hive.sid" && c.path() == Some("/api"))
+        .unwrap();
+    let client = reqwest::Client::new();
+    let request = |method, path: &str, host: &str| {
+        client
+            .request(method, hive.url(path))
+            .header("Host", host)
+            .header("Cookie", format!("hive.sid={}", cookie.value()))
+    };
+    for (host, scheme, callback, codex) in [
+        (
+            "localhost:4183",
+            "http",
+            Some("http://localhost:4183/oauth/callback"),
+            true,
+        ),
+        ("localhost:4184", "http", None, false),
+        ("192.168.1.20:4183", "http", None, false),
+        (
+            "hive.example",
+            "https",
+            Some("https://hive.example/oauth/callback"),
+            false,
+        ),
+        (
+            "hive.example:8443",
+            "https",
+            Some("https://hive.example:8443/oauth/callback"),
+            false,
+        ),
+    ] {
+        let settings = request(reqwest::Method::GET, "/api/oauth", host)
+            .header("x-forwarded-proto", scheme)
+            .header("x-forwarded-host", "other.example")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        // Older tabs use callbackUrl to decide whether the Codex list was read.
+        let legacy = if codex { callback } else { None };
+        assert_eq!(settings.get("callbackUrl"), Some(&json!(legacy)), "{host}");
+        assert_eq!(
+            settings.get("browserCallbackUrl"),
+            Some(&json!(callback)),
+            "{host}"
+        );
+    }
+    for path in ["/api/oauth/sign-in", "/api/oauth/complete"] {
+        for origin in [
+            None,
+            Some("https://other.example"),
+            Some("https://hive.example:8443"),
+        ] {
+            let mut post = request(reqwest::Method::POST, path, "hive.example")
+                .header("x-forwarded-proto", "https");
+            if let Some(origin) = origin {
+                post = post.header("Origin", origin);
+            }
+            let rejected = post.json(&json!({})).send().await.unwrap();
+            assert_eq!(rejected.status(), 403);
+            assert_eq!(
+                rejected.json::<Value>().await.unwrap()["code"],
+                "origin-denied"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn external_authorization_survives_restart_but_cannot_cross_sessions_or_destinations() {
     let dir = tempfile::tempdir().unwrap();
     let mut peer = Peer(

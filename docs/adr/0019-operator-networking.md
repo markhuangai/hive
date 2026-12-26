@@ -10,6 +10,8 @@ Hive serves HTTP on all IPv4 interfaces by default. Operators choose the interfa
 
 A proxy preserves Host and supplies the HTTPS scheme for Secure cookies. Forwarded hostnames cannot select an issuer. A plain HTTP browser may lack the secure-context UUID API, so the portal uses UUID v4 backed by browser randomness.
 
+For [external MCP sign-in](0018-mcp-and-agent-environments.md), the browser returns to the HTTPS portal that started authorization. Derive the callback from the validated portal origin so a proxy can terminate TLS without duplicating its address in Hive. The form checks the browser origin and the server requires the same callback and owner session at completion. HTTP callbacks retain the configured loopback restriction. Personal Codex still uses Hive’s configured OAuth issuer.
+
 ## Risk
 
 An upgrade can expose a previously local standalone service. Bind explicitly to loopback or restrict network access before upgrading. Plain HTTP can expose credentials and session cookies. Use a private backend and terminate TLS at a reverse proxy on untrusted networks. Follow [the deployment examples](../self-hosting.md#choose-how-to-expose-hive).
