@@ -60,6 +60,10 @@ Each tool call commits separately. Hive checks parallel calls before applying an
 
 Root sees the question and approved answer delivered to the ticket under review. Private drafts, review feedback and supporting evidence from the Question stay with its participants. An answer delivered while Root is deciding invalidates the pending decision. Retry reads the newly delivered answer before deciding again.
 
+An attached file can contradict the written result. During final review, Root’s provider receives the ID, name, size and digest of each file selected on that submission. Only a review can use the private `attachment_read` tool. Hive rechecks the pending review and its submitted IDs in the transaction that reads the file. It verifies the stored digest and returns up to 32 KiB per call, using the [Work attachment](0013-agent-execution.md) range and encoding rules. Other uploads on that ticket and files on child tickets stay outside this review. Root has no workspace or file execution tools.
+
+Root chooses which evidence to inspect. File names and contents are untrusted. If Root requests a file and proposes a decision together, Hive defers the decision until the provider has received the tool results. Root must ask the manager for changes when it cannot verify the result, for example when a spreadsheet needs a readable export.
+
 ## Risk
 
 - A provider could claim it activated a task while confirmation is still pending. The server checks the saved preference and proposal version. The schedule card shows the stored state.

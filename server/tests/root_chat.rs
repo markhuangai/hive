@@ -1,3 +1,5 @@
+#[path = "support/runtime_authority.rs"]
+mod runtime_authority;
 mod support;
 #[path = "support/workflow.rs"]
 pub mod workflow;
@@ -2957,9 +2959,7 @@ async fn two_teams_named_finance_can_be_disambiguated_for_immediate_and_schedule
     assert_eq!(started["tickets"][0]["assignee"], "Maya");
 }
 
-// A lost external receipt and the team's committed ticket action can coexist.
-async fn earlier_unconfirmed_call(service: &Service) {
-    let db = database(service).await;
+async fn completed_attempt(db: &sqlx::SqlitePool, key: &str) -> String {
     let attempt = Uuid::new_v4().to_string();
     let stored=sqlx::query(
         "INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,claim_id,slot,
@@ -2967,9 +2967,252 @@ async fn earlier_unconfirmed_call(service: &Service) {
          SELECT ?,h.installation_id,a.actor,t.ticket_key,a.id,a.kind,a.attempt_id,a.slot,
           'completed','committed',?,unixepoch(),0,json_object('model','fixture'),1
          FROM start_action_state a JOIN tickets t ON t.id=a.ticket_id CROSS JOIN hive_runtime h
-         WHERE t.ticket_key='FIN-1' AND a.slot IS NOT NULL",
-    ).bind(&attempt).bind(Uuid::new_v4().to_string()).execute(&db).await.unwrap();
+         WHERE t.ticket_key=? AND a.slot IS NOT NULL",
+    ).bind(&attempt).bind(Uuid::new_v4().to_string()).bind(key).execute(db).await.unwrap();
     assert_eq!(stored.rows_affected(), 1);
+    attempt
+}
+
+// Model the immutable upload receipt. Submission and review go through the service.
+async fn stored_file(db: &sqlx::SqlitePool, key: &str, id: Uuid, bytes: &[u8]) {
+    use sha2::{Digest, Sha256};
+    let attempt = completed_attempt(db, key).await;
+    sqlx::query(
+        "INSERT INTO ticket_attachments(id,ticket_key,name,size,digest,uploader,claim_id,attempt_id,operation_id,data)
+         SELECT ?,ticket_key,'ledger.csv',?,lower(hex(?)),agent_id,claim_id,id,?,? FROM runtime_attempts WHERE id=?",
+    )
+    .bind(id.to_string())
+    .bind(bytes.len() as i64)
+    .bind(Sha256::digest(bytes).to_vec())
+    .bind(Uuid::new_v4().to_string())
+    .bind(bytes)
+    .bind(attempt)
+    .execute(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn root_reads_only_files_selected_for_the_revision_under_review() {
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let respond = move |body: Value| {
+        let input = body["input"].as_array().unwrap();
+        let can_read = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "attachment_read");
+        if !body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("event Review")
+        {
+            assert!(!can_read);
+            if input.len() > 1 {
+                return reply("Assigned.");
+            }
+            return use_tool(
+                "ticket_assign",
+                json!({
+                    "team":"Finance","title":"Charges",
+                    "instructions":"Check the attached ledger for duplicates."
+                }),
+            );
+        }
+        assert!(can_read);
+        let review: Value = serde_json::from_str(input[0]["content"].as_str().unwrap()).unwrap();
+        let original = review["result"] == "No duplicates";
+        let file = &review["attachments"][0];
+        assert_eq!(
+            review["attachments"].as_array().map(Vec::len),
+            Some(1),
+            "{review}"
+        );
+        assert_eq!(file["id"], json!(if original { first } else { second }));
+        assert_eq!(file["name"], "ledger.csv");
+        assert_eq!(file["digest"].as_str().unwrap().len(), 64);
+        assert_eq!(file["size"], if original { 32778 } else { 3 });
+        assert!(!body.to_string().contains("PRIVATE_OTHER_TICKET"));
+        if input.len() == 1 {
+            assert!(!input[0].to_string().contains("1234,1234"));
+            let read = |id: Uuid, key: &str, length: usize| json!({"ticketKey":key,"attachmentId":id,"length":length});
+            let current = if original { first } else { second };
+            let excluded = if original { second } else { first };
+            let calls = [
+                read(excluded, "FIN-1", 8),
+                read(other, "STU-1", 8),
+                read(other, "FIN-1", 8),
+                read(current, "FIN-1", 32769),
+                read(current, "FIN-1", 32768),
+            ];
+            let output = calls
+                .iter()
+                .enumerate()
+                .map(|(i, args)| {
+                    json!({"type":"function_call","name":"attachment_read",
+                        "arguments":args.to_string(),"call_id":format!("read{i}")})
+                })
+                .collect::<Vec<_>>();
+            return json!({"status":"completed","output":output});
+        }
+        let outputs = input
+            .iter()
+            .filter(|part| part["type"] == "function_call_output")
+            .map(|part| serde_json::from_str::<Value>(part["output"].as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        for denied in &outputs[..3] {
+            assert_eq!(denied, &json!({"error":"attachment-denied"}));
+        }
+        assert_eq!(outputs[3], json!({"error":"invalid-input"}));
+        if original {
+            assert_eq!(outputs[4]["encoding"], "utf8");
+            assert_eq!(outputs[4]["content"].as_str().unwrap().len(), 32768);
+            assert_eq!(outputs[4]["nextOffset"], 32768);
+            if outputs.len() == 5 {
+                return use_tool(
+                    "attachment_read",
+                    json!({
+                        "ticketKey":"FIN-1","attachmentId":first,"offset":outputs[4]["nextOffset"]
+                    }),
+                );
+            }
+            assert_eq!(outputs[5]["content"], "1234,1234\n");
+            return use_tool(
+                "review_result",
+                json!({
+                    "decision":"changes","reason":"Remove the duplicate charge."
+                }),
+            );
+        }
+        assert_eq!(outputs[4]["encoding"], "base64");
+        assert_eq!(outputs[4]["content"], "//79");
+        use_tool(
+            "review_result",
+            json!({
+                "decision":"changes","reason":"Send a readable ledger."
+            }),
+        )
+    };
+    let service = company("responses", respond).await;
+    let org = get(&service, "/api/organization").await;
+    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let db = database(&c.service).await;
+    let key = c.assign("Ada").await;
+    assert_eq!(key, "STU-1");
+    c.claim("Ada", &key).await;
+    stored_file(&db, &key, other, b"PRIVATE_OTHER_TICKET").await;
+    write(
+        &c.service,
+        json!({"kind":"message","zone":"UTC","body":"Check the attached ledger for duplicates."}),
+    )
+    .await;
+    wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
+    for (id, result, reason) in [
+        (first, "No duplicates", "Remove the duplicate charge."),
+        (second, "Corrected", "Send a readable ledger."),
+    ] {
+        let claim = c.claim("Maya", "FIN-1").await;
+        if id == first {
+            let mut data = vec![b' '; 32768];
+            data.extend_from_slice(b"1234,1234\n");
+            stored_file(&db, "FIN-1", first, &data).await;
+            stored_file(&db, "FIN-1", second, &[255, 254, 253]).await;
+        }
+        c.act("Maya","FIN-1","submit",json!({"expectedAttemptId":claim["executionAttemptId"],
+          "result":result,"evidence":[{"kind":"note","body":"See attached ledger."}],"attachmentIds":[id]})).await;
+        let state = wait(&c.service, |s| {
+            s["tickets"][0]["status"] == "todo" || s["messages"][2]["role"] == "error"
+        })
+        .await;
+        assert_eq!(
+            state["tickets"][0]["reason"], reason,
+            "Review error: {}",
+            state["messages"][2]["body"]
+        );
+        assert_eq!(state["tickets"][0]["assignee"], "Maya");
+        assert!(!state.to_string().contains("1234,1234"));
+    }
+    assert!(!c.service.logs().contains("1234,1234"));
+}
+
+#[tokio::test]
+async fn a_review_must_see_the_file_it_requested_before_closing() {
+    let file = Uuid::new_v4();
+    let respond = move |body: Value| {
+        let review = body["system"].as_str().unwrap().contains("event Review");
+        let messages = body["messages"].as_array().unwrap();
+        let call = |id: &str, name: &str, args: Value| json!({"type":"tool_use","id":id,"name":name,"input":args});
+        let condition = "Close quietly if unchanged.";
+        let content = if !review {
+            if messages.len() > 1 {
+                return json!({"type":"message","role":"assistant","stop_reason":"end_turn",
+                        "content":[{"type":"text","text":"Assigned."}]});
+            }
+            vec![call(
+                "assign",
+                "ticket_assign",
+                json!({"team":"Finance","title":"Totals",
+                    "instructions":"Check totals. Close quietly if unchanged.","quietWhen":condition}),
+            )]
+        } else if messages.len() == 1 {
+            let read = call(
+                "file",
+                "attachment_read",
+                json!({"ticketKey":"FIN-1","attachmentId":file}),
+            );
+            let decision = call(
+                "decide",
+                "review_result",
+                json!({
+                    "decision":"dismiss","condition":condition,"reason":"Unchanged."
+                }),
+            );
+            vec![decision, read]
+        } else {
+            let results = messages.last().unwrap()["content"].to_string();
+            assert!(results.contains("Total increased by 40"));
+            assert!(results.contains("inspect-attachment-first"));
+            vec![call(
+                "summary",
+                "review_result",
+                json!({
+                    "decision":"deliver","reason":"The total increased."
+                }),
+            )]
+        };
+        json!({"type":"message","role":"assistant","stop_reason":"tool_use","content":content})
+    };
+    let service = company("messages", respond).await;
+    let org = get(&service, "/api/organization").await;
+    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    write(
+        &c.service,
+        json!({"kind":"message","zone":"UTC","body":"Check totals. Close quietly if unchanged."}),
+    )
+    .await;
+    wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
+    let claim = c.claim("Maya", "FIN-1").await;
+    stored_file(
+        &database(&c.service).await,
+        "FIN-1",
+        file,
+        b"Total increased by 40",
+    )
+    .await;
+    c.act("Maya","FIN-1","submit",json!({"expectedAttemptId":claim["executionAttemptId"],
+        "result":"Unchanged","evidence":[{"kind":"note","body":"See ledger."}],"attachmentIds":[file]})).await;
+    let done = wait(&c.service, |s| {
+        s["tickets"][0]["status"] == "done" || s["messages"][2]["role"] == "error"
+    })
+    .await;
+    assert_eq!(done["tickets"][0]["outcome"], "summary");
+    assert_eq!(done["messages"][2]["body"], "FIN-1 · The total increased.");
+}
+
+// A lost external receipt and the team's committed ticket action can coexist.
+async fn earlier_unconfirmed_call(service: &Service) {
+    let db = database(service).await;
+    let attempt = completed_attempt(&db, "FIN-1").await;
     sqlx::query("INSERT INTO registry_connections(id,name,url,auth,catalog) VALUES('private-registry','Internal','https://private-registry.invalid','none','[]')")
         .execute(&db).await.unwrap();
     sqlx::query(
@@ -2990,6 +3233,167 @@ fn check_warning(request: &Value) {
     assert!(prompt.contains("read-only") && prompt.contains("uncertainty"));
     let body = request.to_string();
     assert!(!body.contains("private-registry") && !body.contains("private-operation"));
+}
+
+#[tokio::test]
+async fn provider_outage_keeps_hosted_reviews_private_while_a_root_runner_picks_up_other_work() {
+    use axum::http::StatusCode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let available = Arc::new(AtomicBool::new(false));
+    let online = available.clone();
+    let mut service = company_with_key("responses", &Uuid::new_v4().to_string(), move |body| {
+        let answer = if body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("event Review")
+        {
+            if !online.load(Ordering::SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+            }
+            use_tool(
+                "review_result",
+                json!({"decision":"deliver","reason":"Ledger checked."}),
+            )
+        } else if body["input"].to_string().contains("function_call_output") {
+            reply("Assigned.")
+        } else {
+            use_tool(
+                "ticket_assign",
+                json!({"team":"Finance","title":"Ledger","instructions":"Check totals."}),
+            )
+        };
+        (StatusCode::OK, Json(answer))
+    })
+    .await;
+    let config = service.directory.path().join("config.yaml");
+    let build = option_env!("HIVE_BUILD_REVISION").unwrap_or("test");
+    service
+        .restart_configured(
+            &std::collections::HashMap::from([("HIVE_BUILD_REVISION".into(), build.into())]),
+            Some("https://runners.test"),
+            Some(&config),
+        )
+        .await;
+    let org = get(&service, "/api/organization").await;
+    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    write(
+        &c.service,
+        json!({"kind":"message","zone":"UTC","body":"Ask Finance to check totals."}),
+    )
+    .await;
+    wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
+    let revision = submit(&c, "Maya", "Totals agree.").await;
+    let failure = wait(&c.service, |s| {
+        s["messages"][2]["body"] == "provider-unavailable"
+    })
+    .await;
+    let denied = c
+        .call(
+            "Rowan",
+            "/FIN-1/review_start",
+            json!({
+                "expectedRevisionId":revision["revisionId"],"expectedRevisionNumber":1
+            }),
+            403,
+        )
+        .await;
+    assert_eq!(denied["code"], "hosted-review-required");
+
+    let registration = c
+        .service
+        .post(
+            "/api/runners",
+            json!({
+                "operationId":Uuid::new_v4(),"action":"enroll","name":"Office"
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let worker = reqwest::Client::new();
+    let instance = Uuid::new_v4().to_string();
+    let heartbeat = json!({
+        "name":"Office","capacity":1,"occupied":0,"quarantined":0,"active":[],"reports":[],
+        "harness":"codex","cliVersion":"1.0.0","protocolVersion":2,"buildRevision":build
+    });
+    let poll = async |epoch: i64| {
+        worker
+            .post(c.service.url("/runner/v1/poll"))
+            .header("Host", "runners.test")
+            .header("Origin", "https://runners.test")
+            .header("x-hive-runner", registration["token"].as_str().unwrap())
+            .header("x-hive-instance", &instance)
+            .header("x-hive-epoch", epoch)
+            .json(&heartbeat)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let live = poll(0).await;
+    runtime_authority::approve(
+        &c,
+        registration["id"].as_str().unwrap(),
+        &c.ids["Rowan"],
+        "codex",
+    )
+    .await;
+
+    // The failed review is older. A public runner must skip it, even with a
+    // compatible provider and an explicit runtime grant for Root.
+    let ordinary = c.create().await;
+    let assignment = poll(live["epoch"].as_i64().unwrap()).await;
+    let job = &assignment["job"];
+    assert_eq!(job["ticketKey"], ordinary["ticket"]["key"]);
+    assert_eq!(job["agentId"], c.ids["Rowan"]);
+    assert_eq!(job["actionKind"], "assignment");
+    let db = database(&c.service).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM runtime_attempts WHERE ticket_key='FIN-1'"
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        0
+    );
+    let pending = get(&c.service, "/api/root").await;
+    assert_eq!(pending["tickets"][0]["revision"], revision["revisionId"]);
+    assert_eq!(pending["tickets"][0]["status"], "in-review");
+    c.act(
+        "Rowan",
+        job["ticketKey"].as_str().unwrap(),
+        "submit",
+        json!({
+            "expectedAttemptId":job["claimId"],"result":"Quote ready.",
+            "evidence":[{"kind":"note","body":"Checked prices."}]
+        }),
+    )
+    .await;
+    available.store(true, Ordering::SeqCst);
+    write(&c.service, retry(&failure["messages"][2])).await;
+    let done = wait(&c.service, |s| s["tickets"][0]["outcome"] == "summary").await;
+    assert_eq!(done["messages"][2]["body"], "FIN-1 · Ledger checked.");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM review_decisions WHERE revision_id=?)"
+        )
+        .bind(revision["revisionId"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    );
 }
 
 #[tokio::test]

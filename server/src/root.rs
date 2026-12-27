@@ -551,6 +551,12 @@ async fn action_context(db: &mut SqliteConnection, subject: &str) -> Result<Stri
               SELECT 1 FROM unconfirmed_ticket_calls WHERE ticket_key=t.ticket_key)
               THEN 'true' ELSE 'false' END),
           'brief',json(t.brief),'delivery',c.delivery,'quietWhen',c.quiet_when,'revisionId',v.id,'result',v.result,'evidence',json(v.evidence),
+          'attachments',json((SELECT json_group_array(json_object(
+                            'id',f.id,'name',f.name,'size',f.size,'digest',f.digest) ORDER BY ids.key)
+                         FROM ticket_activity e JOIN json_each(e.detail,'$.attachmentIds') ids
+                         JOIN ticket_attachments f ON f.id=ids.value AND f.ticket_key=t.ticket_key
+                         WHERE e.ticket_id=v.ticket_id AND e.detail->>'$.kind'='ticket-submitted'
+                           AND e.detail->>'$.revisionId'=v.id)),
           'approvals', (SELECT json_group_array(json(d.decision)) FROM root_approvals d WHERE d.revision_id=v.id),
           'corrections',(SELECT json_group_array(json(d.decision) ORDER BY prev.number)
                          FROM review_decisions d JOIN revisions prev ON prev.id=d.revision_id

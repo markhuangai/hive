@@ -195,6 +195,43 @@ async function withRoot(
   if (failures.length) throw new AggregateError(failures, 'Root fixture cleanup failed');
 }
 
+test('a reporting change does not turn the new manager into the handoff reviewer', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ live, teams, chat }) => {
+    await chat.fill('Ask Sales for a forecast.');
+    await chat.press('Enter');
+    await expect(page.getByRole('link', { name: 'SAL-1', exact: true })).toBeVisible();
+    await teams.handoff('Avery', 'Ada', 'SAL-1');
+    await teams.post('organization', {
+      expectedRevision: 4,
+      change: {
+        kind: 'profile',
+        agentId: teams.ids.Ada,
+        managerId: teams.ids.Maya,
+        role: '',
+        responsibilities: 'Forecast',
+        scale: 1,
+      },
+    });
+    await page.goto(live.url + '/owner/tickets/SAL-1');
+    const inspector = page.getByRole('complementary', { name: 'Ticket inspector' });
+    await expect(inspector.getByText('Direct manager', { exact: true }).locator('+ dd')).toHaveText(
+      'Maya',
+    );
+    const claim = await teams.act('Ada', 'claim', 'SAL-1');
+    await teams.act('Ada', 'submit', 'SAL-1', {
+      expectedAttemptId: claim.executionAttemptId,
+      result: 'Sales forecast attached.',
+      evidence: [{ kind: 'note', body: 'Orders verified' }],
+    });
+    await page.reload();
+    await expect(
+      inspector.getByText('Current reviewer', { exact: true }).locator('+ dd'),
+    ).toHaveText('Avery');
+  });
+});
+
 test('one Root chat keeps context, proposes tasks inline and remembers confirmation across restart', async ({
   page,
 }) => {

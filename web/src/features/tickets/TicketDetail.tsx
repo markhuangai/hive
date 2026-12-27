@@ -185,7 +185,7 @@ export function TicketDetail(props: TicketDetailProps) {
   );
   const progress = ticket.kind === 'work' ? detail.progress : undefined;
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
-  const reviewer = organization.agents.find((agent) => agent.id === assignee?.managerId);
+  const directManager = organization.agents.find((agent) => agent.id === assignee?.managerId);
   const boardHref = formatRoute(
     isRoot
       ? { kind: 'board', workspace: workspaceKind }
@@ -202,10 +202,13 @@ export function TicketDetail(props: TicketDetailProps) {
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
 
   const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
-  const reviewerName =
+  const reviewContact =
     ticket.state.status === 'in-review'
-      ? formatActorName(ticket.state.reviewer, organization.agents)
-      : reviewer?.name;
+      ? {
+          label: 'Current reviewer',
+          name: formatActorName(ticket.state.reviewer, organization.agents),
+        }
+      : { label: 'Direct manager', name: directManager?.name };
   const dates = (
     <dl className="overview-facts">
       <div>
@@ -229,10 +232,10 @@ export function TicketDetail(props: TicketDetailProps) {
           )}
         </dd>
       </div>
-      {reviewerName && (
+      {reviewContact.name && (
         <div>
-          <dt>Direct reviewer</dt>
-          <dd>{reviewerName}</dd>
+          <dt>{reviewContact.label}</dt>
+          <dd>{reviewContact.name}</dd>
         </div>
       )}
     </dl>

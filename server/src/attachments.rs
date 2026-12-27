@@ -188,6 +188,36 @@ pub async fn read(
         .parse()
         .map_err(|_| Error("invalid-input"))?;
     let file = download(pool, &r.ticket_key, id, p, scope, op).await?;
+    read_range(&file, &r)
+}
+
+// Hosted Root has no runner claim. Its private MCP session revalidates
+// this server-built review context in the same transaction as each read.
+pub(crate) async fn read_for_review(
+    db: &mut SqliteConnection,
+    review: &Value,
+    r: Read,
+    op: &Operation,
+) -> Result<Value> {
+    if review["ticketKey"] != r.ticket_key
+        || !review["attachments"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|f| f["id"] == r.attachment_id))
+    {
+        return Err(Error("attachment-denied"));
+    }
+    let id = r
+        .attachment_id
+        .parse()
+        .map_err(|_| Error("invalid-input"))?;
+    let file = contents(db, &r.ticket_key, id).await?;
+    let value = read_range(&file, &r)?;
+    runtime_event!(op,tracing::Level::INFO,event="ticket.attachment",operationId=%op.id,
+        ticketKey=%r.ticket_key,attachmentId=%id,outcome="read");
+    Ok(value)
+}
+
+fn read_range(file: &Download, r: &Read) -> Result<Value> {
     let start = r.offset.unwrap_or_default();
     let length = r.length.unwrap_or(16384);
     if !(1..=32768).contains(&length) || start > file.bytes.len() {

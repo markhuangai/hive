@@ -196,6 +196,12 @@ async fn complete(
             .calls
             .iter()
             .any(|call| call.name == "schedule_create");
+        // Even if the read comes first, the model cannot have seen its
+        // result when it proposed a decision in the same response.
+        let inspecting = reply
+            .calls
+            .iter()
+            .any(|call| call.name == "attachment_read");
         let mut results = vec![];
         for exchange::Call { id, name, args } in reply.calls {
             // Root may ask a follow-up in its own words. A second attempt
@@ -207,7 +213,9 @@ async fn complete(
             if changes_work && let Some(question) = clarification {
                 return Ok(question.to_owned());
             }
-            let output = if scheduling && name == "ticket_assign" {
+            let output = if inspecting && name == "review_result" {
+                json!({"error":"inspect-attachment-first"})
+            } else if scheduling && name == "ticket_assign" {
                 json!({"error":"conflicting-action"})
             } else {
                 let call = CallToolRequestParams::new(name).with_arguments(args);
