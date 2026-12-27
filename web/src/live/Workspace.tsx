@@ -186,6 +186,7 @@ export function LiveWorkspace({
           </p>
         )}
         <SetupForm
+          hostedRoot={hostedRoot}
           fieldErrors={fields}
           saving={saving}
           onSubmit={(input) => {
@@ -292,6 +293,7 @@ export function LiveWorkspace({
             ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
               <OrganizationView
                 key={formatRoute(route)}
+                hostedRoot={hostedRoot}
                 store={store}
                 route={route}
                 organization={organization}

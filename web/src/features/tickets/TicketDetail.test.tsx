@@ -160,8 +160,9 @@ function http(data: unknown) {
 afterEach(() => {
   vi.restoreAllMocks();
 });
-async function view(activeActor: Actor = owner, drawer = false) {
+async function view(activeActor: Actor = owner, { drawer = false, hostedRoot = false } = {}) {
   const props = {
+    hostedRoot,
     workspace: { company, board, rootAgent },
     workspaceKind: 'owner' as const,
     selection: { board, manager: rootAgent },
@@ -193,6 +194,15 @@ async function view(activeActor: Actor = owner, drawer = false) {
 }
 const button = (name: string) => page.getByRole('button', { name, exact: true });
 const tab = (name: string) => page.getByRole('tab', { name, exact: true });
+test('a retained company ticket leads back to Tickets in the hosted workspace', async () => {
+  http(source);
+  await view(owner, { hostedRoot: true });
+  await expect.element(page.getByTestId('ticket-board')).toHaveTextContent('Tickets');
+  await expect
+    .element(page.getByRole('link', { name: 'Back to Tickets' }))
+    .toHaveAttribute('href', '/owner/tickets');
+});
+
 test('only the opening bold phrase is accented, and untrusted Markdown stays inert', async () => {
   const result = [
     '**Opening.** A **second** phrase.',
@@ -257,7 +267,7 @@ test('Overview prioritizes the decision, displays the approved receipt and loads
 });
 test('the drawer opens on Conversation and keeps one inline review action in Overview', async () => {
   http(source);
-  await view(owner, true);
+  await view(owner, { drawer: true });
   await expect.element(tab('Conversation')).toHaveAttribute('aria-selected', 'true');
   await expect.element(page.getByTestId('ticket-id')).toHaveFocus();
   await expect.element(page.getByRole('heading', { name: title })).toBeVisible();
@@ -318,7 +328,7 @@ test.each(['active', 'unauthorized', 'completed'] as const)(
       },
       revisions: [{ ...revision, reviewStatus }],
     });
-    await view(phase === 'unauthorized' ? agent : owner, true);
+    await view(phase === 'unauthorized' ? agent : owner, { drawer: true });
     await tab('Overview').click();
     const region = page.getByRole('region', { name: 'Submissions and review' });
     await expect.element(region).toBeVisible();
@@ -425,7 +435,7 @@ test('multiple receipts wrap inside a narrow drawer without hiding the file name
       },
     ],
   });
-  await view(owner, true);
+  await view(owner, { drawer: true });
   await tab('Overview').click();
   const related = page.getByRole('region', { name: 'Related tickets' });
   await expect.element(related).toMatchTextContent(name);

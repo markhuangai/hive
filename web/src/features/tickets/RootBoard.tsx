@@ -174,7 +174,9 @@ export function RootBoard({
         <p className="empty">
           {filteredAgent
             ? 'No open work for ' + filteredAgent.name + '.'
-            : 'No tickets yet. Work assigned to ' + manager.name + ' will appear here.'}
+            : isRoot && hostedRoot
+              ? 'No tickets yet. Ask Root in chat to assign work to a team.'
+              : 'No tickets yet. Work assigned to ' + manager.name + ' will appear here.'}
         </p>
       )}
 

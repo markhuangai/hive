@@ -195,6 +195,64 @@ async function withRoot(
   if (failures.length) throw new AggregateError(failures, 'Root fixture cleanup failed');
 }
 
+test('hosted Teams links to Tickets and Root’s filtered work', async ({ page }) => {
+  await withRoot(page, async ({ live, teams }) => {
+    const teamLink = page.getByRole('link', { name: 'Teams', exact: true });
+    await teamLink.click();
+    const root = page.getByRole('group', { name: 'Rowan', exact: true });
+    await expect(root.getByRole('link', { name: /active tickets/ })).toBeVisible();
+    await expect(root).toContainText('Tickets');
+    await root.getByRole('link', { name: /Open Rowan’s tickets/ }).click();
+    await expect(page.getByLabel('Filter by agent')).toHaveValue(teams.ids.Rowan);
+    await teamLink.click();
+    await root.getByRole('link', { name: /Tickets/ }).click();
+    await expect(page.getByLabel('Filter by agent')).toHaveValue('');
+    await page.goto(live.url + '/?agentId=unknown');
+    await page.getByRole('link', { name: 'Show tickets' }).click();
+    await expect(page.getByRole('heading', { name: 'Tickets', exact: true })).toBeVisible();
+  });
+});
+
+test('hosted Tickets shows team work and leaves the conversation in Root chat', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ live, teams, chat }) => {
+    const tickets = page.getByRole('link', { name: 'Tickets', exact: true });
+    const rootChat = page.getByRole('link', { name: 'Root chat' });
+    const filter = page.getByLabel('Filter by agent');
+    await tickets.click();
+    await expect(page.getByRole('heading', { name: 'Tickets', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Talk to/ })).toHaveCount(0);
+    await expect.soft(filter.locator('option:checked')).toHaveText('All agents');
+    await expect
+      .soft(page.getByRole('main'))
+      .toContainText('Ask Root in chat to assign work to a team.');
+    await filter.selectOption(teams.ids.Ben);
+    await expect(page.getByText('No open work for Ben.')).toBeVisible();
+    await filter.selectOption('');
+
+    await rootChat.click();
+    const request = 'Ask Sales for a forecast.';
+    await chat.fill(request);
+    await chat.press('Enter');
+    const ticket = page.getByRole('link', { name: 'SAL-1', exact: true });
+    await expect(ticket).toBeVisible();
+    await tickets.click();
+    await expect(page.getByRole('link', { name: /Preview SAL-1 / })).toBeVisible();
+    await ticket.click();
+    await page.getByRole('link', { name: 'Back to Avery’s board' }).click();
+    await expect(filter.locator('option:checked')).toHaveText('Team board');
+
+    await page.goto(live.url + '/owner/tickets/NS-999');
+    await expect(page.getByText('This ticket is unavailable.')).toBeVisible();
+    await page.getByRole('button', { name: 'Back to Tickets' }).click();
+    await expect(ticket).toBeVisible();
+    await rootChat.click();
+    await expect(page.getByText(request, { exact: true })).toBeVisible();
+    await expect(ticket).toBeVisible();
+  });
+});
+
 test('a reporting change does not turn the new manager into the handoff reviewer', async ({
   page,
 }) => {

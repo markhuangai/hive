@@ -3137,6 +3137,12 @@ async fn root_reads_only_files_selected_for_the_revision_under_review() {
 
 #[tokio::test]
 async fn a_review_must_see_the_file_it_requested_before_closing() {
+    for read_first in [true, false] {
+        check_batched_review(read_first).await;
+    }
+}
+
+async fn check_batched_review(read_first: bool) {
     let file = Uuid::new_v4();
     let respond = move |body: Value| {
         let review = body["system"].as_str().unwrap().contains("event Review");
@@ -3167,7 +3173,11 @@ async fn a_review_must_see_the_file_it_requested_before_closing() {
                     "decision":"dismiss","condition":condition,"reason":"Unchanged."
                 }),
             );
-            vec![decision, read]
+            if read_first {
+                vec![read, decision]
+            } else {
+                vec![decision, read]
+            }
         } else {
             let results = messages.last().unwrap()["content"].to_string();
             assert!(results.contains("Total increased by 40"));

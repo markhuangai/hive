@@ -427,7 +427,7 @@ export function RootTickets({
       <section className="unavailable">
         <h1>Agent not found</h1>
         <WorkspaceLink to={{ kind: 'board', workspace: 'owner' }} navigate={navigate}>
-          Show board
+          {hostedRoot ? 'Show tickets' : 'Show board'}
         </WorkspaceLink>
       </section>
     );
@@ -451,6 +451,7 @@ export function RootTickets({
   };
   const detailProps = {
     ...shared,
+    hostedRoot,
     selection: { board: currentBoard, manager: currentManager },
     reviewBusy: review.busy,
     startedAttempt: review.startedAttempt,
@@ -515,7 +516,7 @@ export function RootTickets({
                   back();
                 }}
               >
-                Back to {rootAgent.name}’s board
+                {hostedRoot ? 'Back to Tickets' : `Back to ${rootAgent.name}’s board`}
               </button>
               {refreshButton}
             </div>
@@ -544,7 +545,13 @@ export function RootTickets({
                       });
                     }}
                   >
-                    <option value="">{rootView ? 'Root board' : 'Team board'}</option>
+                    <option value="">
+                      {rootView && hostedRoot
+                        ? 'All agents'
+                        : rootView
+                          ? 'Root board'
+                          : 'Team board'}
+                    </option>
                     {organization.agents
                       .toSorted((a, b) => a.name.localeCompare(b.name))
                       .map(({ id, name }, index, agents) => {

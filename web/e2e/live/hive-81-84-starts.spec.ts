@@ -455,7 +455,7 @@ test('Hive #84 Manual holds both ready actions and the owner can select only the
   expect(saved.status()).toBe(200);
   for (const body of ['Older action', 'Selected second action'])
     await site.api('tickets', { body });
-  await page.getByRole('link', { name: 'View work on board' }).click();
+  await page.getByRole('link', { name: 'View open tickets' }).click();
   const row = (key: string) =>
     page.getByRole('article').filter({ has: page.getByRole('link', { name: key, exact: true }) });
   const start = (key: string) => row(key).getByRole('button', { name: /^start\b/iu });
@@ -788,7 +788,7 @@ test.describe('retained Manual work on Teams', () => {
       const initialPoll = page.waitForResponse('**/api/teams/status');
       await page.goto(site.url + '/owner/teams');
       const root = page.getByRole('group', { name: 'Rowan', exact: true });
-      const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+      const badge = root.getByRole('link', { name: /Open Rowan’s tickets/ });
       await expect(badge).toHaveText('1');
       async function checkInactive(group: 'now' | 'manual', fields: Record<string, unknown>) {
         await expect(async () => {

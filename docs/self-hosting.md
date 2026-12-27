@@ -478,7 +478,9 @@ Before an upgrade, also stop both services and save the full volume, including S
 
 ## Recover to an empty volume
 
-Two independent copies cannot coordinate across hosts. Keep the source, including its runner, isolated through cutover. The original company and its replacement must never execute concurrently.
+Run only one Hive server per company. Keep the original server and its runner offline while restoring the company.
+
+The website shows the chat and tickets saved in the restored SQLite database. Check pending Root reviews and clarifications before enabling automation. Root can act on them again if the backup predates a decision. Use a newer backup if you need to keep that decision.
 
 ```mermaid
 flowchart LR

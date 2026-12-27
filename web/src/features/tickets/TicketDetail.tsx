@@ -55,6 +55,7 @@ const TABS: readonly { id: DetailTab; label: string }[] = [
 ];
 
 interface TicketDetailBaseProps {
+  hostedRoot?: boolean;
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   selection: BoardContext;
@@ -178,6 +179,8 @@ export function TicketDetail(props: TicketDetailProps) {
   const origin = activities[0]?.kind === 'ticket-created' ? activities[0].origin : undefined;
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
+  const hostedTickets = isRoot && props.hostedRoot;
+  const destination = hostedTickets ? 'Tickets' : `${manager.name}’s board`;
   const openBlockers = (detail.blockers ?? []).filter((b) => b.status === 'open');
   const requests = detail.assistanceRequests ?? [];
   const pendingRequests = requests.filter(
@@ -983,8 +986,8 @@ export function TicketDetail(props: TicketDetailProps) {
                 <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
               </div>
               <div className="meta-cell">
-                <dt>Current board</dt>
-                <dd data-testid="ticket-board">{manager.name}’s board</dd>
+                <dt>{hostedTickets ? 'Workspace' : 'Current board'}</dt>
+                <dd data-testid="ticket-board">{destination}</dd>
               </div>
               <div className="meta-cell meta-cell-span">
                 <dt>Next actor</dt>
@@ -1021,7 +1024,7 @@ export function TicketDetail(props: TicketDetailProps) {
             {' '}
             <a
               className="back-link"
-              aria-label={`Back to ${manager.name}’s board`}
+              aria-label={`Back to ${destination}`}
               href={boardHref}
               onClick={(event) => {
                 if (isPlainLeftClick(event)) {
@@ -1030,7 +1033,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 }
               }}
             >
-              <span aria-hidden="true">←</span> {manager.name}’s board
+              <span aria-hidden="true">←</span> {destination}
             </a>
             <span aria-hidden="true">/</span>
             <code data-testid="ticket-id">{ticket.key}</code>{' '}
@@ -1114,8 +1117,8 @@ export function TicketDetail(props: TicketDetailProps) {
                 <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
               </div>
               <div>
-                <dt>Current board</dt>
-                <dd data-testid="ticket-board">{manager.name}’s board</dd>
+                <dt>{hostedTickets ? 'Workspace' : 'Current board'}</dt>
+                <dd data-testid="ticket-board">{destination}</dd>
               </div>
             </dl>
             {dates}
