@@ -21,11 +21,15 @@ CREATE TABLE root_turns (
     error TEXT,
     -- Turn numbers can be reused after restore. Retry targets one failure.
     failure_id TEXT CHECK((failure_id IS NULL)=(error IS NULL)),
-    finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1))
+    finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1)),
+    -- An owner retry stays on its original page until Root answers or
+    -- settles the action quietly. Initial internal work remains private.
+    retried INTEGER NOT NULL DEFAULT 0 CHECK(retried IN (0,1)),
+    in_chat INTEGER AS (kind!='dispatch' AND (kind='chat' OR reply IS NOT NULL
+        OR error IS NOT NULL OR (retried AND NOT finished))) VIRTUAL
 );
 CREATE INDEX pending_root_turns ON root_turns(id) WHERE NOT finished;
-CREATE INDEX visible_root_turns ON root_turns(id) WHERE kind!='dispatch'
-    AND (kind='chat' OR reply IS NOT NULL OR error IS NOT NULL);
+CREATE INDEX visible_root_turns ON root_turns(id) WHERE in_chat;
 CREATE INDEX open_ticket_ids ON tickets(id) WHERE status<>'done';
 -- Only bounded diagnostic metadata belongs in a chat backup.
 CREATE TABLE root_exchanges (
@@ -45,7 +49,7 @@ CREATE TABLE root_schedules (
     team_id TEXT REFERENCES agents(id),
     -- Only the authenticated owner can replace a model-written brief.
     owner_edited INTEGER NOT NULL DEFAULT 0 CHECK(owner_edited IN (0,1)),
-    state TEXT NOT NULL CHECK(state IN ('pending','active','paused','cancelled','finished')),
+    state TEXT NOT NULL CHECK(state IN ('pending','active','queued','paused','cancelled','finished')),
     version INTEGER NOT NULL DEFAULT 1,
     due INTEGER,
     CHECK((state='active')=(due IS NOT NULL))
@@ -62,6 +66,25 @@ CREATE TABLE root_runs (
 CREATE INDEX recent_root_runs ON root_runs(due DESC,schedule);
 CREATE UNIQUE INDEX active_root_run ON root_runs(schedule)
     WHERE outcome IN ('queued','working','approval');
+-- A run can close after the next deadline but before the timer polls.
+-- Record the overlap while closing it. The timer advances the calendar
+-- past recorded occurrences without issuing another dispatch.
+CREATE TRIGGER skip_root_overlap AFTER UPDATE OF outcome ON root_runs
+WHEN OLD.outcome IN ('queued','working','approval')
+ AND NEW.outcome IN ('summary','dismissed','approved','failed') BEGIN
+    INSERT INTO root_runs(schedule,due,outcome,reason)
+    SELECT id,due,'skipped','Previous ticket still open' FROM root_schedules
+    WHERE id=OLD.schedule AND state='active' AND due<=unixepoch()
+    ON CONFLICT(schedule,due) DO NOTHING;
+END;
+-- A one-time task has no next date but remains editable until assignment.
+-- Settle it with the ticket, dispatch failure or restart. An owner edit or
+-- pause changes the schedule first, so the skipped run cannot finish it.
+CREATE TRIGGER finish_root_dispatch AFTER UPDATE OF outcome ON root_runs
+WHEN OLD.outcome='queued' AND NEW.outcome<>'queued' BEGIN
+    UPDATE root_schedules SET state='finished',version=version+1
+    WHERE id=NEW.schedule AND state='queued';
+END;
 CREATE TABLE root_commissions (
     ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES tickets(id),
     turn INTEGER UNIQUE NOT NULL REFERENCES root_turns(id),

@@ -12,6 +12,9 @@ use rmcp::{
 const GUIDANCE: &str = include_str!("prompt.txt");
 const INVALID: Error = Error("invalid-provider-response");
 const MCP: Error = Error("root-tools-unavailable");
+const EDIT_FIRST: &str =
+    "Please use Edit in Schedules to change the saved task before resuming it.";
+const CLARIFY_TASK: &str = "What should the team do, and when should it start?";
 
 pub(super) async fn respond(state: &AppState, turn: &Turn) -> Result<String> {
     let host = state
@@ -75,6 +78,47 @@ fn definition(t: Tool, messages: bool) -> Value {
     }
 }
 
+// Each call commits independently. Resolve conflicting proposals before
+// executing the first one, regardless of the order chosen by the provider.
+fn check_parallel(kind: Kind, calls: &[exchange::Call]) -> Result<Option<&'static str>> {
+    let mut targets = std::collections::HashSet::new();
+    let mut proposals = std::collections::HashMap::new();
+    for call in calls {
+        let name = call.name.as_str();
+        let subject = match name {
+            "schedule_change" => {
+                let edit = tools::schedule_edit(Value::Object(call.args.clone()));
+                if !edit.is_ok_and(|change| targets.insert(change.id)) {
+                    return Ok(Some(EDIT_FIRST));
+                }
+                continue;
+            }
+            // Chat can answer separate questions. An automated turn is
+            // bound to a single review, clarification or occurrence.
+            "clarification_answer" if kind == Kind::Chat => call
+                .args
+                .get("clarificationId")
+                .and_then(Value::as_str)
+                .map(str::trim),
+            "clarification_answer" | "ticket_assign" | "schedule_create" | "review_result" => None,
+            _ => continue,
+        };
+        if let Some(previous) = proposals.insert((name, subject), &call.args)
+            && previous != &call.args
+        {
+            if kind != Kind::Chat {
+                return Err(INVALID);
+            }
+            return Ok(Some(if name == "clarification_answer" {
+                "What answer should I send the team?"
+            } else {
+                CLARIFY_TASK
+            }));
+        }
+    }
+    Ok(None)
+}
+
 async fn complete(
     host: &Host,
     upstream: &Upstream,
@@ -129,6 +173,18 @@ async fn complete(
         if reply.calls.is_empty() {
             return Ok(checked(&reply.text)?.into());
         }
+        if reply
+            .calls
+            .iter()
+            .any(|call| !tools.iter().any(|tool| tool["name"] == call.name))
+        {
+            return Err(Error("not-permitted"));
+        }
+        if reply.calls.len() > 1
+            && let Some(question) = check_parallel(hive.turn.kind, &reply.calls)?
+        {
+            return Ok(clarification.unwrap_or(question).to_owned());
+        }
         last = reply.exchange;
         if messages {
             input.push(json!({"role":"assistant","content":reply.blocks}));
@@ -142,9 +198,6 @@ async fn complete(
             .any(|call| call.name == "schedule_create");
         let mut results = vec![];
         for exchange::Call { id, name, args } in reply.calls {
-            if !tools.iter().any(|tool| tool["name"] == name) {
-                return Err(Error("not-permitted"));
-            }
             // Root may ask a follow-up in its own words. A second attempt
             // cannot drop a rejected constraint, start or resume work.
             let changes_work = matches!(
@@ -175,15 +228,11 @@ async fn complete(
                     Some(code) if code == QUIET_REQUIRED.0 => Some(
                         "Please repeat the condition for closing this task quietly, or tell me to report every result.",
                     ),
-                    Some("schedule-editor-required") => Some(
-                        "Please use Edit in Schedules to change the saved task before resuming it.",
-                    ),
+                    Some("schedule-editor-required") => Some(EDIT_FIRST),
                     Some("invalid-timing" | "past-occurrence") => Some(
                         "When should this task run? Minute and hour intervals start when the schedule is created.",
                     ),
-                    Some("invalid-input") => {
-                        Some("What should the team do, and when should it start?")
-                    }
+                    Some("invalid-input") => Some(CLARIFY_TASK),
                     Some("unknown-or-ambiguous-team") => Some(
                         "Which team should receive this task? Please give the manager’s name or board prefix.",
                     ),

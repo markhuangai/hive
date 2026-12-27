@@ -230,16 +230,20 @@ test('a saved confirmation keeps its source installation when the restored versi
   });
   const ui = await render(<RootSession {...props} page="schedules" />);
   const confirm = page.getByRole('button', { name: 'Confirm schedule' });
+  const approval = page.getByRole('button', { name: 'Approval request' });
+  await approval.click();
   await confirm.click();
   await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
   await ui.unmount();
   installationId = crypto.randomUUID();
   await render(<RootSession {...props} page="schedules" />);
   await expect.element(confirm).toBeDisabled();
+  await expect.element(approval).toHaveAttribute('aria-pressed', 'false');
   await page.getByRole('button', { name: 'Retry' }).click();
   expect(writes[1]).toEqual(writes[0]);
   expect(JSON.parse(writes[1] ?? '') as unknown).toMatchObject({
     action: 'confirm',
+    delivery: 'Approval request',
     installationId: empty.installationId,
   });
   await expect
@@ -250,6 +254,7 @@ test('a saved confirmation keeps its source installation when the restored versi
   await confirm.click();
   expect(JSON.parse(writes[2] ?? '') as unknown).toMatchObject({
     action: 'confirm',
+    delivery: 'Summary',
     installationId,
   });
 });
@@ -317,6 +322,9 @@ test('a rejected edit keeps the draft, shows the conflict in the dialog and neve
   });
   await editor.getByRole('button', { name: 'Cancel' }).click();
   await expect.element(page.getByText('Preview')).toBeVisible();
+  await expect
+    .element(page.getByRole('button', { name: 'Approval request' }))
+    .toHaveAttribute('aria-pressed', 'false');
 });
 
 test('a failed preference save rolls back and history keeps quiet reasons and open ticket links', async () => {
@@ -613,6 +621,83 @@ test('chat and schedule history load earlier pages on demand without losing the 
   await expect.element(page.getByLabelText('Message Root')).toBeEnabled();
 });
 
+test('slow earlier replies and runs settle across multiple live refreshes', async () => {
+  const schedule = { ...proposal, turn: 100, state: 'active', runCount: 2 };
+  const run = {
+    schedule: proposal.id,
+    due: 200,
+    outcome: 'skipped',
+    reason: 'Overlap',
+    ticketKey: null,
+  };
+  const earlier = { ...run, due: 1, outcome: 'working', reason: null, ticketKey: 'FIN-1' };
+  const recent = { turn: 100, role: 'assistant', body: 'Latest answer.' };
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let chatReads = 0;
+  let runReads = 0;
+  const ticket = { ...reviewTicket, key: 'FIN-2' };
+  const first = { turn: 1, role: 'assistant', body: 'Checking invoices.' };
+  let closed = false;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+    if (typeof url !== 'string') throw new Error('Expected a relative path');
+    if (url.startsWith('/api/root/runs?')) {
+      if (url.endsWith('before=200')) return Response.json({ runs: [earlier] });
+      runReads++;
+      await delayed;
+      return Response.json({ runs: [{ ...earlier, outcome: 'approved' }] });
+    }
+    if (url.startsWith('/api/root?before=')) {
+      if (url.endsWith('before=100'))
+        return Response.json({
+          ...empty,
+          messages: [first, { turn: 5, role: 'pending', body: '' }],
+        });
+      chatReads++;
+      // A different ticket can close after this page was read.
+      const previous = closed
+        ? { ...ticket, status: 'done', outcome: 'dismissed', reason: 'Invoices paid.' }
+        : ticket;
+      await delayed;
+      return Response.json({
+        ...empty,
+        messages: [first, { turn: 5, role: 'assistant', body: 'Earlier result.' }],
+        tickets: [previous],
+      });
+    }
+    return Response.json({
+      ...empty,
+      messages: [recent],
+      tickets: closed ? [] : [ticket],
+      hasEarlier: true,
+      schedules: [schedule],
+      runs: [run],
+    });
+  });
+  await render(<RootSession {...props} page="chat" />);
+  try {
+    await page.getByRole('button', { name: 'Load earlier messages' }).click();
+    await page.getByText('Run history (2)').click();
+    await page.getByRole('button', { name: 'Load earlier runs' }).click();
+    await expect.poll(() => [chatReads, runReads]).toEqual([1, 1]);
+    closed = true;
+    for (const body of ['One refresh.', 'Another refresh.']) {
+      recent.body = body;
+      window.dispatchEvent(new Event('hive:reconnected'));
+      await expect.element(page.getByText(body)).toBeVisible();
+    }
+    expect([chatReads, runReads]).toEqual([1, 1]);
+  } finally {
+    release();
+  }
+  await expect.element(page.getByText('Earlier result.')).toBeVisible();
+  await expect.element(page.getByText(/approved/)).toBeVisible();
+  window.dispatchEvent(new Event('hive:reconnected'));
+  await expect.element(page.getByText('Invoices paid.')).toBeVisible();
+});
+
 test('retrying an older failure replaces the error with the eventual reply without reloading', async () => {
   const latest = {
     ...empty,
@@ -813,6 +898,7 @@ test('a retried review returns to the old page with its summary after a lost his
       }
       const messages = [{ turn: 1, role: 'assistant', body: 'Started work.' }];
       if (phase === 'failed') messages.push(failure);
+      if (phase === 'processing') messages.push({ turn: 5, role: 'pending', body: '' });
       const before = Number(new URL(url, location.origin).searchParams.get('before'));
       if (phase === 'done' && failure.turn < before)
         messages.push({ turn: 5, role: 'assistant', body: 'Visits fell.' });

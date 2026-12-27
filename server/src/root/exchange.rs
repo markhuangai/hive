@@ -184,9 +184,12 @@ pub(super) async fn request(
             op.id.clone(),
         )
     };
-    let result = timeout_at(deadline, read)
-        .await
-        .unwrap_or(Err(Error("provider-timeout")));
+    let result = timeout_at(deadline, read).await.unwrap_or_else(|_| {
+        // The turn deadline can cancel Capture::read before its own timeout.
+        // Mask any partial credential at the end of the interrupted body.
+        capture.incomplete = true;
+        Err(Error("provider-timeout"))
+    });
     let duration = op.started.elapsed().as_millis() as i64;
     let reason = result.as_ref().err().map(|e| e.0);
     if let Some(code) = reason {

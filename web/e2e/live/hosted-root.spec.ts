@@ -19,6 +19,11 @@ async function withRoot(
     east: string;
     seen: string[];
   }) => Promise<void>,
+  options: {
+    finalReply?: Promise<void>;
+    clarification?: { hold: Promise<void>; failFirst: boolean };
+    stalledRejection?: { apiKey: string };
+  } = {},
 ) {
   const home = await mkdtempDisposable(join(tmpdir(), 'hive-root-e2e-'));
   const config = join(home.path, 'config.yaml');
@@ -34,6 +39,36 @@ async function withRoot(
     });
     req.on('end', () => {
       seen.push(content);
+      if (options.clarification && content.includes('event Clarification')) {
+        if (
+          options.clarification.failFirst &&
+          seen.filter((body) => body.includes('event Clarification')).length === 1
+        ) {
+          res.end(JSON.stringify({ status: 'incomplete' }));
+          return;
+        }
+        void options.clarification.hold.then(() =>
+          res.end(
+            JSON.stringify({
+              status: 'completed',
+              output: [
+                {
+                  role: 'assistant',
+                  type: 'message',
+                  content: [{ type: 'output_text', text: 'Which quarter should Sales use?' }],
+                },
+              ],
+            }),
+          ),
+        );
+        return;
+      }
+      if (options.stalledRejection) {
+        // The turn deadline interrupts a rejection before the full key arrives.
+        res.writeHead(401);
+        res.write('Invalid key ' + options.stalledRejection.apiKey.slice(0, 18));
+        return;
+      }
       const call = (name: string, args: Record<string, unknown>) => [
         { type: 'function_call', name, arguments: JSON.stringify(args), call_id: name },
       ];
@@ -88,9 +123,15 @@ async function withRoot(
       }
       const output = responseItems();
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ status: 'completed', output }));
+      const finish = () => {
+        res.end(JSON.stringify({ status: 'completed', output }));
+      };
+      if (options.finalReply && content.includes('function_call_output'))
+        void options.finalReply.then(finish);
+      else finish();
     });
   });
+  let primary: Error | undefined;
   try {
     await new Promise<void>((resolve) => provider.listen(0, '127.0.0.1', resolve));
     const socket = provider.address();
@@ -104,14 +145,14 @@ async function withRoot(
             name: 'Fixture',
             protocol: 'responses',
             base_url: 'http://127.0.0.1:' + String(socket.port) + '/v1',
-            api_key: randomUUID(),
+            api_key: options.stalledRejection?.apiKey ?? randomUUID(),
             allowed_models: ['fixture'],
           },
         ],
       }),
       { mode: 0o600 },
     );
-    await live.start();
+    await live.start({}, { debug: !!options.stalledRejection });
     const teams = await companyWithTeams(page, live, secret);
     await page.reload();
     const chat = page.getByLabel('Message Root', { exact: true });
@@ -127,7 +168,7 @@ async function withRoot(
         agentId: teams.ids.Rowan,
         connectionId: catalog.configured[0]?.id,
         model: 'fixture',
-        seconds: 60,
+        seconds: options.stalledRejection ? 1 : 60,
         maxTurns: 5,
         enabled: true,
         operationId: randomUUID(),
@@ -136,11 +177,22 @@ async function withRoot(
     });
     expect(save.ok()).toBe(true);
     await exercise({ live, teams, chat, secret, east, seen });
-  } finally {
-    provider.close();
-    await live.stop();
-    await home.remove();
+  } catch (error) {
+    primary = error instanceof Error ? error : new Error('Root fixture failed', { cause: error });
   }
+  const failures: unknown[] = [];
+  for (const cleanup of [() => provider.close(), () => live.stop(), () => home.remove()]) {
+    try {
+      await cleanup();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (primary) {
+    for (const failure of failures) console.error('Root fixture cleanup failed:', failure);
+    throw primary;
+  }
+  if (failures.length) throw new AggregateError(failures, 'Root fixture cleanup failed');
 }
 
 test('one Root chat keeps context, proposes tasks inline and remembers confirmation across restart', async ({
@@ -338,6 +390,349 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
   });
 });
 
+test('a timed-out Root rejection masks the partial key in private diagnostics', async ({
+  page,
+}) => {
+  const apiKey = randomUUID();
+  await withRoot(
+    page,
+    async ({ chat, live }) => {
+      await chat.fill('Check the provider.');
+      await chat.press('Enter');
+      const failure = page.getByRole('alert').filter({ hasText: 'provider-timeout' });
+      await expect(failure).toContainText('HTTP 401');
+      live.assertRawLogsExclude([apiKey.slice(0, 18)]);
+      const events = (await live.logs())
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as unknown);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: 'root.provider',
+          status: 401,
+          reason: 'provider-timeout',
+          truncated: true,
+        }),
+      );
+    },
+    { stalledRejection: { apiKey } },
+  );
+});
+
+test('a late Root reply preserves the approval choice and schedule draft', async ({ page }) => {
+  let release!: () => void;
+  const finalReply = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await withRoot(
+    page,
+    async ({ chat }) => {
+      const card = page.getByRole('region', { name: 'Traffic report' });
+      const approval = card.getByRole('button', { name: 'Approval request' });
+      const editor = page.getByRole('dialog', { name: 'Edit schedule' });
+      const title = editor.getByLabel('Name', { exact: true });
+      try {
+        await chat.fill('Every Monday, check traffic. Use 09:00.');
+        await chat.press('Enter');
+        await approval.click();
+        await card.getByRole('button', { name: 'Edit' }).click();
+        await title.fill('Weekly traffic');
+      } finally {
+        release();
+      }
+      await expect(page.getByText('Please confirm this task.')).toBeVisible();
+      await expect.soft(title).toHaveValue('Weekly traffic');
+      await editor.getByRole('button', { name: 'Cancel' }).click();
+      await expect(approval).toHaveAttribute('aria-pressed', 'true');
+      await card.getByRole('button', { name: 'Confirm schedule' }).click();
+      await expect(card).toContainText('Active');
+      await expect(card).toContainText('Approval request');
+    },
+    { finalReply },
+  );
+});
+
+function fillHistory(live: LiveService, overlaps = false) {
+  const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'), { timeout: 5000 });
+  try {
+    db.exec(`WITH RECURSIVE turns(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM turns WHERE n<64)
+      INSERT INTO root_turns(kind,body,zone,created,reply,finished)
+      SELECT 'chat','Question '||n,'UTC',unixepoch(),'Answer '||n,1 FROM turns`);
+    if (overlaps) {
+      db.exec(`UPDATE root_runs SET due=due-100 WHERE outcome='approval';
+        WITH RECURSIVE times(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM times WHERE n<64)
+        INSERT INTO root_runs(schedule,due,outcome,reason)
+        SELECT schedule,due+n,'skipped','Overlap' FROM root_runs,times WHERE outcome='approval'`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+for (const failFirst of [false, true]) {
+  test(
+    failFirst
+      ? 'an older nonblocking clarification still delivers its question after a slow retry'
+      : 'a delayed first question appears in loaded history after 64 newer requests',
+    async ({ page }) => {
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await withRoot(
+        page,
+        async ({ chat, teams, live, seen }) => {
+          try {
+            await chat.fill('Ask Sales for a forecast.');
+            await chat.press('Enter');
+            await expect(page.getByRole('link', { name: 'SAL-1' })).toBeVisible();
+            const claim = await teams.act('Avery', 'claim', 'SAL-1');
+            const request = await teams.act('Avery', 'clarify', 'SAL-1', {
+              expectedAttemptId: claim.executionAttemptId,
+              question: 'Which quarter?',
+              routeKind: 'brief',
+              blocking: !failFirst,
+            });
+            expect(request.ticket).toMatchObject({
+              state: { status: failFirst ? 'in-progress' : 'waiting' },
+            });
+            const retry = page.getByRole('button', { name: 'Retry clarification for SAL-1' });
+            if (failFirst) {
+              await expect(retry).toBeVisible();
+              fillHistory(live);
+            } else {
+              await expect
+                .poll(() => seen.some((body) => body.includes('event Clarification')))
+                .toBe(true);
+              const { installationId } = z
+                .object({ installationId: z.string() })
+                .parse(await (await page.request.get(live.url + '/api/root')).json());
+              for (let i = 1; i <= 64; i++)
+                await teams.post('root', {
+                  installationId,
+                  kind: 'message',
+                  zone: 'UTC',
+                  body: 'Question ' + String(i),
+                });
+            }
+            await expect(page.getByText('Question 64', { exact: true })).toBeVisible();
+            await page.getByRole('button', { name: 'Load earlier messages' }).click();
+            await expect(
+              page.getByText('Ask Sales for a forecast.', { exact: true }),
+            ).toBeVisible();
+            if (failFirst) {
+              await retry.click();
+              await expect(retry).toHaveCount(0);
+              await expect(page.getByText('Working…', { exact: true })).toBeVisible();
+            }
+            // Let the live page refresh while the older turn still has no answer.
+            for (let i = 0; i < 2; i++)
+              await page.waitForResponse((response) => response.url() === live.url + '/api/root');
+          } finally {
+            release();
+          }
+          await expect(page.getByText('Which quarter should Sales use?')).toBeVisible();
+          await expect(page.getByText('Question 64', { exact: true })).toBeVisible();
+        },
+        { clarification: { hold, failFirst } },
+      );
+    },
+  );
+}
+
+for (const changes of [true, false]) {
+  test(
+    changes
+      ? 'an older approval preserves unsent feedback when its original message loads'
+      : 'an approval older than both live pages keeps its completed ticket and run',
+    async ({ page }) => {
+      await withRoot(page, async ({ chat, teams, live }) => {
+        await chat.fill('Every Monday, check traffic. Use 09:00.');
+        await chat.press('Enter');
+        const card = page.getByRole('region', { name: 'Traffic report' });
+        await card.getByRole('button', { name: 'Approval request' }).click();
+        await card.getByRole('button', { name: 'Confirm schedule' }).click();
+        await expect(card).toContainText('Active');
+        const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'), { timeout: 5000 });
+        try {
+          db.exec("UPDATE root_schedules SET due=unixepoch() WHERE state='active'");
+        } finally {
+          db.close();
+        }
+        const ticket = page.getByRole('link', { name: 'FIN-1', exact: true });
+        await expect(ticket).toBeVisible();
+        const claim = await teams.act('Maya', 'claim', 'FIN-1');
+        await teams.act('Maya', 'submit', 'FIN-1', {
+          expectedAttemptId: claim.executionAttemptId,
+          result: 'Visits down 12%',
+          evidence: [{ kind: 'note', body: 'Analytics verified' }],
+        });
+        const delivery = page.getByText('FIN-1 needs your approval. Visits fell by 12%.');
+        await expect(delivery).toBeVisible();
+        fillHistory(live, true);
+        await expect(page.getByText('Answer 64', { exact: true })).toBeVisible();
+        await expect(delivery).toHaveCount(0);
+        const start = page.getByRole('button', { name: 'Start review' });
+        const feedback = page.getByLabel('Alignment feedback');
+        const guidance = 'Separate paid visits from organic visits.';
+        if (changes) {
+          await start.click();
+          await feedback.fill(guidance);
+        }
+        await page.getByRole('button', { name: 'Load earlier messages' }).click();
+        await expect(delivery).toBeVisible();
+        if (changes) {
+          await expect(feedback).toHaveValue(guidance);
+          await page.getByRole('button', { name: 'Request changes' }).click();
+          await expect(feedback).toHaveCount(0);
+          await expect
+            .poll(
+              async () =>
+                (await page.request.get(live.url + '/api/root')).json() as Promise<unknown>,
+            )
+            .toMatchObject({
+              tickets: [{ key: 'FIN-1', status: 'todo', reason: guidance }],
+            });
+          return;
+        }
+        await card.getByText('Run history (65)').click();
+        await card.getByRole('button', { name: 'Load earlier runs' }).click();
+        await expect(card).toContainText('approval');
+        await start.click();
+        await page.getByRole('button', { name: 'Approve', exact: true }).click();
+        await expect(card).toContainText('approved');
+        const reply = page.getByRole('article').filter({ has: delivery });
+        await expect(reply.getByText('Done', { exact: true })).toBeVisible();
+        await expect(reply.getByRole('link', { name: 'FIN-1' })).toBeVisible();
+      });
+    },
+  );
+}
+
+test('moving a task across the chat history boundary keeps its draft and approval choice', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ chat, live }) => {
+    await chat.fill('Every Monday, check traffic. Use 09:00.');
+    await chat.press('Enter');
+    const reply = page.getByText('Please confirm this task.');
+    await expect(reply).toBeVisible();
+    const card = page.getByRole('region', { name: 'Traffic report' });
+    const approval = card.getByRole('button', { name: 'Approval request' });
+    await approval.click();
+    await card.getByRole('button', { name: 'Edit' }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit schedule' });
+    const title = editor.getByLabel('Name', { exact: true });
+    await title.fill('Weekly traffic');
+
+    // Fill the live page while the owner edits the first turn's proposal.
+    fillHistory(live);
+    await expect(page.getByText('Answer 64', { exact: true })).toHaveCount(1);
+    await expect(reply).toHaveCount(0);
+    await expect.soft(title).toHaveValue('Weekly traffic');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    await expect.soft(approval).toHaveAttribute('aria-pressed', 'true');
+
+    await approval.click();
+    await page.getByRole('button', { name: 'Load earlier messages' }).click();
+    await expect(reply).toBeVisible();
+    await expect.soft(approval).toHaveAttribute('aria-pressed', 'true');
+    await card.getByRole('button', { name: 'Confirm schedule' }).click();
+    await expect(card).toContainText('Active');
+    await expect(card).toContainText('Approval request');
+  });
+});
+
+test('a delayed confirmation locks delivery and Retry restores the original choice after reload', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ chat }) => {
+    await chat.fill('Every Monday, check traffic. Use 09:00.');
+    await chat.press('Enter');
+    const card = page.getByRole('region', { name: 'Traffic report' });
+    const approval = card.getByRole('button', { name: 'Approval request' });
+    const summary = card.getByRole('button', { name: 'Summary' });
+    await approval.click();
+    const attempts: unknown[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route('**/api/root', async (route) => {
+      if (route.request().method() === 'POST') {
+        attempts.push(route.request().postDataJSON());
+        if (attempts.length === 1) {
+          await held;
+          await route.abort();
+          return;
+        }
+      }
+      await route.continue();
+    });
+    try {
+      await card.getByRole('button', { name: 'Confirm schedule' }).click();
+      await expect.soft(summary).toBeDisabled({ timeout: 1000 });
+    } finally {
+      release();
+    }
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible();
+    await expect.soft(summary).toBeDisabled({ timeout: 1000 });
+    await page.reload();
+    await expect(card).toContainText('Preview');
+    await expect.soft(approval).toHaveAttribute('aria-pressed', 'true');
+    await expect.soft(summary).toBeDisabled({ timeout: 1000 });
+    await retry.click();
+    await expect(card).toContainText('Active');
+    await expect(card).toContainText('Approval request');
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+  });
+});
+
+test('a lost Root receipt warns when Retry only survives in this tab', async ({ page }) => {
+  await withRoot(page, async ({ chat }) => {
+    await page.evaluate(() => {
+      const save: unknown = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem')?.value;
+      if (typeof save !== 'function') throw new Error('Storage.setItem is unavailable');
+      Storage.prototype.setItem = function (this: Storage, key, value) {
+        if (this === sessionStorage && key.startsWith('hive.pending-root:'))
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        Reflect.apply(save, this, [key, value]);
+      };
+    });
+    const operations: string[] = [];
+    await page.route('**/api/root', async (route) => {
+      if (route.request().method() === 'POST') {
+        operations.push(
+          z.object({ operationId: z.uuid() }).parse(route.request().postDataJSON()).operationId,
+        );
+        if (operations.length === 1) {
+          expect((await route.fetch()).ok()).toBe(true);
+          await route.abort();
+          return;
+        }
+      }
+      await route.continue();
+    });
+    await chat.fill('Check traffic regularly.');
+    await chat.press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    const warning = page.getByText(/Keep this tab open/);
+    await expect(retry).toBeVisible();
+    await expect(warning).toBeVisible();
+    await page.getByRole('link', { name: 'Teams', exact: true }).click();
+    await page.getByRole('link', { name: 'Schedules' }).click();
+    await expect(warning).toBeVisible();
+    await retry.click();
+    await expect(retry).toHaveCount(0);
+    await expect(warning).toHaveCount(0);
+    expect(operations).toEqual([operations[0], operations[0]]);
+    await page.getByRole('link', { name: 'Root chat' }).click();
+    await expect(page.getByText('Check traffic regularly.', { exact: true })).toHaveCount(1);
+  });
+});
+
 test('an older Root tab keeps the right Finance manager and opens the new team ticket', async ({
   page,
 }) => {
@@ -371,8 +766,18 @@ test('an older Root tab keeps the right Finance manager and opens the new team t
     await expect(expenses).toContainText('10:00 AM');
     await otherChat.fill('Ask FNE for a receipt now.');
     await otherChat.press('Enter');
+    // Retry a failed read, then let a ticket poll arrive while the retry is still pending.
+    let reads = 0;
+    await page.route('**/api/organization', async (route) => {
+      if (++reads === 1) return route.abort();
+      const response = await route.fetch();
+      await new Promise((resolve) => setTimeout(resolve, 4900));
+      await route.fulfill({ response });
+    });
     await page.getByRole('link', { name: 'FNE-1', exact: true }).click();
-    await expect(page.getByTestId('ticket-board')).toHaveText('Eli’s board');
+    await expect(page.getByTestId('ticket-board')).toHaveText('Eli’s board', { timeout: 12000 });
+    expect(reads).toBe(2);
+    await page.unroute('**/api/organization');
     await secondTab.close();
     await page.getByRole('link', { name: 'Root chat' }).click();
     await page.reload();

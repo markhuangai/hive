@@ -1,4 +1,14 @@
-import { lazy, Suspense, useEffect, useMemo, useReducer, useState, type RefObject } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { ProviderSettings } from '../features/organization/ProviderSettings';
@@ -59,7 +69,12 @@ export function LiveWorkspace({
   const delivery = useTicketDelivery(ownerId, company?.id);
   const { setFocus } = delivery;
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
-  const [organizationRequest, refreshOrganization] = useReducer((n: number) => n + 1, 0);
+  const [organizationRequest, requestOrganization] = useReducer((n: number) => n + 1, 0);
+  const readingOrganization = useRef(false);
+  const refreshOrganization = useCallback(() => {
+    // A ticket poll can finish before the directory read it requested.
+    if (!readingOrganization.current) requestOrganization();
+  }, []);
   const [fields, setFields] = useState<SetupField[]>([]);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -119,6 +134,7 @@ export function LiveWorkspace({
   useEffect(() => {
     if (!company) return;
     let current = true;
+    readingOrganization.current = true;
     void readOrganization()
       .then((value) => {
         if (current && value)
@@ -132,9 +148,13 @@ export function LiveWorkspace({
       })
       .catch(() => {
         if (current) setError('Hive could not load the company. Reconnect and try again.');
+      })
+      .finally(() => {
+        if (current) readingOrganization.current = false;
       });
     return () => {
       current = false;
+      readingOrganization.current = false;
     };
   }, [company, organizationRequest]);
 

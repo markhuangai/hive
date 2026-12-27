@@ -81,6 +81,24 @@ fn schedule_change_tool() -> Tool {
     )
 }
 
+// The owner's editor accepts details and delivery. A model may only
+// pause or resume the exact saved schedule.
+pub(super) fn schedule_edit(args: Value) -> Result<scheduling::Edit> {
+    let schema = Value::Object((*schedule_change_tool().input_schema).clone());
+    if !jsonschema::is_valid(&schema, &args) {
+        return Err(Error("schedule-editor-required"));
+    }
+    let edit: scheduling::Edit =
+        serde_json::from_value(args).map_err(|_| Error("invalid-input"))?;
+    if !matches!(
+        edit.action,
+        scheduling::Change::Pause | scheduling::Change::Resume
+    ) {
+        return Err(Error("owner-required"));
+    }
+    Ok(edit)
+}
+
 fn chat_tools() -> Vec<Tool> {
     let mut schedule = rmcp::schemars::schema_for!(calendar::Details).to_value();
     if let Some(properties) = schedule["properties"].as_object_mut() {
@@ -355,21 +373,7 @@ impl Hive {
                 scheduling::create(&mut tx, turn, args).await?
             }
             "schedule_change" if turn.kind == Kind::Chat => {
-                // The owner's editor accepts details and delivery. A model
-                // may only pause or resume the exact saved schedule.
-                let schema = Value::Object((*schedule_change_tool().input_schema).clone());
-                if !jsonschema::is_valid(&schema, &args) {
-                    return Err(Error("schedule-editor-required"));
-                }
-                let edit: scheduling::Edit =
-                    serde_json::from_value(args).map_err(|_| Error("invalid-input"))?;
-                if !matches!(
-                    edit.action,
-                    scheduling::Change::Pause | scheduling::Change::Resume
-                ) {
-                    return Err(Error("owner-required"));
-                }
-                scheduling::change(&mut tx, edit).await?
+                scheduling::change(&mut tx, schedule_edit(args)?).await?
             }
             "schedule_list" if turn.kind == Kind::Chat => {
                 let automatic: bool = sqlx::query_scalar("SELECT automatic FROM root_preferences")

@@ -84,7 +84,9 @@ Open **Root chat**. Ask “Have Finance review overdue invoices.” A follow-up 
 2. In **Schedules**, edit the task, pause or resume it, or open **Run history**. When changing the instructions, include a complete sentence for any quiet-close condition you want to keep. Removing that permission restores normal delivery on future runs. Hive supports one-time tasks, minute and hour intervals, daily, weekly, alternate weeks, and monthly by date or weekday position, including last Friday. Use **Start date** to choose which week begins an alternate-week schedule. Business-day and holiday rules are outside this version.
 3. Root reviews each completed ticket. Open the ticket for the handoffs and evidence. If you requested approval, use **Start review**, then **Approve** or **Request changes** in chat. Quiet results leave a reason in run history. Inspect failed runs there too. If recovery returns a task to preview, you can still read its history before and after cancelling the preview.
 
-If you lose the connection while sending a request, use **Retry** in the same browser tab. Hive uses the original operation ID, including after a reload when session storage is available.
+If you edit or pause a task while a run is queued, Hive skips that run and records why in **Run history**. The next scheduled run uses the saved changes. Tickets Root has already created keep their original instructions, team and delivery choice. You can pause a one-time task until Root creates its ticket. If the time has passed, choose a future time before resuming.
+
+If you lose the connection while sending a request, use **Retry** in the same browser tab. Hive uses the original operation ID, including after a reload when session storage is available. If Hive warns that recovery storage is unavailable, keep the tab open and retry before reloading.
 
 The server must be running when work is due. Missed and overlapping occurrences are skipped, including while an earlier ticket awaits approval. A skipped month has no run on a missing date such as February 31. A clock change skips nonexistent local times and runs a repeated local time once. The browser can stay closed.
 

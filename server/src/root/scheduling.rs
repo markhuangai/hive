@@ -119,17 +119,17 @@ pub(super) async fn change(db: &mut SqliteConnection, edit: Edit) -> Result<Valu
             .ok_or(Error("stale-revision"))?;
     let now = db::now();
     let (mut details, _) = parse_schedule(&raw, team.as_deref(), now)?;
-    let updated = match (edit.action, state.as_str()) {
+    let updated = match (&edit.action, state.as_str()) {
         (Change::Confirm, "pending") => {
             if let Some(delivery) = edit.delivery {
                 details.delivery = delivery
             }
             "active"
         }
-        (Change::Pause, "active") => "paused",
+        (Change::Pause, "active" | "queued") => "paused",
         (Change::Resume, "paused") => "active",
         (Change::Cancel, "pending") => "cancelled",
-        (Change::Edit, "pending" | "active" | "paused") => {
+        (Change::Edit, "pending" | "active" | "queued" | "paused") => {
             let mut changes = edit.details.ok_or(Error("invalid-input"))?;
             // Preview and save use the same immutable occurrence anchor.
             changes.anchor = details.anchor;
@@ -143,18 +143,19 @@ pub(super) async fn change(db: &mut SqliteConnection, edit: Edit) -> Result<Valu
                 resolve_target(db, &mut changes).await?;
             }
             details = changes;
-            state.as_str()
+            if state == "queued" {
+                "active"
+            } else {
+                state.as_str()
+            }
         }
         _ => return Err(Error("stale-revision")),
     };
-    let next = if updated == "cancelled" {
+    let next = if matches!(edit.action, Change::Cancel | Change::Pause) {
         None
     } else {
         Some(details.next(now)?.ok_or(Error("past-occurrence"))?)
     };
-    if updated == "paused" {
-        skip_queued(db, Some(&id), "Schedule paused").await?;
-    }
     let due = next.filter(|_| updated == "active");
     sqlx::query(
         "UPDATE root_schedules SET state=?1,details=?2,team_id=?3,version=version+1,due=?4,
@@ -166,8 +167,15 @@ pub(super) async fn change(db: &mut SqliteConnection, edit: Edit) -> Result<Valu
     .bind(&details.manager_id)
     .bind(due)
     .bind(&id)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    // Save the new state before retiring the old dispatch. A provider
+    // response arriving after this transaction cannot authorize that turn.
+    match edit.action {
+        Change::Pause => skip_queued(db, Some(&id), "Schedule paused").await?,
+        Change::Edit => skip_queued(db, Some(&id), "Schedule edited").await?,
+        _ => {}
+    }
     Ok(json!({"id":id,"state":updated,"due":due}))
 }
 
@@ -199,12 +207,11 @@ async fn skip_queued(
 // The timer only records work. It never waits on the provider and never
 // inserts a user message. Its transaction advances the clock exactly once.
 pub(super) async fn tick(pool: &SqlitePool, startup: bool) -> Result<()> {
-    let now = db::now();
     if !startup
         && !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM root_schedules WHERE state='active' AND due<=?)",
         )
-        .bind(now)
+        .bind(db::now())
         .fetch_one(pool)
         .await?
     {
@@ -222,10 +229,13 @@ pub(super) async fn tick(pool: &SqlitePool, startup: bool) -> Result<()> {
              EXISTS(SELECT 1 FROM root_runs r WHERE r.schedule=s.id AND r.due=s.due)
          FROM root_schedules s WHERE state='active' AND due<=? ORDER BY due,id",
     )
-    .bind(now)
+    .bind(db::now())
     .fetch_all(&mut *tx)
     .await?;
     for (id, due, raw, team, owner_edited, recorded) in rows {
+        // Waiting for the writer or processing earlier rows may consume
+        // the grace period. Admit each occurrence using the current clock.
+        let now = db::now();
         let Ok((details, next)) = parse_schedule(&raw, team.as_deref(), now) else {
             if !recorded {
                 sqlx::query("INSERT INTO root_runs(schedule,due,outcome,reason) VALUES(?,?,'failed','Invalid schedule. Check the saved task and timing.')")
@@ -239,20 +249,6 @@ pub(super) async fn tick(pool: &SqlitePool, startup: bool) -> Result<()> {
             .await?;
             continue;
         };
-        // Advancing a recurring clock does not change the editable version.
-        sqlx::query(
-            "UPDATE root_schedules SET due=?1,state=?2,version=version+(?1 IS NULL) WHERE id=?3",
-        )
-        .bind(next)
-        .bind(if next.is_some() { "active" } else { "finished" })
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-        // After a wall-clock correction an edit or resume can select
-        // a time already in history. Advance without queuing another turn.
-        if recorded {
-            continue;
-        }
         let busy: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM root_runs WHERE schedule=?
              AND outcome IN ('queued','working','approval'))",
@@ -267,6 +263,26 @@ pub(super) async fn tick(pool: &SqlitePool, startup: bool) -> Result<()> {
         } else {
             None
         };
+        // Advancing a clock or queuing a one-time task must not invalidate
+        // a Pause or Edit that the owner has already sent.
+        let state = match next {
+            Some(_) => "active",
+            None if !recorded && reason.is_none() => "queued",
+            None => "finished",
+        };
+        sqlx::query(
+            "UPDATE root_schedules SET due=?1,state=?2,version=version+(?2='finished') WHERE id=?3",
+        )
+        .bind(next)
+        .bind(state)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        // A closing run may have recorded this overlap already. A clock
+        // correction can also put a time from history back on the schedule.
+        if recorded {
+            continue;
+        }
         let turn = if reason.is_none() {
             let brief = json!({"ownerEdited":owner_edited,"instructions":details.instructions,"title":details.title,"team":details.team,"managerId":team,"delivery":details.delivery,"quietWhen":details.quiet_when});
             Some(sqlx::query_scalar::<_,i64>(

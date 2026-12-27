@@ -35,7 +35,7 @@ const schedule = z.object({
   turn: z.int(),
   version: z.int(),
   details: ScheduleDetailsSchema,
-  state: z.enum(['pending', 'active', 'paused', 'finished', 'cancelled']),
+  state: z.enum(['pending', 'active', 'queued', 'paused', 'finished', 'cancelled']),
   due: z.int().nullable(),
   runCount: z.int().nonnegative().optional(),
 });
@@ -58,6 +58,7 @@ const message = z.object({ turn: z.int(), body: z.string() });
 const snapshot = z.object({
   installationId,
   hasEarlier: z.boolean().default(false),
+  pendingActions: z.array(z.int()).default([]),
   messages: z.array(
     z.discriminatedUnion('role', [
       message.extend({ role: z.enum(['user', 'assistant', 'pending']) }),
@@ -123,6 +124,7 @@ async function fetchDates(details: ScheduleDetails) {
 const labels = {
   pending: 'Preview',
   active: 'Active',
+  queued: 'Queued',
   paused: 'Paused',
   finished: 'Completed',
   cancelled: 'Cancelled',
@@ -143,8 +145,7 @@ function uniqueBy<T>(values: T[], key: (value: T) => string | number) {
   return Array.from(new Map(values.map((value) => [key(value), value])).values());
 }
 
-// Refresh only unsettled turns outside the live page. A retried review can
-// disappear briefly while running, then return a summary or close quietly.
+// Refresh only unsettled turns outside the live page.
 type Conversation = Snapshot & { watch?: number[]; closing?: number[] };
 function combine(earlier: Conversation, latest: Conversation): Conversation {
   if (earlier.installationId !== latest.installationId) return latest;
@@ -152,28 +153,26 @@ function combine(earlier: Conversation, latest: Conversation): Conversation {
   if (first === undefined) return latest;
   const previous = earlier.messages.filter((m) => m.turn < first);
   const watch = new Set(latest.watch);
+  // A question or review need not have a visible message yet.
+  const pending = earlier.pendingActions.filter((turn) => turn < first);
+  for (const turn of pending) watch.add(turn);
   for (const m of previous) {
     if (m.role === 'pending' || m.role === 'error') watch.add(m.turn);
   }
-  // A quiet completion has no new reply. Fetch its original card once it
-  // leaves the open list, retrying until that history page arrives.
+  // A quiet completion or owner approval has no new reply. Fetch the
+  // visible card again when the ticket leaves the open list.
   const present = new Set(previous.map((m) => m.turn));
   const current = new Set(latest.tickets.map((t) => t.key));
   const closing = new Set([...(earlier.closing ?? []), ...(latest.closing ?? [])]);
   for (const t of earlier.tickets) {
-    if (!t.schedule && t.status !== 'done' && present.has(t.turn) && !current.has(t.key))
-      closing.add(t.turn);
-  }
-  // A retry hides the old review error while Root works. Keep its turn
-  // until history loads successfully, even if the ticket has since closed.
-  if (earlier.tickets.some((t) => t.status === 'in-review' || t.status === 'waiting')) {
-    for (const turn of earlier.watch ?? []) {
-      if (turn < first && !present.has(turn)) closing.add(turn);
-    }
+    if (t.status === 'done' || current.has(t.key)) continue;
+    if (t.deliveryTurn !== null && present.has(t.deliveryTurn)) closing.add(t.deliveryTurn);
+    else if (!t.schedule && present.has(t.turn)) closing.add(t.turn);
   }
   for (const turn of closing) watch.add(turn);
   return {
     ...latest,
+    pendingActions: [...pending, ...latest.pendingActions],
     watch: Array.from(watch),
     closing: Array.from(closing),
     hasEarlier: earlier.hasEarlier,
@@ -198,32 +197,53 @@ function readEarlier(before: number) {
   return request('/api/root?before=' + String(before), snapshot);
 }
 
+// A live poll can finish before a history read. Share the outstanding
+// request with the current view and allow the next poll to retry failures.
+function useHistoryRead<T>() {
+  const pending = useRef(new Map<string, Promise<T>>());
+  return useCallback((key: string, read: () => Promise<T>) => {
+    const requests = pending.current;
+    const existing = requests.get(key);
+    if (existing) return existing;
+    const result = read().finally(() => requests.delete(key));
+    requests.set(key, result);
+    return result;
+  }, []);
+}
+
 function useEarlierReplies(
+  installation: string | undefined,
   watch: number[] | undefined,
   setData: React.Dispatch<React.SetStateAction<Conversation | undefined>>,
 ) {
+  const read = useHistoryRead<Snapshot>();
   useEffect(() => {
-    if (!watch?.length) return;
+    if (!installation || !watch?.length) return;
     let current = true;
     // Each range of 64 consecutive IDs fits within one history page.
     const groups = groupBy(watch, (turn) => Math.floor(turn / 64));
     for (const turns of groups.values()) {
       const ids = new Set(turns);
-      void readEarlier(Math.max(...turns) + 1)
+      const before = Math.max(...turns) + 1;
+      void read(installation + ':' + String(before), () => readEarlier(before))
         .then((page) => {
           if (!current) return;
           setData((view) => {
             if (view?.watch !== watch || view.installationId !== page.installationId) return view;
             const messages = view.messages.filter((m) => !ids.has(m.turn));
             messages.push(...page.messages.filter((m) => ids.has(m.turn)));
+            // The read may have started before another ticket closed. Only
+            // retire a closing turn once we have the completed card.
+            const done = page.tickets.filter((t) => t.status === 'done');
+            const settled = new Set(done.flatMap((t) => [t.turn, t.deliveryTurn]));
             return {
               ...view,
-              closing: (view.closing ?? []).filter((turn) => !ids.has(turn)),
-              messages: messages.sort((a, b) => a.turn - b.turn),
-              tickets: uniqueBy(
-                [...page.tickets.filter((t) => t.status === 'done'), ...view.tickets],
-                (t) => t.key,
+              pendingActions: view.pendingActions.filter(
+                (turn) => !ids.has(turn) || page.pendingActions.includes(turn),
               ),
+              closing: (view.closing ?? []).filter((turn) => !settled.has(turn)),
+              messages: messages.sort((a, b) => a.turn - b.turn),
+              tickets: uniqueBy([...done, ...view.tickets], (t) => t.key),
             };
           });
         })
@@ -234,7 +254,7 @@ function useEarlierReplies(
     return () => {
       current = false;
     };
-  }, [watch, setData]);
+  }, [installation, watch, setData, read]);
 }
 
 function LoadEarlier({ label, load }: { label: string; load: () => Promise<void> }) {
@@ -299,10 +319,11 @@ function RunHistory({
   // case a new run started while the previous one closed off the live page.
   const pending = history.findLast((r) => ['queued', 'working', 'approval'].includes(r.outcome));
   const due = pending?.due;
+  const read = useHistoryRead<Snapshot['runs']>();
   useEffect(() => {
     if (due === undefined || runs.some((r) => r.due === due)) return;
     let current = true;
-    void readRuns(item.id, due + 1)
+    void read(item.id + ':' + String(due), () => readRuns(item.id, due + 1))
       .then((rows) => {
         const updated = rows.find((r) => r.due === due);
         if (current && updated) {
@@ -318,7 +339,7 @@ function RunHistory({
     return () => {
       current = false;
     };
-  }, [due, item.id, runs]);
+  }, [due, item.id, runs, read]);
   return (
     <details
       className="root-runs"
@@ -351,130 +372,86 @@ function RunHistory({
   );
 }
 
+function showEditor(dialog: HTMLDialogElement | null) {
+  dialog?.showModal();
+}
+
+function canEdit(item: Schedule) {
+  return item.state !== 'finished' && item.state !== 'cancelled';
+}
+
 function SchedulePanel({
   item,
   save,
   busy,
-  editing,
+  onDelivery,
   edit,
   teams,
   runs,
-  failure,
   navigate,
 }: {
   item: Schedule;
   save: Save;
   busy: boolean;
-  editing: Schedule | null;
-  edit: (schedule: Schedule | null) => void;
+  onDelivery: (value: Delivery) => void;
+  edit: () => void;
   teams: ScheduleTeam[];
   runs: Snapshot['runs'];
-  failure: React.ReactNode;
   navigate: Props['navigate'];
 }) {
-  const [choice, select] = useState<{ version: number; value: Delivery }>();
-  const delivery = choice?.version === item.version ? choice.value : item.details.delivery;
   const { id, state, version, details } = item;
   const target = { kind: 'schedule', id, version } as const;
   const pending = state === 'pending';
   const expired = pending && item.due === null;
   const unavailable = missingManager(details, teams);
-  const editable = state !== 'finished' && state !== 'cancelled';
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    if (editing) dialog.current?.showModal();
-  }, [editing]);
+  const editable = canEdit(item);
   return (
-    <>
-      <ScheduleCard
-        teams={teams}
-        details={{ ...details, delivery: pending ? delivery : details.delivery }}
-        status={labels[state]}
-        next={item.due ? time(item.due, details.zone) : undefined}
-        {...(pending
-          ? {
-              onDelivery: (value: Delivery) => {
-                select({ version, value });
-              },
-            }
-          : {})}
-      >
-        {expired && <p role="status">Edit the schedule to choose a future time.</p>}
-        {pending ? (
-          <button
-            className="primary"
-            disabled={busy || unavailable || expired}
-            onClick={() => void save({ ...target, action: 'confirm', delivery })}
-          >
-            Confirm schedule
-          </button>
-        ) : (
-          editable && (
-            <button
-              disabled={busy || (state === 'paused' && unavailable)}
-              onClick={() =>
-                void save({ ...target, action: state === 'paused' ? 'resume' : 'pause' })
-              }
-            >
-              {state === 'paused' ? 'Resume' : 'Pause'}
-            </button>
-          )
-        )}
-        {editable && (
-          <button
-            className="btn-quiet"
-            disabled={busy}
-            onClick={() => {
-              edit({ ...item, details: { ...details, delivery } });
-            }}
-          >
-            Edit
-          </button>
-        )}
-        {pending && (
-          <button
-            className="btn-quiet"
-            disabled={busy}
-            onClick={() => void save({ ...target, action: 'cancel' })}
-          >
-            Cancel
-          </button>
-        )}
-        {(!pending || (item.runCount ?? runs.length) > 0) && (
-          <RunHistory item={item} runs={runs} navigate={navigate} />
-        )}
-      </ScheduleCard>
-      {editable && editing && (
-        <dialog
-          className="root-editor"
-          ref={dialog}
-          aria-label="Edit schedule"
-          onCancel={() => {
-            edit(null);
-          }}
+    <ScheduleCard
+      teams={teams}
+      details={details}
+      status={labels[state]}
+      next={item.due ? time(item.due, details.zone) : undefined}
+      {...(pending ? { onDelivery, deliveryDisabled: busy } : {})}
+    >
+      {expired && <p role="status">Edit the schedule to choose a future time.</p>}
+      {pending ? (
+        <button
+          className="primary"
+          disabled={busy || unavailable || expired}
+          onClick={() => void save({ ...target, action: 'confirm', delivery: details.delivery })}
         >
-          <h2>Edit schedule</h2>
-          {failure}
-          <ScheduleEditor
-            initial={editing.details}
-            busy={busy}
-            teams={teams}
-            fetchDates={fetchDates}
-            onCancel={() => {
-              edit(null);
-            }}
-            onSave={(changes) =>
-              void save({
-                ...target,
-                version: editing.version,
-                action: 'edit',
-                details: changes,
-              })
+          Confirm schedule
+        </button>
+      ) : (
+        editable && (
+          <button
+            disabled={busy || (state === 'paused' && unavailable)}
+            onClick={() =>
+              void save({ ...target, action: state === 'paused' ? 'resume' : 'pause' })
             }
-          />
-        </dialog>
+          >
+            {state === 'paused' ? 'Resume' : 'Pause'}
+          </button>
+        )
       )}
-    </>
+      {editable && (
+        <button className="btn-quiet" disabled={busy} onClick={edit}>
+          Edit
+        </button>
+      )}
+      {pending && (
+        <button
+          className="btn-quiet"
+          disabled={busy}
+          onClick={() => void save({ ...target, action: 'cancel' })}
+        >
+          Cancel
+        </button>
+      )}
+      {(!pending || (item.runCount ?? runs.length) > 0) && (
+        <RunHistory item={item} runs={runs} navigate={navigate} />
+      )}
+    </ScheduleCard>
   );
 }
 
@@ -581,7 +558,7 @@ function reasoning(code: string) {
 export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const storageKey = rootCommandKey(ownerId, organization.companyId);
   const [data, setData] = useState<Conversation>();
-  useEarlierReplies(data?.watch, setData);
+  useEarlierReplies(data?.installationId, data?.watch, setData);
   function update(next: Snapshot) {
     setData((previous) => refreshConversation(previous, next));
   }
@@ -596,8 +573,12 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   }
   const [draft, setDraft] = useState('');
   const [failure, setFailure] = useState('');
-  const [unsettled, retry] = useState(() => pendingRoot(storageKey));
+  const [recovery, setRecovery] = useState(() => pendingRoot(storageKey));
   const [saving, setSaving] = useState<Action | null>(null);
+  const unsettled = saving ? null : recovery?.command;
+  // A proposal moves between its original reply and the top of chat as
+  // history pages change. Keep the owner's choices and editor above both.
+  const [choices, setChoices] = useState<Record<string, Delivery>>({});
   const [editing, edit] = useState<(Schedule & { installationId: string }) | null>(null);
   const [offline, setOffline] = useState(false);
   const requests = useRef({ reading: false, writing: false, generation: 0 });
@@ -641,7 +622,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
     state.generation++;
     setSaving(command);
     try {
-      rememberRoot(storageKey, pending);
+      setRecovery(rememberRoot(storageKey, pending));
       const next = await request('/api/root', snapshot, {
         ...command,
         operationId,
@@ -651,7 +632,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       update(next);
       setFailure('');
       setOffline(false);
-      retry(null);
+      setRecovery(null);
       // The original save and a retry of its receipt settle the same edit.
       if (command.kind === 'schedule' && command.action === 'edit') {
         edit((current) =>
@@ -662,8 +643,10 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       const code = error instanceof AccessFailure ? error.code : 'connection-failed';
       const expired = code === 'unauthenticated';
       const uncertain = expired || (error instanceof AccessFailure && error.unconfirmed);
-      if (!uncertain) clearPendingRoot(storageKey, operationId);
-      retry(uncertain ? pending : null);
+      if (!uncertain) {
+        clearPendingRoot(storageKey, operationId);
+        setRecovery(null);
+      }
       if (!uncertain && code !== 'operation-before-restore' && command.kind === 'message')
         setDraft((value) => value || command.body);
       setFailure(
@@ -690,8 +673,10 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         : data?.invalidSchedules.length
           ? 'A stored schedule is invalid. Check run history and restore a valid backup if needed.'
           : '');
-  const error = problem && (
+  const error = (problem || recovery?.temporary) && (
     <p role="alert" className="failure">
+      {recovery?.temporary &&
+        'Recovery storage unavailable. Keep this tab open until confirmed. Reloading will lose Retry. '}
       {problem}{' '}
       {unsettled && (
         <button disabled={Boolean(saving)} onClick={() => void send(unsettled)}>
@@ -734,24 +719,71 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       : teamName,
   }));
   const runs = groupBy(data.runs, (r) => r.schedule);
-  const panel = (s: Schedule) => (
-    <SchedulePanel
-      key={data.installationId + s.id}
-      item={s}
-      save={save}
-      busy={busy}
-      editing={
-        editing?.id === s.id && editing.installationId === data.installationId ? editing : null
-      }
-      edit={(item) => {
-        edit(item && { ...item, installationId: data.installationId });
-      }}
-      teams={teams}
-      runs={runs.get(s.id) ?? []}
-      failure={error}
-      navigate={navigate}
-    />
-  );
+  const command = recovery?.command;
+  const confirming =
+    command?.installationId === data.installationId &&
+    command.input.kind === 'schedule' &&
+    command.input.action === 'confirm'
+      ? command.input
+      : null;
+  const panel = (s: Schedule) => {
+    const key = data.installationId + ':' + s.id;
+    const revision = key + ':' + String(s.version);
+    const delivery =
+      confirming?.id === s.id && confirming.version === s.version
+        ? confirming.delivery
+        : choices[revision];
+    const item =
+      s.state === 'pending' && delivery ? { ...s, details: { ...s.details, delivery } } : s;
+    return (
+      <SchedulePanel
+        key={key}
+        item={item}
+        save={save}
+        busy={busy}
+        onDelivery={(value) => {
+          setChoices((current) => ({ ...current, [revision]: value }));
+        }}
+        edit={() => {
+          edit({ ...item, installationId: data.installationId });
+        }}
+        teams={teams}
+        runs={runs.get(s.id) ?? []}
+        navigate={navigate}
+      />
+    );
+  };
+  function closeEditor() {
+    edit(null);
+  }
+  const editor = editing?.installationId === data.installationId &&
+    data.schedules.some((s) => s.id === editing.id && canEdit(s)) && (
+      <dialog
+        className="root-editor"
+        ref={showEditor}
+        aria-label="Edit schedule"
+        onCancel={closeEditor}
+      >
+        <h2>Edit schedule</h2>
+        {error}
+        <ScheduleEditor
+          initial={editing.details}
+          busy={busy}
+          teams={teams}
+          fetchDates={fetchDates}
+          onCancel={closeEditor}
+          onSave={(details) =>
+            void save({
+              kind: 'schedule',
+              id: editing.id,
+              version: editing.version,
+              action: 'edit',
+              details,
+            })
+          }
+        />
+      </dialog>
+    );
   if (page === 'schedules')
     return (
       <div className="rc-column root-schedules">
@@ -761,6 +793,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
           <p>Ask Root in chat to schedule a task. Its timing and run history will appear here.</p>
         )}
         {data.schedules.map(panel)}
+        {editor}
       </div>
     );
   const schedulesByTurn = groupBy(data.schedules, (s) => s.turn);
@@ -768,8 +801,21 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const visible = new Set(data.messages.map((m) => m.turn));
   const ticketsByTurn = groupBy(
     data.tickets.filter((t) => !t.schedule || t.status !== 'done' || t.deliveryTurn !== null),
-    (t) => t.deliveryTurn ?? (t.schedule ? scheduleTurns.get(t.schedule) : t.turn),
+    (t) => t.deliveryTurn ?? (t.schedule ? scheduleTurns.get(t.schedule) : undefined) ?? t.turn,
   );
+  // Keep cards under the same keyed reply while the history window moves.
+  // Loading its text must not remount a review with unsent feedback.
+  const earlierCards = new Set<number>();
+  for (const s of data.schedules) {
+    if (s.state === 'pending' && !visible.has(s.turn)) earlierCards.add(s.turn);
+  }
+  for (const [turn, items] of ticketsByTurn) {
+    if (!visible.has(turn) && items.some((t) => t.status !== 'done')) earlierCards.add(turn);
+  }
+  const entries = [
+    ...Array.from(earlierCards, (turn) => ({ turn, role: 'cards' as const })),
+    ...data.messages,
+  ];
   const ticketPanel = (item: Ticket) => (
     <section className="rc-panel" key={item.key}>
       <div className="rc-panel-title">
@@ -829,14 +875,13 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         }}
       >
         {data.hasEarlier && <LoadEarlier label="Load earlier messages" load={loadEarlier} />}
-        {data.schedules.filter((s) => s.state === 'pending' && !visible.has(s.turn)).map(panel)}
-        {Array.from(ticketsByTurn, ([turn, items]) =>
-          turn !== undefined && visible.has(turn)
-            ? null
-            : items.filter((item) => item.status !== 'done').map(ticketPanel),
-        )}
-        {data.messages.map((message) => {
-          const key = String(message.turn) + message.role;
+        {entries.map((message) => {
+          // The task can be editable before Root finishes its reply.
+          const key =
+            data.installationId +
+            ':' +
+            String(message.turn) +
+            (message.role === 'user' ? '-user' : '-reply');
           if (message.role === 'user')
             return (
               <article className="rc-owner" key={key} aria-label="You">
@@ -845,7 +890,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
             );
           return (
             <RootReply key={key}>
-              {message.role === 'pending' ? (
+              {message.role === 'cards' ? null : message.role === 'pending' ? (
                 <p role="status">Working…</p>
               ) : message.role === 'error' ? (
                 <p role="alert">
@@ -871,12 +916,19 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
               ) : (
                 <p>{message.body}</p>
               )}
-              {schedulesByTurn.get(message.turn)?.map(panel)}
-              {ticketsByTurn.get(message.turn)?.map(ticketPanel)}
+              {schedulesByTurn
+                .get(message.turn)
+                ?.filter((s) => message.role !== 'cards' || s.state === 'pending')
+                .map(panel)}
+              {ticketsByTurn
+                .get(message.turn)
+                ?.filter((t) => message.role !== 'cards' || t.status !== 'done')
+                .map(ticketPanel)}
             </RootReply>
           );
         })}
       </RootChat>
+      {editor}
     </>
   );
 }

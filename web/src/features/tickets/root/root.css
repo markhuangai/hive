@@ -319,13 +319,19 @@ button.rc-send:hover:not(:disabled) {
   flex-direction: column;
   min-height: 0;
 }
+/* Scroll the wrapper so Chromium can reveal controls above the action bar. */
 .rc-task-fields {
-  border: 0;
   min-width: 0;
   overflow-y: auto;
   margin: -5px -5px 0;
   padding: 5px 5px 16px;
   scroll-padding-block: 10px;
+}
+.rc-task-fields fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .rc-task-form .rc-actions {
   flex: none;

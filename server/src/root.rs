@@ -136,7 +136,7 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
             }
             Command::Retry { turn, failure_id } => {
                 let updated = sqlx::query(
-                    "UPDATE root_turns SET error=NULL,failure_id=NULL,finished=0
+                    "UPDATE root_turns SET error=NULL,failure_id=NULL,finished=0,retried=1
                      WHERE id=? AND failure_id=? AND kind!='dispatch'",
                 )
                 .bind(turn)
@@ -225,9 +225,8 @@ async fn history(
             LEFT JOIN root_commissions c ON c.turn=u.id
             LEFT JOIN tickets t ON t.id=c.ticket_id
             LEFT JOIN root_schedules s ON s.turn=u.id
-            WHERE u.id<=?1 AND u.kind!='dispatch'
+            WHERE u.id<=?1 AND u.in_chat
               AND (?4 OR (u.error IS NULL AND (u.finished OR u.id=?1)))
-              AND (u.kind='chat' OR u.reply IS NOT NULL OR u.error IS NOT NULL)
               AND (instr(lower(u.body),lower(?2)) OR instr(lower(u.reply),lower(?2))
                    OR instr(lower(t.ticket_key),lower(?2)))
             ORDER BY u.id DESC LIMIT ?3
@@ -379,12 +378,21 @@ pub async fn snapshot(pool: &SqlitePool, before: Option<i64>) -> Result<Value> {
         .first()
         .and_then(|m| m["turn"].as_i64())
         .unwrap_or(0);
-    let has_earlier: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM root_turns WHERE id<? AND kind!='dispatch'
-            AND (kind='chat' OR reply IS NOT NULL OR error IS NOT NULL))",
+    let has_earlier: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM root_turns WHERE id<? AND in_chat)")
+            .bind(first)
+            .fetch_one(&mut *tx)
+            .await?;
+    // A first review or clarification can finish after newer chat turns
+    // have filled the live page. Let the owner refresh its original place
+    // without publishing a message for work that may settle quietly.
+    let pending_actions = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM root_turns WHERE id BETWEEN ? AND ?
+         AND NOT finished AND kind!='dispatch' AND NOT in_chat",
     )
     .bind(first)
-    .fetch_one(&mut *tx)
+    .bind(through)
+    .fetch_all(&mut *tx)
     .await?;
     let (schedules, invalid) = schedules(&mut tx).await?;
     // Read recipients in the same snapshot as the schedules. Another tab
@@ -432,7 +440,8 @@ pub async fn snapshot(pool: &SqlitePool, before: Option<i64>) -> Result<Value> {
     tx.commit().await?;
     Ok(
         json!({"installationId":installation,"hasEarlier":has_earlier,"invalidSchedules":invalid,"runs":runs,
-            "messages":messages,"automatic":automatic,"schedules":schedules,"scheduleTeams":schedule_teams,"tickets":tickets}),
+            "messages":messages,"pendingActions":pending_actions,"automatic":automatic,
+            "schedules":schedules,"scheduleTeams":schedule_teams,"tickets":tickets}),
     )
 }
 
@@ -549,6 +558,10 @@ async fn action_context(db: &mut SqliteConnection, subject: &str) -> Result<Stri
           'answers',(SELECT json_group_array(json_object('question',p.question,'answer',p.resolution->>'$.decision')
                         ORDER BY p.updated_ms,p.id)
                      FROM clarifications p WHERE p.ticket_id=t.id AND p.resolution IS NOT NULL),
+          'approvedAnswers',(SELECT json_group_array(json_object('questionTicketKey',p.question_key,
+                        'question',p.prompt,'answer',d.detail->>'$.answer')
+                        ORDER BY d.detail->>'$.deliveredAt',p.tie_order)
+                     FROM assistance p JOIN deliveries d ON d.request_id=p.id WHERE p.origin=t.id),
           'question',q.question,'clarificationId',q.id)
         FROM hosted_root_actions a
         JOIN root_commissions c ON c.ticket_id=a.ticket_id JOIN tickets t ON t.id=a.ticket_id

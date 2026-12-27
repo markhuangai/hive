@@ -24,10 +24,12 @@ export function rootCommandKey(owner: string, company: string) {
 }
 export function pendingRoot(key: string) {
   const pending = memory.get(key);
-  if (pending) return pending;
+  if (pending) return { command: pending, temporary: true };
   try {
     const raw = sessionStorage.getItem(key);
-    return raw === null ? null : command.parse(JSON.parse(raw) as unknown);
+    return raw === null
+      ? null
+      : { command: command.parse(JSON.parse(raw) as unknown), temporary: false };
   } catch {
     return null;
   }
@@ -36,12 +38,14 @@ export function rememberRoot(key: string, value: RootCommand) {
   try {
     sessionStorage.setItem(key, JSON.stringify(value));
     memory.delete(key);
+    return { command: value, temporary: false };
   } catch {
     memory.set(key, value);
+    return { command: value, temporary: true };
   }
 }
 export function clearPendingRoot(key: string, operationId?: string) {
-  if (operationId && pendingRoot(key)?.operationId !== operationId) return;
+  if (operationId && pendingRoot(key)?.command.operationId !== operationId) return;
   memory.delete(key);
   try {
     sessionStorage.removeItem(key);

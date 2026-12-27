@@ -31,7 +31,7 @@ Create an MCP credential in the UI and store the secret securely. Configure your
 
 With `--config`, [Root](src/root.rs) uses the configured Messages or Responses endpoint. The [prompt](src/root/prompt.txt) and [private MCP tools](src/root/tools.rs) let the model retrieve earlier conversation context, inspect teams and tickets, assign work, manage schedules, answer clarifications and review submissions. The server gives each invocation only the tools for its event. These tools run over an in-memory transport and are separate from the public bearer API. No worker or shell runs for chat.
 
-The signed-in owner reads `GET /api/root`. Send `message`, `preference`, `schedule` or `retry` to `POST /api/root` with matching operation IDs. Schedule changes require the displayed version. `POST /api/root/preview` checks proposed calendar dates without saving. See [ADR 0021](../docs/adr/0021-hosted-root.md) for recovery, review routing and the limits on relay-only installations.
+The signed-in owner reads `GET /api/root`. Send `message`, `preference`, `schedule` or `retry` to `POST /api/root` with the snapshot’s `installationId` and the same UUID in the `x-operation-id` header and JSON `operationId`. To recover a lost response, resend the original request with both IDs unchanged. To retry a failed turn, send a new `retry` operation with the error’s `turn` and `failureId`. Schedule changes require the displayed version. `POST /api/root/preview` checks proposed calendar dates without saving. See [ADR 0021](../docs/adr/0021-hosted-root.md) for recovery, review routing and the limits on relay-only installations.
 
 ## Work with tickets
 

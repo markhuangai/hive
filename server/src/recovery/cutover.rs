@@ -330,7 +330,7 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
             };
             count += sqlx::query(
                 "UPDATE root_schedules SET state=?,due=NULL,version=version+1
-                WHERE id=? AND state IN ('active','paused','pending')",
+                WHERE id=? AND state IN ('active','queued','paused','pending')",
             )
             .bind(state)
             .bind(id.to_string())
