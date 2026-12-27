@@ -475,6 +475,7 @@ export const ChildApprovedWorkSchema = z.object({
 });
 
 export interface TicketDetail {
+  replyLocked?: boolean;
   readiness?: Readiness | null | undefined;
   progress?: z.infer<typeof WorkProgressSchema>;
   ticket: Ticket;

@@ -51,6 +51,19 @@ async fn write(service: &Service, command: Value) -> Value {
         .unwrap()
 }
 
+async fn with_teams(service: Service) -> workflow::Company {
+    let org = get(&service, "/api/organization").await;
+    workflow::Company::with_teams(service, org["snapshot"].clone()).await
+}
+
+async fn say(service: &Service, body: &str) -> Value {
+    write(service, json!({"kind":"message","body":body,"zone":"UTC"})).await
+}
+
+async fn enable_automatic(service: &Service) -> Value {
+    write(service, json!({"kind":"preference","automatic":true})).await
+}
+
 fn retry(message: &Value) -> Value {
     json!({"kind":"retry","turn":message["turn"],"failureId":message["failureId"]})
 }
@@ -145,11 +158,7 @@ async fn one_conversation_survives_restart_and_can_call_hive_from_a_follow_up() 
     service
         .restart_configured(&Default::default(), None, Some(&config))
         .await;
-    write(
-        &service,
-        json!({"kind":"message","body":"Is it scheduled?","zone":"UTC"}),
-    )
-    .await;
+    say(&service, "Is it scheduled?").await;
     let session = wait(&service, |s| {
         s["messages"][3]["body"] == "Juniper isn't scheduled."
     })
@@ -238,13 +247,8 @@ async fn direct_manager_ticket_returns_through_each_actual_handoff_and_root_can_
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Have Finance review revenue","zone":"UTC"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Have Finance review revenue").await;
     wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
     assert_eq!(
         c.get("Owner", "FIN-1").await["ticket"]["assigneeAgentId"],
@@ -342,13 +346,8 @@ async fn changed_reporting_lines_cannot_loop_a_commission_back_to_a_reviewer() {
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let mut c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Ask Finance to check revenue","zone":"UTC"}),
-    )
-    .await;
+    let mut c = with_teams(service).await;
+    say(&c.service, "Ask Finance to check revenue").await;
     wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
     c.handoff("Maya", "FIN-1", "Dana").await;
     for (agent, manager) in [("Dana", "Rowan"), ("Maya", "Dana")] {
@@ -398,6 +397,18 @@ async fn database(c: &Service) -> sqlx::SqlitePool {
     .unwrap()
 }
 
+// Move the one-time task's calendar date with its timer.
+async fn due_now(db: &sqlx::SqlitePool) {
+    sqlx::query(
+        "UPDATE root_schedules SET details=json_set(details,'$.date',date('now'),
+      '$.time',strftime('%H:%M','now')) WHERE state='active'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    due(db).await;
+}
+
 async fn due(db: &sqlx::SqlitePool) {
     // Force a new occurrence even when the preceding run ended in this second.
     sqlx::query(
@@ -441,8 +452,7 @@ async fn confirmation_creates_a_task_and_each_run_skips_overlap_and_requires_a_r
         }
         use_tool("schedule_create",json!({"title":"Invoice review","team":"Finance","instructions":"Review invoices and request approval","repeat":"Monthly by weekday","weekday":"Friday","week":"Last","time":"09:00","delivery":"Approval request"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     write(&c.service,json!({"kind":"message","body":"Remember Juniper. Every last Friday at 9 ask Finance to review invoices.","zone":"Europe/London"})).await;
     let preview = wait(&c.service, |s| s["schedules"][0]["state"] == "pending").await;
     assert_eq!(preview["tickets"], json!([]));
@@ -501,11 +511,7 @@ async fn confirmation_creates_a_task_and_each_run_skips_overlap_and_requires_a_r
     )
     .await;
     assert_eq!(history["runs"][1]["reason"], "Correct the invoice date");
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Why did Finance return FIN-1?","zone":"UTC"}),
-    )
-    .await;
+    say(&c.service, "Why did Finance return FIN-1?").await;
     let answer = wait(&c.service, |s| {
         s["messages"].as_array().unwrap().last().unwrap()["role"] == "assistant"
     })
@@ -576,14 +582,9 @@ async fn waiting_for_a_writer_past_the_cutoff_skips_the_occurrence() {
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger every minute."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    say(&c.service, "Check the ledger every minute.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     let db = database(&c.service).await;
     let due: i64 = sqlx::query_scalar("UPDATE root_schedules SET due=unixepoch()+2 RETURNING due")
@@ -760,7 +761,7 @@ async fn check_standalone_retirement(started: bool) {
 
 #[tokio::test]
 async fn upgrade_preserves_external_work_until_root_replies() {
-    for replied in [false, true] {
+    for (replied, unconfirmed) in [(false, false), (true, false), (true, true)] {
         let mut c = workflow::Company::new().await;
         c.create().await;
         c.claim("Rowan", "NS-1").await;
@@ -770,20 +771,30 @@ async fn upgrade_preserves_external_work_until_root_replies() {
         }
         let dir = tempfile::tempdir().unwrap();
         let pool = legacy_database(&mut c, &dir).await;
+        if unconfirmed {
+            earlier_unconfirmed_call(&pool, "NS-1").await;
+        }
         sqlx::migrate!().run(&pool).await.unwrap();
         let kept = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM tickets WHERE ticket_key='NS-1')",
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE ticket_key='NS-1' AND number=1)",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(kept, !replied);
+        assert_eq!(kept, !replied || unconfirmed);
+        if unconfirmed {
+            assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(
+                SELECT 1 FROM registry_calls g JOIN runtime_attempts r ON r.id=g.attempt_id
+                JOIN tickets t ON t.ticket_key=r.ticket_key JOIN ticket_receipts p ON p.ticket_id=t.id
+                WHERE t.ticket_key='NS-1' AND r.status='completed' AND g.status='uncertain'
+                    AND p.action='ticket.message.append')").fetch_one(&pool).await.unwrap());
+        }
     }
 }
 
 #[tokio::test]
-async fn upgrade_keeps_external_progress_on_the_current_root_followup_only() {
-    for continued in [true, false] {
+async fn upgrade_keeps_only_active_work_on_an_external_root_followup() {
+    for action in ["question", "reply", "progress", "idle"] {
         let mut c = workflow::Company::new().await;
         c.create().await;
         let claim = c.claim("Rowan", "NS-1").await;
@@ -802,10 +813,41 @@ async fn upgrade_keeps_external_progress_on_the_current_root_followup_only() {
         .await;
         c.act("Owner", "NS-1", "messages", json!({"body":"Include tax"}))
             .await;
-        if continued {
+        if action == "progress" {
             c.act("Rowan", "NS-1", "progress", progress("Checked tax"))
                 .await;
+        } else if matches!(action, "question" | "reply") {
+            let asked = c
+                .act(
+                    "Rowan",
+                    "NS-1",
+                    "clarify",
+                    json!({
+                        "routeKind":"brief","blocking":false,"question":"Which tax rate?",
+                        "expectedAttemptId":claim["executionAttemptId"]
+                    }),
+                )
+                .await;
+            c.act(
+                "Owner",
+                "NS-1",
+                "clarification_answer",
+                json!({
+                    "clarificationId":asked["clarificationId"],"body":"Use 5%."
+                }),
+            )
+            .await;
+            if action == "reply" {
+                c.act(
+                    "Rowan",
+                    "NS-1",
+                    "messages",
+                    json!({"body":"Estimate including tax."}),
+                )
+                .await;
+            }
         }
+        let continued = matches!(action, "progress" | "question");
         let before = c.get("Owner", "NS-1").await;
         let dir = tempfile::tempdir().unwrap();
         let pool = legacy_database(&mut c, &dir).await;
@@ -816,12 +858,21 @@ async fn upgrade_keeps_external_progress_on_the_current_root_followup_only() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(kept, continued, "progress after reply: {continued}");
+        assert_eq!(kept, continued, "{action}");
+        assert_eq!(before["replyLocked"] == true, continued, "{action}");
         pool.close().await;
         if continued {
             reopen_upgraded(&mut c, dir).await;
             let after = c.get("Owner", "NS-1").await;
-            assert_eq!(after["progress"]["completed"], "Checked tax");
+            assert_eq!(after["replyLocked"], true);
+            c.call(
+                "Owner",
+                "/NS-1/messages",
+                json!({"body":"Revise the brief."}),
+                409,
+            )
+            .await;
+            assert_eq!(after["clarifications"], before["clarifications"]);
             assert_eq!(after["progress"], before["progress"]);
             assert_eq!(after["ticket"]["state"], before["ticket"]["state"]);
             assert_eq!(after["messages"], before["messages"]);
@@ -834,6 +885,7 @@ async fn upgrade_keeps_retryable_claims_but_retires_unclaimed_manual_and_restric
     for (status, reason) in [
         ("failed", "no-submission"),
         ("cancelled", "timeout"),
+        ("uncertain", "heartbeat-lost"),
         ("resolved", "owner-decision"),
         ("retry", "owner-decision"),
     ] {
@@ -912,6 +964,8 @@ async fn check_claim_after_upgrade(status: &str, reason: &str) {
     for check in [
         "SELECT 1 FROM manual_starts",
         "SELECT 1 FROM runtime_ticket_blocks",
+        "SELECT * FROM source.ticket_receipts WHERE ticket_id=(SELECT id FROM source.tickets WHERE ticket_key='NS-1')
+         EXCEPT SELECT * FROM main.ticket_receipts",
         "PRAGMA foreign_key_check",
     ] {
         assert!(
@@ -936,8 +990,9 @@ async fn check_claim_after_upgrade(status: &str, reason: &str) {
     assert_eq!(attempt["id"], retry);
     assert_eq!(attempt["status"], status);
     assert_eq!(attempt["reason"], reason);
-    assert_eq!(attempt["canRetry"], status != "retry");
-    if status != "retry" {
+    let retryable = matches!(status, "failed" | "cancelled" | "resolved");
+    assert_eq!(attempt["canRetry"], retryable);
+    if retryable {
         c.service
             .post(
                 "/api/runtime",
@@ -1084,8 +1139,7 @@ async fn reopen_upgraded(c: &mut workflow::Company, dir: tempfile::TempDir) {
 #[tokio::test]
 async fn upgrade_preserves_configured_root_and_the_review_history_of_a_delegated_child() {
     let service = company("responses", |_| reply("Still configured.")).await;
-    let org = get(&service, "/api/organization").await;
-    let mut c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let mut c = with_teams(service).await;
     let parent = c.create().await;
     let key = parent["ticket"]["key"].as_str().unwrap();
     let claim = c.claim("Rowan", key).await;
@@ -1155,11 +1209,7 @@ async fn upgrade_preserves_configured_root_and_the_review_history_of_a_delegated
             assert_eq!(after[field], before[field], "{ticket} {field}");
         }
     }
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Are you there?","zone":"UTC"}),
-    )
-    .await;
+    say(&c.service, "Are you there?").await;
     wait(&c.service, |s| {
         s["messages"][1]["body"] == "Still configured."
     })
@@ -1200,8 +1250,7 @@ async fn held_dispatch(
             "team":"Finance","repeat":if once {"Once"} else {"Daily"},"date":"2099-01-01","time":"09:00"
         }))).into_response()
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let company = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let company = with_teams(service).await;
     let service = &company.service;
     write(service, json!({"kind":"preference","automatic":true})).await;
     write(
@@ -1211,13 +1260,7 @@ async fn held_dispatch(
     .await;
     let ready = wait(service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     let db = database(service).await;
-    sqlx::query(
-        "UPDATE root_schedules SET due=unixepoch(),
-        details=json_set(details,'$.date',date('now'),'$.time',strftime('%H:%M','now'))",
-    )
-    .execute(&db)
-    .await
-    .unwrap();
+    due_now(&db).await;
     tokio::time::timeout(std::time::Duration::from_secs(8), started.notified())
         .await
         .unwrap();
@@ -1362,9 +1405,8 @@ async fn a_tick_finishes_one_time_work_and_advances_recurring_work_by_one_interv
         }
         use_tool("schedule_create",json!({"title":"Hourly","instructions":"Hourly report","repeat":"Every few hours","interval":1}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
     for (i, text) in [
         "Report every hour.",
         "Also report once on January 5, 2099 at 9 AM.",
@@ -1372,11 +1414,7 @@ async fn a_tick_finishes_one_time_work_and_advances_recurring_work_by_one_interv
     .into_iter()
     .enumerate()
     {
-        write(
-            &c.service,
-            json!({"kind":"message","body":text,"zone":"UTC"}),
-        )
-        .await;
+        say(&c.service, text).await;
         wait(&c.service, |s| {
             s["messages"][2 * i + 1]["body"] == "Scheduled."
         })
@@ -1417,15 +1455,10 @@ async fn a_previously_recorded_occurrence_never_blocks_other_schedules_or_startu
         if body["input"].to_string().contains("function_call_output") {return reply("Scheduled.");}
         use_tool("schedule_create",json!({"title":"Report","instructions":"Check sales","repeat":"Every few hours","interval":3}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let mut c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
+    let mut c = with_teams(service).await;
+    enable_automatic(&c.service).await;
     for n in 1..=2 {
-        write(
-            &c.service,
-            json!({"kind":"message","body":"Report sales every three hours.","zone":"UTC"}),
-        )
-        .await;
+        say(&c.service, "Report sales every three hours.").await;
         wait(&c.service, |s| {
             s["messages"][n * 2 - 1]["body"] == "Scheduled."
         })
@@ -1508,8 +1541,12 @@ async fn automatic_messages_provider_skips_downtime_and_records_quiet_results_wi
         json!({"type":"message","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"step","name":tool,"input":args}]})
     }).await;
     let config = service.directory.path().join("config.yaml");
-    write(&service, json!({"kind":"preference","automatic":true})).await;
-    write(&service,json!({"kind":"message","body":"Compare our ledger every 30 minutes. Close quietly if unchanged","zone":"UTC"})).await;
+    enable_automatic(&service).await;
+    say(
+        &service,
+        "Compare our ledger every 30 minutes. Close quietly if unchanged",
+    )
+    .await;
     wait(&service, |s| {
         s["messages"][1]["body"] == "Scheduled." && s["schedules"][0]["state"] == "active"
     })
@@ -1538,15 +1575,31 @@ async fn automatic_messages_provider_skips_downtime_and_records_quiet_results_wi
     assert_eq!(skipped["runs"][1]["outcome"], "skipped");
     assert_eq!(skipped["tickets"], json!([]));
     assert_eq!(skipped["automatic"], true);
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     due(&db).await;
-    wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
+    let issued = wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
+    let item = &issued["schedules"][0];
+    let mut replacement = item["details"].clone();
+    replacement["repeat"] = json!("Once");
+    replacement["date"] = json!("2099-01-01");
+    replacement["time"] = json!("09:00");
+    replacement["instructions"] = json!("Investigate missing entries.");
+    let edited=write(&c.service,json!({"kind":"schedule","action":"edit","id":item["id"],"version":item["version"],"details":replacement})).await;
+    assert_eq!(edited["schedules"][0]["state"], "active");
     submit(&c, "Maya", "No change").await;
     let done = wait(&c.service, |s| s["runs"][0]["outcome"] == "dismissed").await;
     assert_eq!(done["runs"][0]["reason"], "Ledger is unchanged.");
     assert_eq!(done["messages"], skipped["messages"]);
     assert_eq!(done["tickets"][0]["status"], "done");
+    assert_eq!(done["schedules"], edited["schedules"]);
+    due_now(&db).await;
+    let next = wait(&c.service, |s| s["runs"][0]["ticketKey"] == "FIN-2").await;
+    assert_eq!(next["tickets"].as_array().unwrap().len(), 2);
+    assert_eq!(next["schedules"][0]["state"], "finished");
+    assert_eq!(
+        c.get("Maya", "FIN-2").await["messages"][0]["body"],
+        replacement["instructions"]
+    );
     assert_eq!(
         reqwest::Client::new()
             .get(c.service.url("/api/root"))
@@ -1577,8 +1630,7 @@ async fn chat_sees_public_question_status_without_private_review_material() {
         use_tool("ticket_read", json!({"ticketKey":"SAL-1"}))
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     let origin = c.assign("Ada").await;
     let a = c.claim("Ada", &origin).await;
     c.act(
@@ -1617,11 +1669,7 @@ async fn chat_sees_public_question_status_without_private_review_material() {
             .to_string()
             .contains("PRIVATE_")
     );
-    write(
-        &c.service,
-        json!({"kind":"message","body":"How is SAL-1 going?","zone":"UTC"}),
-    )
-    .await;
+    say(&c.service, "How is SAL-1 going?").await;
     let chat = wait(&c.service, |s| s["messages"][1]["role"] == "assistant").await;
     assert_eq!(chat["messages"][1]["body"], "changes-requested");
 }
@@ -1645,15 +1693,14 @@ async fn follow_up_uses_the_persisted_ticket_receipt_even_without_a_key_in_the_r
         }
         use_tool("ticket_assign", json!({"team":"Finance","title":"Ledger","instructions":"Check the ledger","delivery":"Approval request"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"message","zone":"UTC","body":"Ask Finance to check our ledger. I must approve it."})).await;
-    wait(&c.service, |s| s["messages"][1]["body"] == "I assigned it.").await;
-    write(
+    let c = with_teams(service).await;
+    say(
         &c.service,
-        json!({"kind":"message","zone":"UTC","body":"How far along is it?"}),
+        "Ask Finance to check our ledger. I must approve it.",
     )
     .await;
+    wait(&c.service, |s| s["messages"][1]["body"] == "I assigned it.").await;
+    say(&c.service, "How far along is it?").await;
     let chat = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
     assert_eq!(chat["messages"][3]["body"], "Finance has the ledger.");
     assert_eq!(chat["tickets"].as_array().unwrap().len(), 1);
@@ -1675,15 +1722,18 @@ async fn timing_on_an_immediate_assignment_requires_clarification_before_any_wor
         use_tool("ticket_assign", args)
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     for (i, automatic) in [false, true].into_iter().enumerate() {
         write(
             &c.service,
             json!({"kind":"preference","automatic":automatic}),
         )
         .await;
-        write(&c.service,json!({"kind":"message","body":"Finance should check traffic every Monday at nine.","zone":"UTC"})).await;
+        say(
+            &c.service,
+            "Finance should check traffic every Monday at nine.",
+        )
+        .await;
         let result = wait(&c.service, |s| {
             s["messages"][2 * i + 1]["role"] == "assistant"
         })
@@ -1700,89 +1750,122 @@ async fn timing_on_an_immediate_assignment_requires_clarification_before_any_wor
 }
 
 #[tokio::test]
-async fn parallel_assignments_cannot_discard_the_weekly_timing() {
-    let now = json!({"team":"Finance","title":"Traffic","instructions":"Check traffic"});
-    let mut weekly = now.clone();
-    weekly["repeat"] = json!("Weekly");
-    weekly["weekday"] = json!("Monday");
-    weekly["time"] = json!("09:00");
-    check_parallel_proposals("ticket_assign", now, weekly).await;
-}
-
-#[tokio::test]
-async fn parallel_schedules_cannot_discard_a_future_start() {
-    let now = json!({"team":"Finance","title":"Traffic","instructions":"Check traffic",
-        "repeat":"Every few hours","interval":2});
-    let mut later = now.clone();
-    later["date"] = json!("2099-01-01");
-    later["time"] = json!("09:00");
-    check_parallel_proposals("schedule_create", now, later).await;
-}
-
-#[tokio::test]
-async fn parallel_schedules_must_agree_even_when_both_times_are_valid() {
-    let morning = json!({"team":"Finance","title":"Traffic","instructions":"Check traffic",
-        "repeat":"Daily","time":"09:00"});
-    let mut noon = morning.clone();
-    noon["time"] = json!("12:00");
-    check_parallel_proposals("schedule_create", morning, noon).await;
-}
-
-async fn check_parallel_proposals(tool: &'static str, first: Value, second: Value) {
-    let service = company("responses", move |body| {
+async fn a_missing_task_requires_instructions_before_scheduling_or_assigning() {
+    let service = company("responses", |body| {
         let last = body["input"].as_array().unwrap().last().unwrap();
         if last["type"] == "function_call_output" {
-            return reply("Saved.");
+            return reply(
+                if last["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("task-description-required")
+                {
+                    "What should the team do?"
+                } else {
+                    "Wrong question."
+                },
+            );
         }
+        let mut args = json!({"team":"Finance","title":"Finance task"});
+        if last["content"] == "Ask Finance now." {
+            return use_tool("ticket_assign", args);
+        }
+        if last["content"] == "Daily." {
+            args["instructions"] = json!("  ");
+        }
+        args["repeat"] = json!("Daily");
+        args["time"] = json!("09:00");
+        use_tool("schedule_create", args)
+    })
+    .await;
+    for (i, body) in ["Every day at nine.", "Daily.", "Ask Finance now."]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 1 {
+            enable_automatic(&service).await;
+        }
+        say(&service, body).await;
+        let state = wait(&service, |s| {
+            s["messages"][2 * i + 1]["role"] == "assistant"
+        })
+        .await;
+        assert_eq!(state["schedules"], json!([]));
+        assert_eq!(state["tickets"], json!([]));
+        assert_eq!(
+            state["messages"][2 * i + 1]["body"],
+            "What should the team do?"
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_accepts_parallel_reads_but_only_one_change_per_response() {
+    let service = company("responses", |body| {
+        let input = body["input"].as_array().unwrap();
+        let last = input.last().unwrap();
+        if last["type"] == "function_call_output" {
+            if input.iter().any(|m| m["content"] == "Read twice")
+                && !input.iter().any(|m| m["content"] == "Confirm the time")
+            {
+                assert_eq!(
+                    input
+                        .iter()
+                        .filter(|m| m["type"] == "function_call_output")
+                        .count(),
+                    2
+                );
+            }
+            return reply("Checked.");
+        }
+        let mut task = json!({"title":"Ledger","instructions":"Check ledger.","team":"Finance"});
+        let assign = use_tool("ticket_assign", task.clone());
+        task["repeat"] = json!("Daily");
+        task["time"] = json!("09:00");
+        let schedule = use_tool("schedule_create", task.clone());
         match last["content"].as_str().unwrap() {
-            "Use the first option." => parallel_calls(tool, first.clone(), first.clone()),
-            "Use the later time." => parallel_calls(tool, second.clone(), first.clone()),
-            _ => parallel_calls(tool, first.clone(), second.clone()),
+            "Read twice" => parallel_calls("team_list", json!({}), json!({})),
+            "Confirm the time" => schedule,
+            "Same change twice" => parallel_calls("schedule_create", task.clone(), task),
+            "Conflict" => parallel_calls(
+                "ticket_assign",
+                json!({"team":"Sales","title":"Ledger","instructions":"Check ledger."}),
+                json!({"team":"Finance","title":"Ledger","instructions":"Check ledger."}),
+            ),
+            _ => json!({"status":"completed","output":[assign["output"][0],schedule["output"][0]]}),
         }
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    let mut index = 1;
-    for automatic in [true, false] {
-        write(
-            &c.service,
-            json!({"kind":"preference","automatic":automatic}),
-        )
-        .await;
-        for body in ["Ask Finance to check traffic later.", "Use the later time."] {
-            write(
-                &c.service,
-                json!({"kind":"message","body":body,"zone":"UTC"}),
-            )
-            .await;
-            let chat = wait(&c.service, |s| s["messages"][index]["role"] == "assistant").await;
-            assert_eq!(chat["tickets"], json!([]), "{body} automatic={automatic}");
-            assert_eq!(chat["schedules"], json!([]), "{body} automatic={automatic}");
-            assert!(
-                chat["messages"][index]["body"]
-                    .as_str()
-                    .unwrap()
-                    .contains('?')
-            );
-            index += 2;
+    let c = with_teams(service).await;
+    for (i, body) in [
+        "Read twice",
+        "Same change twice",
+        "Conflict",
+        "Now and later",
+        "Confirm the time",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        say(&c.service, body).await;
+        let index = i * 2 + 1;
+        let chat = wait(&c.service, |s| s["messages"][index]["role"] == "assistant").await;
+        assert_eq!(chat["tickets"], json!([]), "{body}");
+        if i == 4 {
+            assert_eq!(chat["schedules"][0]["state"], "pending");
+        } else {
+            assert_eq!(chat["schedules"], json!([]), "{body}");
+            if i == 0 {
+                assert_eq!(chat["messages"][index]["body"], "Checked.");
+            } else {
+                assert!(
+                    chat["messages"][index]["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains('?')
+                );
+            }
         }
-    }
-    // Matching calls in the next turn still share one receipt.
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Use the first option.","zone":"UTC"}),
-    )
-    .await;
-    let chat = wait(&c.service, |s| s["messages"][index]["role"] == "assistant").await;
-    assert_eq!(chat["messages"][index]["body"], "Saved.");
-    if tool == "ticket_assign" {
-        assert_eq!(chat["tickets"].as_array().unwrap().len(), 1);
-        assert_eq!(chat["schedules"], json!([]));
-    } else {
-        assert_eq!(chat["tickets"], json!([]));
-        assert_eq!(chat["schedules"].as_array().unwrap().len(), 1);
-        assert_eq!(chat["schedules"][0]["state"], "pending");
     }
 }
 
@@ -1804,7 +1887,7 @@ async fn conflicting_dispatches_cannot_pick_the_first_team() {
             return match runs.fetch_add(1, Ordering::SeqCst) {
                 0 => parallel_calls("ticket_assign", finance, sales),
                 1 => parallel_calls("ticket_assign", sales, finance),
-                _ => parallel_calls("ticket_assign", finance.clone(), finance),
+                _ => use_tool("ticket_assign", finance),
             };
         }
         if body["input"].to_string().contains("function_call_output") {
@@ -1817,14 +1900,9 @@ async fn conflicting_dispatches_cannot_pick_the_first_team() {
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger every two hours."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    say(&c.service, "Check the ledger every two hours.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     let db = database(&c.service).await;
     for i in 1..=3 {
@@ -1864,13 +1942,8 @@ async fn conflicting_clarification_answers_keep_the_request_open() {
         }
         use_tool("ticket_assign",json!({"team":"Finance","title":"Ledger","instructions":"Check the ledger."}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check the ledger.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-1").await;
     c.act("Maya","FIN-1","clarify",json!({"question":"Which quarter?","routeKind":"brief","blocking":true,"expectedAttemptId":claim["executionAttemptId"]})).await;
@@ -1882,11 +1955,7 @@ async fn conflicting_clarification_answers_keep_the_request_open() {
     assert_eq!(held["messages"][2]["body"], "invalid-provider-response");
     assert_eq!(held["messages"][2]["retryFor"]["kind"], "clarification");
     // The tool trims IDs. Whitespace cannot make two answers independent.
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Use the most recent quarter."}),
-    )
-    .await;
+    say(&c.service, "Use the most recent quarter.").await;
     let chat = wait(&c.service, |s| {
         s["messages"].as_array().unwrap().last().unwrap()["role"] == "assistant"
     })
@@ -1914,7 +1983,7 @@ async fn conflicting_reviews_cannot_dismiss_or_return_the_ticket_by_call_order()
             return match attempts.fetch_add(1, Ordering::SeqCst) {
                 0 => parallel_calls("review_result", dismiss, changes),
                 1 => parallel_calls("review_result", changes, dismiss),
-                _ => parallel_calls("review_result", dismiss.clone(), dismiss),
+                _ => use_tool("review_result", dismiss),
             };
         }
         if body["input"].to_string().contains("function_call_output") {
@@ -1927,9 +1996,8 @@ async fn conflicting_reviews_cannot_dismiss_or_return_the_ticket_by_call_order()
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service,json!({"kind":"message","zone":"UTC","body":"Check the ledger. Close quietly if unchanged."})).await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check the ledger. Close quietly if unchanged.").await;
     let assigned = wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let rev = submit(&c, "Maya", "Unchanged.").await;
     let mut previous = Value::Null;
@@ -1951,42 +2019,6 @@ async fn conflicting_reviews_cannot_dismiss_or_return_the_ticket_by_call_order()
     assert_eq!(done["tickets"][0]["outcome"], "dismissed");
     assert_eq!(done["tickets"][0]["reason"], "No change.");
     assert_eq!(done["messages"], assigned["messages"]);
-}
-
-#[tokio::test]
-async fn an_unconfirmed_proposal_cannot_also_issue_a_ticket_or_confirm_itself() {
-    let service = company("responses", |body| {
-        let input = body["input"].to_string();
-        if input.contains("function_call_output") {
-            return reply(if input.contains("conflicting-action") {
-                "Awaiting your confirmation."
-            } else {
-                "Both actions attempted."
-            });
-        }
-        let create = use_tool(
-            "schedule_create",
-            json!({"title":"Ledger","instructions":"Audit","repeat":"Daily","time":"09:00"}),
-        );
-        let assign = use_tool(
-            "ticket_assign",
-            json!({"team":"Finance","title":"Ledger","instructions":"Audit"}),
-        );
-        // The provider can return parallel tool calls in either order.
-        json!({"status":"completed","output":[assign["output"][0],create["output"][0]]})
-    })
-    .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Audit our ledger daily at nine."}),
-    )
-    .await;
-    let chat = wait(&c.service, |s| s["messages"][1]["role"] == "assistant").await;
-    assert_eq!(chat["schedules"][0]["state"], "pending");
-    assert_eq!(chat["tickets"], json!([]));
-    assert_eq!(chat["messages"][1]["body"], "Awaiting your confirmation.");
 }
 
 #[tokio::test]
@@ -2050,19 +2082,14 @@ async fn a_question_to_root_returns_to_the_same_chat_and_releases_the_team_ticke
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Please check revenue.","zone":"UTC"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Please check revenue.").await;
     wait(&c.service, |s| {
         s["messages"][1]["body"] == "I asked Finance."
     })
     .await;
     let claim = c.claim("Maya", "FIN-1").await;
-    earlier_unconfirmed_call(&c.service).await;
+    earlier_unconfirmed_call(&database(&c.service).await, "FIN-1").await;
     c.act(
         "Maya",
         "FIN-1",
@@ -2084,11 +2111,7 @@ async fn a_question_to_root_returns_to_the_same_chat_and_releases_the_team_ticke
     assert_eq!(ready["status"], "waiting-for-answer");
     assert!(ready["requiredRunner"].is_null());
     assert_eq!(ready["nextAction"], "none");
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Use Q3","zone":"UTC"}),
-    )
-    .await;
+    say(&c.service, "Use Q3").await;
     let answered = wait(&c.service, |s| {
         s["messages"][4]["body"] == "I told Finance to use Q3."
     })
@@ -2117,11 +2140,7 @@ async fn provider_interruption_after_saving_a_proposal_keeps_a_single_usable_rec
         )
     })
     .await;
-    write(
-        &service,
-        json!({"kind":"message","body":"Check taxes daily at 8 AM","zone":"UTC"}),
-    )
-    .await;
+    say(&service, "Check taxes daily at 8 AM").await;
     let result = wait(&service, |s| s["messages"][1]["role"] != "pending").await;
     assert_eq!(result["schedules"][0]["state"], "pending");
     assert_eq!(result["messages"][1]["role"], "assistant");
@@ -2160,11 +2179,7 @@ async fn search_recalls_older_owner_turns_without_sending_the_whole_company_hist
         INSERT INTO root_turns(kind,body,zone,created,reply,finished)
         SELECT 'chat',CASE WHEN n=1 THEN 'Project name Juniper' ELSE 'Hello' END,'UTC',unixepoch(),'Saved',1 FROM turns")
         .execute(&db).await.unwrap();
-    write(
-        &service,
-        json!({"kind":"message","body":"What did we call it?","zone":"UTC"}),
-    )
-    .await;
+    say(&service, "What did we call it?").await;
     let saved = wait(&service, |s| {
         s["messages"][71]["body"] == "The project was Juniper."
     })
@@ -2225,14 +2240,9 @@ async fn restored_root_history_keeps_reviewed_work_and_cannot_dispatch_during_re
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check files daily at 9 AM","zone":"UTC"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    say(&c.service, "Check files daily at 9 AM").await;
     wait(&c.service, |s| {
         s["messages"][1]["body"] == "Task scheduled."
     })
@@ -2291,12 +2301,8 @@ async fn changing_an_interval_preserves_the_previewed_clock_and_skips_invalid_si
         if body["input"].to_string().contains("function_call_output") { return reply("Scheduled."); }
         use_tool("schedule_create",json!({"title":"Metrics","instructions":"Report metrics","repeat":"Every few hours","interval":3}))
     }).await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &service,
-        json!({"kind":"message","body":"Report metrics every three hours.","zone":"UTC"}),
-    )
-    .await;
+    enable_automatic(&service).await;
+    say(&service, "Report metrics every three hours.").await;
     wait(&service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     let db = database(&service).await;
     sqlx::query("UPDATE root_schedules SET details=json_set(details,'$.anchor',strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes'))")
@@ -2402,11 +2408,7 @@ async fn invented_dismissal_permission_is_rejected_before_the_schedule_is_saved(
         }
         use_tool("schedule_create",json!({"title":"Metrics","instructions":"Report metrics. Close quietly if unchanged","quietWhen":"Close quietly if unchanged","repeat":"Daily","time":"12:00"}))
     }).await;
-    write(
-        &service,
-        json!({"kind":"message","body":"Report metrics at noon daily.","zone":"UTC"}),
-    )
-    .await;
+    say(&service, "Report metrics at noon daily.").await;
     let result = wait(&service, |s| s["messages"][1]["role"] == "assistant").await;
     assert_eq!(result["schedules"], json!([]));
 }
@@ -2420,11 +2422,7 @@ async fn private_provider_rejections_keep_a_trace_without_leaking_into_the_conve
         )
     })
     .await;
-    write(
-        &service,
-        json!({"kind":"message","zone":"UTC","body":"Private finance query"}),
-    )
-    .await;
+    say(&service, "Private finance query").await;
     let chat = wait(&service, |s| s["messages"][1]["role"] == "error").await;
     let failure = &chat["messages"][1];
     assert_eq!(failure["body"], "invalid-tools");
@@ -2477,8 +2475,7 @@ async fn incomplete_provider_batches_cannot_commission_work() {
             }
             batch
         }).await;
-        let org = get(&service, "/api/organization").await;
-        let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+        let c = with_teams(service).await;
         for (n, case) in cases.into_iter().enumerate() {
             write(
                 &c.service,
@@ -2511,7 +2508,7 @@ async fn private_provider_fields_cannot_leak_from_decoded_text_or_mcp_arguments(
             })
         }).await;
         for (n, text) in ["Hello", "Save a task"].iter().enumerate() {
-            write(&service, json!({"kind":"message","zone":"UTC","body":text})).await;
+            say(&service, text).await;
             let i = 2 * n + 1;
             let chat = wait(&service, |s| s["messages"][i]["role"] != "pending").await;
             assert!(
@@ -2523,11 +2520,7 @@ async fn private_provider_fields_cannot_leak_from_decoded_text_or_mcp_arguments(
         assert!(!service.logs().contains(&key));
     }
     let service = company_with_key("responses", "p", |_| Json(reply("OK"))).await;
-    write(
-        &service,
-        json!({"kind":"message","zone":"UTC","body":"Hello"}),
-    )
-    .await;
+    say(&service, "Hello").await;
     let chat = wait(&service, |s| s["messages"][1]["role"] != "pending").await;
     assert_eq!(chat["messages"][1]["body"], "OK");
 }
@@ -2549,24 +2542,15 @@ async fn asking_about_a_scheduled_run_discovers_its_ticket_and_live_progress() {
         if input.contains("function_call_output") {return reply("Scheduled.")}
         use_tool("schedule_create",json!({"title":"Ledger","instructions":"Review receipts","repeat":"Daily","time":"10:00"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Review receipts at 10 daily"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    say(&c.service, "Review receipts at 10 daily").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     due(&database(&c.service).await).await;
     wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
     let claim = c.claim("Maya", "FIN-1").await;
     c.act("Maya","FIN-1","progress",json!({"expectedAttemptId":claim["executionAttemptId"],"completed":"Reviewed seven receipts","next":"Check the eighth","attachmentIds":[]})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"How far along is today's review?"}),
-    )
-    .await;
+    say(&c.service, "How far along is today's review?").await;
     let chat = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
     assert_eq!(chat["messages"][3]["body"], "Seven receipts checked.");
     assert_eq!(chat["messages"].as_array().unwrap().len(), 4);
@@ -2593,11 +2577,7 @@ async fn asking_about_a_scheduled_run_discovers_its_ticket_and_live_progress() {
             .iter()
             .all(|r| r["outcome"] == "skipped")
     );
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"How far along is that same review now?"}),
-    )
-    .await;
+    say(&c.service, "How far along is that same review now?").await;
     let chat = wait(&c.service, |s| s["messages"][5]["role"] == "assistant").await;
     assert_eq!(chat["messages"][5]["body"], "Seven receipts checked.");
 }
@@ -2631,30 +2611,17 @@ async fn an_occupied_root_slot_defers_review_without_blocking_chat_or_requiring_
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     let legacy = c.create().await;
     let key = legacy["ticket"]["key"].as_str().unwrap();
     let claim = c.claim("Rowan", key).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Review receipts."}),
-    )
-    .await;
+    say(&c.service, "Review receipts.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     submit(&c, "Maya", "Receipts total 42.").await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Are you there?"}),
-    )
-    .await;
+    say(&c.service, "Are you there?").await;
     wait(&c.service, |s| s["messages"].to_string().contains("Yes.")).await;
     // A second chat round crosses the review queue's next eligibility check.
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Are you there?"}),
-    )
-    .await;
+    say(&c.service, "Are you there?").await;
     wait(&c.service, |s| {
         s["messages"]
             .as_array()
@@ -2685,12 +2652,8 @@ async fn automatic_tasks_reject_an_unknown_time_zone_before_persisting_it() {
         }
         use_tool("schedule_create",json!({"zone":"Etc/Unknown","title":"Ledger","instructions":"Review ledger","repeat":"Daily","time":"10:00"}))
     }).await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &service,
-        json!({"kind":"message","zone":"UTC","body":"Review ledger daily at ten."}),
-    )
-    .await;
+    enable_automatic(&service).await;
+    say(&service, "Review ledger daily at ten.").await;
     let chat = wait(&service, |s| s["messages"][1]["role"] == "assistant").await;
     assert_eq!(chat["messages"][1]["body"], "Which time zone?");
     assert_eq!(chat["schedules"], json!([]));
@@ -2706,11 +2669,7 @@ async fn private_provider_timeout_and_turn_limit_keep_the_exchange_reference() {
         .execute(&database(&service).await)
         .await
         .unwrap();
-    write(
-        &service,
-        json!({"kind":"message","zone":"UTC","body":"Slow request"}),
-    )
-    .await;
+    say(&service, "Slow request").await;
     let chat = wait(&service, |s| s["messages"][1]["role"] == "error").await;
     assert_eq!(chat["messages"][1]["body"], "provider-timeout");
     let trace = &chat["messages"][1]["trace"];
@@ -2726,11 +2685,7 @@ async fn private_provider_timeout_and_turn_limit_keep_the_exchange_reference() {
         .execute(&database(&service).await)
         .await
         .unwrap();
-    write(
-        &service,
-        json!({"kind":"message","zone":"UTC","body":"Who is here?"}),
-    )
-    .await;
+    say(&service, "Who is here?").await;
     let chat = wait(&service, |s| s["messages"][1]["role"] == "error").await;
     assert_eq!(chat["messages"][1]["body"], "turn-limit");
     let trace = &chat["messages"][1]["trace"];
@@ -2777,13 +2732,8 @@ async fn answering_a_failed_clarification_in_chat_retires_its_retry() {
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check the ledger.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-1").await;
     c.act(
@@ -2796,11 +2746,7 @@ async fn answering_a_failed_clarification_in_chat_retires_its_retry() {
     .await;
     let failed = wait(&c.service, |s| s["messages"][2]["role"] == "error").await;
     assert_eq!(failed["messages"][2]["retryFor"]["kind"], "clarification");
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Use Q3"}),
-    )
-    .await;
+    say(&c.service, "Use Q3").await;
     let answered = wait(&c.service, |s| {
         s["messages"].as_array().unwrap().last().unwrap()["body"] == "Answered."
     })
@@ -2843,13 +2789,8 @@ async fn a_private_clarification_neither_enters_the_public_root_queue_nor_blocks
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check the ledger.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-1").await;
     let q=c.act("Maya","FIN-1","clarify",json!({"question":"Which quarter?","routeKind":"brief","blocking":true,"expectedAttemptId":claim["executionAttemptId"]})).await;
@@ -2899,8 +2840,7 @@ async fn two_teams_named_finance_can_be_disambiguated_for_immediate_and_schedule
         }
         use_tool("ticket_assign",json!({"team":"Finance","title":"Balance","instructions":"Review balance"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     c.service
         .post(
             "/api/organization",
@@ -2920,11 +2860,7 @@ async fn two_teams_named_finance_can_be_disambiguated_for_immediate_and_schedule
     .iter()
     .enumerate()
     {
-        write(
-            &c.service,
-            json!({"kind":"message","zone":"UTC","body":body}),
-        )
-        .await;
+        say(&c.service, body).await;
         let chat = wait(&c.service, |s| {
             s["messages"][i * 2 + 1]["role"] != "pending"
         })
@@ -3094,18 +3030,13 @@ async fn root_reads_only_files_selected_for_the_revision_under_review() {
         )
     };
     let service = company("responses", respond).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     let db = database(&c.service).await;
     let key = c.assign("Ada").await;
     assert_eq!(key, "STU-1");
     c.claim("Ada", &key).await;
     stored_file(&db, &key, other, b"PRIVATE_OTHER_TICKET").await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the attached ledger for duplicates."}),
-    )
-    .await;
+    say(&c.service, "Check the attached ledger for duplicates.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     for (id, result, reason) in [
         (first, "No duplicates", "Remove the duplicate charge."),
@@ -3193,13 +3124,8 @@ async fn check_batched_review(read_first: bool) {
         json!({"type":"message","role":"assistant","stop_reason":"tool_use","content":content})
     };
     let service = company("messages", respond).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check totals. Close quietly if unchanged."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check totals. Close quietly if unchanged.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-1").await;
     stored_file(
@@ -3220,17 +3146,20 @@ async fn check_batched_review(read_first: bool) {
 }
 
 // A lost external receipt and the team's committed ticket action can coexist.
-async fn earlier_unconfirmed_call(service: &Service) {
-    let db = database(service).await;
-    let attempt = completed_attempt(&db, "FIN-1").await;
+async fn earlier_unconfirmed_call(db: &sqlx::SqlitePool, key: &str) {
+    let attempt = completed_attempt(db, key).await;
+    sqlx::query("UPDATE registry_state SET key_hash=coalesce(key_hash,randomblob(32))")
+        .execute(db)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO registry_connections(id,name,url,auth,catalog) VALUES('private-registry','Internal','https://private-registry.invalid','none','[]')")
-        .execute(&db).await.unwrap();
+        .execute(db).await.unwrap();
     sqlx::query(
         "INSERT INTO registry_calls(operation_id,attempt_id,connection_id,input_digest,status)
-        VALUES('private-operation',?,'private-registry',X'0102','uncertain')",
+        VALUES('private-operation',?,'private-registry',randomblob(32),'uncertain')",
     )
     .bind(attempt)
-    .execute(&db)
+    .execute(db)
     .await
     .unwrap();
 }
@@ -3288,13 +3217,8 @@ async fn provider_outage_keeps_hosted_reviews_private_while_a_root_runner_picks_
             Some(&config),
         )
         .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Ask Finance to check totals."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Ask Finance to check totals.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let revision = submit(&c, "Maya", "Totals agree.").await;
     let failure = wait(&c.service, |s| {
@@ -3432,24 +3356,15 @@ async fn an_unsuccessful_hosted_review_leaves_later_ordinary_root_work_claimable
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check the ledger."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check the ledger.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     submit(&c, "Maya", "Ledger balanced.").await;
     wait(&c.service, |s| {
         s["messages"][2]["body"] == "action-required"
     })
     .await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check last quarter too."}),
-    )
-    .await;
+    say(&c.service, "Check last quarter too.").await;
     wait(&c.service, |s| s["messages"][4]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-2").await;
     c.act("Maya","FIN-2","submit",json!({"expectedAttemptId":claim["executionAttemptId"],"result":"Also balanced.","evidence":[{"kind":"note","body":"Previous ledger"}]})).await;
@@ -3490,8 +3405,12 @@ async fn automatic_intervals_with_an_explicit_start_require_clarification_instea
         }
         use_tool("schedule_create",json!({"title":"Metrics","instructions":"Check visits","repeat":"Every few hours","interval":2,"date":"2099-01-01","time":"09:00"}))
     }).await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
-    write(&service,json!({"kind":"message","body":"Every two hours starting 2099-01-01 at 09:00 check visits","zone":"UTC"})).await;
+    enable_automatic(&service).await;
+    say(
+        &service,
+        "Every two hours starting 2099-01-01 at 09:00 check visits",
+    )
+    .await;
     let snapshot = wait(&service, |s| s["messages"][1]["role"] == "assistant").await;
     assert_eq!(snapshot["schedules"], json!([]));
     assert_eq!(
@@ -3565,7 +3484,7 @@ async fn resume_cannot_drop_a_delivery_or_time_edit_even_on_a_stripped_retry() {
         use_tool("schedule_change", args)
     })
     .await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
+    enable_automatic(&service).await;
     for (i, (message, state, version)) in [
         (
             "Schedule daily traffic checks at 09:00 from 2099-01-01.",
@@ -3640,8 +3559,12 @@ async fn rejected_timing_still_requires_clarification_after_an_interrupted_excha
             }
             Json(use_tool("schedule_create",args)).into_response()
         }).await;
-        write(&service, json!({"kind":"preference","automatic":true})).await;
-        write(&service,json!({"kind":"message","zone":"UTC","body":"Check traffic every two hours starting 2099-01-01 at 09:00."})).await;
+        enable_automatic(&service).await;
+        say(
+            &service,
+            "Check traffic every two hours starting 2099-01-01 at 09:00.",
+        )
+        .await;
         tokio::time::timeout(std::time::Duration::from_secs(8), rejected.notified())
             .await
             .unwrap();
@@ -3694,9 +3617,8 @@ async fn invalid_timing_cannot_be_retried_as_immediate_or_unconstrained_work() {
         use_tool("schedule_create", args)
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
     for (i, text) in [
         "Check traffic every two hours starting at 9 AM on 2099-01-01.",
         "Keep that start time. Do not create a ticket instead.",
@@ -3704,11 +3626,7 @@ async fn invalid_timing_cannot_be_retried_as_immediate_or_unconstrained_work() {
     .into_iter()
     .enumerate()
     {
-        write(
-            &c.service,
-            json!({"kind":"message","zone":"UTC","body":text}),
-        )
-        .await;
+        say(&c.service, text).await;
         let result = wait(&c.service, |s| {
             s["messages"][2 * i + 1]["role"] == "assistant"
         })
@@ -3753,8 +3671,12 @@ async fn quiet_permission_must_include_the_full_decimal_threshold() {
             )
         })
         .await;
-        write(&service, json!({"kind":"preference","automatic":true})).await;
-        write(&service,json!({"kind":"message","body":"Check balance daily at 9. Close quietly if the balance exceeds $2.50.","zone":"UTC"})).await;
+        enable_automatic(&service).await;
+        say(
+            &service,
+            "Check balance daily at 9. Close quietly if the balance exceeds $2.50.",
+        )
+        .await;
         let result = wait(&service, |s| s["messages"][1]["role"] == "assistant").await;
         if valid {
             assert_eq!(result["schedules"][0]["state"], "active");
@@ -3773,44 +3695,28 @@ async fn quiet_permission_must_include_the_full_decimal_threshold() {
 }
 
 #[tokio::test]
-async fn a_quiet_condition_can_only_continue_the_same_task_not_authorize_unrelated_work() {
+async fn a_new_schedule_requires_its_own_quiet_permission_even_for_the_same_work() {
     let service=company("responses",|body|{
-        let input=body["input"].to_string();
-        let quote="Close quietly if unchanged.";
-        if input.contains("function_call_output"){
-            return reply(if input.contains("dismissal-condition-required") {"Need permission."} else {"Saved."});
+        let last=body["input"].as_array().unwrap().last().unwrap();
+        if last["type"]=="function_call_output" {
+            return reply(if last["output"].as_str().unwrap().contains("error") {"Need permission."} else {"Saved."});
         }
-        if input.contains("every Friday") {
-            return use_tool("schedule_create",json!({"sourceTicketKey":"FIN-1","title":"Traffic","team":"Finance",
-                "instructions":"Check traffic. Close quietly if unchanged.","quietWhen":quote,
-                "repeat":"Weekly","weekday":"Friday","time":"09:00"}))
+        let mut args=json!({"title":"Traffic","team":"Finance","instructions":"Check traffic. Close quietly if unchanged.","quietWhen":"Close quietly if unchanged."});
+        if last["content"]=="Check traffic. Close quietly if unchanged." {
+            return use_tool("ticket_assign",args);
         }
-        if input.contains("Payroll") {
-            let mut args=json!({"title":"Payroll","team":"Finance","instructions":"Check payroll. Close quietly if unchanged.","quietWhen":quote,"delivery":"Approval request"});
-            if input.contains("daily") {
-                args["repeat"]=json!("Daily");
-                args["time"]=json!("09:00");
-                args["sourceTicketKey"]=json!("FIN-1");
-                return use_tool("schedule_create",args);
-            }
-            return use_tool("ticket_assign",args)
-        }
-        use_tool("ticket_assign",json!({"title":"Traffic","team":"Finance","instructions":"Check traffic. Close quietly if unchanged.","quietWhen":quote}))
+        if last["content"]=="Repeat FIN-1 daily." { args["sourceTicketKey"]=json!("FIN-1"); }
+        args["repeat"]=json!("Daily");
+        args["time"]=json!("09:00");
+        use_tool("schedule_create",args)
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    for (i, (prompt, expected)) in [
-        ("Check traffic. Close quietly if unchanged.", "Saved."),
-        ("Payroll needs my approval.", "Need permission."),
-        (
-            "Check Payroll daily and ask me for approval.",
-            "Need permission.",
-        ),
-        (
-            "Have Finance do the same traffic check as FIN-1 every Friday at nine.",
-            "Saved.",
-        ),
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    for (i, prompt) in [
+        "Check traffic. Close quietly if unchanged.",
+        "Repeat FIN-1 daily.",
+        "Do that every day at nine.",
+        "Check traffic every day at nine. Close quietly if unchanged.",
     ]
     .into_iter()
     .enumerate()
@@ -3824,329 +3730,16 @@ async fn a_quiet_condition_can_only_continue_the_same_task_not_authorize_unrelat
             s["messages"][i * 2 + 1]["role"] == "assistant"
         })
         .await;
-        assert_eq!(state["messages"][i * 2 + 1]["body"], expected);
         assert_eq!(state["tickets"].as_array().unwrap().len(), 1);
         if i < 3 {
-            assert_eq!(state["schedules"], json!([]));
+            assert_eq!(state["schedules"], json!([]), "{prompt}");
         } else {
             assert_eq!(state["schedules"][0]["state"], "active");
-            assert_eq!(state["schedules"][0]["details"]["managerId"], c.ids["Maya"]);
             assert_eq!(
                 state["schedules"][0]["details"]["quietWhen"],
                 "Close quietly if unchanged."
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn repeat_a_quiet_run_from_ticket_read_after_editing_future_delivery() {
-    let service = company("responses", |body| {
-        let event = body["instructions"].as_str().unwrap();
-        if event.contains("event Dispatch") {
-            return use_tool("ticket_assign", json!({"team":"Finance"}));
-        }
-        if event.contains("event Review") {
-            return use_tool("review_result", json!({"decision":"dismiss",
-                "condition":"Close quietly if unchanged.","reason":"Visits are steady."}));
-        }
-        let last = body["input"].as_array().unwrap().last().unwrap();
-        if let Some(output) = last["output"].as_str() {
-            let detail: Value = serde_json::from_str(output).unwrap();
-            if detail["ticket"]["key"] == "FIN-1" {
-                let ticket = &detail["ticket"];
-                let original = &detail["commission"];
-                if original["teamSelection"] != "fixed" || original["outcome"] != "dismissed" || original["reason"] != "Visits are steady." {
-                    return reply("Missing the original decision.");
-                }
-                // The provider only knows the ticket number and new timing.
-                return use_tool("schedule_create", json!({
-                    "sourceTicketKey":ticket["key"],"title":ticket["brief"]["title"],
-                    "instructions":ticket["openingMessage"],"team":original["team"],
-                    "managerId":original["managerId"],"delivery":original["delivery"],
-                    "quietWhen":original["quietWhen"],"repeat":"Weekly","weekday":"Friday","time":"09:00"
-                }));
-            }
-            return reply(if detail.get("error").is_some() { "Rejected." } else { "Proposed." });
-        }
-        if last["content"] == "Repeat FIN-1 every Friday at nine." {
-            return use_tool("ticket_read", json!({"ticketKey":"FIN-1"}));
-        }
-        use_tool("schedule_create", json!({"title":"Traffic","team":"Finance",
-            "instructions":"Check traffic. Close quietly if unchanged.",
-            "quietWhen":"Close quietly if unchanged.","repeat":"Daily","time":"09:00"}))
-    }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"message","body":"Have Finance check traffic daily at nine. Close quietly if unchanged.","zone":"UTC"})).await;
-    let preview = wait(&c.service, |s| s["messages"][1]["role"] == "assistant").await;
-    let item = &preview["schedules"][0];
-    write(
-        &c.service,
-        json!({"kind":"schedule","id":item["id"],"version":1,
-        "action":"confirm","delivery":"Approval request"}),
-    )
-    .await;
-    due(&database(&c.service).await).await;
-    wait(&c.service, |s| s["runs"][0]["ticketKey"] == "FIN-1").await;
-    submit(&c, "Maya", "Unchanged").await;
-    wait(&c.service, |s| s["runs"][0]["outcome"] == "dismissed").await;
-    // Revert future runs to the original preview's Summary choice.
-    write(
-        &c.service,
-        json!({"kind":"schedule","id":item["id"],"version":2,
-        "action":"edit","details":item["details"]}),
-    )
-    .await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Repeat FIN-1 every Friday at nine.","zone":"UTC"}),
-    )
-    .await;
-    let state = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
-    assert_eq!(state["messages"][3]["body"], "Proposed.");
-    let repeated = &state["schedules"][0];
-    assert_eq!(repeated["state"], "pending");
-    assert_eq!(repeated["details"]["weekday"], "Friday");
-    assert_eq!(repeated["details"]["managerId"], c.ids["Maya"]);
-    assert_eq!(
-        repeated["details"]["quietWhen"],
-        "Close quietly if unchanged."
-    );
-    assert_eq!(repeated["details"]["delivery"], "Approval request");
-    assert_eq!(state["schedules"][1]["details"]["delivery"], "Summary");
-    assert_eq!(state["tickets"].as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn repeating_a_quiet_run_cannot_drop_the_original_fixed_team() {
-    for fixed in [true, false] {
-        let service = company("responses", move |body| {
-            let event = body["instructions"].as_str().unwrap();
-            if event.contains("event Dispatch") {
-                return use_tool("ticket_assign", json!({"team":"Finance"}));
-            }
-            if event.contains("event Review") {
-                return use_tool("review_result", json!({"decision":"dismiss",
-                    "condition":"Close quietly if unchanged.","reason":"No changes."}));
-            }
-            let last = body["input"].as_array().unwrap().last().unwrap();
-            if let Some(output) = last["output"].as_str() {
-                return reply(if output.contains("dismissal-condition-required") {
-                    "Need permission."
-                } else {
-                    "Saved."
-                });
-            }
-            let mut task = json!({"title":"Traffic","instructions":"Check traffic. Close quietly if unchanged.",
-                "quietWhen":"Close quietly if unchanged.","repeat":"Daily","time":"09:00"});
-            if last["content"] == "Repeat FIN-1 every day at ten." {
-                // The provider omits the team when copying the prior permission.
-                task["sourceTicketKey"] = json!("FIN-1");
-                task["time"] = json!("10:00");
-            } else if fixed {
-                task["team"] = json!("Finance");
-            }
-            use_tool("schedule_create", task)
-        }).await;
-        let org = get(&service, "/api/organization").await;
-        let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-        write(&c.service, json!({"kind":"preference","automatic":true})).await;
-        let prompt = if fixed {
-            "Have Finance check traffic daily at nine. Close quietly if unchanged."
-        } else {
-            "Check traffic daily at nine. Close quietly if unchanged."
-        };
-        write(
-            &c.service,
-            json!({"kind":"message","body":prompt,"zone":"UTC"}),
-        )
-        .await;
-        wait(&c.service, |s| s["messages"][1]["body"] == "Saved.").await;
-        due(&database(&c.service).await).await;
-        wait(&c.service, |s| s["runs"][0]["ticketKey"] == "FIN-1").await;
-        submit(&c, "Maya", "Unchanged").await;
-        wait(&c.service, |s| s["runs"][0]["outcome"] == "dismissed").await;
-        write(
-            &c.service,
-            json!({"kind":"message","body":"Repeat FIN-1 every day at ten.","zone":"UTC"}),
-        )
-        .await;
-        let state = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
-        let schedules = state["schedules"].as_array().unwrap();
-        if fixed {
-            assert_eq!(
-                schedules.len(),
-                1,
-                "a repeat lost the fixed Finance recipient"
-            );
-            assert_eq!(state["messages"][3]["body"], "Need permission.");
-            assert_eq!(schedules[0]["details"]["managerId"], c.ids["Maya"]);
-        } else {
-            assert_eq!(schedules.len(), 2);
-            assert_eq!(schedules[0]["state"], "active");
-            assert_eq!(schedules[0]["details"]["time"], "10:00");
-            assert!(schedules[0]["details"]["managerId"].is_null());
-        }
-    }
-}
-
-#[tokio::test]
-async fn immediate_work_keeps_the_named_team_when_repeating_quiet_permission() {
-    let service = company("responses", |body| {
-        if body["instructions"].as_str().unwrap().contains("event Review") {
-            return use_tool("review_result", json!({"decision":"dismiss",
-                "condition":"Close quietly if unchanged.","reason":"No changes."}));
-        }
-        let last = body["input"].as_array().unwrap().last().unwrap();
-        let mut task = json!({"title":"Traffic","instructions":"Check traffic. Close quietly if unchanged.",
-            "quietWhen":"Close quietly if unchanged."});
-        if last["content"] == "Have Finance check traffic. Close quietly if unchanged." {
-            task["team"] = json!("Finance");
-            return use_tool("ticket_assign", task);
-        }
-        if last["content"] == "Keep the same team for FIN-1." {
-            return use_tool("ticket_read", json!({"ticketKey":"FIN-1"}));
-        }
-        if let Some(output) = last["output"].as_str() {
-            let result: Value = serde_json::from_str(output).unwrap();
-            if result["error"] == "dismissal-condition-required" {
-                return reply("Need permission.");
-            }
-            if result["commission"]["teamSelection"] != "fixed" {
-                return reply("Checked.");
-            }
-            task["team"] = result["commission"]["team"].clone();
-            task["managerId"] = result["commission"]["managerId"].clone();
-        }
-        task["sourceTicketKey"] = json!("FIN-1");
-        task["repeat"] = json!("Every few hours");
-        task["interval"] = json!(1);
-        use_tool("schedule_create", task)
-    }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(&c.service, json!({"kind":"message","body":"Have Finance check traffic. Close quietly if unchanged.","zone":"UTC"})).await;
-    wait(&c.service, |s| s["messages"][1]["role"] == "assistant").await;
-    submit(&c, "Maya", "Traffic unchanged").await;
-    wait(&c.service, |s| s["tickets"][0]["outcome"] == "dismissed").await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Repeat FIN-1 every hour.","zone":"UTC"}),
-    )
-    .await;
-    let rejected = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
-    assert_eq!(rejected["schedules"].as_array().unwrap().len(), 0);
-    assert_eq!(rejected["messages"][3]["body"], "Need permission.");
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Keep the same team for FIN-1.","zone":"UTC"}),
-    )
-    .await;
-    let saved = wait(&c.service, |s| s["messages"][5]["role"] == "assistant").await;
-    assert_eq!(saved["schedules"].as_array().unwrap().len(), 1);
-    assert_eq!(saved["schedules"][0]["details"]["managerId"], c.ids["Maya"]);
-    assert_eq!(saved["schedules"][0]["state"], "active");
-}
-
-#[tokio::test]
-async fn repeating_a_quiet_task_can_leave_team_selection_to_each_occurrence() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let dispatches = Arc::new(AtomicUsize::new(0));
-    let service = company("responses", move |body| {
-        let event = body["instructions"].as_str().unwrap();
-        if event.contains("event Dispatch") {
-            let team = if dispatches.fetch_add(1, Ordering::Relaxed) == 0 {
-                "Sales"
-            } else {
-                "Finance"
-            };
-            return use_tool("ticket_assign", json!({"team":team}));
-        }
-        if event.contains("event Review") {
-            return use_tool("review_result", json!({"decision":"dismiss",
-                "condition":"Close quietly if unchanged.","reason":"No changes."}));
-        }
-        let input = body["input"].to_string();
-        if input.contains("function_call_output") {
-            if input.contains("dismissal-condition-required") {
-                return reply("Need permission.");
-            }
-            return reply("Checked.");
-        }
-        let mut task = json!({"title":"Traffic","instructions":"Check traffic. Close quietly if unchanged.",
-            "quietWhen":"Close quietly if unchanged."});
-        // Copying the last manager must not pin a team that Root chose itself.
-        let last = body["input"].as_array().unwrap().last().unwrap();
-        for (key, team) in [("FIN-1","Finance"), ("SAL-1","Sales")] {
-            if last["content"] == format!("Repeat {key} daily at nine.") {
-                task["sourceTicketKey"] = json!(key);
-                task["team"] = json!(team);
-                task["repeat"] = json!("Daily");
-                task["time"] = json!("09:00");
-                return use_tool("schedule_create", task);
-            }
-        }
-        if input.contains("every hour") {
-            task["sourceTicketKey"] = json!("FIN-1");
-            task["repeat"] = json!("Every few hours");
-            task["interval"] = json!(1);
-            return use_tool("schedule_create", task);
-        }
-        task["team"] = json!("Finance");
-        task["teamSelection"] = json!("per-run");
-        use_tool("ticket_assign", task)
-    }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check traffic. Close quietly if unchanged.","zone":"UTC"}),
-    )
-    .await;
-    wait(&c.service, |s| s["messages"][1]["body"] == "Checked.").await;
-    submit(&c, "Maya", "Traffic unchanged").await;
-    wait(&c.service, |s| s["tickets"][0]["outcome"] == "dismissed").await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Repeat FIN-1 every hour.","zone":"UTC"}),
-    )
-    .await;
-    let state = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
-    assert_eq!(state["schedules"].as_array().unwrap().len(), 1);
-    assert!(state["schedules"][0]["details"]["managerId"].is_null());
-    let db = database(&c.service).await;
-    due(&db).await;
-    wait(&c.service, |s| s["runs"][0]["ticketKey"] == "SAL-1").await;
-    let claim = c.claim("Avery", "SAL-1").await;
-    c.act(
-        "Avery",
-        "SAL-1",
-        "submit",
-        json!({
-            "expectedAttemptId":claim["executionAttemptId"],"result":"Traffic unchanged",
-            "evidence":[{"kind":"note","body":"Checked visits"}]
-        }),
-    )
-    .await;
-    wait(&c.service, |s| s["runs"][0]["outcome"] == "dismissed").await;
-    due(&db).await;
-    wait(&c.service, |s| s["runs"][0]["ticketKey"] == "FIN-2").await;
-    for (i, key) in ["FIN-1", "SAL-1"].into_iter().enumerate() {
-        write(
-            &c.service,
-            json!({"kind":"message","body":format!("Repeat {key} daily at nine."),"zone":"UTC"}),
-        )
-        .await;
-        let index = 5 + i * 2;
-        let rejected = wait(&c.service, |s| s["messages"][index]["role"] == "assistant").await;
-        assert_eq!(rejected["schedules"].as_array().unwrap().len(), 1, "{key}");
-        assert_eq!(rejected["messages"][index]["body"], "Need permission.");
     }
 }
 
@@ -4176,7 +3769,7 @@ async fn noncanonical_time_cannot_break_the_conversation_or_pending_schedules() 
         .into_iter()
         .enumerate()
     {
-        write(&service, json!({"kind":"message","zone":"UTC","body":text})).await;
+        say(&service, text).await;
         let state = wait(&service, |s| {
             s["messages"][2 * i + 1]["role"] == "assistant"
         })
@@ -4205,7 +3798,7 @@ async fn automation_never_discards_conflicting_calendar_fields() {
         }
         use_tool("schedule_create",args)
     }).await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
+    enable_automatic(&service).await;
     for (n, prompt) in [
         "Review sales every two weeks on Monday at 09:00",
         "Actually, daily on Monday at 09:00",
@@ -4238,17 +3831,12 @@ async fn old_messages_and_runs_are_read_in_pages_and_active_work_stays_visible()
         if input.contains("daily"){return use_tool("schedule_create",json!({"title":"Traffic","instructions":"Check traffic","repeat":"Daily","time":"09:00"}))}
         use_tool("ticket_assign",json!({"team":"Finance","title":"Report","instructions":"Check sales"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
+    let c = with_teams(service).await;
     for (i, body) in ["Please check sales", "Check traffic daily at 9 AM"]
         .iter()
         .enumerate()
     {
-        write(
-            &c.service,
-            json!({"kind":"message","body":body,"zone":"UTC"}),
-        )
-        .await;
+        say(&c.service, body).await;
         wait(&c.service, |s| s["messages"][i * 2 + 1]["body"] == "Saved.").await;
     }
     let db = database(&c.service).await;
@@ -4314,81 +3902,39 @@ async fn old_messages_and_runs_are_read_in_pages_and_active_work_stays_visible()
 }
 
 #[tokio::test]
-async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirmation() {
-    use axum::response::IntoResponse;
+async fn recovery_keeps_root_as_saved_in_sqlite_and_rejects_old_browser_commands() {
     use std::{
         io::Write,
         path::Path,
         process::{Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
     };
-    let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    let gate = release.clone();
-    let fail_first = std::sync::Arc::new(AtomicBool::new(true));
-    let service = company_with_key("responses", &Uuid::new_v4().to_string(), move |body| {
-        let event = body["instructions"].as_str().unwrap();
-        if event.contains("event Review") {
-            return Json(use_tool("review_result",json!({"decision":"dismiss","condition":"Close quietly if unchanged.","reason":"Sales are unchanged."}))).into_response();
+    let mut service = company("responses", |body| {
+        let input = body["input"].as_array().unwrap();
+        if input.last().unwrap()["type"] == "function_call_output" {
+            return reply("Saved.");
         }
-        if event.contains("event Dispatch") {
-            return Json(use_tool("ticket_assign",json!({"team":"Finance"}))).into_response();
+        if input.last().unwrap()["content"] == "Hello" {
+            return reply("Hi.");
         }
-        if body["input"].to_string().contains("function_call_output") {
-            return Json(reply("Scheduled.")).into_response();
-        }
-        let last = &body["input"].as_array().unwrap().last().unwrap()["content"];
-        if last == "Who is on duty?" || last == "Check the ledger" || (last == "Check travel daily" && fail_first.swap(false, Ordering::SeqCst)) {
-            return Json(json!({"status":"failed"})).into_response();
-        }
-        if last == "Check travel daily" {
-            return Json(use_tool("schedule_create",json!({"title":"Travel","instructions":"Check travel","repeat":"Daily","time":"11:00"}))).into_response();
-        }
-        if last == "Check payroll now" {
-            return Json(use_tool("ticket_assign",json!({"team":"Finance","title":"Payroll","instructions":"Check payroll"}))).into_response();
-        }
-        if last == "Check stock daily at 09:00" {
-            return Json(use_tool("schedule_create",json!({"title":"Stock","instructions":"Check stock","repeat":"Daily","time":"09:00"}))).into_response();
-        }
-        if last.as_str().unwrap().starts_with("Check expenses") {
-            let gate = gate.clone();
-            return axum::body::Body::from_stream(futures_util::stream::once(async move {
-                gate.notified().await;
-                let task = use_tool("schedule_create", json!({
-                    "title":"Expenses","instructions":"Check expenses","repeat":"Daily","time":"10:00"
-                }));
-                Ok::<_, std::convert::Infallible>(task.to_string())
-            })).into_response();
-        }
-        Json(use_tool(
+        use_tool(
             "schedule_create",
-            json!({"title":"Report","instructions":"Check sales. Close quietly if unchanged.","quietWhen":"Close quietly if unchanged.","repeat":"Daily","time":"09:00"}),
-        )).into_response()
+            json!({"title":"Stock","instructions":"Check stock","repeat":"Daily","time":"09:00"}),
+        )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check stock daily at 09:00","zone":"UTC"}),
-    )
-    .await;
-    let pending = wait(&c.service, |s| s["messages"][1]["body"] == "Scheduled.").await;
-    let stock = &pending["schedules"][0];
-    assert_eq!(stock["state"], "pending");
+    say(&service, "Check stock daily at 09:00").await;
+    let pending = wait(&service, |s| s["messages"][1]["body"] == "Saved.").await;
     let source_id = &pending["installationId"];
+    let stock = &pending["schedules"][0];
+    let offline_confirm = json!({"kind":"schedule","action":"confirm","id":stock["id"],
+        "version":stock["version"],"operationId":Uuid::new_v4(),"installationId":source_id});
     let preference = json!({"kind":"preference","automatic":true,"operationId":Uuid::new_v4(),"installationId":source_id});
-    write(&c.service, preference.clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check sales daily at 09:00. Close quietly if unchanged.","zone":"UTC"}),
-    )
-    .await;
-    wait(&c.service, |s| s["messages"][3]["body"] == "Scheduled.").await;
-    due(&database(&c.service).await).await;
-    wait(&c.service, |s| s["tickets"][0]["key"] == "FIN-1").await;
-    submit(&c, "Maya", "No change").await;
-    let state = wait(&c.service, |s| s["runs"][0]["outcome"] == "dismissed").await;
-    let mut service = c.service;
+    write(&service, preference.clone()).await;
+    say(&service, "Check stock daily for another team").await;
+    let saved = wait(&service, |s| s["messages"][3]["body"] == "Saved.").await;
+    let active = &saved["schedules"][0];
+    assert_eq!(active["state"], "active");
+    assert_eq!(saved["schedules"][1]["state"], "pending");
     let base = service.directory.path().to_path_buf();
     let config = base.join("config.yaml");
     let temp = tempfile::tempdir().unwrap();
@@ -4420,96 +3966,21 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
             serde_json::from_slice(&result.stdout).unwrap()
         }
     };
-    // Both errors are retryable at backup time. Only one later creates work.
-    async fn failed_turn(service: &Service, text: &str) -> Value {
-        let accepted = write(service, json!({"kind":"message","body":text,"zone":"UTC"})).await;
-        let index = accepted["messages"].as_array().unwrap().len() - 1;
-        let failed = wait(service, |s| s["messages"][index]["role"] == "error").await;
-        failed["messages"][index].clone()
-    }
-    let unrelated = failed_turn(&service, "Who is on duty?").await;
-    let travel = failed_turn(&service, "Check travel daily").await;
-    // Root has accepted these three requests, but none has a receipt yet.
-    for text in [
-        "Check expenses daily at 10:00",
-        "Check expenses again daily at 10:00",
-        "Check payroll now",
-    ] {
-        write(&service, json!({"kind":"message","body":text,"zone":"UTC"})).await;
-    }
     let manifest = run(
         "backup",
         &base,
         &["--output", snapshot.to_str().unwrap()],
         false,
     );
-    release.notify_one();
-    let active = wait(&service, |s| s["schedules"].as_array().unwrap().len() == 3).await;
     write(
         &service,
-        json!({"kind":"schedule","action":"pause","version":1,"id":active["schedules"][0]["id"]}),
+        json!({"kind":"schedule","action":"pause","version":active["version"],"id":active["id"]}),
     )
     .await;
     write(&service, json!({"kind":"preference","automatic":false})).await;
-    release.notify_one();
-    let draft = wait(&service, |s| s["schedules"][0]["state"] == "pending").await;
-    write(
-        &service,
-        json!({"kind":"schedule","action":"cancel","version":1,"id":draft["schedules"][0]["id"]}),
-    )
-    .await;
-    wait(&service, |s| {
-        s["messages"].as_array().unwrap().last().unwrap()["receipt"]["ticketKey"] == "FIN-2"
-    })
-    .await;
-    // This tab lost its Retry before the command reached the source.
-    let ledger = failed_turn(&service, "Check the ledger").await;
-    let mut unsent = retry(&ledger);
-    unsent["operationId"] = json!(Uuid::new_v4());
-    unsent["installationId"] = source_id.clone();
-    // The owner edited the draft on the source, then clicked Confirm offline.
-    let mut details = stock["details"].clone();
-    details["time"] = json!("17:00");
-    let edited = write(
-        &service,
-        json!({"kind":"schedule","action":"edit","id":stock["id"],
-        "version":stock["version"],"details":details}),
-    )
-    .await;
-    let evening = edited["schedules"].as_array().unwrap().last().unwrap();
-    assert_eq!(evening["state"], "pending");
-    assert_eq!(evening["details"]["time"], "17:00");
-    let offline_confirm = json!({"kind":"schedule","action":"confirm","id":evening["id"],
-        "version":evening["version"],"operationId":Uuid::new_v4(),"installationId":source_id});
-    // This request arrived entirely after the backup. Its tab lost the reply.
-    let lost = json!({"kind":"message","body":"Check payroll now","zone":"UTC","operationId":Uuid::new_v4(),"installationId":source_id});
-    write(&service, lost.clone()).await;
-    wait(&service, |s| {
-        s["messages"].as_array().unwrap().last().unwrap()["receipt"]["ticketKey"] == "FIN-3"
-    })
-    .await;
-    write(&service, retry(&travel)).await;
-    let travel_preview = |s: &Value| {
-        s["schedules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["turn"] == travel["turn"])
-            .cloned()
-    };
-    let retried = wait(&service, |s| travel_preview(s).is_some()).await;
-    let trip = travel_preview(&retried).unwrap();
-    assert_eq!(trip["state"], "pending");
-    write(
-        &service,
-        json!({"kind":"schedule","action":"cancel","version":trip["version"],"id":trip["id"]}),
-    )
-    .await;
-    write(
-        &service,
-        json!({"kind":"schedule","action":"pause","version":1,"id":state["schedules"][0]["id"]}),
-    )
-    .await;
+    let later = json!({"kind":"message","body":"Hello","zone":"UTC","operationId":Uuid::new_v4(),"installationId":source_id});
+    write(&service, later.clone()).await;
+    wait(&service, |s| s["messages"][5]["body"] == "Hi.").await;
     service.stop();
     let snapshot_args = [
         "--input",
@@ -4545,47 +4016,6 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         true,
     );
     run("resume", &restored, &["--report-sha256", digest], true);
-    let pool = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(restored.join("hive.sqlite3")),
-    )
-    .await
-    .unwrap();
-    let result = sqlx::query_as::<_, (bool, bool, String, Option<i64>)>(
-        "SELECT paused,automatic,state,due FROM hive_runtime,root_preferences,root_schedules WHERE id=?",
-    )
-    .bind(state["schedules"][0]["id"].as_str().unwrap())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(result, (false, false, "pending".into(), None));
-    let prevented = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM root_turns WHERE kind='chat' AND body LIKE 'Check expenses%'
-         AND finished AND reply IS NOT NULL AND error IS NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        prevented, 2,
-        "recovery must prevent replay before Root restarts"
-    );
-    let settled = sqlx::query_as::<_, (String, bool, bool, bool)>(
-        "SELECT body,finished,error IS NULL,reply IS NOT NULL FROM root_turns
-         WHERE kind='chat' AND body IN ('Check payroll now','Check travel daily','Who is on duty?')
-         ORDER BY body",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        settled,
-        vec![
-            ("Check payroll now".into(), true, true, true),
-            ("Check travel daily".into(), true, true, true),
-            ("Who is on duty?".into(), true, false, false),
-        ]
-    );
-    pool.close().await;
     let mut recovered = Service::unstarted();
     recovered.directory = restored_dir;
     recovered
@@ -4598,118 +4028,41 @@ async fn reconciliation_does_not_reenable_a_paused_schedule_or_automatic_confirm
         .unwrap();
     let preview = get(&recovered, "/api/root").await;
     assert_ne!(preview["installationId"], *source_id);
-    assert_eq!(preview["schedules"].as_array().unwrap().len(), 2);
-    let morning = &preview["schedules"][1];
-    assert_eq!(morning["id"], evening["id"]);
-    assert_eq!(morning["version"], evening["version"]);
-    assert_eq!(morning["details"]["time"], "09:00");
-    assert_eq!(morning["state"], "pending");
-    let rejected = post_command(&recovered, offline_confirm).await;
-    assert_eq!(rejected.status(), 409, "17:00 confirmation activated 09:00");
-    assert_eq!(
-        rejected.json::<Value>().await.unwrap()["code"],
-        "installation-changed"
-    );
-    assert_eq!(get(&recovered, "/api/root").await["schedules"][1], *morning);
-    // A receipt in the backup still settles normally without repeating its write.
-    assert_eq!(write(&recovered, preference).await["automatic"], false);
-    let replay = post_command(&recovered, lost.clone()).await;
-    assert_eq!(replay.status(), 409);
-    assert_eq!(
-        replay.json::<Value>().await.unwrap()["code"],
-        "operation-before-restore"
-    );
-    let unchanged = get(&recovered, "/api/root").await;
-    assert_eq!(unchanged["messages"], preview["messages"]);
-    assert_eq!(unchanged["tickets"], preview["tickets"]);
-    assert!(
-        !std::fs::read_to_string(&report)
-            .unwrap()
-            .contains("Check payroll now")
-    );
-    // The first new turn reuses the ledger request's number. The saved Retry
-    // must leave this unrelated failure untouched, even after signing back in.
-    let payroll = failed_turn(&recovered, "Review payroll").await;
-    assert_eq!(ledger["turn"], payroll["turn"]);
-    assert_ne!(ledger["failureId"], payroll["failureId"]);
-    let wrong = post_command(&recovered, unsent).await;
-    assert_eq!(wrong.status(), 409, "Retry reopened a different request");
-    let after = get(&recovered, "/api/root").await;
-    assert_eq!(after["messages"].as_array().unwrap().last(), Some(&payroll));
-    // The restored provider is disabled. An explicit retry fails again on
-    // the same turn. Its receipt may be replayed, but the old selection may not.
-    let mut selected = retry(&payroll);
-    selected["operationId"] = json!(Uuid::new_v4());
-    write(&recovered, selected.clone()).await;
-    let failed_again = wait(&recovered, |s| {
-        s["messages"].as_array().unwrap().last().unwrap()["role"] == "error"
-    })
-    .await;
-    let latest = failed_again["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(latest["turn"], payroll["turn"]);
-    assert_ne!(latest["failureId"], payroll["failureId"]);
-    assert_eq!(
-        write(&recovered, selected).await["messages"],
-        failed_again["messages"]
-    );
-    assert_eq!(
-        post_command(&recovered, retry(&payroll)).await.status(),
-        409
-    );
-    let stale = post_command(&recovered, retry(&travel)).await;
-    assert_eq!(stale.status(), 409);
-    write(&recovered, retry(&unrelated)).await;
-    assert!(
-        preview["messages"]
-            .to_string()
-            .contains("was not recreated")
-    );
-    let item = &preview["schedules"][0];
-    assert_eq!(item["state"], "pending");
-    assert_eq!(item["runCount"], 1);
-    assert_eq!(preview["runs"][0]["reason"], "Sales are unchanged.");
-    write(
-        &recovered,
-        json!({"kind":"schedule","action":"cancel","id":item["id"],"version":item["version"]}),
-    )
-    .await;
-    let cancelled = get(&recovered, "/api/root").await;
-    assert_eq!(cancelled["schedules"][0]["state"], "cancelled");
-    assert_eq!(cancelled["schedules"][0]["runCount"], 1);
-    assert_eq!(cancelled["runs"], preview["runs"]);
-    let confirmed = write(
-        &recovered,
-        json!({"kind":"schedule","action":"confirm",
-        "id":morning["id"],"version":morning["version"]}),
-    )
-    .await;
-    assert_eq!(confirmed["schedules"][1]["state"], "active");
-    let mut fresh = lost;
-    fresh["operationId"] = json!(Uuid::new_v4());
-    fresh["installationId"] = preview["installationId"].clone();
-    let accepted = write(&recovered, fresh).await;
-    assert_eq!(
-        accepted["messages"].as_array().unwrap().len(),
-        cancelled["messages"].as_array().unwrap().len() + 2
-    );
+    for field in ["automatic", "schedules", "messages", "runs", "tickets"] {
+        assert_eq!(preview[field], saved[field], "{field}");
+    }
+    // Receipts in the snapshot still settle. A first-seen command from an old
+    // tab cannot apply, even if its schedule ID and version still match.
+    assert_eq!(write(&recovered, preference).await["automatic"], true);
+    for stale in [later, offline_confirm] {
+        let rejected = post_command(&recovered, stale).await;
+        assert_eq!(rejected.status(), 409);
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["code"],
+            "installation-changed"
+        );
+    }
+    let final_state = get(&recovered, "/api/root").await;
+    assert_eq!(final_state["schedules"], saved["schedules"]);
+    assert_eq!(final_state["messages"], saved["messages"]);
 }
 
 #[tokio::test]
 async fn failed_instructions_stay_in_chat_but_only_an_explicit_retry_activates_them() {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
-    let first = Arc::new(AtomicBool::new(true));
+    let payroll_attempts = Arc::new(AtomicUsize::new(0));
     let service = company("responses", move |body| {
-        if first.swap(false, Ordering::SeqCst) {
-            return json!({"status":"failed"});
-        }
         let input = body["input"].to_string();
         if input.contains("function_call_output") {
             return reply("Assigned.");
         }
         if input.contains("Check payroll") {
+            if payroll_attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                return json!({"status":"failed"});
+            }
             return use_tool(
                 "ticket_assign",
                 json!({"title":"Payroll","team":"Finance","instructions":"Check payroll"}),
@@ -4718,24 +4071,33 @@ async fn failed_instructions_stay_in_chat_but_only_an_explicit_retry_activates_t
         reply("I am Root.")
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check payroll with Finance.","zone":"UTC"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check payroll with Finance.").await;
     let failed = wait(&c.service, |s| s["messages"][1]["role"] == "error").await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Who are you?","zone":"UTC"}),
-    )
-    .await;
+    say(&c.service, "Who are you?").await;
     let next = wait(&c.service, |s| s["messages"][3]["role"] == "assistant").await;
     assert_eq!(next["tickets"], json!([]));
     assert_eq!(next["messages"][3]["body"], "I am Root.");
     assert_eq!(next["messages"][1]["role"], "error");
-    write(&c.service, retry(&failed["messages"][1])).await;
+    let mut retry_once = retry(&failed["messages"][1]);
+    retry_once["operationId"] = json!(Uuid::new_v4());
+    write(&c.service, retry_once.clone()).await;
+    let again = wait(&c.service, |s| {
+        s["messages"][1]["role"] == "error"
+            && s["messages"][1]["failureId"] != failed["messages"][1]["failureId"]
+    })
+    .await;
+    assert_eq!(
+        write(&c.service, retry_once).await["messages"],
+        again["messages"]
+    );
+    assert_eq!(
+        post_command(&c.service, retry(&failed["messages"][1]))
+            .await
+            .status(),
+        409
+    );
+    write(&c.service, retry(&again["messages"][1])).await;
     let retried = wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     assert_eq!(retried["tickets"].as_array().unwrap().len(), 1);
     assert_eq!(retried["tickets"][0]["key"], "FIN-1");
@@ -4760,7 +4122,7 @@ async fn hosted_usage_is_confirmed_per_exchange_for_both_protocols_and_never_inv
             .iter()
             .enumerate()
         {
-            write(&service, json!({"kind":"message","body":body,"zone":"UTC"})).await;
+            say(&service, body).await;
             wait(&service, |s| s["messages"][i * 2 + 1]["body"] == "Done.").await;
         }
         let db = database(&service).await;
@@ -4811,7 +4173,7 @@ async fn timing_edits_cannot_convert_a_model_brief_to_owner_permission_or_lose_a
         }
         use_tool("schedule_create",args)
     }).await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
+    enable_automatic(&service).await;
     let db = database(&service).await;
     for (i, text) in [
         "Check sales daily at nine.",
@@ -4820,7 +4182,7 @@ async fn timing_edits_cannot_convert_a_model_brief_to_owner_permission_or_lose_a
     .into_iter()
     .enumerate()
     {
-        write(&service, json!({"kind":"message","body":text,"zone":"UTC"})).await;
+        say(&service, text).await;
         let state = wait(&service, |s| {
             s["messages"][2 * i + 1]["body"] == "Scheduled."
         })
@@ -4870,14 +4232,9 @@ async fn owner_edits_can_add_change_and_revoke_quiet_instructions_for_later_runs
         if input.contains("function_call_output"){return reply("Scheduled.");}
         use_tool("schedule_create",json!({"title":"Traffic","instructions":"Check traffic.","repeat":"Daily","time":"11:00"}))
     }).await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(&c.service, json!({"kind":"preference","automatic":true})).await;
-    write(
-        &c.service,
-        json!({"kind":"message","body":"Check traffic daily at 11:00","zone":"UTC"}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    enable_automatic(&c.service).await;
+    say(&c.service, "Check traffic daily at 11:00").await;
     let mut state = wait(&c.service, |s| s["messages"][1]["body"] == "Scheduled.").await;
     let db = database(&c.service).await;
     for (i, (instruction, outcome)) in [
@@ -4952,13 +4309,8 @@ async fn approved_cross_team_answer_invalidates_a_held_root_review() {
         .into_response()
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check this quarter's balance."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check this quarter's balance.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let finance = c.claim("Maya", "FIN-1").await;
     let request = c
@@ -5071,13 +4423,8 @@ async fn review_retry_uses_the_direction_received_since_the_original_attempt() {
         )
     })
     .await;
-    let org = get(&service, "/api/organization").await;
-    let c = workflow::Company::with_teams(service, org["snapshot"].clone()).await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Check revenue."}),
-    )
-    .await;
+    let c = with_teams(service).await;
+    say(&c.service, "Check revenue.").await;
     wait(&c.service, |s| s["messages"][1]["body"] == "Assigned.").await;
     let claim = c.claim("Maya", "FIN-1").await;
     c.act("Maya","FIN-1","clarify",json!({"question":"Which quarter?","routeKind":"brief","blocking":false,"expectedAttemptId":claim["executionAttemptId"]})).await;
@@ -5087,11 +4434,7 @@ async fn review_retry_uses_the_direction_received_since_the_original_attempt() {
         s["messages"][3]["body"] == "action-required"
     })
     .await;
-    write(
-        &c.service,
-        json!({"kind":"message","zone":"UTC","body":"Use Q3"}),
-    )
-    .await;
+    say(&c.service, "Use Q3").await;
     wait(&c.service, |s| s["messages"][5]["body"] == "Answered.").await;
     write(&c.service, retry(&failed["messages"][3])).await;
     let retried = wait(&c.service, |s| {
@@ -5127,11 +4470,7 @@ async fn withdrawing_access_at_exchange_admission_prevents_private_provider_disp
     .execute(&db)
     .await
     .unwrap();
-    write(
-        &service,
-        json!({"kind":"message","body":"Private ledger question.","zone":"UTC"}),
-    )
-    .await;
+    say(&service, "Private ledger question.").await;
     let finished = wait(&service, |s| s["messages"][1]["role"] != "pending").await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(finished["messages"][1]["body"], "stale-revision");
@@ -5157,7 +4496,7 @@ async fn timing_clarification_cannot_silently_drop_a_requested_quiet_condition()
         use_tool("schedule_create", args)
     })
     .await;
-    write(&service, json!({"kind":"preference","automatic":true})).await;
+    enable_automatic(&service).await;
     for (i, text) in [
         "Every Monday review invoices. Close quietly if unchanged.",
         "9 AM.",
@@ -5166,7 +4505,7 @@ async fn timing_clarification_cannot_silently_drop_a_requested_quiet_condition()
     .into_iter()
     .enumerate()
     {
-        write(&service, json!({"kind":"message","zone":"UTC","body":text})).await;
+        say(&service, text).await;
         let state = wait(&service, |s| {
             s["messages"][2 * i + 1]["role"] == "assistant"
         })

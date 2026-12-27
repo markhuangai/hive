@@ -78,45 +78,17 @@ fn definition(t: Tool, messages: bool) -> Value {
     }
 }
 
-// Each call commits independently. Resolve conflicting proposals before
-// executing the first one, regardless of the order chosen by the provider.
-fn check_parallel(kind: Kind, calls: &[exchange::Call]) -> Result<Option<&'static str>> {
-    let mut targets = std::collections::HashSet::new();
-    let mut proposals = std::collections::HashMap::new();
-    for call in calls {
-        let name = call.name.as_str();
-        let subject = match name {
-            "schedule_change" => {
-                let edit = tools::schedule_edit(Value::Object(call.args.clone()));
-                if !edit.is_ok_and(|change| targets.insert(change.id)) {
-                    return Ok(Some(EDIT_FIRST));
-                }
-                continue;
-            }
-            // Chat can answer separate questions. An automated turn is
-            // bound to a single review, clarification or occurrence.
-            "clarification_answer" if kind == Kind::Chat => call
-                .args
-                .get("clarificationId")
-                .and_then(Value::as_str)
-                .map(str::trim),
-            "clarification_answer" | "ticket_assign" | "schedule_create" | "review_result" => None,
-            _ => continue,
-        };
-        if let Some(previous) = proposals.insert((name, subject), &call.args)
-            && previous != &call.args
-        {
-            if kind != Kind::Chat {
-                return Err(INVALID);
-            }
-            return Ok(Some(if name == "clarification_answer" {
-                "What answer should I send the team?"
-            } else {
-                CLARIFY_TASK
-            }));
-        }
-    }
-    Ok(None)
+// Reads can run together. Reject the entire response before the first
+// write if the provider proposes more than one change.
+fn changes_state(call: &exchange::Call) -> bool {
+    matches!(
+        call.name.as_str(),
+        "ticket_assign"
+            | "schedule_create"
+            | "schedule_change"
+            | "clarification_answer"
+            | "review_result"
+    )
 }
 
 async fn complete(
@@ -180,9 +152,25 @@ async fn complete(
         {
             return Err(Error("not-permitted"));
         }
-        if reply.calls.len() > 1
-            && let Some(question) = check_parallel(hive.turn.kind, &reply.calls)?
+        if reply
+            .calls
+            .iter()
+            .filter(|call| changes_state(call))
+            .nth(1)
+            .is_some()
         {
+            if hive.turn.kind != Kind::Chat {
+                return Err(INVALID);
+            }
+            let question = if reply
+                .calls
+                .iter()
+                .any(|call| call.name == "schedule_change")
+            {
+                EDIT_FIRST
+            } else {
+                "I can make one change at a time. What should I do first?"
+            };
             return Ok(clarification.unwrap_or(question).to_owned());
         }
         last = reply.exchange;
@@ -191,11 +179,6 @@ async fn complete(
         } else {
             input.extend(reply.blocks);
         }
-        // A batch may propose a schedule and an immediate ticket in either order.
-        let scheduling = reply
-            .calls
-            .iter()
-            .any(|call| call.name == "schedule_create");
         // Even if the read comes first, the model cannot have seen its
         // result when it proposed a decision in the same response.
         let inspecting = reply
@@ -215,8 +198,6 @@ async fn complete(
             }
             let output = if inspecting && name == "review_result" {
                 json!({"error":"inspect-attachment-first"})
-            } else if scheduling && name == "ticket_assign" {
-                json!({"error":"conflicting-action"})
             } else {
                 let call = CallToolRequestParams::new(name).with_arguments(args);
                 let response = peer.call_tool(call).await.map_err(|_| MCP)?;
@@ -240,6 +221,7 @@ async fn complete(
                     Some("invalid-timing" | "past-occurrence") => Some(
                         "When should this task run? Minute and hour intervals start when the schedule is created.",
                     ),
+                    Some("task-description-required") => Some("What should the team do?"),
                     Some("invalid-input") => Some(CLARIFY_TASK),
                     Some("unknown-or-ambiguous-team") => Some(
                         "Which team should receive this task? Please give the manager’s name or board prefix.",

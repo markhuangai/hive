@@ -6,8 +6,7 @@ CREATE TABLE root_preferences (
 INSERT INTO root_preferences(singleton) VALUES(1);
 CREATE TABLE root_operations (
     id TEXT PRIMARY KEY NOT NULL,
-    -- NULL reserves an operation accepted on the source after the backup.
-    digest BLOB CHECK(length(digest)=32)
+    digest BLOB NOT NULL CHECK(length(digest)=32)
 );
 CREATE TABLE root_turns (
     id INTEGER PRIMARY KEY,
@@ -88,7 +87,6 @@ END;
 CREATE TABLE root_commissions (
     ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES tickets(id),
     turn INTEGER UNIQUE NOT NULL REFERENCES root_turns(id),
-    fixed_team INTEGER NOT NULL DEFAULT 1 CHECK(fixed_team IN (0,1)),
     instructions TEXT NOT NULL,
     quiet_when TEXT,
     delivery TEXT NOT NULL CHECK(delivery IN ('Summary','Approval request')),
@@ -118,6 +116,34 @@ CREATE TABLE retired_root_numbers (
     operation_id TEXT NOT NULL UNIQUE,
     PRIMARY KEY(issuer_id,number)
 );
+-- A retained Root assignment can be idle after a reply. Match the current
+-- claim, slot and generation for both retirement and owner message checks.
+CREATE VIEW claimed_ticket_work AS
+    SELECT a.ticket_id FROM start_action_state a
+    JOIN tickets t ON t.id=a.ticket_id JOIN companies c ON c.id=t.company_id
+    WHERE a.runtime_status IN ('starting','running','cancelling','uncertain')
+      OR (a.runtime_status='retry' AND a.runtime_reason='owner-decision')
+      OR (a.runtime_status IN ('failed','cancelled','resolved') AND EXISTS(
+          SELECT 1 FROM runtime_attempts r WHERE r.id=a.runtime_attempt_id AND r.tool IS NULL))
+      -- Starting an owner review also claims a slot without a runtime.
+      OR (a.external_pickup AND NOT (a.kind='review' AND a.actor=c.owner_id))
+      OR a.external_in_progress
+      -- A retained claim can resume without a new Start. Compare receipts
+      -- because actions can share a timestamp. A targeted answer does not
+      -- settle work Root picked up after an ordinary owner follow-up.
+      OR EXISTS(
+          SELECT 1 FROM ticket_receipts saved JOIN ticket_receipts reply
+            ON reply.ticket_id=saved.ticket_id AND reply.message_id=a.root_reply_message_id
+          WHERE saved.ticket_id=a.ticket_id AND saved.owner_id=c.owner_id
+            AND saved.principal_kind='agent' AND saved.principal_id=a.actor AND saved.rowid>reply.rowid
+            AND ((saved.action='ticket.progress' AND saved.intent->>'$.runtimeAttempt' IS NULL
+                  AND saved.intent->>'$.ticket_progress.expectedAttemptId'=a.attempt_id)
+              OR (saved.action='ticket.clarify' AND saved.intent->>'$.ticket_clarify.expectedAttemptId'=a.attempt_id
+                  AND EXISTS(SELECT 1 FROM ticket_receipts followup
+                      WHERE followup.ticket_id=a.ticket_id AND followup.principal_kind='owner'
+                        AND followup.action='ticket.message.append'
+                        AND followup.rowid>reply.rowid AND followup.rowid<saved.rowid))));
+
 CREATE TEMP TABLE standalone_root AS
     SELECT t.id,t.ticket_key,t.issuer_id,t.number,m.operation_id
     FROM tickets t JOIN companies c ON c.id=t.company_id
@@ -135,26 +161,7 @@ CREATE TEMP TABLE standalone_root AS
       -- An unused Start selection or execution restriction alone is not a
       -- claim. Both cascade with an otherwise standalone conversation.
       AND NOT EXISTS(SELECT 1 FROM runtime_attempts r WHERE r.ticket_key=t.ticket_key AND r.status IN ('starting','running','cancelling','uncertain'))
-      -- start_action_state matches the current claim, slot and generation.
-      -- Keep the claim both before and after the owner selects Retry.
-      AND NOT EXISTS(SELECT 1 FROM start_action_state a WHERE a.ticket_id=t.id AND (
-          (a.runtime_status='retry' AND a.runtime_reason='owner-decision')
-          OR (a.runtime_status IN ('failed','cancelled','resolved') AND EXISTS(
-              SELECT 1 FROM runtime_attempts r WHERE r.id=a.runtime_attempt_id AND r.tool IS NULL))
-          -- Starting an owner review also claims a slot without a runtime.
-          OR (a.external_pickup AND NOT (a.kind='review' AND a.actor=c.owner_id))
-          OR a.external_in_progress
-          -- Automatic external follow-ups have no manual Start. A progress
-          -- receipt after this claim's last reply proves work continued.
-          -- Compare receipt order because both writes can share a timestamp.
-          OR EXISTS(
-              SELECT 1 FROM work_progress p
-              JOIN ticket_receipts saved ON saved.owner_id=c.owner_id AND saved.principal_kind='agent'
-                  AND saved.principal_id=a.actor AND saved.operation_id=p.operation_id AND saved.ticket_id=p.ticket_id
-              JOIN ticket_receipts reply ON reply.ticket_id=a.ticket_id AND reply.message_id=a.root_reply_message_id
-              WHERE p.ticket_id=a.ticket_id AND p.agent_id=a.actor AND saved.rowid>reply.rowid
-                AND saved.action='ticket.progress' AND saved.intent->>'$.runtimeAttempt' IS NULL
-                AND saved.intent->>'$.ticket_progress.expectedAttemptId'=a.attempt_id)))
+      AND NOT EXISTS(SELECT 1 FROM claimed_ticket_work WHERE ticket_id=t.id)
       AND NOT EXISTS(SELECT 1 FROM registry_calls g JOIN runtime_attempts r ON r.id=g.attempt_id WHERE r.ticket_key=t.ticket_key AND g.status IN ('admitted','uncertain'));
 INSERT INTO retired_root_numbers SELECT issuer_id,number,operation_id FROM standalone_root;
 CREATE TEMP TABLE standalone_attempts AS
@@ -184,31 +191,6 @@ CREATE TRIGGER settle_root_clarification AFTER UPDATE OF resolution ON clarifica
 WHEN OLD.resolution IS NULL AND NEW.resolution IS NOT NULL BEGIN
     UPDATE root_turns SET finished=1,error=NULL,failure_id=NULL
     WHERE kind='clarification' AND subject=NEW.id AND (NOT finished OR error IS NOT NULL);
-END;
-
-CREATE TRIGGER log_root_operation AFTER INSERT ON root_operations BEGIN
-    INSERT INTO change_log(kind,subject) VALUES('root.operation',NEW.id);
-END;
-CREATE TRIGGER log_root_turn AFTER INSERT ON root_turns BEGIN
-    INSERT INTO change_log(kind,subject) VALUES('root.turn',NEW.id);
-END;
-CREATE TRIGGER log_root_receipt AFTER UPDATE ON root_turns BEGIN
-    INSERT INTO change_log(kind,subject) VALUES('root.receipt',NEW.id);
-END;
-CREATE TRIGGER log_root_schedule AFTER INSERT ON root_schedules BEGIN
-    INSERT INTO change_log(kind,subject) VALUES('root.schedule',NEW.id);
-END;
--- The origin turn can be present in an older backup before the schedule exists.
-CREATE TRIGGER log_root_schedule_update AFTER UPDATE ON root_schedules BEGIN
-    INSERT INTO change_log(kind,subject) VALUES(
-        CASE WHEN NEW.state='cancelled' THEN 'root.schedule.cancelled'
-             WHEN OLD.details<>NEW.details OR NEW.state='paused' THEN 'root.schedule.restricted'
-             ELSE 'root.schedule' END,json_array(NEW.id,NEW.turn));
-END;
-CREATE TRIGGER log_root_preference AFTER UPDATE ON root_preferences BEGIN
-    INSERT INTO change_log(kind,subject) VALUES(
-        CASE WHEN NEW.automatic THEN 'root.preference' ELSE 'root.preference.disabled' END,
-        NEW.singleton);
 END;
 
 -- Native and hosted turns inherit only the warning, never another attempt's inputs.

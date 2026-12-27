@@ -237,12 +237,13 @@ export function RootTickets({
 
   const draftKey = key ?? 'new';
   const draft = drafts[draftKey] ?? '';
+  const replyLocked = active?.replyLocked === true;
   const composer = (
     <form
       className="composer"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!pending.input && draft.trim())
+        if (!replyLocked && !pending.input && draft.trim())
           void send({
             body: draft.trim(),
             operationId: randomUUID(),
@@ -256,6 +257,7 @@ export function RootTickets({
         </label>
         <textarea
           id="live-message"
+          disabled={replyLocked}
           rows={3}
           value={draft}
           onChange={(event) => {
@@ -265,11 +267,13 @@ export function RootTickets({
         />
       </div>
       <div className="composer-actions">
-        <span className="composer-actor">Sending as Owner</span>
+        <span className="composer-actor">
+          {replyLocked ? 'Replies are paused while work is in progress.' : 'Sending as Owner'}
+        </span>
         <button
           className="btn btn-primary"
           type="submit"
-          disabled={sending || !!pending.input || !draft.trim()}
+          disabled={replyLocked || sending || !!pending.input || !draft.trim()}
         >
           {selected ? 'Send reply' : 'Send request'}
         </button>

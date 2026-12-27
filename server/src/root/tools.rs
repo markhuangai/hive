@@ -48,8 +48,6 @@ fn assign_tool(chat: bool) -> Tool {
     schema["properties"]["quietWhen"] = json!({"type":"string",
         "description":"Exact permission sentence from the owner. At dispatch, only for ownerEdited instructions."});
     if chat {
-        schema["properties"]["teamSelection"] = json!({"type":"string","enum":["fixed","per-run"],
-            "description":"Use fixed when the owner specified the team or manager. Use per-run only when you chose the team yourself. Defaults to fixed."});
         schema["properties"]["delivery"] =
             json!({"type":"string","enum":["Summary","Approval request"]});
     }
@@ -84,7 +82,7 @@ fn schedule_change_tool() -> Tool {
 
 // The owner's editor accepts details and delivery. A model may only
 // pause or resume the exact saved schedule.
-pub(super) fn schedule_edit(args: Value) -> Result<scheduling::Edit> {
+fn schedule_edit(args: Value) -> Result<scheduling::Edit> {
     let schema = Value::Object((*schedule_change_tool().input_schema).clone());
     if !jsonschema::is_valid(&schema, &args) {
         return Err(Error("schedule-editor-required"));
@@ -105,8 +103,6 @@ fn chat_tools() -> Vec<Tool> {
     if let Some(properties) = schedule["properties"].as_object_mut() {
         properties.remove("anchor");
     }
-    schedule["properties"]["sourceTicketKey"] = json!({"type":"string",
-        "description":"Only for repeating a previous commissioned task with its exact quiet-close permission."});
     schedule["required"] = json!(["title", "instructions", "repeat"]);
     schedule["properties"]["weekday"] = json!({"type":"string","enum":calendar::DAYS});
     schedule["properties"]["week"] = json!({"type":"string","enum":calendar::WEEKS});
@@ -223,6 +219,14 @@ impl Hive {
         let arg = |key: &str| checked(args[key].as_str().ok_or(Error("invalid-input"))?);
         let op = Operation::new(self.state.instance_id.clone(), None, "hosted-root", name);
         let turn = &self.turn;
+        if turn.kind == Kind::Chat
+            && matches!(name, "ticket_assign" | "schedule_create")
+            && args["instructions"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(Error("task-description-required"));
+        }
         // Provider tool schemas are advisory. Never silently turn calendar
         // fields on an immediate assignment into work that starts now.
         if turn.kind == Kind::Chat && name == "ticket_assign" {
@@ -238,8 +242,7 @@ impl Hive {
                 return Err(Error("invalid-input"));
             }
         }
-        // A proposed task must not also result in an immediate assignment,
-        // even on retry or when a provider returns multiple calls together.
+        // A later response in this turn cannot turn a proposal into immediate work.
         if turn.kind == Kind::Chat && matches!(name, "ticket_assign" | "schedule_create") {
             let incompatible = if name == "ticket_assign" {
                 "SELECT EXISTS(SELECT 1 FROM root_schedules WHERE turn=?)"
@@ -305,11 +308,6 @@ impl Hive {
                 let action = Action::Assign {
                     quiet_when,
                     manager: &manager,
-                    fixed_team: if turn.kind == Kind::Dispatch {
-                        !brief["managerId"].is_null()
-                    } else {
-                        args["teamSelection"] != "per-run"
-                    },
                     title: field("title")?,
                     instructions: field("instructions")?,
                     original: brief["instructions"].as_str().unwrap_or(&turn.body),
@@ -444,12 +442,6 @@ impl Hive {
             if let Some(receipt) = fallback {
                 sqlx::query("UPDATE root_turns SET fallback=? WHERE id=?")
                     .bind(receipt)
-                    .bind(turn.id)
-                    .execute(&mut *tx)
-                    .await?;
-                // A backup may contain the request but predate the action.
-                // Record only its turn, never the private text or tool result.
-                sqlx::query("INSERT INTO change_log(kind,subject) VALUES('root.chat.action',?)")
                     .bind(turn.id)
                     .execute(&mut *tx)
                     .await?;

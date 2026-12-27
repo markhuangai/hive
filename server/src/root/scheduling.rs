@@ -38,11 +38,7 @@ async fn resolve_target(db: &mut SqliteConnection, d: &mut Details) -> Result<()
     Ok(())
 }
 
-pub(super) async fn create(
-    db: &mut SqliteConnection,
-    turn: &Turn,
-    mut args: Value,
-) -> Result<Value> {
+pub(super) async fn create(db: &mut SqliteConnection, turn: &Turn, args: Value) -> Result<Value> {
     let now = db::now();
     if let Some((id, state)) =
         sqlx::query_as::<_, (String, String)>("SELECT id,state FROM root_schedules WHERE turn=?")
@@ -52,42 +48,14 @@ pub(super) async fn create(
     {
         return Ok(json!({"id":id,"state":state,"alreadyExists":true}));
     }
-    let source = args
-        .as_object_mut()
-        .and_then(|o| o.remove("sourceTicketKey"));
     let mut details = Details::from_tool(args, &turn.zone, now)?;
     normalize_brief(&mut details);
     resolve_target(db, &mut details).await?;
-    if let Some(key) = source {
-        // Reuse the selection recorded when this ticket was commissioned.
-        // Later edits and handoffs cannot broaden the original permission.
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM root_commissions c JOIN tickets t ON t.id=c.ticket_id
-                JOIN ticket_messages m ON m.ticket_id=c.ticket_id AND m.position=1
-                JOIN root_handoffs h ON h.ticket_id=c.ticket_id AND h.depth=1
-             WHERE t.ticket_key=?1 AND c.turn<?2 AND c.quiet_when=?3 AND m.body=?4
-               AND t.brief->>'$.title'=?5 AND c.delivery=?7
-               AND CASE WHEN c.fixed_team THEN h.agent=?6 ELSE ?6 IS NULL END)",
-        )
-        .bind(key.as_str().ok_or(QUIET_REQUIRED)?)
-        .bind(turn.id)
-        .bind(&details.quiet_when)
-        .bind(&details.instructions)
-        .bind(&details.title)
-        .bind(&details.manager_id)
-        .bind(details.delivery.label())
-        .fetch_one(&mut *db)
-        .await?
-        {
-            return Err(QUIET_REQUIRED);
-        }
-    } else {
-        validate_quiet(
-            &turn.body,
-            &details.instructions,
-            details.quiet_when.as_deref(),
-        )?;
-    }
+    validate_quiet(
+        &turn.body,
+        &details.instructions,
+        details.quiet_when.as_deref(),
+    )?;
     let next = details.next(now)?.ok_or(Error("past-occurrence"))?;
     let automatic: bool = sqlx::query_scalar("SELECT automatic FROM root_preferences")
         .fetch_one(&mut *db)

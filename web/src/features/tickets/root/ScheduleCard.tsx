@@ -154,7 +154,6 @@ export function ScheduleEditor({
   initial,
   busy = false,
   teams,
-  preview,
   fetchDates,
   onSave,
   onCancel,
@@ -162,8 +161,7 @@ export function ScheduleEditor({
   initial: ScheduleDetails;
   busy?: boolean;
   teams: readonly ScheduleTeam[];
-  preview?: (value: ScheduleDetails) => string[];
-  fetchDates?: (value: ScheduleDetails) => Promise<string[]>;
+  fetchDates: (value: ScheduleDetails) => Promise<string[]>;
   onSave: (value: ScheduleDetails) => void;
   onCancel: () => void;
 }) {
@@ -176,7 +174,6 @@ export function ScheduleEditor({
   } | null>(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (!fetchDates) return;
     let active = true;
     const timer = window.setTimeout(() => {
       const value = ScheduleDetailsSchema.safeParse(draft);
@@ -195,8 +192,8 @@ export function ScheduleEditor({
     };
   }, [draft, fetchDates, retry]);
   const result = serverDates?.draft === draft ? serverDates.dates : undefined;
-  const checking = !!fetchDates && serverDates?.draft !== draft && parsed.success;
-  const dates = parsed.success ? (preview?.(parsed.data) ?? result ?? []) : [];
+  const checking = serverDates?.draft !== draft && parsed.success;
+  const dates = parsed.success ? (result ?? []) : [];
   const { repeat } = draft;
   function patch(changes: Partial<ScheduleDetails>) {
     setDraft({ ...draft, ...changes });

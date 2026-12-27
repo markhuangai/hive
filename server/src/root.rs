@@ -102,12 +102,12 @@ pub async fn command(pool: &SqlitePool, input: Input) -> Result<Value> {
     let digest = db::digest(&json!(input).to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(previous) =
-        sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT digest FROM root_operations WHERE id=?")
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT digest FROM root_operations WHERE id=?")
             .bind(&id)
             .fetch_optional(&mut *tx)
             .await?
     {
-        if previous.ok_or(Error("operation-before-restore"))? != digest {
+        if previous != digest {
             return Err(Error("operation-id-conflict"));
         }
     } else {
@@ -300,7 +300,7 @@ async fn schedules(db: &mut SqliteConnection) -> Result<(Vec<Value>, Vec<String>
     let rows = sqlx::query_as::<_, Schedule>(
         "SELECT id,turn,details,team_id,state,version,due,
             (SELECT count(*) FROM root_runs WHERE schedule=s.id) AS run_count FROM root_schedules s
-         WHERE state!='cancelled' OR EXISTS(SELECT 1 FROM root_runs WHERE schedule=s.id)
+         WHERE state!='cancelled'
          ORDER BY turn DESC",
     )
     .fetch_all(db)

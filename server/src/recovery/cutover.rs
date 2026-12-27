@@ -294,70 +294,8 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
         }
     }
     for change in &report.changes {
-        if change.kind == "root.operation" {
-            // A tab can retry a lost response even when the request itself
-            // came after the backup. Reserve its ID without importing the input.
-            let id =
-                Uuid::parse_str(&change.subject).map_err(|_| Error("invalid-recovery-document"))?;
-            count +=
-                sqlx::query("INSERT INTO root_operations(id) VALUES(?) ON CONFLICT(id) DO NOTHING")
-                    .bind(id.to_string())
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-        }
         // Never copy a later credential from the source. A changed credential
         // or tool policy requires a new owner decision on the restored host.
-        // A source restriction survives rollback. Never copy the newer
-        // prompt or grant execution based on the older task definition.
-        if change.kind == "root.preference.disabled" {
-            count += sqlx::query("UPDATE root_preferences SET automatic=0 WHERE automatic")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        }
-        let handled_turn = if change.kind == "root.chat.action" {
-            Some(serde_json::from_str::<i64>(&change.subject)?)
-        } else if matches!(
-            change.kind.as_str(),
-            "root.schedule.restricted" | "root.schedule.cancelled"
-        ) {
-            let (id, turn): (Uuid, i64) = serde_json::from_str(&change.subject)?;
-            let state = if change.kind == "root.schedule.cancelled" {
-                "cancelled"
-            } else {
-                "pending"
-            };
-            count += sqlx::query(
-                "UPDATE root_schedules SET state=?,due=NULL,version=version+1
-                WHERE id=? AND state IN ('active','queued','paused','pending')",
-            )
-            .bind(state)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            Some(turn)
-        } else {
-            None
-        };
-        if let Some(turn) = handled_turn {
-            // Only turns from the shared backup have the same identity.
-            // Settle both the worker queue and owner Retry without importing
-            // later work or replacing a receipt already in the snapshot.
-            count += sqlx::query(
-                "UPDATE root_turns SET finished=1,error=NULL,failure_id=NULL,
-                    reply='Root handled this request after the backup. The work was not recreated. Check the original result before asking again.'
-                 WHERE id=? AND kind='chat' AND (NOT finished OR error IS NOT NULL) AND fallback IS NULL
-                   AND EXISTS(SELECT 1 FROM change_log WHERE kind='root.turn'
-                       AND subject=CAST(root_turns.id AS TEXT) AND seq<=?)",
-            )
-            .bind(turn)
-            .bind(report.cutoff)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        }
         if change.kind == "registry.secret" {
             count += sqlx::query(
                 "UPDATE registry_secrets SET ciphertext=NULL,version=version+1

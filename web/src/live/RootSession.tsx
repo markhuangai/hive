@@ -35,7 +35,7 @@ const schedule = z.object({
   turn: z.int(),
   version: z.int(),
   details: ScheduleDetailsSchema,
-  state: z.enum(['pending', 'active', 'queued', 'paused', 'finished', 'cancelled']),
+  state: z.enum(['pending', 'active', 'queued', 'paused', 'finished']),
   due: z.int().nullable(),
   runCount: z.int().nonnegative().optional(),
 });
@@ -127,7 +127,6 @@ const labels = {
   queued: 'Queued',
   paused: 'Paused',
   finished: 'Completed',
-  cancelled: 'Cancelled',
 };
 
 function groupBy<K, T>(values: T[], key: (value: T) => K) {
@@ -377,7 +376,7 @@ function showEditor(dialog: HTMLDialogElement | null) {
 }
 
 function canEdit(item: Schedule) {
-  return item.state !== 'finished' && item.state !== 'cancelled';
+  return item.state !== 'finished';
 }
 
 function SchedulePanel({
@@ -448,9 +447,7 @@ function SchedulePanel({
           Cancel
         </button>
       )}
-      {(!pending || (item.runCount ?? runs.length) > 0) && (
-        <RunHistory item={item} runs={runs} navigate={navigate} />
-      )}
+      {!pending && <RunHistory item={item} runs={runs} navigate={navigate} />}
     </ScheduleCard>
   );
 }
@@ -546,8 +543,6 @@ function reasoning(code: string) {
       return 'Edit the schedule to choose a future time.';
     case 'paused':
       return 'Hive is paused for recovery.';
-    case 'operation-before-restore':
-      return 'Hive accepted this request before the restore. Check the original installation before sending a new request.';
     case 'installation-changed':
       return 'This request came from a different installation. Review the restored conversation before trying again.';
     default:
@@ -647,7 +642,7 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         clearPendingRoot(storageKey, operationId);
         setRecovery(null);
       }
-      if (!uncertain && code !== 'operation-before-restore' && command.kind === 'message')
+      if (!uncertain && code !== 'installation-changed' && command.kind === 'message')
         setDraft((value) => value || command.body);
       setFailure(
         expired

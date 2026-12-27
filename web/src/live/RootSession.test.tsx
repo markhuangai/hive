@@ -121,7 +121,7 @@ test('a retry after restore explains the original request and does not prepare a
     if (typeof init?.body === 'string') {
       writes.push(init.body);
       if (writes.length === 1) return Promise.reject(new Error('response lost'));
-      return Promise.resolve(Response.json({ code: 'operation-before-restore' }, { status: 409 }));
+      return Promise.resolve(Response.json({ code: 'installation-changed' }, { status: 409 }));
     }
     return Promise.resolve(Response.json({ ...empty, messages, schedules: [proposal] }));
   });
@@ -140,7 +140,7 @@ test('a retry after restore explains the original request and does not prepare a
   await expect
     .element(page.getByRole('alert'))
     .toHaveTextContent(
-      'Hive accepted this request before the restore. Check the original installation before sending a new request.',
+      'This request came from a different installation. Review the restored conversation before trying again.',
     );
   await expect.element(retry).not.toBeInTheDocument();
   await expect.element(chat).toHaveValue('');
@@ -378,51 +378,6 @@ test('a failed preference save rolls back and history keeps quiet reasons and op
   await expect
     .element(page.getByRole('link', { name: 'FIN-1' }))
     .toHaveAttribute('href', '/owner/tickets/FIN-1');
-});
-
-test('a restored preview keeps quiet results accessible after cancellation', async () => {
-  let cancelled = false;
-  vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
-    if (typeof init?.body === 'string') {
-      expect(JSON.parse(init.body)).toMatchObject({
-        kind: 'schedule',
-        id: proposal.id,
-        version: 1,
-        action: 'cancel',
-      });
-      cancelled = true;
-    }
-    return Promise.resolve(
-      Response.json({
-        ...empty,
-        schedules: [
-          {
-            ...proposal,
-            runCount: 1,
-            ...(cancelled ? { state: 'cancelled', due: null, version: 2 } : {}),
-          },
-        ],
-        runs: [
-          {
-            schedule: proposal.id,
-            due: 1893455000,
-            outcome: 'dismissed',
-            reason: 'Sales are unchanged.',
-            ticketKey: 'FIN-1',
-          },
-        ],
-      }),
-    );
-  });
-  await render(<RootSession {...props} page="schedules" />);
-  await expect.element(page.getByText('Preview')).toBeVisible();
-  await page.getByText('Run history (1)').click();
-  await expect.element(page.getByText('Sales are unchanged.')).toBeVisible();
-  await page.getByRole('button', { name: 'Cancel' }).click();
-  await expect.element(page.getByText('Cancelled')).toBeVisible();
-  await expect.element(page.getByText('Sales are unchanged.')).toBeVisible();
-  await expect.element(page.getByRole('link', { name: 'FIN-1' })).toBeVisible();
-  await expect.element(page.getByRole('button')).not.toBeInTheDocument();
 });
 
 test('a browser missing a server time zone can still read chat and edit the schedule', async () => {

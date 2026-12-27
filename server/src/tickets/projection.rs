@@ -435,6 +435,20 @@ impl Context<'_> {
         }
         Ok(result)
     }
+    pub(super) async fn reply_locked(&mut self, row: &Row) -> Result<bool> {
+        if !self.owner() || !row.thread(self.org) {
+            return Ok(false);
+        }
+        Ok(
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM claimed_ticket_work WHERE ticket_id=?)",
+            )
+            .bind(&row.id)
+            .fetch_one(&mut *self.db)
+            .await?,
+        )
+    }
+
     pub(super) async fn detail(&mut self, row: &Row) -> Result<Value> {
         if !self.allowed(row).await? {
             return Err(Error::Forbidden);
@@ -533,6 +547,9 @@ impl Context<'_> {
             activities.push(detail);
         }
         let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        if self.reply_locked(row).await? {
+            data["replyLocked"] = json!(true);
+        }
         if !required_keys.is_empty() {
             data["requiredChildKeys"] = json!(required_keys);
         }

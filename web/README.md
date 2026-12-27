@@ -6,20 +6,7 @@ Use **Account** for identity, credential management and sign-out. **Reconnect** 
 
 ## Root chat
 
-[Set up the hosted manager](../docs/self-hosting.md#talk-to-root) to use the live [conversation](src/live/RootSession.tsx). The production [browser test](e2e/live/hosted-root.spec.ts) uses a temporary company and a local provider. The separate review build below is for rehearsing the interface.
-
-## Try Root chat and schedules locally
-
-Run `npm run review` from this directory and add `?view=root` to the printed loopback URL. This [React preview](review/root/RootReview.tsx) uses sample teams and scripted replies. Use sample text only. Your changes stay in this tab when session storage is available. No model, worker or Hive server receives a request.
-
-- Ask Root to **Check website traffic every Monday**. Send the example, select **Summary** or **Approval request**, check the dates in **Edit** and choose **Confirm schedule**. Root asks for missing details. The **Automatic scheduling** setting lets you opt into activating clear requests immediately.
-- Try a follow-up in the same conversation. Send **Ask Finance to review overdue invoices**, then “Do that every Monday.” Reply “9 AM” when Root asks for a time. The preview carries the brief and delivery choice forward. A confirmed schedule creates a fresh team ticket on each run.
-- Use **Try a run** to see a report. Choose **No significant change** to see how a quiet closure appears in **Run history**. This option depends on the example’s instructions. Active tasks also run on schedule while the preview tab stays open. The preview skips missed runs and overlapping tickets.
-- Send **Ask Finance to review overdue invoices and send me the follow-up plan for approval.** Open **Ticket history** to follow the same ticket from Finance through Billing and back to Root. Choose **Request changes** to see a new revision.
-
-The [scripted examples](review/root/work.ts) run only in the local preview. The live app uses the server’s [Root prompt and MCP tools](../server/README.md#hosted-root).
-
-Run `npx playwright test e2e/root-review.spec.ts` for the [browser checks](e2e/root-review.spec.ts).
+[Set up the hosted manager](../docs/self-hosting.md#talk-to-root) to use the live [conversation](src/live/RootSession.tsx). The production [browser test](e2e/live/hosted-root.spec.ts) uses a temporary company and a local provider.
 
 ## Review company plans and rooms locally
 

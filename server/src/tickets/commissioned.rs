@@ -8,7 +8,6 @@ use sqlx::types::Json;
 pub(crate) enum Action<'a> {
     Assign {
         manager: &'a str,
-        fixed_team: bool,
         title: &'a str,
         instructions: &'a str,
         original: &'a str,
@@ -62,7 +61,6 @@ pub(crate) async fn run(
     match action {
         Action::Assign {
             manager,
-            fixed_team,
             title,
             instructions,
             original,
@@ -97,8 +95,8 @@ pub(crate) async fn run(
                     ms,
                 )
                 .await?;
-            sqlx::query("INSERT INTO root_commissions(ticket_id,turn,fixed_team,instructions,quiet_when,delivery) VALUES(?,?,?,?,?,?)")
-                .bind(&id).bind(turn).bind(fixed_team).bind(original).bind(quiet_when).bind(delivery).execute(&mut *ctx.db).await?;
+            sqlx::query("INSERT INTO root_commissions(ticket_id,turn,instructions,quiet_when,delivery) VALUES(?,?,?,?,?)")
+                .bind(&id).bind(turn).bind(original).bind(quiet_when).bind(delivery).execute(&mut *ctx.db).await?;
             sqlx::query("INSERT INTO root_handoffs VALUES(?,0,?),(?,1,?)")
                 .bind(&id)
                 .bind(&root)
@@ -126,7 +124,6 @@ pub(crate) async fn run(
                 // A later schedule edit must not change the terms of this run.
                 // Only the private Root tool gets these and the team's checkpoint.
                 "SELECT json_object('managerId',h.agent,'team',b.team_name,
-                    'teamSelection',CASE WHEN c.fixed_team THEN 'fixed' ELSE 'per-run' END,
                     'delivery',c.delivery,'quietWhen',c.quiet_when,'outcome',c.outcome,'reason',c.reason),
                     p.data
                  FROM root_commissions c

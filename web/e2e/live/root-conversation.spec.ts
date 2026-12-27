@@ -111,6 +111,8 @@ test('the owner and authenticated root share one conversation across restart', a
   const claim = { name: 'ticket_claim', arguments: { operationId: randomUUID() } };
   await expect(owner.callTool(claim)).rejects.toThrow(/ticket-access-denied/);
   await root.callTool(claim);
+  await page.getByRole('button', { name: 'Refresh tickets' }).click();
+  await expect(page.getByLabel('Reply as Owner')).toBeDisabled();
   await root.callTool(question);
   await page.getByRole('button', { name: 'Refresh tickets' }).click();
   await expect(page.getByText('Which year?', { exact: true })).toBeVisible();

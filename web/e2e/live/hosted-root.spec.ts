@@ -317,6 +317,9 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
       }
       await route.continue();
     });
+    await chat.fill('Check traffic');
+    await chat.press('Shift+Enter');
+    await expect(chat).toHaveValue('Check traffic\n');
     await chat.fill('Check traffic regularly.');
     await chat.press('Enter');
     await saving;
@@ -359,6 +362,10 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await expect(card).toContainText('Paused');
     await card.getByRole('button', { name: 'Edit' }).click();
     const editor = page.getByRole('dialog');
+    const brief = editor.getByLabel('Task instructions');
+    await brief.fill('   ');
+    await expect(editor.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await brief.fill('Check traffic and flag a drop.');
     await editor.getByLabel('Time', { exact: true }).fill('10:00');
     await editor.getByLabel('Repeat').selectOption('Every other week');
     await expect(editor.getByLabel('Start date')).toBeVisible();
@@ -512,6 +519,29 @@ test('a timed-out Root rejection masks the partial key in private diagnostics', 
     },
     { stalledRejection: { apiKey } },
   );
+});
+
+test('cancelling a preview leaves no scheduled task after reload', async ({ page }) => {
+  await withRoot(page, async ({ chat, live }) => {
+    await chat.fill('Every Monday, check traffic. Use 09:00.');
+    await chat.press('Enter');
+    const card = page.getByRole('region', { name: 'Traffic report' });
+    await card.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(card).toHaveCount(0);
+    await page.reload();
+    await expect(chat).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await page.getByRole('link', { name: 'Schedules' }).click();
+    await expect(page.getByText(/Ask Root in chat to schedule a task/)).toBeVisible();
+    const db = new DatabaseSync(join(live.directory, 'hive.sqlite3'), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT state, due FROM root_schedules').all()).toEqual([
+        { state: 'cancelled', due: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 test('a late Root reply preserves the approval choice and schedule draft', async ({ page }) => {

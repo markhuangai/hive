@@ -7,12 +7,4 @@ import '../src/styles.css';
 import './style.css';
 import { Review } from './Review';
 const container = document.getElementById('root');
-if (container) {
-  const root = createRoot(container);
-  if (new URLSearchParams(window.location.search).get('view') === 'root') {
-    const { RootReview } = await import('./root/RootReview');
-    root.render(<RootReview />);
-  } else {
-    root.render(<Review />);
-  }
-}
+if (container) createRoot(container).render(<Review />);

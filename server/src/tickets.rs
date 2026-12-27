@@ -772,6 +772,9 @@ impl Context<'_> {
                 if !row.thread(self.org) {
                     return Err(Error::Forbidden);
                 }
+                if self.reply_locked(&row).await? {
+                    return Err(Error::Conflict("ticket-work-active"));
+                }
                 if !self.owner() && (!row.active() || row.assignee_id != self.actor()) {
                     return Err(Error::Conflict("ticket-not-in-progress"));
                 }
