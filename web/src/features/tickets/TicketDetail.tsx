@@ -55,6 +55,7 @@ const TABS: readonly { id: DetailTab; label: string }[] = [
 ];
 
 interface TicketDetailBaseProps {
+  hostedRoot?: boolean;
   workspaceKind: WorkspaceKind;
   workspace: Workspace;
   selection: BoardContext;
@@ -118,6 +119,8 @@ function describeActivity(
     case 'ticket-changes-requested':
       return `${actor} requested changes on revision ${String(activity.revisionNumber)} and returned ${ticketKey} to To Do`;
     case 'ticket-approved':
+      if (activity.nextReviewer)
+        return `${actor} approved revision ${String(activity.revisionNumber)} and sent it to ${formatActorName(activity.nextReviewer, organization.agents)} for review`;
       return `${actor} approved revision ${String(activity.revisionNumber)} — ${ticketKey} is Done`;
     case 'ticket-review-rerouted':
       return `${actor} rerouted revision ${String(activity.revisionNumber)} review from ${formatActorName(activity.previousReviewer, organization.agents)} to ${formatActorName(activity.newReviewer, organization.agents)}`;
@@ -176,6 +179,8 @@ export function TicketDetail(props: TicketDetailProps) {
   const origin = activities[0]?.kind === 'ticket-created' ? activities[0].origin : undefined;
   const { manager, board } = selection;
   const isRoot = board.id === workspace.board.id;
+  const hostedTickets = isRoot && props.hostedRoot;
+  const destination = hostedTickets ? 'Tickets' : `${manager.name}’s board`;
   const openBlockers = (detail.blockers ?? []).filter((b) => b.status === 'open');
   const requests = detail.assistanceRequests ?? [];
   const pendingRequests = requests.filter(
@@ -183,7 +188,7 @@ export function TicketDetail(props: TicketDetailProps) {
   );
   const progress = ticket.kind === 'work' ? detail.progress : undefined;
   const assignee = organization.agents.find((agent) => agent.id === ticket.assigneeAgentId);
-  const reviewer = organization.agents.find((agent) => agent.id === assignee?.managerId);
+  const directManager = organization.agents.find((agent) => agent.id === assignee?.managerId);
   const boardHref = formatRoute(
     isRoot
       ? { kind: 'board', workspace: workspaceKind }
@@ -200,10 +205,13 @@ export function TicketDetail(props: TicketDetailProps) {
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
 
   const idPrefix = variant === 'drawer' ? 'drawer' : 'detail';
-  const reviewerName =
+  const reviewContact =
     ticket.state.status === 'in-review'
-      ? formatActorName(ticket.state.reviewer, organization.agents)
-      : reviewer?.name;
+      ? {
+          label: 'Current reviewer',
+          name: formatActorName(ticket.state.reviewer, organization.agents),
+        }
+      : { label: 'Direct manager', name: directManager?.name };
   const dates = (
     <dl className="overview-facts">
       <div>
@@ -227,10 +235,10 @@ export function TicketDetail(props: TicketDetailProps) {
           )}
         </dd>
       </div>
-      {reviewerName && (
+      {reviewContact.name && (
         <div>
-          <dt>Direct reviewer</dt>
-          <dd>{reviewerName}</dd>
+          <dt>{reviewContact.label}</dt>
+          <dd>{reviewContact.name}</dd>
         </div>
       )}
     </dl>
@@ -978,8 +986,8 @@ export function TicketDetail(props: TicketDetailProps) {
                 <dd data-testid="ticket-assignee">{assignee?.name ?? 'Unknown agent'}</dd>
               </div>
               <div className="meta-cell">
-                <dt>Current board</dt>
-                <dd data-testid="ticket-board">{manager.name}’s board</dd>
+                <dt>{hostedTickets ? 'Workspace' : 'Current board'}</dt>
+                <dd data-testid="ticket-board">{destination}</dd>
               </div>
               <div className="meta-cell meta-cell-span">
                 <dt>Next actor</dt>
@@ -1016,7 +1024,7 @@ export function TicketDetail(props: TicketDetailProps) {
             {' '}
             <a
               className="back-link"
-              aria-label={`Back to ${manager.name}’s board`}
+              aria-label={`Back to ${destination}`}
               href={boardHref}
               onClick={(event) => {
                 if (isPlainLeftClick(event)) {
@@ -1025,7 +1033,7 @@ export function TicketDetail(props: TicketDetailProps) {
                 }
               }}
             >
-              <span aria-hidden="true">←</span> {manager.name}’s board
+              <span aria-hidden="true">←</span> {destination}
             </a>
             <span aria-hidden="true">/</span>
             <code data-testid="ticket-id">{ticket.key}</code>{' '}
@@ -1109,8 +1117,8 @@ export function TicketDetail(props: TicketDetailProps) {
                 <dd data-testid="ticket-kind">{formatTicketKind(ticket.kind)}</dd>
               </div>
               <div>
-                <dt>Current board</dt>
-                <dd data-testid="ticket-board">{manager.name}’s board</dd>
+                <dt>{hostedTickets ? 'Workspace' : 'Current board'}</dt>
+                <dd data-testid="ticket-board">{destination}</dd>
               </div>
             </dl>
             {dates}

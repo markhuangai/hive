@@ -48,7 +48,7 @@ For a **new** Linux x86-64 installation use Docker Engine 28 or newer and a kern
 
 3. Open [Hive locally](http://127.0.0.1:4183) or at [your published address](#choose-how-to-expose-hive), enter the portal secret in **Password**, and name your company and manager. Changing the secret and restarting the server signs out all browser sessions. Runner and API credentials remain independent.
 4. In **Settings**, enter a provider URL, protocol and key. Choose **Load models** to preview the connection before saving, then select the exact IDs agents may use. You can save without loading models. See [Test a portable provider](#test-a-portable-provider) for URL construction and troubleshooting.
-5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. A valid binding save enables scheduling unless you explicitly turn it off. Choose Automatic or Manual. For the root manager, authorize an enrolled runner in **Tool permissions**. When you create a team manager or SME, Hive preselects the eligible runners. Clear any you want to exclude, then confirm the remaining selection once. **Set spending limits upstream.** A fresh instance cannot start any native work until the owner authorizes the runtime. A missing model, changed key or changed destination can disable work until reviewed.
+5. Choose the provider, allowed model, thinking level and time and turn limits in the agent profile. A valid binding save enables scheduling unless you explicitly turn it off. Choose Automatic or Manual. Root chat uses this provider directly. Grant a runner in **Tool permissions** for native execution only. When you create a team manager or SME, Hive preselects the eligible runners. Clear any you want to exclude, then confirm the remaining selection once. **Set spending limits upstream.** A fresh instance cannot start any native work until the owner authorizes the runtime. A missing model, changed key or changed destination can disable work until reviewed.
 
 On first boot, Hive prepares empty root-owned directories. It can also accept a root-owned `config.yaml` when all three mounts belong to `0:0`, the company and worker directories are empty and the configuration directory contains only that file. It must be a regular file with one link. Neither the file nor its directory may allow group or public writes. Hive sets the directories to `0700` and the file to `0600`, assigns them to the configured account, then drops privileges before parsing the YAML. A file you prepare as the configured account must already have these private permissions. Hive never searches other directories for settings.
 
@@ -73,6 +73,32 @@ If a save is unconfirmed, keep the tab open. Check the configuration directory p
 The runner downloads Claude Code 2.1.347 and verifies the signed manifest on first start. It rechecks the cached binary without downloading on restart. Check **Settings** for Local Claude to come online after server health passes. Keep the worker directory across restarts. If pairing is lost, revoke **Local Claude**, choose **Replace local pairing** and restart the worker. Inspect `docker compose logs --no-log-prefix hive-runner` for isolation and verification failures. For `claude-download-failed`, check network access and availability of the pinned release. For `claude-integrity-failed`, check the signed files and cache permissions. A damaged cache requires a clean CLI directory. Preserve the worker link and company data. Review [Claude Code terms](https://code.claude.com/docs/en/legal-and-compliance).
 
 For another machine issue its own runner key in the portal, save it once in a protected file and configure the worker with `HIVE_RUNNER_NAME` matching its registration, `HIVE_RUNNER_FILE` pointing to that file and `HIVE_RUNNER_URL` containing a trusted HTTPS origin. Use the same build. To keep the local worker and add remote runners, append `--public-origin https://hive.example.org` to the server command, keeping `--container` and substituting your HTTPS origin. Use a TLS reverse proxy preserving the Host header for `/runner/`, `/v1/messages` and `/v1/responses`. Hive also marks portal cookies Secure on that configured authority. MCP and API clients retain separate bearer credentials.
+
+### Talk to Root
+
+On the current Compose installation or when serving with `--config`, open **Agents**, select the root manager and save an enabled direct provider and model under **Provider settings**. Set time and turn limits high enough for tool calls and the final reply. Root chat runs on the server. For external work, add a team, configure its manager and authorize a runner. A manager in Manual mode waits for you to start work.
+
+Open **Root chat**. Ask “Have Finance review overdue invoices.” A follow-up like “Do that on the first Monday of every month at 9 AM” uses the same conversation. Give each new task clear instructions. You can specify a time zone and who should review the result. To allow quiet closure, include the full condition in your request, even when repeating an earlier task. If you leave out the team, Root chooses a manager each time. For minute or hour intervals, Hive counts from the time Root creates the schedule. You cannot specify a separate start time for these intervals. You can keep talking while teams work. Use **Load earlier messages** to read older turns and **Load earlier runs** in a schedule’s history to see past results.
+
+1. Check the task, team, time zone, next run and any quoted condition for quiet closure. Root asks about ambiguous timing. Choose **Summary** or **Approval request**, then **Confirm schedule**. To skip confirmation for clear requests, enable **Automatically activate clear schedules from chat** in **Settings**.
+2. In **Schedules**, edit the task, pause or resume it, or open **Run history**. When changing the instructions, include a complete sentence for any quiet-close condition you want to keep. Removing that permission restores normal delivery on future runs. Hive supports one-time tasks, minute and hour intervals, daily, weekly, alternate weeks, and monthly by date or weekday position, including last Friday. Use **Start date** to choose which week begins an alternate-week schedule. Business-day and holiday rules are outside this version.
+3. Root reviews each completed ticket. Open the ticket for the handoffs and evidence. If you requested approval, use **Start review**, then **Approve** or **Request changes** in chat. Quiet results leave a reason in run history. Inspect failed runs there too.
+
+**Submitted files go to Root’s configured provider on request.** The provider sees the names, IDs, sizes and digests of the files submitted for that revision. During review, Root can read up to 32 KiB at a time to check the result. Include only files you can share with that provider. For a format that needs a separate application, include a readable export. Root can return the ticket to the manager for more evidence.
+
+If the provider is unavailable during a review or clarification, restore or change Root’s provider and use **Retry** on the affected ticket in chat. That action stays with hosted Root. Later occurrences of the same task are skipped while the ticket remains open.
+
+If you edit or pause a task while a run is queued, Hive skips that run and records why in **Run history**. The next scheduled run uses the saved changes. Tickets Root has already created keep their original instructions, team and delivery choice. You can pause a one-time task until Root creates its ticket. If the time has passed, choose a future time before resuming.
+
+If you lose the connection while sending a request, use **Retry** in the same browser tab. Hive uses the original operation ID, including after a reload when session storage is available. If Hive warns that recovery storage is unavailable, keep the tab open and retry before reloading.
+
+The server must be running when work is due. Missed and overlapping occurrences are skipped, including while an earlier ticket awaits approval. A skipped month has no run on a missing date such as February 31. A clock change skips nonexistent local times and runs a repeated local time once. The browser can stay closed.
+
+**Before upgrading**, [take a backup](#take-a-live-backup) and keep your settings separately. Schema 16 starts the chat empty and removes standalone legacy owner-to-Root conversations on portable installations. This includes unclaimed requests, idle owner follow-ups and submissions awaiting owner review. Save anything you still need from those conversations before upgrading. Retrying a retired request from an old browser tab cannot recreate it.
+
+Hive keeps work in progress. For example, if you asked Root to include tax in an estimate and an external Root agent saved progress on that follow-up, the ticket stays. If the last progress update came before Root sent the estimate and the follow-up is still idle, Hive retires the conversation.
+
+If you selected **Start** on an unclaimed standalone request or blocked execution on it, the upgrade removes that choice with the request. If a runner claimed a ticket and timed out before replying, the ticket stays available for **Retry**. Hive also keeps delegated and linked tickets, open workflow blockers and clarifications, pending retries and unresolved execution, with their history and ticket numbers. Use an isolated directory when [checking a restore](#recover-to-an-empty-volume). Relay-only installations keep their board and ticket workflow. See [ADR 0021](adr/0021-hosted-root.md).
 
 ### Authorize personal Codex
 
@@ -295,6 +321,12 @@ These steps apply to an installation created with the two-service Compose file. 
 
 6. Before enabling automation, reconcile external calls and later permission changes. Hive revokes restored secrets that changed after the snapshot. If a connection’s credentials or tool permissions changed, edit the restored connection to supply fresh credentials and review its disabled tools. Rotate withdrawn credentials at the upstream service. Repeat personal Codex login and external OAuth sign-in as needed. Review credentials and destinations, retry discovery, check each tool and explicitly re-enable reviewed connections. Recreate agent grants, exclusions, secret bindings, installers and setup. Review runner approvals and provider access before allowing new work.
 
+   Review Root chat, active schedules and the automatic scheduling preference as of the backup. Later edits, cancellations and decisions are absent. Check what the team already did before allowing pending work to continue.
+
+   Hive can still confirm a request whose receipt is in the backup. If an old tab says a request came from a different installation, Hive did not apply it. Review the restored conversation and schedule before trying again. For example, if you changed a task from 9 AM to 5 PM after the backup, check the time in **Schedules** and edit it if needed before confirming.
+
+   If a retry no longer matches a failed request, find the request you intended in Root chat and use **Retry** on that message if it still needs attention.
+
 If a provider save is interrupted, restart with the original directory. Hive cancels an unpublished edit or completes a published edit once. A third version blocks settlement. Restore the matching old or new file before restarting. Collect each service's JSON logs separately with [the collector](../scripts/collect-logs.py). Share only sanitized diagnostics. See [the design decision](adr/0015-portable-host.md).
 
 ## Existing and manual installations
@@ -446,7 +478,9 @@ Before an upgrade, also stop both services and save the full volume, including S
 
 ## Recover to an empty volume
 
-Two independent copies cannot coordinate across hosts. Keep the source, including its runner, isolated through cutover. The original company and its replacement must never execute concurrently.
+Run only one Hive server per company. Keep the original server and its runner offline while restoring the company.
+
+The website shows the chat, tickets and schedules saved in SQLite. Before enabling automation, check the scheduling preference, active tasks, pending requests, reviews and clarifications. An earlier backup can bring back a cancelled task or let Root decide the same review again. Use a newer backup to retain later changes.
 
 ```mermaid
 flowchart LR
@@ -593,7 +627,7 @@ With Node 24.5 or newer, OpenSSL, the installed runner dependencies and a rebuil
 
 ## Provider diagnostics
 
-Open Run history on the ticket and copy the trace UUID. In the Compose directory, replace TRACE with that UUID and run the following command locally.
+Copy the trace UUID from Run history on the ticket, or the reference next to a provider failure in Root chat. In the Compose directory, replace TRACE with that UUID and run the following command locally.
 
 ```sh
 docker compose logs --no-log-prefix --no-color hive-server | jq -R 'fromjson? | select(.operationId == "TRACE")'

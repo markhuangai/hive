@@ -212,6 +212,15 @@ async fn validate(pool: &SqlitePool) -> Result<()> {
             .is_none(),
         "invalid-order-or-relationship",
     )?;
+    for (raw, team) in
+        sqlx::query_as::<_, (String, Option<String>)>("SELECT details,team_id FROM root_schedules")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| Error("invalid-root-schedule"))?
+    {
+        crate::root::parse_schedule(&raw, team.as_deref(), db::now())
+            .map_err(|_| Error("invalid-root-schedule"))?;
+    }
     crate::pricing::validate_snapshot(pool)
         .await
         .map_err(|_| Error("invalid-model-pricing"))?;

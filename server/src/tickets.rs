@@ -26,6 +26,7 @@ mod questions;
 pub use questions::Dispatch;
 pub use questions::Question;
 mod board;
+pub(crate) mod commissioned;
 mod projection;
 pub(crate) mod scheduler;
 pub use board::{Children, Handoff};
@@ -733,6 +734,17 @@ impl Context<'_> {
         let ms = now_ms();
         match cmd {
             Command::Create { body, .. } => {
+                // A pre-upgrade browser can still retry a send whose ticket
+                // and receipt were retired. Never allocate a replacement.
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM retired_root_numbers WHERE operation_id=?)",
+                )
+                .bind(&self.op.id)
+                .fetch_one(&mut *self.db)
+                .await?
+                {
+                    return Err(Error::Conflict("operation-id-conflict"));
+                }
                 self.f.before = "absent";
                 let board::Opened { key, message, .. } = self
                     .open(
@@ -759,6 +771,9 @@ impl Context<'_> {
                 }
                 if !row.thread(self.org) {
                     return Err(Error::Forbidden);
+                }
+                if self.reply_locked(&row).await? {
+                    return Err(Error::Conflict("ticket-work-active"));
                 }
                 if !self.owner() && (!row.active() || row.assignee_id != self.actor()) {
                     return Err(Error::Conflict("ticket-not-in-progress"));
@@ -886,7 +901,7 @@ pub(crate) async fn reporting_changed(
     let reviews: Vec<(String, String, String, i64, bool)> = sqlx::query_as(
         "SELECT a.ticket_id,a.id,a.actor,r.number,a.paused FROM ticket_actions a JOIN
              tickets t ON a.ticket_id=t.id JOIN revisions r ON a.id=r.id WHERE
-             t.assignee_id=? AND a.kind='review' AND a.actor<>?",
+             t.assignee_id=? AND a.kind='review' AND a.actor<>? AND NOT EXISTS (SELECT 1 FROM root_commissions c WHERE c.ticket_id=t.id)",
     )
     .bind(&agent.0)
     .bind(&manager)

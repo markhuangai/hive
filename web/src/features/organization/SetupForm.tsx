@@ -2,6 +2,7 @@ import { useEffect, useRef, type SubmitEvent } from 'react';
 import type { SetupField, SetupInput } from '../../workspace/store';
 
 interface SetupFormProps {
+  hostedRoot: boolean;
   fieldErrors: readonly SetupField[];
   saving: boolean;
   onSubmit: (input: SetupInput) => void;
@@ -16,7 +17,7 @@ function textValue(value: FormDataEntryValue | null): string {
   return typeof value === 'string' ? value : '';
 }
 
-export function SetupForm({ fieldErrors, saving, onSubmit }: SetupFormProps) {
+export function SetupForm({ hostedRoot, fieldErrors, saving, onSubmit }: SetupFormProps) {
   const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -39,7 +40,9 @@ export function SetupForm({ fieldErrors, saving, onSubmit }: SetupFormProps) {
     <section className="setup" aria-labelledby="setup-title">
       <h1 id="setup-title">Set up your company</h1>
       <p className="lede">
-        Name your company and the manager at the top of it. Hive opens that manager’s board next.
+        {hostedRoot
+          ? 'Name your company and the Root manager you’ll chat with.'
+          : 'Name your company and the manager at the top of it. Hive opens that manager’s board next.'}
       </p>
       <form ref={formRef} className="setup-form" noValidate onSubmit={handleSubmit}>
         <SetupFieldInput

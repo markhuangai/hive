@@ -1132,7 +1132,7 @@ remoteTest(
     await page.goto(origin.href);
     await page.getByLabel('Password', { exact: true }).fill(restore.password);
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Rowan’s board' })).toBeVisible();
+    await expect(page.getByLabel('Message Root', { exact: true })).toBeVisible();
     const view = async () =>
       linkedView.parse(await api('tickets/' + linkKey)).ticket.escalationLink.handoff;
     expect(await view()).toEqual({

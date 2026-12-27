@@ -16,6 +16,7 @@ mod providers;
 mod recovery;
 mod registry;
 mod relay;
+mod root;
 mod runtime;
 mod tickets;
 mod tool_policy;
@@ -287,6 +288,7 @@ async fn serve(
         .execute(&pool)
         .await?;
     runtime::start(state.clone()).await?;
+    root::start(state.clone()).await?;
     let worker_config =
         rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
             .with_allowed_hosts(hosts)
@@ -345,6 +347,8 @@ async fn serve(
         .merge(workers::routes(state.clone(), worker_config))
         .route("/", get(assets::index))
         .route("/sign-in", get(assets::index))
+        .route("/owner/tickets", get(assets::index))
+        .route("/owner/schedules", get(assets::index))
         .route("/owner/tickets/{key}", get(assets::index))
         .route("/owner/tickets/{key}/", get(assets::index))
         .route("/owner/reviews", get(assets::index))

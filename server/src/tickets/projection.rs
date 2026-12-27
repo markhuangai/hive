@@ -240,8 +240,8 @@ impl Context<'_> {
             .await?
         } else {
             sqlx::query_as::<_, Row>(
-                "SELECT * FROM ticket_rows WHERE company_id=? AND issuer_id=? AND parent_id IS
-             NULL ORDER BY number",
+                "SELECT * FROM ticket_rows WHERE company_id=? AND (issuer_id=? OR EXISTS (SELECT 1 FROM root_commissions c WHERE c.ticket_id=ticket_rows.id)) AND parent_id IS
+             NULL ORDER BY number,ticket_key",
             )
             .bind(&self.org.company_id.0)
             .bind(&self.org.board_id.0)
@@ -435,6 +435,20 @@ impl Context<'_> {
         }
         Ok(result)
     }
+    pub(super) async fn reply_locked(&mut self, row: &Row) -> Result<bool> {
+        if !self.owner() || !row.thread(self.org) {
+            return Ok(false);
+        }
+        Ok(
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM claimed_ticket_work WHERE ticket_id=?)",
+            )
+            .bind(&row.id)
+            .fetch_one(&mut *self.db)
+            .await?,
+        )
+    }
+
     pub(super) async fn detail(&mut self, row: &Row) -> Result<Value> {
         if !self.allowed(row).await? {
             return Err(Error::Forbidden);
@@ -533,6 +547,9 @@ impl Context<'_> {
             activities.push(detail);
         }
         let mut data = json!({"ticket":ticket,"messages":messages,"activities":activities});
+        if self.reply_locked(row).await? {
+            data["replyLocked"] = json!(true);
+        }
         if !required_keys.is_empty() {
             data["requiredChildKeys"] = json!(required_keys);
         }

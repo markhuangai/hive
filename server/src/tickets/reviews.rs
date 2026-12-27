@@ -162,7 +162,7 @@ impl Context<'_> {
             .iter()
             .map(Evidence::validate)
             .collect::<Result<Vec<_>>>()?;
-        let reviewer = self.manager(&row.assignee_id)?;
+        let reviewer = self.first_reviewer(&row).await?;
         let revision = id("rev");
         let n: i64 = sqlx::query_scalar(
             "INSERT INTO revisions(id,ticket_id,number,author,attempt,submitted_ms,
@@ -217,7 +217,7 @@ impl Context<'_> {
     async fn current(&mut self, row: &Row, expected: &str, n: i64) -> Result<Revision> {
         self.f.before = row.status.label();
         self.f.expected = n;
-        self.f.reviewer = self.manager(&row.assignee_id)?;
+        self.f.reviewer = self.current_reviewer(row).await?;
         if self.f.reviewer != self.actor() {
             return Err(Error::Denied("wrong-reviewer"));
         }
@@ -301,11 +301,19 @@ impl Context<'_> {
             let feedback = text(&i.feedback, "feedback-required")?;
             decision["feedback"] = json!(feedback);
             event["kind"] = json!("ticket-changes-requested");
-            event["toBoardId"] = json!(row.board_id);
             if row.kind == "work" {
                 self.message(&row.id, self.actor().to_owned(), &feedback, ms)
                     .await?;
             }
+        }
+        if self
+            .advance_review(&row, &r.id, &decision, &mut event, ms)
+            .await?
+        {
+            return Ok((row.ticket_key, extra));
+        }
+        if !approve && event.get("toBoardId").is_none() {
+            event["toBoardId"] = json!(row.board_id);
             self.enqueue(
                 &row.id,
                 &row.id.0,

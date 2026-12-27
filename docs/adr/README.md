@@ -25,5 +25,6 @@ These records explain the decisions behind Hive and the trade-offs that led to t
 - [0018 · Share MCP connections and start each attempt in a fresh environment](0018-mcp-and-agent-environments.md)
 - [0019 · Let operators control network exposure](0019-operator-networking.md)
 - [0020 · Configure a company through owner MCP](0020-owner-mcp-setup.md)
+- [0021 · Keep one Root conversation and schedule team work](0021-hosted-root.md)
 
 When a decision changes, link the earlier record to its replacement so readers can follow the history.

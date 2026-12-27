@@ -1,5 +1,7 @@
 # 0010 · Keep root conversations with their Work tickets
 
+For portable installations, [ADR 0021](0021-hosted-root.md) supersedes per-request Root conversations.
+
 Accepted for [issue 8](https://github.com/markhuangai/hive/issues/8).
 
 ## Context

@@ -32,6 +32,7 @@ function revealParents(ids: ReadonlySet<AgentId>, organization: Organization, id
 }
 
 interface OrganizationViewProps {
+  hostedRoot: boolean;
   route: Extract<Route, { kind: 'teams' | 'agents' | 'agent' }>;
   organization: Organization;
   actor: OwnerActor;
@@ -42,7 +43,7 @@ interface OrganizationViewProps {
 }
 
 export function OrganizationView(props: OrganizationViewProps) {
-  const { store, organization, route, actor, navigate, onSaved } = props;
+  const { store, organization, route, actor, navigate, onSaved, hostedRoot } = props;
   const [showRuns, setShowRuns] = useState(false);
   const [adding, setAdding] = useState<'team' | 'sme' | null>(null);
   const [returned] = useState(() => OrgReturn.safeParse(window.history.state).data);
@@ -138,7 +139,9 @@ export function OrganizationView(props: OrganizationViewProps) {
         }
         navigate={navigate}
       >
-        <span>{board.teamName} board</span>
+        <span>
+          {hostedRoot && id === organization.rootAgentId ? 'Tickets' : board.teamName + ' board'}
+        </span>
         <code>{board.prefix}</code>
       </WorkspaceLink>
     );
@@ -157,7 +160,8 @@ export function OrganizationView(props: OrganizationViewProps) {
     if (count === undefined) return null;
     const status =
       count === 0 ? 'No active tickets' : `${String(count)} active ticket${count === 1 ? '' : 's'}`;
-    const label = `Open ${agent.name}’s board · ${status}`;
+    const destination = hostedRoot && agent.id === organization.rootAgentId ? 'tickets' : 'board';
+    const label = `Open ${agent.name}’s ${destination} · ${status}`;
     return (
       <WorkspaceLink
         className="org-activity"
@@ -251,7 +255,9 @@ export function OrganizationView(props: OrganizationViewProps) {
             to={{ kind: 'board', workspace, agentId: agent.id }}
             navigate={navigate}
           >
-            View work on board
+            {hostedRoot && agent.id === organization.rootAgentId
+              ? 'View open tickets'
+              : 'View work on board'}
           </WorkspaceLink>
         </header>
         <div className="detail-tabs" role="tablist" aria-label="Agent views">

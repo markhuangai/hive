@@ -152,7 +152,7 @@ const test = base.extend<{ site: Site; heartbeatOrigin: boolean }>({
         const agent = z.object({ organization: z.object({ rootAgentId: z.string() }) }).parse(setup)
           .organization.rootAgentId;
         await page.goto(url);
-        await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+        await expect(page.getByLabel('Message Root', { exact: true })).toBeVisible();
         const capture: Site['capture'] = async (...privateMarkers) => {
           const { stdout, stderr } = await promisify(execFile)(
             'python3',
@@ -346,10 +346,10 @@ test('Hive #82 an original Root request explains the wait and updates without re
   site,
 }) => {
   const body = 'Keep this original request.';
-  await page.getByRole('button', { name: 'Talk to Rowan' }).click();
-  await page.getByLabel('Message to Rowan').fill(body);
-  await page.getByRole('button', { name: 'Send request' }).click();
-  await expect(page.getByRole('link', { name: 'Open NS-1' })).toBeVisible();
+  // Exercise the existing ticket API. Hosted chat no longer opens a Root ticket.
+  await site.api('tickets', { body });
+  await page.getByRole('link', { name: 'Tickets', exact: true }).click();
+  await expect(page.getByText('NS-1', { exact: true }).first()).toBeVisible();
   const first = ticket.parse(await site.api('tickets/NS-1'));
   expect(first.messages.map((m) => m.body)).toEqual([body]);
   expect(first.ticket.state.status).toBe('todo');
@@ -455,7 +455,7 @@ test('Hive #84 Manual holds both ready actions and the owner can select only the
   expect(saved.status()).toBe(200);
   for (const body of ['Older action', 'Selected second action'])
     await site.api('tickets', { body });
-  await page.getByRole('link', { name: 'View work on board' }).click();
+  await page.getByRole('link', { name: 'View open tickets' }).click();
   const row = (key: string) =>
     page.getByRole('article').filter({ has: page.getByRole('link', { name: key, exact: true }) });
   const start = (key: string) => row(key).getByRole('button', { name: /^start\b/iu });
@@ -788,7 +788,7 @@ test.describe('retained Manual work on Teams', () => {
       const initialPoll = page.waitForResponse('**/api/teams/status');
       await page.goto(site.url + '/owner/teams');
       const root = page.getByRole('group', { name: 'Rowan', exact: true });
-      const badge = root.getByRole('link', { name: /Open Rowan’s board/ });
+      const badge = root.getByRole('link', { name: /Open Rowan’s tickets/ });
       await expect(badge).toHaveText('1');
       async function checkInactive(group: 'now' | 'manual', fields: Record<string, unknown>) {
         await expect(async () => {

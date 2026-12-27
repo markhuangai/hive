@@ -244,6 +244,12 @@ async fn the_root_claim_and_follow_up_are_authorized_and_serialized() {
             .unwrap()["code"],
         "active-slot-occupied"
     );
+    let interruption = json!({"operationId":Uuid::new_v4(),"body":"Replace the active request."});
+    assert_eq!(write(&service, messages, &interruption).await.status(), 409);
+    assert_eq!(
+        read(&service, "/api/tickets/NS-1").await["messages"],
+        claimed["messages"]
+    );
     let asked = agent_write(&service, &root, messages, &question)
         .await
         .json::<Value>()

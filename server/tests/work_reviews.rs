@@ -49,6 +49,41 @@ fn children(c: &Company, claim: &Value, who: &[&str]) -> Value {
 }
 
 #[tokio::test]
+async fn only_the_current_assignee_can_update_an_active_ticket() {
+    let c = Company::new().await;
+    c.create().await;
+    c.handoff("Rowan", "NS-1", "Maya").await;
+    for (agent, other) in [("Maya", "Rowan"), ("Ben", "Maya")] {
+        let claim = c.claim(agent, "NS-1").await;
+        let progress = json!({"expectedAttemptId":claim["executionAttemptId"],"completed":"Checked","next":"Estimate"});
+        let note = json!({"body":"Change the scope."});
+        let before = c.get("Owner", "NS-1").await;
+        assert_eq!(before["replyLocked"], true);
+        c.call("Owner", "/NS-1/messages", note.clone(), 409).await;
+        for who in ["Owner", other] {
+            assert!(
+                c.send(who, "/NS-1/progress", progress.clone())
+                    .await
+                    .status()
+                    .is_client_error()
+            );
+        }
+        assert!(
+            c.send(other, "/NS-1/messages", note)
+                .await
+                .status()
+                .is_client_error()
+        );
+        assert_eq!(c.get("Owner", "NS-1").await["messages"], before["messages"]);
+        let updated = c.act(agent, "NS-1", "progress", progress).await;
+        if agent == "Maya" {
+            c.act(agent, "NS-1", "delegate", c.brief(&updated, "Ben"))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn required_children_wait_for_every_approved_revision() {
     let mut c = Company::new().await;
     c.create().await;

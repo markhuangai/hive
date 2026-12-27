@@ -1,5 +1,7 @@
 # 0011 · Schedule and review live tickets in SQLite
 
+[ADR 0021](0021-hosted-root.md) extends this workflow for tickets commissioned in Root chat.
+
 ## Context
 
 [Root conversations](0010-root-conversations.md) need to survive movement across teams. Two boards can both issue number 1. Separate HTTP and MCP clients can race to claim one action or retry a decision after losing the response.
@@ -9,6 +11,8 @@
 Schema 5 preserves the issuing board, number and key. A ticket also has a current board. Delegation changes its location and assignee. Separate Work and Questions get new keys with immediate parent links. Completing a child leaves the parent's decision with its assignee and reviewer.
 
 Use a single SQLite writer transaction for a command, including eligibility, history, receipt and any linked effects. Compare the principal's operation UUID and normalized intent before mutable preconditions. Replays return original identifiers and freshly authorized detail. This serializes writers, so external work stays outside the transaction.
+
+After pickup, only the current assignee can update the work, delegate it or submit a result. Hive blocks general owner replies during execution. A requested answer or review stays with its named respondent. In a retained Root conversation an agent reply allows the owner to follow up again. **Cancel attempt** and **Retry work** control runner execution and preserve the original instructions.
 
 Assignments retain original ready time. Reviews enter at submission and directions enter at arrival. Break ties by number, binary key, action kind and ID. A manager shares one slot across boards and actions. Lowering specialist Scale preserves active attempts until they drain. A blocking request releases its slot immediately. Clearing the last named wait requeues the original action at its original priority and requires a fresh claim.
 

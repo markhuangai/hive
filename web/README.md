@@ -4,6 +4,10 @@ Rust serves the React app on the same origin as the API. Run the [packaged servi
 
 Use **Account** for identity, credential management and sign-out. **Reconnect** appears with recovery notices and is otherwise available in **Account**. On narrow screens, **Menu** opens workspace navigation. IBM Plex Sans and Mono ship with the embedded build. Their licenses are in **Account**.
 
+## Root chat
+
+[Set up the hosted manager](../docs/self-hosting.md#talk-to-root) to use the live [conversation](src/live/RootSession.tsx). The production [browser test](e2e/live/hosted-root.spec.ts) uses a temporary company and a local provider.
+
 ## Review company plans and rooms locally
 
 With the web dependencies installed, run `npm run review` from this directory and open the printed loopback URL. The [review entry](review/main.tsx) builds separately from the owner portal. It uses fictional agents and scripted decisions. It stores the rehearsal in this tab's session storage and makes no Hive or model requests. Use sample text only.
@@ -13,7 +17,7 @@ With the web dependencies installed, run `npm run review` from this directory an
 - In **New room**, search for a name, team or responsibility, choose a result and click **Add**. Remove invitees using their pills. The moderator sits outside the directory. Participants use their assigned runners. No room controls change placement or capacity.
 - The optional owner-shell build uses `npm run build -- --mode rooms`. It adds **Rooms** at `/?view=rooms` alongside the normal board with an isolated five-slot example. It must only be used with an isolated test company. Switching rooms pauses the scripted exchange. The ordinary release excludes the review.
 
-Run `npx playwright test e2e/room-review.spec.ts` for the [review checks](e2e/room-review.spec.ts). They build a temporary copy and use a separate browser context per case. The hosted MCP changes, live scheduling and real model responses require the backend phase.
+Run `npx playwright test e2e/room-review.spec.ts` for the [review checks](e2e/room-review.spec.ts). They build a temporary copy and use a separate browser context per case. Rooms remain a separate rehearsal.
 
 ## Check it
 

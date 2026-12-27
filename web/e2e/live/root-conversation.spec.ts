@@ -111,6 +111,8 @@ test('the owner and authenticated root share one conversation across restart', a
   const claim = { name: 'ticket_claim', arguments: { operationId: randomUUID() } };
   await expect(owner.callTool(claim)).rejects.toThrow(/ticket-access-denied/);
   await root.callTool(claim);
+  await page.getByRole('button', { name: 'Refresh tickets' }).click();
+  await expect(page.getByLabel('Reply as Owner')).toBeDisabled();
   await root.callTool(question);
   await page.getByRole('button', { name: 'Refresh tickets' }).click();
   await expect(page.getByText('Which year?', { exact: true })).toBeVisible();
@@ -432,7 +434,12 @@ test('session expiry on retry preserves the original operation through sign-in',
   await send(page);
   const retry = page.getByRole('button', { name: 'Retry send' });
   await expect(retry).toBeVisible();
-  await page.context().clearCookies();
+  // An in-flight board read can renew a cleared cookie. End the session
+  // on the server while leaving the tab and its unconfirmed operation intact.
+  const ended = await page.evaluate(
+    async () => (await fetch('/api/sign-out', { method: 'POST' })).ok,
+  );
+  expect(ended).toBe(true);
   await retry.click();
   await expect(page.getByText(/Sign in again to retry/)).toBeVisible();
   await page.reload();

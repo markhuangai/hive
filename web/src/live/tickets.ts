@@ -26,6 +26,7 @@ const summary = TicketSchema;
 const detail = z
   .object({
     ticket: summary,
+    replyLocked: z.boolean().exactOptional(),
     progress: WorkProgressSchema.exactOptional(),
     readiness: Readiness.nullish(),
     assistanceRequests: z.array(AssistanceRequestSchema),
@@ -219,11 +220,13 @@ export function useTicketDelivery(ownerId: string, companyId: string | undefined
         clearPendingTicket(ownerId, companyId, input.operationId);
         setPending({ input: null, temporary });
         setSendError(
-          error.code === 'operation-id-conflict'
-            ? 'The operation was already used. Check the conversation before sending again.'
-            : input.clarificationId
-              ? 'Hive could not accept that answer. Refresh and check whether the question is still open.'
-              : 'Hive rejected this message. Check your access and message size.',
+          error.code === 'ticket-work-active'
+            ? 'Work is in progress. Refresh the ticket to see its status.'
+            : error.code === 'operation-id-conflict'
+              ? 'The operation was already used. Check the conversation before sending again.'
+              : input.clarificationId
+                ? 'Hive could not accept that answer. Refresh and check whether the question is still open.'
+                : 'Hive rejected this message. Check your access and message size.',
         );
       }
     } finally {

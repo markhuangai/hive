@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
+jiff = { version = "=1.1.1", features = ["tzdb-bundle-always"] }
 serde-saphyr = { version = "=3.1.0", default-features = false, features = ["serialize", "deserialize"] }
 sse-core = { version = "=0.3.0", default-features = false, features = ["std"] }
 sse-stream = "=0.2.6"

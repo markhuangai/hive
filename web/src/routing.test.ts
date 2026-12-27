@@ -3,6 +3,11 @@ import { formatRoute, parseRoute } from './routing';
 
 describe('routing', () => {
   it('parses board and ticket routes for the owner', () => {
+    expect(parseRoute('/', '', false, true)).toEqual({ kind: 'chat', workspace: 'owner' });
+    expect(parseRoute('/owner/schedules', '', false, true)).toEqual({
+      kind: 'schedules',
+      workspace: 'owner',
+    });
     expect(parseRoute('/')).toEqual({ kind: 'board', workspace: 'owner' });
     expect(parseRoute('/sample')).toEqual({ kind: 'board', workspace: 'owner' });
     expect(parseRoute('/owner/reviews')).toEqual({ kind: 'reviews', workspace: 'owner' });
@@ -58,7 +63,7 @@ describe('routing', () => {
     ] as const;
 
     expect(routes.map(formatRoute)).toEqual([
-      '/',
+      '/owner/tickets',
       '/owner/reviews',
       '/owner/tickets/AR-1',
       '/owner/tickets/NS-1',

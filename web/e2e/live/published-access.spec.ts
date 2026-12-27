@@ -31,10 +31,22 @@ test('published HTTP hostname supports portal login, ticket creation and renewal
     await page.getByLabel('Company name').fill('Northstar Studio');
     await page.getByLabel('Root manager name').fill('Rowan');
     await page.getByRole('button', { name: 'Create company' }).click();
-    await page.getByRole('button', { name: 'Talk to Rowan' }).click();
-    await page.getByLabel('Message to Rowan').fill('Forecast revenue.');
-    await page.getByRole('button', { name: 'Send request' }).click();
-    await page.getByRole('link', { name: 'Open NS-1' }).click();
+    const chat = page.getByLabel('Message Root', { exact: true });
+    await chat.fill('What can I ask you?');
+    await chat.press('Enter');
+    await expect(page.getByText(/Choose a provider and enable/)).toBeVisible();
+    // Also keep exercising the ticket endpoint on the published HTTP origin.
+    const status = await page.evaluate(async (operationId) => {
+      const saved = await fetch('/api/tickets', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-operation-id': operationId },
+        body: JSON.stringify({ operationId, body: 'Forecast revenue.' }),
+      });
+      return saved.status;
+    }, randomUUID());
+    expect(status).toBe(200);
+    await page.getByRole('link', { name: 'Tickets', exact: true }).click();
+    await page.getByRole('link', { name: 'NS-1', exact: true }).click();
     await expect(page).toHaveURL(/\/owner\/tickets\/NS-1/);
     const renewal = page.waitForResponse((r) => r.url().endsWith('/api/session'));
     await page.reload();
@@ -86,7 +98,7 @@ test('a configured public origin disables local OAuth and only suggests HTTPS', 
     await page.getByLabel('Company name').fill('Northstar Studio');
     await page.getByLabel('Root manager name').fill('Rowan');
     await page.getByRole('button', { name: 'Create company' }).click();
-    await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+    await expect(page.getByLabel('Message Root', { exact: true })).toBeVisible();
     await page.goto(hive.url + '/owner/settings');
     const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
     await registry.getByRole('button', { name: 'Add connection' }).click();
@@ -175,7 +187,7 @@ test('TLS proxy keeps Secure cookies and completes external OAuth without becomi
     await page.getByLabel('Company name').fill('Northstar Studio');
     await page.getByLabel('Root manager name').fill('Rowan');
     await page.getByRole('button', { name: 'Create company' }).click();
-    await expect(page.getByRole('button', { name: 'Talk to Rowan' })).toBeVisible();
+    await expect(page.getByLabel('Message Root', { exact: true })).toBeVisible();
     await page.goto(url + '/owner/settings');
     const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
     await registry.getByRole('button', { name: 'Add connection' }).click();

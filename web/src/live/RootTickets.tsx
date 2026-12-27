@@ -25,6 +25,8 @@ import {
 
 type Drawer = { kind: 'chat'; key: TicketKey | null } | { kind: 'preview'; key: TicketKey };
 interface Props {
+  hostedRoot?: boolean;
+  refreshOrganization?: () => void;
   selectedBoard: Workspace['board'];
   delivery: ReturnType<typeof useTicketDelivery>;
   workspace: Workspace;
@@ -39,6 +41,8 @@ function showDrawer(dialog: HTMLDialogElement | null) {
 }
 
 export function RootTickets({
+  hostedRoot = false,
+  refreshOrganization,
   selectedBoard,
   delivery,
   workspace,
@@ -76,11 +80,16 @@ export function RootTickets({
   const key = page ? route.ticketKey : (drawer?.key ?? null);
   const active = detail?.ticket.key === key ? detail : null;
   const selected = active?.ticket ?? tickets.find((t) => t.key === key) ?? null;
-  const currentBoard =
-    (page || filter) && active
-      ? organization.boards.find((b) => b.id === active.ticket.boardId)
-      : selectedBoard;
+  const currentBoard = active
+    ? organization.boards.find((b) => b.id === active.ticket.boardId)
+    : selectedBoard;
   const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
+  const selectedManager = organization.agents.find((a) => a.id === selectedBoard.ownerAgentId);
+  // Another tab can commission work on a board created after this tab opened.
+  // A later ticket read retries a failed directory refresh.
+  useEffect(() => {
+    if (hostedRoot && active && !currentBoard) refreshOrganization?.();
+  }, [active, currentBoard, hostedRoot, refreshOrganization]);
   const review = useReview(organization.companyId, key, (saved) => {
     if (!saved) {
       refresh();
@@ -228,12 +237,13 @@ export function RootTickets({
 
   const draftKey = key ?? 'new';
   const draft = drafts[draftKey] ?? '';
+  const replyLocked = active?.replyLocked === true;
   const composer = (
     <form
       className="composer"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!pending.input && draft.trim())
+        if (!replyLocked && !pending.input && draft.trim())
           void send({
             body: draft.trim(),
             operationId: randomUUID(),
@@ -247,6 +257,7 @@ export function RootTickets({
         </label>
         <textarea
           id="live-message"
+          disabled={replyLocked}
           rows={3}
           value={draft}
           onChange={(event) => {
@@ -256,11 +267,13 @@ export function RootTickets({
         />
       </div>
       <div className="composer-actions">
-        <span className="composer-actor">Sending as Owner</span>
+        <span className="composer-actor">
+          {replyLocked ? 'Replies are paused while work is in progress.' : 'Sending as Owner'}
+        </span>
         <button
           className="btn btn-primary"
           type="submit"
-          disabled={sending || !!pending.input || !draft.trim()}
+          disabled={replyLocked || sending || !!pending.input || !draft.trim()}
         >
           {selected ? 'Send reply' : 'Send request'}
         </button>
@@ -418,11 +431,13 @@ export function RootTickets({
       <section className="unavailable">
         <h1>Agent not found</h1>
         <WorkspaceLink to={{ kind: 'board', workspace: 'owner' }} navigate={navigate}>
-          Show board
+          {hostedRoot ? 'Show tickets' : 'Show board'}
         </WorkspaceLink>
       </section>
     );
-  if (!currentBoard || !currentManager)
+  if (hostedRoot && active && !currentBoard && refreshOrganization)
+    return <p role="status">Loading the ticket’s board… Reconnect if it stays unavailable.</p>;
+  if (!currentBoard || !currentManager || !selectedManager)
     return (
       <section className="unavailable">
         <h1>Board not found</h1>
@@ -431,16 +446,17 @@ export function RootTickets({
         </p>
       </section>
     );
-  const selection = { board: currentBoard, manager: currentManager };
   const shared = {
     workspace,
-    selection,
+    selection: { board: selectedBoard, manager: selectedManager },
     workspaceKind: 'owner' as const,
     activeActor: owner,
     actionError: null,
   };
   const detailProps = {
     ...shared,
+    hostedRoot,
+    selection: { board: currentBoard, manager: currentManager },
     reviewBusy: review.busy,
     startedAttempt: review.startedAttempt,
     onStartReview: review.save,
@@ -504,7 +520,7 @@ export function RootTickets({
                   back();
                 }}
               >
-                Back to {rootAgent.name}’s board
+                {hostedRoot ? 'Back to Tickets' : `Back to ${rootAgent.name}’s board`}
               </button>
               {refreshButton}
             </div>
@@ -533,7 +549,13 @@ export function RootTickets({
                       });
                     }}
                   >
-                    <option value="">{rootView ? 'Root board' : 'Team board'}</option>
+                    <option value="">
+                      {rootView && hostedRoot
+                        ? 'All agents'
+                        : rootView
+                          ? 'Root board'
+                          : 'Team board'}
+                    </option>
                     {organization.agents
                       .toSorted((a, b) => a.name.localeCompare(b.name))
                       .map(({ id, name }, index, agents) => {
@@ -564,10 +586,13 @@ export function RootTickets({
           tickets={
             filter
               ? boardTickets
-              : boardTickets.filter((t) => t.boardId === selectedBoard.id).sort(compareTicketOrder)
+              : boardTickets
+                  .filter((t) => (rootView && hostedRoot) || t.boardId === selectedBoard.id)
+                  .sort(compareTicketOrder)
           }
           agents={organization.agents}
           selectedDrawerTicketId={drawer?.kind === 'preview' ? (selected?.id ?? null) : null}
+          hostedRoot={hostedRoot}
           chatOpen={drawer?.kind === 'chat'}
           chatTriggerRef={trigger}
           restoreFocusTicketKey={boardTickets.some((t) => t.key === focus) ? focus : null}

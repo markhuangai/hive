@@ -10,6 +10,7 @@ const SessionSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('sign-in-required') }),
   z.object({
     status: z.literal('authenticated'),
+    hostedRoot: z.boolean().default(false),
     ownerId: z.uuid(),
     company: CompanySchema.nullable(),
   }),
@@ -85,9 +86,11 @@ export async function request<T>(
   query = '',
 ): Promise<T> {
   const ticketWrite = path === '/api/tickets' || path.startsWith('/api/tickets/');
+  const rootRequest = /^\/api\/root(?:[/?]|$)/u.test(path);
   const sessionWrite =
     body &&
     !ticketWrite &&
+    !rootRequest &&
     path !== '/api/tool-policy' &&
     path !== '/api/runners' &&
     path !== '/api/providers' &&
@@ -171,6 +174,13 @@ export async function request<T>(
     const code = parsed.success ? parsed.data.code : `http-${String(response.status)}`;
     if (sessionWrite && response.status >= 500 && !mint) setUnconfirmedOperation(operationId);
     event('rejected', 'warn', code);
+    if (
+      rootRequest &&
+      (response.status === 401 || (response.status === 403 && code === 'owner-required'))
+    ) {
+      window.dispatchEvent(new Event('hive:root-access-ended'));
+      throw new AccessFailure('unauthenticated', false);
+    }
     throw new AccessFailure(code, response.status >= 500 && Boolean(body));
   }
   const parsed = schema.safeParse(await response.json().catch(() => null));

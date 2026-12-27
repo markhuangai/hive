@@ -570,6 +570,37 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Resu
         json!({"inputTokens":input,"outputTokens":output,"cacheRead":read,"cacheWrite":write,"reasoningTokens":reasoning,"costUsd":null}),
     )
 }
+// Streamed Messages can split usage across two events. Hosted Root
+// receives one JSON object and uses the same validation and accounting.
+pub(crate) fn messages_usage(start: &Value, u: &Value) -> Result<Value> {
+    let field = |key: &str| {
+        if u[key].is_null() {
+            &start[key]
+        } else {
+            &u[key]
+        }
+    };
+    let read = optional(field("cache_read_input_tokens"))?;
+    let write = optional(field("cache_creation_input_tokens"))?;
+    let input = count(field("input_tokens"))? + read + write;
+    usage(input, count(&u["output_tokens"])?, read, write, 0)
+}
+
+pub(crate) fn responses_usage(u: &Value) -> Result<Value> {
+    let input = count(&u["input_tokens"])?;
+    let output = count(&u["output_tokens"])?;
+    if count(&u["total_tokens"])? != input + output {
+        return Err(Error("invalid-usage"));
+    }
+    usage(
+        input,
+        output,
+        optional(&u["input_tokens_details"]["cached_tokens"])?,
+        0,
+        optional(&u["output_tokens_details"]["reasoning_tokens"])?,
+    )
+}
+
 // A compatibility gateway may ask the client to run the provider-only search.
 // Never forward or execute that call. A complete, metered response can report
 // the unavailable tool to Claude, which decides how to continue the main turn.
@@ -762,16 +793,7 @@ impl Stream {
             (Protocol::Messages, "message_delta") if v["delta"]["stop_reason"].is_string() => {
                 let start = self.start.as_ref().ok_or(Error("missing-usage"))?;
                 let u = &v["usage"];
-                let field = |key: &str| {
-                    if u[key].is_null() {
-                        &start[key]
-                    } else {
-                        &u[key]
-                    }
-                };
-                let read = optional(field("cache_read_input_tokens"))?;
-                let write = optional(field("cache_creation_input_tokens"))?;
-                let input = count(field("input_tokens"))? + read + write;
+                let receipt = messages_usage(start, u)?;
                 if self.receipt.is_some() {
                     return Err(Error("invalid-event-stream"));
                 }
@@ -779,36 +801,20 @@ impl Stream {
                 if tool_use && self.inventory.auxiliary() && self.search.client_id.is_none() {
                     return Err(Error("invalid-event-stream"));
                 }
-                self.receipt = Some((
-                    usage(input, count(&u["output_tokens"])?, read, write, 0)?,
-                    !tool_use && !self.inventory.auxiliary(),
-                ));
+                self.receipt = Some((receipt, !tool_use && !self.inventory.auxiliary()));
             }
             (Protocol::Messages, "message_stop") => self.done = true,
             (Protocol::Responses, "response.completed" | "response.incomplete") => {
                 let r = &v["response"];
                 let u = &r["usage"];
-                let input = count(&u["input_tokens"])?;
-                let output = count(&u["output_tokens"])?;
-                if count(&u["total_tokens"])? != input + output {
-                    return Err(Error("invalid-usage"));
-                }
+                let receipt = responses_usage(u)?;
                 let terminal = kind == "response.incomplete"
                     || !r["output"].as_array().is_some_and(|items| {
                         items
                             .iter()
                             .any(|item| item["type"].as_str().is_some_and(|v| v.ends_with("_call")))
                     });
-                self.receipt = Some((
-                    usage(
-                        input,
-                        output,
-                        optional(&u["input_tokens_details"]["cached_tokens"])?,
-                        0,
-                        optional(&u["output_tokens_details"]["reasoning_tokens"])?,
-                    )?,
-                    terminal,
-                ));
+                self.receipt = Some((receipt, terminal));
                 self.done = true;
             }
             _ => {}
