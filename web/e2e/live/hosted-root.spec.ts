@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempDisposable, writeFile } from 'node:fs/promises';
@@ -9,9 +9,17 @@ import { LiveService } from './service';
 import { DatabaseSync } from 'node:sqlite';
 import { companyWithTeams } from './workflow';
 
-test('one Root chat keeps context, proposes tasks inline and remembers confirmation across restart', async ({
-  page,
-}) => {
+async function withRoot(
+  page: Page,
+  exercise: (fixture: {
+    live: LiveService;
+    teams: Awaited<ReturnType<typeof companyWithTeams>>;
+    chat: Locator;
+    secret: string;
+    east: string;
+    seen: string[];
+  }) => Promise<void>,
+) {
   const home = await mkdtempDisposable(join(tmpdir(), 'hive-root-e2e-'));
   const config = join(home.path, 'config.yaml');
   const live = new LiveService(home.path, config);
@@ -39,6 +47,13 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
             instructions: 'Check weekly visits.',
           });
         if (!content.includes('function_call_output')) {
+          if (content.includes('Ask FNE for a receipt now'))
+            return call('ticket_assign', {
+              title: 'Receipt',
+              instructions: 'Find the receipt.',
+              team: 'Finance',
+              managerId: east,
+            });
           if (content.includes('Have FNE check expenses'))
             return call('schedule_create', {
               title: 'Expenses',
@@ -120,6 +135,18 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
       },
     });
     expect(save.ok()).toBe(true);
+    await exercise({ live, teams, chat, secret, east, seen });
+  } finally {
+    provider.close();
+    await live.stop();
+    await home.remove();
+  }
+}
+
+test('one Root chat keeps context, proposes tasks inline and remembers confirmation across restart', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ live, teams, chat, secret, seen }) => {
     let releaseSave!: () => void;
     const holdSave = () =>
       new Promise<void>((resolve) => {
@@ -308,8 +335,16 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     expect(await (await page.request.get(live.url + '/api/tickets')).json()).toMatchObject({
       tickets: [{ key: 'FIN-1' }, { key: 'SAL-1' }],
     });
+  });
+});
 
+test('an older Root tab keeps the right Finance manager and opens the new team ticket', async ({
+  page,
+}) => {
+  await withRoot(page, async ({ teams, east }) => {
     // Leave the first tab open with only FIN in its workspace directory.
+    const secondTab = await page.context().newPage();
+    await secondTab.goto(page.url());
     await teams.post('organization', {
       expectedRevision: 4,
       change: {
@@ -328,17 +363,19 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await otherChat.press('Enter');
     const expenses = page.getByRole('region', { name: 'Expenses' });
     await expect(expenses).toContainText('Assign to the Finance (FNE) manager');
-    await secondTab.close();
     await expenses.getByRole('button', { name: 'Edit' }).click();
+    const editor = page.getByRole('dialog');
     await expect(editor.getByRole('combobox', { name: 'Team' })).toHaveValue(east);
     await editor.getByLabel('Time', { exact: true }).fill('10:00');
-    await saveEdit.click();
+    await editor.getByRole('button', { name: 'Save changes' }).click();
     await expect(expenses).toContainText('10:00 AM');
+    await otherChat.fill('Ask FNE for a receipt now.');
+    await otherChat.press('Enter');
+    await page.getByRole('link', { name: 'FNE-1', exact: true }).click();
+    await expect(page.getByTestId('ticket-board')).toHaveText('Eli’s board');
+    await secondTab.close();
+    await page.getByRole('link', { name: 'Root chat' }).click();
     await page.reload();
     await expect(expenses).toContainText('Assign to the Finance (FNE) manager');
-  } finally {
-    provider.close();
-    await live.stop();
-    await home.remove();
-  }
+  });
 });

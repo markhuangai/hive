@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useReducer, useState, type RefObject } from 'react';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { ProviderSettings } from '../features/organization/ProviderSettings';
@@ -59,6 +59,7 @@ export function LiveWorkspace({
   const delivery = useTicketDelivery(ownerId, company?.id);
   const { setFocus } = delivery;
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
+  const [organizationRequest, refreshOrganization] = useReducer((n: number) => n + 1, 0);
   const [fields, setFields] = useState<SetupField[]>([]);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -135,7 +136,7 @@ export function LiveWorkspace({
     return () => {
       current = false;
     };
-  }, [company]);
+  }, [company, organizationRequest]);
 
   async function submit(input: SetupInput) {
     const invalid: SetupField[] = [];
@@ -313,6 +314,7 @@ export function LiveWorkspace({
                 }
                 hostedRoot={hostedRoot}
                 selectedBoard={board}
+                refreshOrganization={refreshOrganization}
                 delivery={delivery}
                 workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
                 organization={organization}

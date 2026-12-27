@@ -161,6 +161,17 @@ export function TicketDetail(props: TicketDetailProps) {
   } = props;
   const { ticket, messages, activities } = detail;
   const children = detail.children ?? [];
+  const requiredKeys = new Set(detail.requiredChildKeys);
+  const required = children.filter(({ ticket }) => requiredKeys.has(ticket.key));
+  const approved = required.filter(({ ticket }) => ticket.state.status === 'done').length;
+  const childGroups = [
+    { label: 'Required work', items: required, required: true },
+    {
+      label: required.length ? 'Other child tickets' : 'Child tickets',
+      items: children.filter(({ ticket }) => !requiredKeys.has(ticket.key)),
+      required: false,
+    },
+  ];
   const clarifications = detail.clarifications ?? [];
   const byClarificationId = new Map(clarifications.map((c) => [c.id, c]));
   const openQuestions = clarifications.filter((c) => c.status === 'open' && !c.blocking);
@@ -651,85 +662,108 @@ export function TicketDetail(props: TicketDetailProps) {
                     </a>
                   </>
                 )}
-                {children.length > 0 && (
-                  <>
-                    <h2>Child tickets</h2>
-                    <ul className="related-ticket-list">
-                      {children.map(({ ticket: child, origin: childOrigin, approvedWork }) => (
-                        <li className="ticket-child" key={child.id}>
-                          <div className="ticket-child-title">
-                            <a
-                              className="ticket-key-link"
-                              href={formatRoute({
-                                kind: 'ticket',
-                                workspace: workspaceKind,
-                                ticketKey: child.key,
-                              })}
-                              onClick={(event) => {
-                                if (isPlainLeftClick(event)) {
-                                  event.preventDefault();
-                                  props.onOpenLinkedTicket(child.key);
-                                }
-                              }}
-                            >
-                              {child.kind === 'question'
-                                ? `Question ${child.key}`
-                                : `Child deliverable ${child.key}`}
-                            </a>
+                {childGroups.map(
+                  (group) =>
+                    group.items.length > 0 && (
+                      <section key={group.label} aria-label={group.label}>
+                        <h2>
+                          {group.label}
+                          {group.required &&
+                            ` · ${String(approved)} of ${String(required.length)} approved`}
+                        </h2>
+                        <ul className="related-ticket-list">
+                          {group.items.map(
+                            ({
+                              ticket: child,
+                              origin: childOrigin,
+                              approvedWork,
+                              changesRequested,
+                            }) => (
+                              <li className="ticket-child" key={child.id}>
+                                <div className="ticket-child-title">
+                                  <a
+                                    className="ticket-key-link"
+                                    href={formatRoute({
+                                      kind: 'ticket',
+                                      workspace: workspaceKind,
+                                      ticketKey: child.key,
+                                    })}
+                                    onClick={(event) => {
+                                      if (isPlainLeftClick(event)) {
+                                        event.preventDefault();
+                                        props.onOpenLinkedTicket(child.key);
+                                      }
+                                    }}
+                                  >
+                                    {child.kind === 'question'
+                                      ? `Question ${child.key}`
+                                      : `Child deliverable ${child.key}`}
+                                  </a>
 
-                            {child.brief && <strong>{child.brief.title}</strong>}
-                            <span
-                              className={
-                                child.state.status === 'done' ? 'chip ticket-completed' : 'chip'
-                              }
-                            >
-                              {formatTicketStatus(child.state.status)}
-                              {child.state.status === 'done' &&
-                                child.state.approvedRevisionNumber &&
-                                ' · Revision ' + String(child.state.approvedRevisionNumber)}
-                            </span>
-                          </div>
-                          <span className="muted-note">
-                            First recipient{' '}
-                            {formatActorName(
-                              { kind: 'agent', agentId: childOrigin.firstManagerId },
-                              organization.agents,
-                            )}
-                            {childOrigin.requestedTargetAgentId &&
-                              childOrigin.requestedTargetAgentId !== childOrigin.firstManagerId &&
-                              ` (for ${formatActorName({ kind: 'agent', agentId: childOrigin.requestedTargetAgentId }, organization.agents)})`}{' '}
-                            · Now{' '}
-                            {formatActorName(
-                              { kind: 'agent', agentId: child.assigneeAgentId },
-                              organization.agents,
-                            )}{' '}
-                            on{' '}
-                            {
-                              organization.boards.find((item) => item.id === child.boardId)
-                                ?.teamName
-                            }
-                            {child.state.status === 'in-review' &&
-                              ' · Reviewer ' +
-                                formatActorName(child.state.reviewer, organization.agents)}
-                            {child.state.status === 'done' &&
-                              ' · Approved by ' +
-                                formatActorName(child.state.approvedBy, organization.agents)}
-                          </span>
-                          {child.kind === 'work' &&
-                            child.state.status === 'done' &&
-                            approvedWork?.attachments.map((file) => (
-                              <div className="ticket-receipt" key={file.id}>
-                                <strong>{file.name}</strong>
-                                <span>
-                                  {formatByteCount(file.size)} · SHA-256{' '}
-                                  <code title={file.digest}>{shortenDigest(file.digest)}</code>
+                                  {child.brief && <strong>{child.brief.title}</strong>}
+                                  <span
+                                    className={
+                                      child.state.status === 'done'
+                                        ? 'chip ticket-completed'
+                                        : 'chip'
+                                    }
+                                  >
+                                    {changesRequested
+                                      ? 'Changes requested'
+                                      : group.required && child.state.status === 'done'
+                                        ? 'Approved'
+                                        : formatTicketStatus(child.state.status)}
+                                    {child.state.status === 'done' &&
+                                      child.state.approvedRevisionNumber &&
+                                      ' · Revision ' + String(child.state.approvedRevisionNumber)}
+                                  </span>
+                                </div>
+                                <span className="muted-note">
+                                  First recipient{' '}
+                                  {formatActorName(
+                                    { kind: 'agent', agentId: childOrigin.firstManagerId },
+                                    organization.agents,
+                                  )}
+                                  {childOrigin.requestedTargetAgentId &&
+                                    childOrigin.requestedTargetAgentId !==
+                                      childOrigin.firstManagerId &&
+                                    ` (for ${formatActorName({ kind: 'agent', agentId: childOrigin.requestedTargetAgentId }, organization.agents)})`}{' '}
+                                  · Now{' '}
+                                  {formatActorName(
+                                    { kind: 'agent', agentId: child.assigneeAgentId },
+                                    organization.agents,
+                                  )}{' '}
+                                  on{' '}
+                                  {
+                                    organization.boards.find((item) => item.id === child.boardId)
+                                      ?.teamName
+                                  }
+                                  {child.state.status === 'in-review' &&
+                                    ' · Reviewer ' +
+                                      formatActorName(child.state.reviewer, organization.agents)}
+                                  {child.state.status === 'done' &&
+                                    ' · Approved by ' +
+                                      formatActorName(child.state.approvedBy, organization.agents)}
                                 </span>
-                              </div>
-                            ))}
-                        </li>
-                      ))}
-                    </ul>
-                  </>
+                                {child.kind === 'work' &&
+                                  child.state.status === 'done' &&
+                                  approvedWork?.attachments.map((file) => (
+                                    <div className="ticket-receipt" key={file.id}>
+                                      <strong>{file.name}</strong>
+                                      <span>
+                                        {formatByteCount(file.size)} · SHA-256{' '}
+                                        <code title={file.digest}>
+                                          {shortenDigest(file.digest)}
+                                        </code>
+                                      </span>
+                                    </div>
+                                  ))}
+                              </li>
+                            ),
+                          )}
+                        </ul>
+                      </section>
+                    ),
                 )}
               </section>
             )}

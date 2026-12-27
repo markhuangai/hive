@@ -26,6 +26,7 @@ import {
 type Drawer = { kind: 'chat'; key: TicketKey | null } | { kind: 'preview'; key: TicketKey };
 interface Props {
   hostedRoot?: boolean;
+  refreshOrganization?: () => void;
   selectedBoard: Workspace['board'];
   delivery: ReturnType<typeof useTicketDelivery>;
   workspace: Workspace;
@@ -41,6 +42,7 @@ function showDrawer(dialog: HTMLDialogElement | null) {
 
 export function RootTickets({
   hostedRoot = false,
+  refreshOrganization,
   selectedBoard,
   delivery,
   workspace,
@@ -83,6 +85,11 @@ export function RootTickets({
     : selectedBoard;
   const currentManager = organization.agents.find((a) => a.id === currentBoard?.ownerAgentId);
   const selectedManager = organization.agents.find((a) => a.id === selectedBoard.ownerAgentId);
+  // Another tab can commission work on a board created after this tab opened.
+  // A later ticket read retries a failed directory refresh.
+  useEffect(() => {
+    if (hostedRoot && active && !currentBoard) refreshOrganization?.();
+  }, [active, currentBoard, hostedRoot, refreshOrganization]);
   const review = useReview(organization.companyId, key, (saved) => {
     if (!saved) {
       refresh();
@@ -424,6 +431,8 @@ export function RootTickets({
         </WorkspaceLink>
       </section>
     );
+  if (hostedRoot && active && !currentBoard && refreshOrganization)
+    return <p role="status">Loading the ticket’s board… Reconnect if it stays unavailable.</p>;
   if (!currentBoard || !currentManager || !selectedManager)
     return (
       <section className="unavailable">

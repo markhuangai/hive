@@ -65,6 +65,7 @@ CREATE UNIQUE INDEX active_root_run ON root_runs(schedule)
 CREATE TABLE root_commissions (
     ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES tickets(id),
     turn INTEGER UNIQUE NOT NULL REFERENCES root_turns(id),
+    fixed_team INTEGER NOT NULL DEFAULT 1 CHECK(fixed_team IN (0,1)),
     instructions TEXT NOT NULL,
     quiet_when TEXT,
     delivery TEXT NOT NULL CHECK(delivery IN ('Summary','Approval request')),

@@ -123,7 +123,7 @@ Remote personal Codex authorization requires HTTPS and the exact `--public-origi
 
 ### Configure the company through owner MCP
 
-The portable host exposes 49 owner tools. Relay installations expose 41. The eight portable tools cover the external registry, environments and provider management. Review the [authority and recovery decision](adr/0020-owner-mcp-setup.md) before giving a client owner access.
+The portable host exposes 50 owner tools. Relay installations expose 42. The eight portable tools cover the external registry, environments and provider management. Review the [authority and recovery decision](adr/0020-owner-mcp-setup.md) before giving a client owner access.
 
 1. Use the portal to issue login credentials and runner keys, enter environment secrets and authenticate external connections. Configure a remote worker with the registered name, server URL and private credential file. A paired worker needs no new key. Use `runner_inventory` for its health and epoch, and `tool_policy_write` for per-agent approval.
 2. In **Providers → Share a provider key with owner MCP**, review the entire base URL including any prefix, protocol and authentication header. Prefer HTTPS. Anyone who can observe an HTTP connection can read the key. Keep credentials out of the URL. Hive rejects a shared destination containing the supplied key or a configured credential. Enter the key privately and approve. Use **Refresh unused shares** to inspect or revoke an unused reference. Match the displayed ID to the reference in Codex. A reference expires after ten minutes. Retrying the same portal approval can only return the original live reference. A consumed or withdrawn reference requires another approval.

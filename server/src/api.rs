@@ -1321,6 +1321,7 @@ async fn ticket_read(caller: TicketCaller, Path(ticket_key): Path<String>) -> Ap
         .run(Command::Read {
             ticket_key,
             history_page: None,
+            evidence_cursor: None,
         })
         .await
 }
@@ -1386,6 +1387,7 @@ async fn ticket_action(
         "question" => "ticket_question",
         "dispatch" => "ticket_dispatch",
         "child" => "ticket_child",
+        "children" => "ticket_children",
         _ => return Err(Failure::new(StatusCode::NOT_FOUND, "unknown-action")),
     };
     if args

@@ -29,7 +29,15 @@ mod board;
 pub(crate) mod commissioned;
 mod projection;
 pub(crate) mod scheduler;
-pub use board::Handoff;
+pub use board::{Children, Handoff};
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct EvidenceCursor {
+    revision_id: String,
+    offset: u32,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -72,11 +80,15 @@ pub enum Command {
     Delegate(Handoff),
     #[serde(rename = "ticket_child")]
     Child(Handoff),
+    #[serde(rename = "ticket_children")]
+    Children(Children),
     #[serde(rename = "ticket_read")]
     Read {
         ticket_key: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         history_page: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evidence_cursor: Option<EvidenceCursor>,
     },
     #[serde(rename = "ticket_create")]
     Create { operation_id: Uuid, body: String },
@@ -136,6 +148,7 @@ impl Command {
             Self::Work { .. } => "ticket.work",
             Self::Delegate(_) => "ticket.delegate",
             Self::Child(_) => "ticket.child",
+            Self::Children(_) => "ticket.children",
             Self::Clarify(_) => "ticket.clarify",
             Self::ClarificationClaim(_) => "ticket.clarification_claim",
             Self::Direction(_) => "ticket.direction",
@@ -167,6 +180,7 @@ impl Command {
             Self::ReviewDecide(i) => Some(i.operation_id),
             Self::Question(i) => Some(i.operation_id),
             Self::Dispatch(i) => Some(i.operation_id),
+            Self::Children(i) => Some(i.operation_id),
             Self::Delegate(i) | Self::Child(i) => Some(i.operation_id),
             Self::Create { operation_id, .. }
             | Self::Claim { operation_id, .. }
@@ -187,6 +201,7 @@ impl Command {
             Self::ReviewDecide(i) => Some(&i.ticket_key),
             Self::Question(i) => Some(&i.ticket_key),
             Self::Dispatch(i) => Some(&i.ticket_key),
+            Self::Children(i) => Some(&i.ticket_key),
             Self::Delegate(i) | Self::Child(i) => Some(&i.ticket_key),
             Self::Read { ticket_key, .. } | Self::MessageAppend { ticket_key, .. } => {
                 Some(ticket_key)
@@ -538,9 +553,19 @@ impl Context<'_> {
             Command::Read {
                 ticket_key,
                 history_page,
+                evidence_cursor,
             } => {
                 let row = self.find(ticket_key).await?;
                 let mut detail = self.detail(&row).await?;
+                if let Some(cursor) = evidence_cursor {
+                    if history_page.is_some() {
+                        return Err(Error::Invalid("invalid-input"));
+                    }
+                    return Ok(Response {
+                        data: self.child_evidence(&detail, cursor).await?,
+                        outcome: "completed",
+                    });
+                }
                 // A scoped handoff can refresh the ticket but cannot call directory.
                 detail["orgRevision"] = json!(self.org.org_revision);
                 if let Some(page) = history_page.or(self.scope.map(|_| 0)) {
@@ -630,6 +655,7 @@ impl Context<'_> {
                     | Command::Submit(_)
                     | Command::Delegate(_)
                     | Command::Child(_)
+                    | Command::Children(_)
                     | Command::Clarify(_)
                     | Command::Question(_)
             ) && let Some(key) = cmd.key()
@@ -720,7 +746,7 @@ impl Context<'_> {
                     return Err(Error::Conflict("operation-id-conflict"));
                 }
                 self.f.before = "absent";
-                let (key, message) = self
+                let board::Opened { key, message, .. } = self
                     .open(
                         board::NewTicket {
                             assignee: &self.org.root_agent_id.0,
@@ -769,6 +795,7 @@ impl Context<'_> {
             Command::ReviewDecide(i) => self.review_decide(i, ms).await,
             Command::Question(i) => self.question(i, ms).await,
             Command::Dispatch(i) => self.dispatch(i, ms).await,
+            Command::Children(input) => self.children(input, ms).await,
             Command::Delegate(input) | Command::Child(input) => {
                 self.handoff(input, matches!(cmd, Command::Child(_)), ms)
                     .await

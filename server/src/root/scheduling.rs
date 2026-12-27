@@ -59,14 +59,15 @@ pub(super) async fn create(
     normalize_brief(&mut details);
     resolve_target(db, &mut details).await?;
     if let Some(key) = source {
-        // An open team choice is resolved at each occurrence. A fixed
-        // recipient must match the manager of the original commission.
+        // Reuse the selection recorded when this ticket was commissioned.
+        // Later edits and handoffs cannot broaden the original permission.
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM root_commissions c JOIN tickets t ON t.id=c.ticket_id
                 JOIN ticket_messages m ON m.ticket_id=c.ticket_id AND m.position=1
                 JOIN root_handoffs h ON h.ticket_id=c.ticket_id AND h.depth=1
-             WHERE t.ticket_key=? AND c.turn<? AND c.quiet_when=? AND m.body=?
-               AND t.brief->>'$.title'=? AND h.agent=coalesce(?,h.agent) AND c.delivery=?)",
+             WHERE t.ticket_key=?1 AND c.turn<?2 AND c.quiet_when=?3 AND m.body=?4
+               AND t.brief->>'$.title'=?5 AND c.delivery=?7
+               AND CASE WHEN c.fixed_team THEN h.agent=?6 ELSE ?6 IS NULL END)",
         )
         .bind(key.as_str().ok_or(QUIET_REQUIRED)?)
         .bind(turn.id)

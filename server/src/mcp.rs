@@ -186,6 +186,10 @@ impl ServerHandler for Identity {
                 "ticket_child",
                 "Open Work for a sibling manager or direct report. Use ticket_read.orgRevision for expectedRevision. Set blocking=true to pause this assignment until the child is approved. End your turn then. On resumption read children[].approvedWork for the approved result and file references. Omit blocking for independent work. On stale-assignment, reread the ticket and verify the claim and both counts.",
             ),
+            typed_tool::<crate::tickets::Children>(
+                "ticket_children",
+                "As a manager, create required Work tickets for direct reports or sibling managers in one operation. Use current ticket_read counts and orgRevision. Supply acceptance criteria per child. Each child is reviewed separately. On success end this turn. When all are approved, resume the parent and use children[].approvedWork for synthesis. Use ticket_child for independent work.",
+            ),
             ticket_tool(
                 "ticket_list",
                 "List root requests in issued order",
@@ -194,7 +198,7 @@ impl ServerHandler for Identity {
             ),
             ticket_tool(
                 "ticket_read",
-                "Read a ticket and the current organization revision (orgRevision). Use historyPage 0 for latest history and nextHistoryPage for older entries.",
+                "Read a ticket and the current organization revision (orgRevision). Use historyPage 0 for latest history and nextHistoryPage for older entries. To read large approved child evidence, pass the parent ticketKey and approvedWork.evidenceCursor as evidenceCursor without historyPage. Continue with nextEvidenceCursor while present.",
                 &["ticketKey"],
                 false,
             ),
@@ -484,6 +488,7 @@ impl ServerHandler for Identity {
             | "ticket_question"
             | "ticket_dispatch"
             | "ticket_child"
+            | "ticket_children"
             | "ticket_list"
             | "ticket_read"
             | "ticket_create"
@@ -718,6 +723,8 @@ fn ticket_tool(
     }
     if name == "ticket_read" {
         fields["historyPage"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        fields["evidenceCursor"] =
+            rmcp::schemars::schema_for!(crate::tickets::EvidenceCursor).to_value();
     }
     if optional_key || required.contains(&"ticketKey") {
         fields["ticketKey"] = json!({"type":"string","pattern":"^[A-Z0-9]{1,4}-[1-9][0-9]*$"});

@@ -383,6 +383,34 @@ test('a private Question without visible revisions has no start action for anoth
   await expect.element(page.getByTestId('draft-isolated-note')).toBeVisible();
   await expect.element(button('Start review')).not.toBeInTheDocument();
 });
+test('required work counts only the latest stage and keeps returned work visible', async () => {
+  http({
+    ...source,
+    requiredChildKeys: ['NS-2', 'NS-3'],
+    children: [
+      ...source.children,
+      {
+        ...child,
+        ticket: {
+          ...child.ticket,
+          id: 'ticket-3',
+          key: 'NS-3',
+          number: 3,
+          state: { status: 'todo' },
+        },
+        changesRequested: true,
+      },
+      { ...child, ticket: { ...child.ticket, id: 'ticket-4', key: 'NS-4', number: 4 } },
+    ],
+  });
+  await view();
+  const group = page.getByRole('region', { name: 'Required work' });
+  await expect.element(group).toMatchTextContent('1 of 2 approved');
+  await expect.element(group).toMatchTextContent('Approved · Revision 2');
+  await expect.element(group).toMatchTextContent('Changes requested');
+  await expect.element(group).not.toMatchTextContent('NS-4');
+  await expect.element(page.getByRole('link', { name: 'Child deliverable NS-4' })).toBeVisible();
+});
 test('multiple receipts wrap inside a narrow drawer without hiding the file names', async () => {
   const name = 'approved'.repeat(27) + '.txt';
   http({
@@ -410,7 +438,7 @@ test('receipt parsing rejects invalid attachment metadata and preserves missing 
     ...source,
     children: [
       { ...child, ticket: { ...child.ticket, id: 'ticket-3', key: 'NS-3', number: 3 } },
-      { ...child, approvedWork: { result: 'Done', attachments } },
+      { ...child, approvedWork: { result: 'Done', evidence: revision.evidence, attachments } },
     ],
   });
   const valid = response([file, { ...file, id: crypto.randomUUID(), name: 'summary.txt' }]);

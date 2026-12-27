@@ -8,6 +8,7 @@ use sqlx::types::Json;
 pub(crate) enum Action<'a> {
     Assign {
         manager: &'a str,
+        fixed_team: bool,
         title: &'a str,
         instructions: &'a str,
         original: &'a str,
@@ -61,6 +62,7 @@ pub(crate) async fn run(
     match action {
         Action::Assign {
             manager,
+            fixed_team,
             title,
             instructions,
             original,
@@ -82,7 +84,7 @@ pub(crate) async fn run(
             }
             let body = text(instructions, "missing-outcome")?;
             let brief = json!({"title":text(title,"missing-title")?,"outcome":body});
-            let (key, _) = ctx
+            let board::Opened { id, key, .. } = ctx
                 .open(
                     NewTicket {
                         assignee: manager,
@@ -95,13 +97,12 @@ pub(crate) async fn run(
                     ms,
                 )
                 .await?;
-            let row = ctx.find(&key).await?;
-            sqlx::query("INSERT INTO root_commissions(ticket_id,turn,instructions,quiet_when,delivery) VALUES(?,?,?,?,?)")
-                .bind(&row.id).bind(turn).bind(original).bind(quiet_when).bind(delivery).execute(&mut *ctx.db).await?;
+            sqlx::query("INSERT INTO root_commissions(ticket_id,turn,fixed_team,instructions,quiet_when,delivery) VALUES(?,?,?,?,?,?)")
+                .bind(&id).bind(turn).bind(fixed_team).bind(original).bind(quiet_when).bind(delivery).execute(&mut *ctx.db).await?;
             sqlx::query("INSERT INTO root_handoffs VALUES(?,0,?),(?,1,?)")
-                .bind(&row.id)
+                .bind(&id)
                 .bind(&root)
-                .bind(&row.id)
+                .bind(&id)
                 .bind(manager)
                 .execute(&mut *ctx.db)
                 .await?;
@@ -125,11 +126,10 @@ pub(crate) async fn run(
                 // A later schedule edit must not change the terms of this run.
                 // Only the private Root tool gets these and the team's checkpoint.
                 "SELECT json_object('managerId',h.agent,'team',b.team_name,
-                    'teamSelection',CASE WHEN u.kind='dispatch' THEN
-                        CASE WHEN u.body->>'$.managerId' IS NULL THEN 'per-run' ELSE 'fixed' END END,
+                    'teamSelection',CASE WHEN c.fixed_team THEN 'fixed' ELSE 'per-run' END,
                     'delivery',c.delivery,'quietWhen',c.quiet_when,'outcome',c.outcome,'reason',c.reason),
                     p.data
-                 FROM root_commissions c JOIN root_turns u ON u.id=c.turn
+                 FROM root_commissions c
                  JOIN root_handoffs h ON h.ticket_id=c.ticket_id AND h.depth=1
                  JOIN boards b ON b.owner_agent_id=h.agent
                  LEFT JOIN work_progress p ON p.ticket_id=c.ticket_id
@@ -313,7 +313,7 @@ impl Context<'_> {
             .bind(row.id.clone())
             .bind(n)
         };
-        if self.root() || self.owner() {
+        if !approve || self.root() || self.owner() {
             let state = if !approve {
                 "working"
             } else if self.owner() {
@@ -321,14 +321,18 @@ impl Context<'_> {
             } else {
                 outcome.as_deref().ok_or(Error::Corrupt)?
             };
+            // Each return replaces the previous instruction on the live run.
+            // The individual reviews stay in the ticket history.
+            let reason = decision["feedback"].as_str().or(reason.as_deref());
             sqlx::query("UPDATE root_runs SET outcome=?,reason=? WHERE turn=?")
                 .bind(state)
-                .bind(&reason)
+                .bind(reason)
                 .bind(turn)
                 .execute(&mut *self.db)
                 .await?;
-            sqlx::query("UPDATE root_commissions SET outcome=? WHERE ticket_id=?")
+            sqlx::query("UPDATE root_commissions SET outcome=?,reason=? WHERE ticket_id=?")
                 .bind(state)
+                .bind(reason)
                 .bind(&row.id)
                 .execute(&mut *self.db)
                 .await?;

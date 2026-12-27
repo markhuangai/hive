@@ -453,6 +453,28 @@ test('a browser missing a server time zone can still read chat and edit the sche
   });
 });
 
+test('a one-time preview that expires while open needs an edit before confirmation', async () => {
+  const details = { ...proposal.details, repeat: 'Once' };
+  let due: number | null = proposal.due;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+    if (url === '/api/root/preview') return Promise.resolve(Response.json({ dates: [] }));
+    return Promise.resolve(
+      Response.json({ ...empty, messages, schedules: [{ ...proposal, details, due }] }),
+    );
+  });
+  await render(<RootSession {...props} page="chat" />);
+  const confirm = page.getByRole('button', { name: 'Confirm schedule' });
+  await expect.element(confirm).toBeEnabled();
+  due = null;
+  window.dispatchEvent(new Event('hive:reconnected'));
+  await expect.element(confirm).toBeDisabled();
+  await expect.element(page.getByText('Edit the schedule to choose a future time.')).toBeVisible();
+  await page.getByRole('button', { name: 'Edit' }).click();
+  await expect
+    .element(page.getByRole('dialog').getByLabelText('Time', { exact: true }))
+    .toBeEnabled();
+});
+
 test('failed schedule previews can be retried without losing edits or reporting a past date', async () => {
   let available = false;
   vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {

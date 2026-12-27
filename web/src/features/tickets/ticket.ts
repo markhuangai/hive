@@ -13,6 +13,7 @@ import {
   BlockerIdSchema,
   ClarificationIdSchema,
   DeliveryIdSchema,
+  EvidenceItemSchema,
   MessageIdSchema,
   OperationIdSchema,
   RevisionIdSchema,
@@ -26,6 +27,7 @@ import {
   type PublicReviewSummary,
   type TicketBlocker,
   type TicketClarification,
+  type TicketKey,
   type TicketKind,
   type TicketRevision,
 } from './handoffs';
@@ -468,6 +470,7 @@ export const AttachmentSchema = z.object({
 });
 export const ChildApprovedWorkSchema = z.object({
   result: z.string(),
+  evidence: z.array(EvidenceItemSchema).exactOptional(),
   attachments: z.array(AttachmentSchema),
 });
 
@@ -484,9 +487,11 @@ export interface TicketDetail {
   deliveries?: DeliveredAnswer[];
   clarifications?: TicketClarification[];
   parent?: Ticket;
+  requiredChildKeys?: TicketKey[];
   children?: {
     ticket: Ticket;
     origin: TicketOrigin;
+    changesRequested?: boolean;
     approvedWork?: z.infer<typeof ChildApprovedWorkSchema>;
   }[];
   escalationSource?: {

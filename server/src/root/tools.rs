@@ -47,6 +47,8 @@ fn assign_tool(chat: bool) -> Tool {
     schema["properties"]["quietWhen"] = json!({"type":"string",
         "description":"Exact permission sentence from the owner. At dispatch, only for ownerEdited instructions."});
     if chat {
+        schema["properties"]["teamSelection"] = json!({"type":"string","enum":["fixed","per-run"],
+            "description":"Use fixed when the owner specified the team or manager. Use per-run only when you chose the team yourself. Defaults to fixed."});
         schema["properties"]["delivery"] =
             json!({"type":"string","enum":["Summary","Approval request"]});
     }
@@ -276,6 +278,11 @@ impl Hive {
                 let action = Action::Assign {
                     quiet_when,
                     manager: &manager,
+                    fixed_team: if turn.kind == Kind::Dispatch {
+                        !brief["managerId"].is_null()
+                    } else {
+                        args["teamSelection"] != "per-run"
+                    },
                     title: field("title")?,
                     instructions: field("instructions")?,
                     original: brief["instructions"].as_str().unwrap_or(&turn.body),

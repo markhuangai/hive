@@ -17,6 +17,7 @@ type Messages = { role: string; content: string | { text?: string }[] }[];
 
 type Step = {
   lookup?: string;
+  expectedToolOutput?: string;
   newsroom?: { marker: string; receipt: string; revision: number };
   capabilities?: unknown;
   page?: unknown;
@@ -43,7 +44,7 @@ type Step = {
   nullEvent?: boolean;
   oversizedStream?: boolean;
   stall?: boolean;
-  hold?: boolean;
+  hold?: boolean | 'last';
   stopReason?: string;
 };
 const dir = process.argv[2];
@@ -114,6 +115,15 @@ function fill(input: unknown, messages: Messages): unknown {
   const ticket = action.ticket?.ticket;
   const placeholders: Record<string, unknown> = {
     $ticketKey: action.ticketKey,
+    $approvedCursor: action.ticket?.children?.[0]?.approvedWork?.evidenceCursor,
+    $approvedResults: action.ticket?.children
+      ?.map((child: { approvedWork?: { result: string } }) => child.approvedWork?.result)
+      .join(', '),
+    $approvedSources: action.ticket?.children
+      ?.map((child: { approvedWork?: { evidence: { body?: string }[] } }) =>
+        child.approvedWork?.evidence?.[0]?.body,
+      )
+      .join(', '),
     $agentId: action.agentId,
     $claimId: action.claimId,
     $actionId: action.actionId,
@@ -398,6 +408,11 @@ const server = createServer(
     let current = step(
       String(fill('$ticketKey', data.messages ?? (Array.isArray(data.input) ? data.input : []))),
     );
+    if (current.expectedToolOutput) {
+      const last = data.input.findLast((item: { type: string }) => item.type === 'function_call_output');
+      if (!JSON.stringify(last?.output ?? '').includes(current.expectedToolOutput))
+        current = { status: 422, text: 'Missing tool result' };
+    }
     if (current.lookup) {
       const outputs = data.input.filter(
         (item: { type: string }) => item.type === 'function_call_output',
@@ -492,7 +507,8 @@ const server = createServer(
     }
     if (current.stall) return;
     if (current.hold) {
-      while (!res.destroyed && !existsSync(join(dir, 'release'))) await delay(20);
+      const release = join(dir, current.hold === 'last' ? 'release-last' : 'release');
+      while (!res.destroyed && !existsSync(release)) await delay(20);
       if (res.destroyed) return;
     }
     if (current.delayMs) await delay(current.delayMs);

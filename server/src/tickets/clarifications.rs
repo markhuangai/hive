@@ -285,22 +285,28 @@ impl Context<'_> {
     pub(super) async fn block(
         &mut self,
         row: &Row,
-        subject: &str,
+        subjects: &[&str],
         kind: &str,
         ms: i64,
     ) -> Result<()> {
         self.f.before_count = self.blocker_count(&row.id).await?;
-        self.f.blocker = id("blocker");
-        sqlx::query(
-            "INSERT INTO ticket_blockers(id,ticket_id,subject,kind,created_ms) VALUES(?,?,?,?,?)",
-        )
-        .bind(&self.f.blocker)
-        .bind(&row.id)
-        .bind(subject)
-        .bind(kind)
-        .bind(ms)
-        .execute(&mut *self.db)
-        .await?;
+        if subjects.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        for subject in subjects {
+            self.f.blocker = id("blocker");
+            sqlx::query(
+                "INSERT INTO ticket_blockers(id,ticket_id,subject,kind,created_ms)
+                 VALUES(?,?,?,?,?)",
+            )
+            .bind(&self.f.blocker)
+            .bind(&row.id)
+            .bind(subject)
+            .bind(kind)
+            .bind(ms)
+            .execute(&mut *self.db)
+            .await?;
+        }
         sqlx::query(
             "UPDATE ticket_actions SET paused=1,slot=NULL,attempt_id=NULL,claimed_ms=NULL
              WHERE ticket_id=? AND kind IN ('assignment','review')",
@@ -312,7 +318,7 @@ impl Context<'_> {
             .bind(&row.id)
             .execute(&mut *self.db)
             .await?;
-        self.f.after_count = self.f.before_count + 1;
+        self.f.after_count = self.f.before_count + subjects.len() as i64;
         Ok(())
     }
     pub(super) async fn release(&mut self, row: &Row, subject: &str, ms: i64) -> Result<String> {
@@ -423,7 +429,7 @@ impl Context<'_> {
             return Err(Error::Denied("root-required"));
         }
         let root = &self.org.root_agent_id.0;
-        let (key, _) = self
+        let board::Opened { key, .. } = self
             .open(
                 board::NewTicket {
                     assignee: root,
@@ -523,7 +529,7 @@ impl Context<'_> {
             (None, None)
         };
         if i.blocking {
-            self.block(&row, &cid, "clarification", ms).await?
+            self.block(&row, &[&cid], "clarification", ms).await?
         }
         let route = if i.route_kind == Route::Brief {
             "brief"

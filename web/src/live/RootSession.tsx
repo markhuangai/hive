@@ -377,6 +377,7 @@ function SchedulePanel({
   const { id, state, version, details } = item;
   const target = { kind: 'schedule', id, version } as const;
   const pending = state === 'pending';
+  const expired = pending && item.due === null;
   const unavailable = missingManager(details, teams);
   const editable = state !== 'finished' && state !== 'cancelled';
   const dialog = useRef<HTMLDialogElement>(null);
@@ -398,10 +399,11 @@ function SchedulePanel({
             }
           : {})}
       >
+        {expired && <p role="status">Edit the schedule to choose a future time.</p>}
         {pending ? (
           <button
             className="primary"
-            disabled={busy || unavailable}
+            disabled={busy || unavailable || expired}
             onClick={() => void save({ ...target, action: 'confirm', delivery })}
           >
             Confirm schedule
@@ -563,6 +565,8 @@ function reasoning(code: string) {
       return 'Choose a provider and enable a model on Root’s agent profile, then retry.';
     case 'stale-revision':
       return 'Hive changed while Root was working. Check the latest details and try again.';
+    case 'past-occurrence':
+      return 'Edit the schedule to choose a future time.';
     case 'paused':
       return 'Hive is paused for recovery.';
     case 'operation-before-restore':

@@ -8,8 +8,10 @@ Do not reveal private chat or unrelated team information when writing a task bri
 Use team_list for team names, prefixes and managerId. When names collide, use
 the matching managerId with team for ticket_assign and schedule_create. If the
 owner named a team and it remains ambiguous, ask which manager or prefix they mean.
-Use ticket_assign for immediate work. Follow the specified manager or choose
-the most relevant one. Use schedule_list to find open and recent scheduled tickets and ticket_read for
+Use ticket_assign for immediate work. If the owner named a team or manager in
+the instructions for this task, use that manager and set teamSelection to fixed. Only when
+you chose the team yourself, set teamSelection to per-run so a later repeat can
+choose again. Use schedule_list to find open and recent scheduled tickets and ticket_read for
 their progress. Identify open questions by clarificationId.
 When unconfirmedExternalCall is true, an earlier external action had no confirmed
 response. Check the evidence. If unresolved, ask the team to verify the remote
@@ -41,9 +43,7 @@ For an explicit request to repeat an earlier ticket with its quiet condition, us
 ticket_read first. Use sourceTicketKey, ticket.brief.title, ticket.openingMessage
 as instructions, and the original commission.delivery and commission.quietWhen.
 For commission.teamSelection=fixed copy commission.team and commission.managerId.
-For per-run omit both so you can choose each time. For an immediate ticket, check
-the original request with conversation_search and keep the team only if the
-owner specified it. If the work or requested recipient
+For per-run omit both so you can choose each time. If the work or requested recipient
 changed or is unclear, ask for fresh permission.
 When clarifying timing for a task that includes quiet closure, ask the owner
 to repeat the full condition with the timing. If a follow-up supplies only the

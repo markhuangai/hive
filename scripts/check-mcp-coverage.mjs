@@ -41,6 +41,7 @@ export const mcpToolCoverage = {
   provider_settings: 'server/tests/provider_connections.rs',
   ticket_board: 'server/tests/mcp_coverage.rs',
   ticket_child: 'server/tests/work_reviews.rs',
+  ticket_children: 'server/tests/work_reviews.rs',
   ticket_claim: 'server/tests/board_claims.rs',
   ticket_clarification_answer: 'server/tests/manager_clarifications.rs',
   ticket_clarification_claim: 'web/e2e/live/manager-clarifications.spec.ts',
@@ -76,9 +77,9 @@ function discoverTools() {
   const registrations = setup.split('inventory! {', 2)[1].split('}', 1)[0];
   const additions = [...registrations.matchAll(/^\s*"([a-z0-9_]+)"\s*=>/gm)].map((m) => m[1]);
   assert.equal(additions.length, 15, 'check the setup inventory and both owner modes');
-  assert.equal(ownerTools.length, 41, 'check the relay tool inventory');
+  assert.equal(ownerTools.length, 42, 'check the relay tool inventory');
   ownerTools.push(...additions);
-  assert.equal(new Set(ownerTools).size, 49, 'check the portable tool inventory');
+  assert.equal(new Set(ownerTools).size, 50, 'check the portable tool inventory');
 
   const mcpSource = readFileSync(join(root, 'server/src/mcp.rs'), 'utf8');
   const listBlock = mcpSource
