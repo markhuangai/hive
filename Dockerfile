@@ -33,7 +33,7 @@ LABEL org.opencontainers.image.source="https://github.com/markhuangai/hive" \
 WORKDIR /opt/hive
 COPY --from=dependencies /opt/hive/node_modules ./node_modules
 COPY runners/claude/package.json .
-COPY runners/claude/src/contract.ts runners/claude/src/gateway.ts runners/claude/src/hive.ts runners/claude/src/http.ts runners/claude/src/native-stream.ts runners/claude/src/pricing.ts runners/claude/src/provider.ts runners/claude/src/tool-policy.ts runners/claude/src/vault.ts ./src/
+COPY runners/claude/src/contract.ts runners/claude/src/gateway.ts runners/claude/src/hive.ts runners/claude/src/http.ts runners/claude/src/native-stream.ts runners/claude/src/usage.ts runners/claude/src/provider.ts runners/claude/src/tool-policy.ts runners/claude/src/vault.ts ./src/
 
 FROM runtime AS worker
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libcurl3-gnutls libexpat1 && \

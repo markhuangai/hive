@@ -89,13 +89,6 @@ const Runtime = z.object({
       inputTokens: z.int().nonnegative().nullish(),
       outputTokens: z.int().nonnegative().nullish(),
       usageIncomplete: z.boolean().optional(),
-      costUsd: z.number().nonnegative().nullable(),
-      price: z
-        .object({
-          source: z.enum(['models.dev', 'manual', 'override']),
-          revision: z.int().positive(),
-        })
-        .nullable(),
       effort: z.string().nullable(),
       slot: z.int().nonnegative(),
       startedAt: z.int(),
@@ -107,7 +100,7 @@ type Props = { organization: Organization } & (
   { agentId: AgentId } | { ticketKey: TicketKey; attempt?: AttemptTarget | null | undefined }
 );
 
-const unknownSpend = new Set(['missing-usage', 'usage-unconfirmed', 'invalid-usage']);
+const unconfirmedUsage = new Set(['missing-usage', 'usage-unconfirmed', 'invalid-usage']);
 
 function RunEntry({
   heading,
@@ -208,7 +201,9 @@ export function RunHistory(props: Props) {
       ) : (
         <div className="settings-aside">
           <h2>Run history</h2>
-          <p className="muted-note">Automated execution attempts, spend, and reconciliation.</p>
+          <p className="muted-note">
+            Automated execution attempts, token usage, and reconciliation.
+          </p>
           <ControlFeedback controls={scopedControls} label="runs" />
         </div>
       )}
@@ -372,9 +367,9 @@ export function RunHistory(props: Props) {
                   charges.
                 </p>
               ) : (
-                unknownSpend.has(run.reason) && (
+                unconfirmedUsage.has(run.reason) && (
                   <p className="notice">
-                    Total spend unknown. Reconcile provider charges before retrying.
+                    Usage could not be confirmed. Check the provider before retrying.
                   </p>
                 )
               )}
@@ -384,19 +379,6 @@ export function RunHistory(props: Props) {
                   {runtime?.portable &&
                     !run.usageIncomplete &&
                     ' · Check your provider for charges.'}
-                </p>
-              )}
-              {run.costUsd !== null && (
-                <p className="muted-note">
-                  {unknownSpend.has(run.reason) ? 'Confirmed spend only' : 'Estimated spend'} ·{' '}
-                  {run.costUsd.toLocaleString('en-US', {
-                    style: 'currency',
-                    currency: 'USD',
-                    maximumFractionDigits: 10,
-                  })}
-                  {run.price
-                    ? ' · ' + run.price.source + ' · revision ' + String(run.price.revision)
-                    : ' · Claude SDK'}
                 </p>
               )}
               <ToolHistory calls={runtime?.toolCalls.get(run.id) ?? []} />

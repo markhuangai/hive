@@ -11,7 +11,6 @@ mod mcp;
 mod oauth;
 mod organization;
 mod portable;
-mod pricing;
 mod providers;
 mod recovery;
 mod registry;

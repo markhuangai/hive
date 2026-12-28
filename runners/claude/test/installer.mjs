@@ -195,8 +195,6 @@ async function workerRound(scenarios, level = 'debug') {
               runnerId: id,
               runnerEpoch: 1,
               direct: true,
-              price: null,
-              budget: null,
               attemptId: task.attemptId,
               token: task.token,
               operationId: task.operationId,

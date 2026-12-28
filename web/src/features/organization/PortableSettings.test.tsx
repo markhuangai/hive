@@ -29,7 +29,6 @@ const catalog = CatalogSchema.parse({
   runnerAvailable: false,
   keys: [],
   bindings: [],
-  prices: [],
   connections: [id, other].map((value, i) => ({
     name: i ? 'Other' : 'Studio',
     id: value,
@@ -463,7 +462,6 @@ function withBinding(portable: boolean) {
         effort: null,
         maxTurns: 10,
         seconds: 300,
-        budget: portable ? null : 1,
         enabled: true,
         destinationRevision: 1,
         levels: [],

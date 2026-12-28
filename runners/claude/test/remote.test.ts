@@ -74,7 +74,6 @@ type Attempt = {
   actionKind: string;
   runnerId: string;
   agentId: string;
-  costUsd: number | null;
   status: string;
   reason: string;
   tool: string | null;
@@ -739,12 +738,6 @@ test(
       },
     });
     await save({
-      kind: 'price',
-      model,
-      connectionId,
-      rates: { input: 1, output: 2 },
-    });
-    await save({
       kind: 'approve',
       id: keyId,
       connectionId,
@@ -760,7 +753,6 @@ test(
         model,
         maxTurns: 8,
         seconds: 180,
-        budget: 1,
         enabled,
         effort: null,
       });

@@ -7,12 +7,16 @@ test('owner enrolls independent workers and can revoke only one after restart', 
 }) => {
   await company(page, live);
   await page.goto(live.url + '/owner/settings');
+  await page.getByRole('link', { name: 'Remote runners', exact: true }).click();
   const runners = page.getByRole('region', { name: 'Remote runners' });
   await expect(runners).toBeVisible();
   for (const name of ['Studio', 'Office']) {
     await runners.getByLabel('Runner name').fill(name);
     await runners.getByRole('button', { name: 'Add runner' }).click();
     await expect(runners.getByRole('button', { name: 'Hide credential' })).toBeVisible();
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: 'Runner credential' })).toHaveCount(0);
+    await page.getByRole('link', { name: 'Remote runners', exact: true }).click();
     await runners.getByRole('button', { name: 'Hide credential' }).click();
     await expect(runners.getByRole('button', { name: 'Revoke ' + name })).toBeVisible();
   }

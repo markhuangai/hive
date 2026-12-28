@@ -36,13 +36,12 @@ it('accepts HTTPS prefixes and rejects malformed, insecure and credential-bearin
   }
 });
 
-it('parses unpriced portable bindings and keeps exact case-sensitive IDs', () => {
+it('keeps exact case-sensitive provider model IDs', () => {
   const id = crypto.randomUUID();
   const result = CatalogSchema.shape.configured.parse([
     { id, auth: 'bearer', models: ['Model', 'model'], allowedModels: ['Model'] },
   ]);
   expect(result?.[0]?.models).toEqual(['Model', 'model']);
-  expect(CatalogSchema.shape.bindings.element.shape.budget.parse(null)).toBeNull();
 });
 
 function emptyCatalog(id: string) {
@@ -55,7 +54,6 @@ function emptyCatalog(id: string) {
     paused: false,
     runnerAvailable: false,
     capabilities: [],
-    prices: [],
     keys: [],
     bindings: [],
     connections: [],

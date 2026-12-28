@@ -14,7 +14,6 @@ import {
   ProviderFailure,
 } from './provider.ts';
 import { environmentEnvelope, loadVault, validate } from './vault.ts';
-import { pricing } from './pricing.ts';
 import { providerSession } from './gateway.ts';
 
 async function listen() {
@@ -91,8 +90,6 @@ async function listen() {
           case '/v1/release':
             for (const id of releaseIds.parse(data)) release(id);
             return json(res, 200, { ok: true });
-          case '/v1/pricing':
-            return json(res, 200, await pricing(data));
           case '/v1/environment': {
             const entries = z
               .array(

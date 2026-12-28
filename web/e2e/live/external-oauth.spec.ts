@@ -169,6 +169,7 @@ test('external MCP sign-in binds the owner, issuer, callback and resource before
       ).ok(),
     ).toBe(true);
     await page.goto(hive.url + '/owner/settings');
+    await page.getByRole('link', { name: 'MCP connections', exact: true }).click();
     const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
     await registry.getByRole('button', { name: 'Add connection' }).click();
     await registry.getByLabel('Connection name').fill('Search');
@@ -179,7 +180,33 @@ test('external MCP sign-in binds the owner, issuer, callback and resource before
     await registry.getByRole('button', { name: 'Review destinations' }).click();
     await registry.getByLabel('Approve these OAuth destinations').check();
     await registry.getByLabel('Client secret', { exact: true }).fill(secret);
+    let release!: () => void;
+    const resume = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const completion = page
+      .context()
+      .waitForEvent('request', (r) => r.url() === hive.url + '/api/oauth/complete');
+    await page.context().route(
+      '**/api/oauth/complete',
+      async (route) => {
+        await resume;
+        await route.continue();
+      },
+      { times: 1 },
+    );
     await registry.getByRole('button', { name: 'Sign in', exact: true }).click();
+    try {
+      await completion;
+      await page.getByRole('link', { name: 'Providers', exact: true }).click();
+      await expect(page.getByLabel('Provider name')).toBeVisible();
+      const pending = page.getByRole('status').filter({ hasText: 'Return to MCP connections' });
+      await expect(pending).toContainText('Work in progress');
+      await pending.getByRole('link').click();
+      await expect(registry.getByRole('button', { name: 'Cancel sign-in' })).toBeVisible();
+    } finally {
+      release();
+    }
     await expect(registry.getByText('Sign-in confirmed')).toBeVisible();
     expect(state.manualDeliveries).toEqual(['/token']);
     await registry.getByRole('button', { name: 'Save connection' }).click();

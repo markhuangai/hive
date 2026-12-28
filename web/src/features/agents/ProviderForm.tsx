@@ -50,12 +50,10 @@ export function ProviderForm({
       effort: savedEffort,
       turns: String(binding?.maxTurns ?? 10),
       seconds: String(binding?.seconds ?? 120),
-      budget: String(binding?.budget ?? 1),
     },
     catalog.revision,
   );
-  const { automate, harness, connectionId, keyId, model, effort, turns, seconds, budget } =
-    draft.value;
+  const { automate, harness, connectionId, keyId, model, effort, turns, seconds } = draft.value;
   const compatible = catalog.connections.filter(
     (item) => item.protocol === (harness === 'claude' ? 'messages' : 'responses'),
   );
@@ -63,9 +61,7 @@ export function ProviderForm({
   const [message, setMessage] = useState('');
   const connection = compatible.find((item) => item.id === connectionId);
   const matches = catalog.capabilities.filter((item) => item.connectionId === connectionId);
-  const prices = catalog.prices.filter((item) => item.connectionId === connectionId);
-  const price = prices.find((item) => item.model === model.trim())?.price;
-  const ids = new Set([...matches, ...prices].map((item) => item.model));
+  const ids = new Set(matches.map((item) => item.model));
   const [discovery, setDiscovery] = useState<{ catalog: Catalog; levels: Map<string, Effort[]> }>();
   const lookups = discovery?.catalog.revision === catalog.revision ? discovery.levels : undefined;
   const lookupKey = JSON.stringify([
@@ -145,10 +141,6 @@ export function ProviderForm({
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (draft.stale || !authorized || !model.trim()) return;
-    if (Number(budget) <= 0) {
-      setMessage('Estimated spend must be greater than zero.');
-      return;
-    }
     void (async () => {
       if (
         await save(
@@ -161,10 +153,9 @@ export function ProviderForm({
             model: model.trim(),
             effort,
             levels,
-            enabled: automate && !!price && authorized,
+            enabled: automate && authorized,
             maxTurns: Number(turns),
             seconds: Number(seconds),
-            budget: Number(budget),
           },
           draft.revision,
         )
@@ -337,14 +328,6 @@ export function ProviderForm({
                 <option value={id} key={id} />
               ))}
             </datalist>
-            {price ? (
-              <small>
-                USD per million tokens · Input {price.rates.input} · Output {price.rates.output} ·{' '}
-                {price.source}
-              </small>
-            ) : (
-              <small>{explain('price-required')}</small>
-            )}
             {connection.provider === 'claude' && (
               <>
                 <small>
@@ -421,28 +404,13 @@ export function ProviderForm({
                   }}
                 />
               </label>
-              <label className="field">
-                Estimated spend (USD)
-                <input
-                  required
-                  name="budget"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={budget}
-                  onChange={(event) => {
-                    draft.change({ budget: event.target.value });
-                  }}
-                />
-              </label>
             </div>
-            <small>Spend is estimated. The final request may exceed the limit.</small>
             <label className="checkbox-field">
               <input
                 type="checkbox"
                 name="automate"
-                disabled={!price || !authorized}
-                checked={automate && !!price && authorized}
+                disabled={!authorized}
+                checked={automate && authorized}
                 onChange={(event) => {
                   draft.change({ automate: event.target.checked });
                 }}

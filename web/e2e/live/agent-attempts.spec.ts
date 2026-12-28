@@ -7,7 +7,6 @@ import { z } from 'zod';
 import {
   approveNative,
   enrollNative,
-  priceClaude,
   createShared,
   dropResponse,
   grant,
@@ -181,7 +180,6 @@ runtimeTest(
     await createShared(page, runner);
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
-    await priceClaude(page);
     const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
     await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');
@@ -368,7 +366,6 @@ runtimeTest(
     await createShared(page, runner);
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
-    await priceClaude(page);
     const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
     await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');

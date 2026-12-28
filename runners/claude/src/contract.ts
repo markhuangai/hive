@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { model, effort } from './provider.ts';
 import { id } from './vault.ts';
-import { priceSchema } from './pricing.ts';
 import { off, toolPolicy } from './tool-policy.ts';
 import manifest from '../package.json' with { type: 'json' };
 
@@ -14,7 +13,6 @@ export const instanceId = randomUUID();
 export const start = z.object({
   harness: z.enum(['claude', 'codex']).optional(),
   provider: z.enum(['claude', 'openai']).default('claude'),
-  price: priceSchema.nullable().default(null),
   toolPolicy: toolPolicy.default(off),
   instance: z.uuid().optional(),
   runnerId: z.uuid().optional(),
@@ -41,7 +39,6 @@ export const start = z.object({
     .max(2)
     .refine((ids) => new Set(ids).size === ids.length)
     .optional(),
-  budget: z.number().positive().nullable(),
   tools: z
     .array(
       z
@@ -66,9 +63,7 @@ export const start = z.object({
 export type Start = z.infer<typeof start>;
 export const assignment = start.refine(
   (job) =>
-    (job.direct
-      ? !!job.harness && job.price === null && job.budget === null
-      : job.installers === undefined && job.price !== null && job.budget !== null) &&
+    (job.direct ? !!job.harness : job.installers === undefined) &&
     new Set(job.tools).size === job.tools.length &&
     // A native assignment is pinned to its protocol's CLI, not just a similarly named model.
     (!job.harness || (job.harness === 'claude') === (job.provider === 'claude')) &&
@@ -84,7 +79,7 @@ export type Result = {
   kind: 'result' | 'failure';
   reason: string;
   subtype?: string;
-  usage?: { inputTokens: number; outputTokens: number; costUsd: number | null };
+  usage?: { inputTokens: number; outputTokens: number };
 };
 export type Receipt = (Result | { kind: 'exit'; reason: string }) & {
   sequence: number;

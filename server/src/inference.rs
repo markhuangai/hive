@@ -567,7 +567,7 @@ fn usage(input: u64, output: u64, read: u64, write: u64, reasoning: u64) -> Resu
         return Err(Error("invalid-usage"));
     }
     Ok(
-        json!({"inputTokens":input,"outputTokens":output,"cacheRead":read,"cacheWrite":write,"reasoningTokens":reasoning,"costUsd":null}),
+        json!({"inputTokens":input,"outputTokens":output,"cacheRead":read,"cacheWrite":write,"reasoningTokens":reasoning}),
     )
 }
 // Streamed Messages can split usage across two events. Hosted Root

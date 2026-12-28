@@ -2,7 +2,7 @@ mod probe;
 pub(crate) use probe::{Probe, test_provider};
 
 use crate::workers::Harness;
-use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation, pricing};
+use crate::{adapter::Adapter, api::Principal, db, diagnostics::Operation};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,9 +23,7 @@ impl Error {
             "unauthenticated" => StatusCode::UNAUTHORIZED,
             "not-found" => StatusCode::NOT_FOUND,
             "invalid-input" | "invalid-url" | "invalid-provider" | "unsupported-effort"
-            | "invalid-envelope" | "invalid-limits" | "invalid-price" | "no-catalog-price" => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            | "invalid-envelope" | "invalid-limits" => StatusCode::UNPROCESSABLE_ENTITY,
             "storage-failed" | "corrupt-settings" | "config-publication-unconfirmed" => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -86,7 +84,6 @@ pub struct Binding {
     pub effort: Option<String>,
     pub max_turns: i64,
     pub seconds: i64,
-    pub budget: Option<f64>,
     pub enabled: bool,
     pub levels: Json<Vec<String>>,
 }
@@ -162,7 +159,6 @@ enum Change {
         connection_id: Uuid,
         destination_revision: i64,
     },
-    Price(pricing::Edit),
     Support {
         connection_id: Uuid,
         model: String,
@@ -200,7 +196,6 @@ enum Change {
         effort: Option<String>,
         max_turns: i64,
         seconds: i64,
-        budget: f64,
         enabled: bool,
         #[serde(default)]
         levels: Vec<String>,
@@ -251,8 +246,7 @@ impl Edit {
     pub(crate) fn permits_bearer(&self, relay: bool) -> bool {
         matches!(
             self.change,
-            Change::Price(_)
-                | Change::Support { .. }
+            Change::Support { .. }
                 | Change::Direct { .. }
                 | Change::Binding { .. }
                 | Change::Off { .. }
@@ -508,7 +502,7 @@ async fn capability(
         .bind(&c.id).bind(c.destination_revision).bind(model).fetch_optional(db).await?)
 }
 
-async fn validate(db: &mut SqliteConnection, b: &Binding, c: &Connection) -> Result<()> {
+fn validate(b: &Binding, c: &Connection) -> Result<()> {
     match (b.harness, c.protocol) {
         (Some(Harness::Claude), Protocol::Messages)
         | (Some(Harness::Codex), Protocol::Responses) => {}
@@ -516,12 +510,7 @@ async fn validate(db: &mut SqliteConnection, b: &Binding, c: &Connection) -> Res
         _ => return Err(Error("incompatible-protocol")),
     }
     model_id(&b.model)?;
-    let portable = crate::portable::active(db).await?;
-    if !(1..=10000).contains(&b.max_turns)
-        || !(1..=86400).contains(&b.seconds)
-        || b.budget.is_some_and(|v| v <= 0. || !v.is_finite())
-        || b.budget.is_none() != portable
-    {
+    if !(1..=10000).contains(&b.max_turns) || !(1..=86400).contains(&b.seconds) {
         return Err(Error("invalid-limits"));
     }
     check_levels(&b.levels, &c.provider)?;
@@ -532,7 +521,6 @@ async fn validate(db: &mut SqliteConnection, b: &Binding, c: &Connection) -> Res
 pub struct Access {
     pub destination_revision: i64,
     pub provider: Provider,
-    pub price: Option<pricing::Price>,
     pub version: i64,
     pub revision: i64,
     pub payload: Value,
@@ -563,14 +551,13 @@ async fn admission(
     }
     if crate::portable::active(db).await? {
         crate::portable::settled(db).await?;
-        validate(db, b, &c).await?;
+        validate(b, &c)?;
         if b.key_id != c.id || !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
             return Err(Error("model-not-allowed"));
         }
         return Ok(Access {
             destination_revision: c.destination_revision,
             provider: c.provider,
-            price: None,
             version: c.destination_revision,
             revision: c.revision,
             payload: Value::Null,
@@ -580,13 +567,11 @@ async fn admission(
     if state.recovery_key_id.as_ref() != Some(&k.recovery_key_id) {
         return Err(Error("recovery-key-mismatch"));
     }
-    validate(db, b, &c).await?;
-    let price = Some(pricing::for_binding(db, b).await?);
+    validate(b, &c)?;
     url(&c.base_url)?;
     Ok(Access {
         destination_revision: c.destination_revision,
         provider: c.provider,
-        price,
         version: k.version,
         revision: c.revision,
         payload: if with_ciphertext {
@@ -682,7 +667,6 @@ pub(crate) async fn read_catalog(
     ).fetch_all(&mut *tx).await?.into_iter().map(|(connection,key,models,stale,reason)|
         json!({"connectionId":connection,"keyId":key,"models":models.0,"stale":stale,"staleReason":reason})
     ).collect::<Vec<_>>();
-    let prices = pricing::read(&mut tx).await?;
     let hints = portal
         .map(crate::portable::Host::key_hints)
         .unwrap_or_default();
@@ -742,7 +726,6 @@ pub(crate) async fn read_catalog(
         "enrolled":runners,
         "catalogs":catalogs,
         "capabilities":capabilities,
-        "prices":prices,
     }))
 }
 
@@ -900,11 +883,7 @@ pub async fn lookup(
     Ok(json!({"levels":model.levels}))
 }
 
-async fn save(
-    db: &mut SqliteConnection,
-    change: Change,
-    revision: i64,
-) -> Result<Option<pricing::Saved>> {
+async fn save(db: &mut SqliteConnection, change: Change, revision: i64) -> Result<()> {
     match change {
         Change::Connection {
             id,
@@ -980,7 +959,6 @@ async fn save(
             }
         }
         Change::Key(_) => {}
-        Change::Price(price) => return pricing::save(db, price, revision).await.map(Some),
         Change::Support {
             connection_id,
             model,
@@ -1101,11 +1079,10 @@ async fn save(
                 effort,
                 max_turns,
                 seconds,
-                budget: None,
                 enabled,
                 levels: Json(vec![]),
             };
-            validate(db, &b, &c).await?;
+            validate(&b, &c)?;
             if !c.enabled || !crate::portable::allowed(db, &c.id, &b.model).await? {
                 return Err(Error("model-not-allowed"));
             }
@@ -1129,7 +1106,6 @@ async fn save(
             effort,
             max_turns,
             seconds,
-            budget,
             enabled,
             levels,
             start_mode,
@@ -1148,14 +1124,10 @@ async fn save(
                 effort,
                 max_turns,
                 seconds,
-                budget: Some(budget),
                 enabled,
                 levels: Json(levels),
             };
-            validate(db, &b, &c).await?;
-            if b.enabled {
-                pricing::for_binding(db, &b).await?;
-            }
+            validate(&b, &c)?;
             crate::tickets::start::set_binding_mode(
                 db,
                 &b.agent_id,
@@ -1164,11 +1136,11 @@ async fn save(
             )
             .await?;
             sqlx::query(
-                "INSERT INTO agent_bindings(agent_id,connection_id,key_id,destination_revision,model,effort,max_turns,seconds,budget,enabled,levels,harness) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
+                "INSERT INTO agent_bindings(agent_id,connection_id,key_id,destination_revision,model,effort,max_turns,seconds,enabled,levels,harness) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO
                  UPDATE SET connection_id=excluded.connection_id, key_id=excluded.key_id,
                  destination_revision=excluded.destination_revision, model=excluded.model,
                  effort=excluded.effort, max_turns=excluded.max_turns, seconds=excluded.seconds,
-                 budget=excluded.budget, enabled=excluded.enabled, levels=excluded.levels,harness=excluded.harness",
+                 enabled=excluded.enabled, levels=excluded.levels,harness=excluded.harness",
             )
             .bind(b.agent_id)
             .bind(b.connection_id)
@@ -1178,7 +1150,6 @@ async fn save(
             .bind(b.effort)
             .bind(max_turns)
             .bind(seconds)
-            .bind(budget)
             .bind(enabled)
             .bind(b.levels)
             .bind(b.harness)
@@ -1197,7 +1168,7 @@ async fn save(
             .await?;
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 pub async fn receipt(pool: &SqlitePool, p: &Principal, id: &str) -> Result<Value> {
@@ -1444,7 +1415,7 @@ pub async fn write(
     } else {
         None
     };
-    let price = save(&mut tx, change, revision).await.inspect_err(|e| {
+    save(&mut tx, change, revision).await.inspect_err(|e| {
         if matches!(e.0,"unsupported-effort"|"model-not-allowed"|"stale-revision") {
             let vals = observed.as_ref();
             crate::diagnostics::runtime_event!(operation,tracing::Level::WARN,event="provider.settings",
@@ -1481,9 +1452,6 @@ pub async fn write(
     }
     for (attempt, id) in affected {
         crate::runtime::log_withdrawal(operation, &attempt, &id);
-    }
-    if let Some(saved) = price {
-        saved.record(operation, &op, owner_id, &s.company_id, portable);
     }
     Ok(json!({"operationId":op,"revision":revision}))
 }

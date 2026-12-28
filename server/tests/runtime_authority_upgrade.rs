@@ -90,7 +90,7 @@ async fn upgrade(db: &SqlitePool) {
             .fetch_one(db)
             .await
             .unwrap(),
-        16,
+        17,
     );
     for count in [
         "SELECT count(*) FROM runtime_authorizations",
@@ -300,4 +300,90 @@ async fn hive_84_upgrade_preserves_recovery_pause_without_turning_it_into_approv
     assert_disposition(&db, ROOT, true, "recovery-paused").await;
     assert_disposition(&db, OTHER, true, "recovery-paused").await;
     assert_disposition(&db, OFF, false, "automation-off").await;
+}
+
+#[tokio::test]
+async fn pricing_retirement_preserves_enabled_bindings_and_non_monetary_history() {
+    let db = schema_ten(Store::Relay).await;
+    sqlx::migrate!().run_to(16, &db).await.unwrap();
+    sqlx::raw_sql(r#"
+       INSERT INTO price_previews VALUES ('fixture-provider',1,'fixture-model','quote','{}');
+       INSERT INTO runtime_attempts(id,installation_id,agent_id,ticket_key,action_id,action_kind,
+                     claim_id,slot,status,reason,operation_id,started_at,lease_until,config,generation)
+       SELECT 'historical',installation_id,'agent-00000000-0000-4000-8000-000000000001',
+         'FX-1','fixture-action','assignment','historical-claim',1,'completed','tool-committed',
+         'historical-op',1,2,'{"model":"fixture-model","budget":1,"price":{"rates":{"input":1}}}',1
+       FROM hive_runtime;
+       INSERT INTO runtime_events(attempt_id,kind,at,detail) VALUES
+         ('historical','provider.usage',1,'{"usage":{"inputTokens":5,"outputTokens":3,"costUsd":0.1}}');
+    "#).execute(&db).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    for sql in [
+        "SELECT count(*) FROM sqlite_schema WHERE name IN ('model_prices','price_previews','model_price_added','model_price_changed')",
+        "SELECT count(*) FROM pragma_table_info('agent_bindings') WHERE name='budget'",
+        "SELECT count(*) FROM pragma_table_info('effective_bindings') WHERE name='budget'",
+        "SELECT count(*) FROM pragma_foreign_key_check",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0,
+            "{sql}"
+        );
+    }
+    let bindings: Vec<(String, bool, i64, i64)> = sqlx::query_as(
+        "SELECT agent_id,enabled,max_turns,seconds FROM effective_bindings ORDER BY agent_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        bindings,
+        [
+            (ROOT.into(), true, 2, 30),
+            (OTHER.into(), true, 2, 30),
+            (OFF.into(), false, 2, 30)
+        ]
+    );
+    let (config,detail):(String,String)=sqlx::query_as("SELECT config,detail FROM runtime_attempts a JOIN runtime_events e ON e.attempt_id=a.id WHERE a.id='historical'").fetch_one(&db).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&config).unwrap(),
+        serde_json::json!({"model":"fixture-model"})
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&detail).unwrap(),
+        serde_json::json!({"usage":{"inputTokens":5,"outputTokens":3}})
+    );
+}
+
+#[tokio::test]
+async fn root_usage_upgrade_removes_null_cost_and_keeps_unconfirmed_receipts() {
+    let db = schema_ten(Store::Portable).await;
+    sqlx::migrate!().run_to(16, &db).await.unwrap();
+    sqlx::raw_sql(
+        r#"
+      INSERT INTO root_turns(id,kind,body,zone,created) VALUES(1,'chat','Hello','UTC',1);
+      INSERT INTO root_exchanges(id,turn,duration_ms,usage) VALUES
+        ('confirmed',1,3,'{"inputTokens":4,"outputTokens":2,"costUsd":null}'),
+        ('unconfirmed',1,1,NULL);
+    "#,
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let rows =
+        sqlx::query_scalar::<_, Option<String>>("SELECT usage FROM root_exchanges ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            Some(r#"{"inputTokens":4,"outputTokens":2}"#.to_owned()),
+            None
+        ]
+    );
 }

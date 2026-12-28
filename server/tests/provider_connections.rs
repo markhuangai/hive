@@ -175,20 +175,20 @@ async fn owner_mcp_and_http_share_the_catalog_and_revision() {
     let create = json!({"operationId":Uuid::new_v4(),"expectedRevision":1,"kind":"connection",
         "id":connection,"name":"Chat","provider":"openai","protocol":"responses","baseUrl":"https://example.org/v1","enabled":true});
     assert_eq!(c.service.post("/api/providers", create).await.status(), 200);
-    let price = json!({"operationId":Uuid::new_v4(),"expectedRevision":2,"kind":"price",
-        "connectionId":connection,"model":"exact/alias","rates":{"input":0,"output":2,"cacheRead":0}});
+    let support = json!({"operationId":Uuid::new_v4(),"expectedRevision":2,"kind":"support",
+        "connectionId":connection,"model":"exact/alias","levels":["high"]});
     for agent in ["Rowan", "Ben"] {
         let denied = c
-            .try_mcp(agent, "provider_configure", price.clone())
+            .try_mcp(agent, "provider_configure", support.clone())
             .await
             .unwrap_err();
         assert!(denied.to_string().contains("owner-required"));
     }
-    let receipt = c.mcp("Owner", "provider_configure", price.clone()).await;
+    let receipt = c.mcp("Owner", "provider_configure", support.clone()).await;
     assert_eq!(receipt["revision"], 3);
     assert_eq!(
         c.service
-            .post("/api/providers", price)
+            .post("/api/providers", support)
             .await
             .json::<Value>()
             .await
@@ -196,9 +196,8 @@ async fn owner_mcp_and_http_share_the_catalog_and_revision() {
         receipt
     );
     let catalog = c.mcp("Owner", "provider_settings", json!({})).await;
-    assert_eq!(catalog["prices"][0]["model"], "exact/alias");
-    assert_eq!(catalog["prices"][0]["price"]["rates"]["input"], 0.0);
-    assert_eq!(catalog["prices"][0]["price"]["rates"]["output"], 2.0);
+    assert_eq!(catalog["capabilities"][0]["model"], "exact/alias");
+    assert!(catalog.get("prices").is_none());
 }
 
 #[tokio::test]

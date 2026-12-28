@@ -45,6 +45,7 @@ runtimeTest(
     await expect(page.getByLabel('Agent key')).toHaveValue('');
     await expect(button('Save provider settings')).toBeDisabled();
     await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await grant(page, 'Rowan');
     await grant(page, 'Ben');
     await profile(page, 'Rowan');
@@ -68,7 +69,6 @@ runtimeTest(
     await page.getByLabel('Agent key').selectOption(shared.id);
     await page.getByLabel('Model ID').fill('model-b');
     await page.getByLabel('Time limit').fill('91');
-    await page.getByLabel('Estimated spend').fill('1.5');
     await button('Save provider settings').click();
     await expect(page.getByText(/Saved with Company key/)).toBeVisible();
     await live.stop();
@@ -87,7 +87,6 @@ runtimeTest(
       model: 'model-b',
       effort: null,
       seconds: 91,
-      budget: 1.5,
       keyId: shared.id,
     });
 
@@ -100,6 +99,7 @@ runtimeTest(
     await page.getByRole('link', { name: 'Settings' }).click();
     await button('Remove Company Claude').click();
     await expect(page.getByRole('alert')).toContainText('An agent uses this connection');
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Remove grant for Ben').click();
     await expect(button('Grant Ben')).toBeVisible();
     await profile(page, 'Ben');
@@ -112,6 +112,7 @@ runtimeTest(
     await expect(page.getByLabel('Agent key')).toHaveValue(shared.id);
     await expect(page.getByLabel('Agent key').locator('option')).toHaveCount(2);
     await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Rotate Company key').click();
     const value = page.getByLabel('Provider key value');
     await value.fill(replacement);
@@ -156,6 +157,7 @@ runtimeTest(
     await page.goto(live.url + '/owner/settings');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const value = page.getByLabel('Provider key value');
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Add organization key').click();
     await value.fill(runner.key);
     await button('Save key').click();
@@ -165,6 +167,7 @@ runtimeTest(
     await value.fill(runner.key);
     await page.getByRole('link', { name: 'Agents', exact: true }).click();
     await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Add organization key').click();
     expect(
       await value.evaluate((input) => input instanceof HTMLInputElement && input.value === ''),
@@ -257,6 +260,7 @@ runtimeTest(
     await createShared(page, runner);
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await button('Model support for Company Claude').click();
     await page.getByLabel('Model ID or alias').fill('declared');
     await button('Save model support').click();
@@ -445,6 +449,7 @@ runtimeTest(
     await company(page, live);
     await page.goto(live.url + '/owner/settings');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await page.getByRole('link', { name: 'Remote runners', exact: true }).click();
     await page.getByLabel('Runner name').fill('Studio');
     await button('Add runner').click();
     await button('Hide credential').click();
@@ -453,6 +458,7 @@ runtimeTest(
     page.on('request', (request) => {
       if (request.postData()?.includes(value)) exposed = true;
     });
+    await page.getByRole('link', { name: 'Session secrets', exact: true }).click();
     await expect(page.getByLabel('Session secret name')).toBeVisible();
     await page.getByLabel('Session secret name').fill('Reporting');
     await page.getByLabel('Session secret value').fill(value);

@@ -47,7 +47,10 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
   const [auth, setAuth] = useState('x-api-key');
   const [approved, setApproved] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
+  const [feedback, setFeedback] = useState<{ text: string; role: 'status' | 'alert' }>();
+  function setMessage(text: string, role: 'status' | 'alert' = 'status') {
+    setFeedback(text ? { text, role } : undefined);
+  }
   const key = useRef<HTMLInputElement>(null);
 
   async function load(shareId: string) {
@@ -64,6 +67,7 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
     } catch {
       setMessage(
         'Could not load models. Refresh unused shares and check the approved destination.',
+        'alert',
       );
     } finally {
       setBusy(false);
@@ -76,6 +80,7 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
     if (expectedRevision !== revision) {
       setMessage(
         'Provider settings changed. Refresh settings and unused shares, then load the models again.',
+        'alert',
       );
       return;
     }
@@ -85,7 +90,6 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
         items: shares.items.filter((item) => item.shareId !== shareId),
       });
       setPreview(null);
-      setMessage('Provider added.');
     }
     setBusy(true);
     setMessage('');
@@ -142,9 +146,10 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
         setBaseUrl('');
         setMessage(
           'Use a valid provider URL without credentials. Only enter the key in the key field.',
+          'alert',
         );
       } else {
-        setMessage('Could not confirm the current shares. Refresh before trying again.');
+        setMessage('Could not confirm the current shares. Refresh before trying again.', 'alert');
       }
     } finally {
       setBusy(false);
@@ -153,6 +158,7 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
 
   return (
     <details
+      aria-busy={busy}
       onToggle={(event) => {
         if (!event.currentTarget.open) {
           setApproved(false);
@@ -254,7 +260,7 @@ export function ProviderShares({ save, revision }: { save: SaveProvider; revisio
       >
         Refresh unused shares
       </button>
-      {message && <p role="status">{message}</p>}
+      {feedback && <p role={feedback.role}>{feedback.text}</p>}
       {shares.items.map((item) => (
         <div key={item.shareId} className="registry-row">
           <span>

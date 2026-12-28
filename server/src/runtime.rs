@@ -77,8 +77,6 @@ struct Summary {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     usage_incomplete: bool,
-    cost_usd: Option<f64>,
-    price: Option<Json<Value>>,
     provider_exchanges: Json<Vec<Value>>,
     external_calls: Json<Vec<Value>>,
 }
@@ -245,7 +243,6 @@ async fn history_page(
         " AS retry_denial FROM page r
          ) SELECT *, config->>'$.model' model, config->>'$.effort' effort,
          config->>'$.connectionId' connection_id,coalesce(config->>'$.provider','claude') provider,
-         config->>'$.price' price,
          (SELECT json_group_array(json_object('operationId',operation_id,'connectionId',connection_id,'status',status,'durationMs',duration_ms) ORDER BY rowid) FROM registry_calls WHERE ?8 AND attempt_id=r.id) external_calls,
          (SELECT json_group_array(json(CASE WHEN e.kind='provider.usage' THEN e.detail->'$.response'
                                              ELSE e.detail END) ORDER BY e.id)
@@ -255,10 +252,6 @@ async fn history_page(
          (SELECT SUM(e.detail->>'$.usage.outputTokens') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage') output_tokens,
          EXISTS(SELECT detail->>'$.requestId' FROM runtime_events WHERE attempt_id=r.id AND kind='provider.send'
                 EXCEPT SELECT detail->>'$.requestId' FROM runtime_events WHERE attempt_id=r.id AND kind='provider.usage') usage_incomplete,
-         CASE WHEN r.config->>'$.harness' IS NOT NULL THEN
-            (SELECT SUM(e.detail->>'$.usage.costUsd') FROM runtime_events e WHERE e.attempt_id=r.id AND e.kind='provider.usage')
-         ELSE (SELECT CAST(e.detail->>'$.usage.costUsd' AS REAL) FROM runtime_events e WHERE e.attempt_id=r.id
-            AND e.kind IN ('result','failure') ORDER BY e.id DESC LIMIT 1) END cost_usd,
          (r.retry_denial IS NULL) can_retry,NULLIF(r.retry_denial,'invalid-transition') AS retry_blocked_reason
          FROM focused r ORDER BY started_at DESC,source_rowid DESC",
     );
@@ -1248,10 +1241,6 @@ async fn record_usage(
     if receipt
         .status
         .is_some_and(|status| !(200..300).contains(&status))
-        || receipt
-            .usage
-            .cost_usd
-            .is_none_or(|v| v < 0.0 || !v.is_finite())
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -1329,14 +1318,13 @@ async fn admit_follow_up(app: &AppState, s: &Scope, op: &Operation) -> Result<Bo
         "SELECT count(*) FILTER(WHERE kind='provider.usage') BETWEEN 1 AND ?2-1
             AND count(*) FILTER(WHERE kind='provider.usage' AND detail->>'$.terminal'=1)=1
             AND count(*) FILTER(WHERE kind IN ('runtime.followup','tool'))=0
-            AND (?3 IS NULL OR sum(detail->>'$.usage.costUsd') < ?3)
-            AND (?3 IS NOT NULL OR count(*) FILTER(WHERE kind='provider.send') =
+            AND (?3 OR count(*) FILTER(WHERE kind='provider.send') =
                                    count(*) FILTER(WHERE kind='provider.usage'))
          FROM runtime_events WHERE attempt_id=?1",
     )
     .bind(&s.id)
     .bind(binding.max_turns)
-    .bind(binding.budget)
+    .bind(app.portable.is_none())
     .fetch_one(&mut *tx)
     .await?;
     if eligible {
@@ -1517,7 +1505,6 @@ pub struct RunnerEvent {
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
-    cost_usd: Option<f64>,
 }
 
 async fn settle_unconfirmed(
@@ -1594,10 +1581,6 @@ pub async fn finish(
                         && s.bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
                 })
-                && result
-                    .usage
-                    .as_ref()
-                    .is_none_or(|u| u.cost_usd.is_none_or(|v| v >= 0. && v.is_finite()))
                 && exit.reason == "exited"
                 && exit.subtype.is_none()
                 && exit.usage.is_none()

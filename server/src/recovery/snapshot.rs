@@ -221,9 +221,19 @@ async fn validate(pool: &SqlitePool) -> Result<()> {
         crate::root::parse_schedule(&raw, team.as_deref(), db::now())
             .map_err(|_| Error("invalid-root-schedule"))?;
     }
-    crate::pricing::validate_snapshot(pool)
-        .await
-        .map_err(|_| Error("invalid-model-pricing"))?;
+    require(
+        sqlx::query(
+            "SELECT 1 FROM runtime_attempts, hive_runtime
+            WHERE (config->>'$.provider'='openai' OR config->>'$.harness' IS NOT NULL
+                OR EXISTS(SELECT 1 FROM portable_store))
+            AND (json_type(config,'$.revision') IS NOT 'integer'
+                OR config->>'$.revision' NOT BETWEEN 0 AND hive_runtime.revision)",
+        )
+        .fetch_optional(pool)
+        .await?
+        .is_none(),
+        "invalid-runtime-revision",
+    )?;
     for policy in sqlx::query_scalar::<_, sqlx::types::Json<crate::tool_policy::Policy>>(
         "SELECT policy FROM tool_policies",
     )

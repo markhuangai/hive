@@ -322,7 +322,7 @@ function Providers({ catalog, save, refresh }: Props) {
           : 'No list loaded.';
 
   return (
-    <div className="settings-section">
+    <div className="settings-section" aria-busy={loading !== null || waiting}>
       <div className="settings-aside">
         <h2>Providers</h2>
         <p className="muted-note">

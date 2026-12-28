@@ -1,5 +1,6 @@
 import { v4 as randomUUID } from 'uuid';
-import { useCallback, useState } from 'react';
+import { LatestWrite } from './controls';
+import { useContext, useCallback, useState } from 'react';
 import { z } from 'zod';
 import { AgentIdSchema, type AgentId } from '../features/agents/agent';
 import { TicketKeySchema } from '../features/tickets/ticket';
@@ -103,7 +104,8 @@ export function useAgentStartMode(agentId?: AgentId, bindingSavePending = false)
   const path = agentId ? '/api/agents/' + encodeURIComponent(agentId) + '/start-mode' : null;
   const read = useOwnerRead(path, ModeState, true);
   const row = read.data?.agentId === agentId ? read.data : undefined;
-  const [settled, setSettled] = useState<z.infer<typeof ModeState>>();
+  const latest = useContext(LatestWrite);
+  const [settled, setSettled] = useState<z.infer<typeof ModeState> & { operationId?: string }>();
   const saved =
     settled && settled.agentId === agentId && (!row || settled.revision > row.revision)
       ? settled
@@ -124,6 +126,7 @@ export function useAgentStartMode(agentId?: AgentId, bindingSavePending = false)
     async (scope, input) => {
       if (!agentId || scope !== '/api/agents/' + encodeURIComponent(agentId) + '/start-mode')
         throw new AccessFailure('invalid-input', false);
+      latest?.[1](input.operationId);
       return writeStartMode(agentId, input);
     },
     committed,
@@ -132,6 +135,13 @@ export function useAgentStartMode(agentId?: AgentId, bindingSavePending = false)
   const conflict = stale && !write.pending;
   return {
     saved,
+    confirmed:
+      !!settled?.operationId &&
+      settled.agentId === saved?.agentId &&
+      settled.revision === saved.revision &&
+      !draft &&
+      !write.locked &&
+      (!latest || latest[0] === settled.operationId),
     mode: draft?.mode ?? saved?.mode ?? 'automatic',
     dirty: !!draft,
     conflict,

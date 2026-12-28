@@ -680,28 +680,6 @@ async fn hive_84_recovery_archives_pending_retry_and_drops_worker_observations()
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let missing_price = temp.path().join("invalid-historical-pricing");
-    rejected(
-        cli(
-            "backup",
-            &dir,
-            &["--output", missing_price.to_str().unwrap()],
-            "",
-        ),
-        "invalid-model-pricing",
-    );
-    assert!(!missing_price.exists());
-    // The released legacy writer captures the price/rate revision in the attempt,
-    // even when its historical provider is no longer configured.
-    sqlx::query(
-        "UPDATE runtime_attempts SET config=json_set(config,'$.price',
-         json_object('source','manual','revision',config->>'$.revision',
-                     'rates',json_object('input',1,'output',2,'tiers',json_array()))) WHERE id=?",
-    )
-    .bind(&attempt)
-    .execute(&db)
-    .await
-    .unwrap();
     let rejected_output = temp.path().join("invalid-observation");
     sqlx::query("UPDATE remote_runners SET occupied=1,observed_until=unixepoch()+60,observed_active='[\"not-an-attempt-id\"]'")
         .execute(&db).await.unwrap();
@@ -1167,13 +1145,7 @@ async fn invalid_sources_and_partial_or_tampered_snapshots_leave_the_target_unto
     let id = Uuid::new_v4();
     edit(
         &c,
-        json!({"kind":"connection","id":id,"name":"Price check","baseUrl":"https://example.org/v1","provider":"openai","protocol":"responses","enabled":true}),
-        200,
-    )
-    .await;
-    edit(
-        &c,
-        json!({"kind":"price","connectionId":id,"model":"alias","rates":{"input":0,"output":1}}),
+        json!({"kind":"connection","id":id,"name":"Gateway","baseUrl":"https://example.org/v1","provider":"openai","protocol":"responses","enabled":true}),
         200,
     )
     .await;
@@ -1227,14 +1199,6 @@ async fn invalid_sources_and_partial_or_tampered_snapshots_leave_the_target_unto
         (
             "UPDATE tool_policies SET policy=json_set(policy,'$.web','allowlist') WHERE id='instance'",
             "invalid-tool-policy",
-        ),
-        (
-            "UPDATE model_prices SET custom=json_set(custom,'$.input',-1)",
-            "invalid-model-pricing",
-        ),
-        (
-            r#"UPDATE model_prices SET catalog='{"catalogProvider":"vendor","catalogModel":"chat","fetchedAt":1,"rates":{"input":1,"output":-1}}'"#,
-            "invalid-model-pricing",
         ),
         (
             "UPDATE _sqlx_migrations SET success=0 WHERE version=1",
@@ -1488,7 +1452,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     let private = Uuid::new_v4();
     let normal = Uuid::new_v4();
     let changed = Uuid::new_v4();
-    let priced = Uuid::new_v4();
+    let capability_changed = Uuid::new_v4();
     for key in [active, rotated, revoked] {
         edit(&c, r.envelope(&start, key, None, 1), 200).await;
     }
@@ -1499,19 +1463,17 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     shared["sharedKeyId"] = json!(rotated);
     edit(&c, shared, 200).await;
     edit(&c, connection(changed, url), 200).await;
-    let mut chat = connection(priced, &format!("{url}/v1"));
+    let mut chat = connection(capability_changed, &format!("{url}/v1"));
     chat["provider"] = json!("openai");
     chat["protocol"] = json!("responses");
     edit(&c, chat, 200).await;
-    let price = |input| json!({"kind":"price","connectionId":priced,"model":"model-a","rates":{"input":input,"output":2}});
-    edit(&c, price(1), 200).await;
     for (key, dest, revision) in [
         (active, normal, 5),
         (rotated, normal, 5),
         (revoked, normal, 5),
         (private, normal, 5),
         (active, changed, 6),
-        (active, priced, 7),
+        (active, capability_changed, 7),
     ] {
         edit(
             &c,
@@ -1522,18 +1484,15 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     }
     let authorize = |key, name: &str, grant| json!({"kind":"grant","id":key,"agentId":c.ids[name],"grant":grant});
     let bind = |name: &str, key, dest, model: &str| {
-        json!({"kind":"binding","harness":if dest==priced {"codex"}else{"claude"},"agentId":c.ids[name],"keyId":key,"connectionId":dest,
-        "enabled":true,"maxTurns":3,"seconds":30,"budget":0.5,"model":model,"levels":["high"],"effort":"high"})
+        json!({"kind":"binding","harness":if dest==capability_changed {"codex"}else{"claude"},"agentId":c.ids[name],"keyId":key,"connectionId":dest,
+        "enabled":true,"maxTurns":3,"seconds":30,"model":model,"levels":["high"],"effort":"high"})
     };
     for (dest, model) in [
         (normal, "model-a"),
         (normal, "model-b"),
         (changed, "model-a"),
-        (priced, "model-a"),
+        (capability_changed, "model-a"),
     ] {
-        if dest != priced {
-            edit(&c,json!({"kind":"price","connectionId":dest,"model":model,"rates":{"input":1,"output":2}}),200).await;
-        }
         edit(
             &c,
             json!({"kind":"support","connectionId":dest,"model":model,"levels":["high"]}),
@@ -1549,7 +1508,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         ("Dana", active, changed),
         ("Bea", active, normal),
         ("Ada", private, normal),
-        ("Kai", active, priced),
+        ("Kai", active, capability_changed),
     ] {
         if key != private {
             edit(&c, authorize(key, name, true), 200).await;
@@ -1595,7 +1554,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     edit(&c, connection(changed, &format!("{url}/new")), 200).await;
     edit(&c, connection(changed, url), 200).await;
     edit(&c, bind("Bea", active, normal, "model-b"), 200).await;
-    edit(&c, price(4), 200).await;
+    edit(&c,json!({"kind":"support","connectionId":capability_changed,"model":"model-a","levels":["low"]}),200).await;
     let tools = runtime_authority::PATH;
     assert_eq!(
         c.service
@@ -1659,15 +1618,15 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
     checked(cli("recover-owner", target.path(), &[], &password));
     let proof = sha(&fs::read(&report).unwrap());
     let review = || reconcile_with(target.path(), &report, &proof, &password, &env);
-    let priced_enabled = async |pool: &sqlx::SqlitePool| {
+    let capability_changed_enabled = async |pool: &sqlx::SqlitePool| {
         sqlx::query_scalar::<_, bool>("SELECT enabled FROM agent_bindings WHERE connection_id=?")
-            .bind(priced.to_string())
+            .bind(capability_changed.to_string())
             .fetch_one(pool)
             .await
             .unwrap()
     };
     let pool = database(target.path()).await;
-    assert!(priced_enabled(&pool).await);
+    assert!(capability_changed_enabled(&pool).await);
     let envelope: String = sqlx::query_scalar("SELECT ciphertext FROM provider_keys WHERE id=?")
         .bind(active.to_string())
         .fetch_one(&pool)
@@ -1682,7 +1641,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         "reconcile-before-resume",
     );
     let pool = database(target.path()).await;
-    assert!(!priced_enabled(&pool).await);
+    assert!(!capability_changed_enabled(&pool).await);
     sqlx::query("UPDATE provider_keys SET ciphertext=? WHERE id=?")
         .bind(envelope)
         .bind(active.to_string())
@@ -1708,7 +1667,7 @@ async fn later_denials_survive_regrant_rotation_and_destination_reversion() {
         200
     );
     let saved = state(&c).await;
-    assert_eq!(saved["prices"], before["prices"]);
+    assert!(saved.get("prices").is_none());
     let policy = runtime_authority::permissions(&c).await;
     assert_eq!(policy["blockedTickets"], json!(["NS-1"]));
     assert_eq!(policy["authorizations"][0]["approved"], false);
@@ -1804,9 +1763,8 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         200,
     )
     .await;
-    edit(&c,json!({"kind":"price","connectionId":connection,"model":"gpt-5.4","rates":{"input":1,"output":2}}),200).await;
     edit(&c,json!({"kind":"binding","harness":"codex","agentId":rowan,"keyId":key,"connectionId":connection,
-        "enabled":true,"maxTurns":3,"seconds":60,"budget":1,"model":"gpt-5.4","levels":["high"],"effort":"high"}),200).await;
+        "enabled":true,"maxTurns":3,"seconds":60,"model":"gpt-5.4","levels":["high"],"effort":"high"}),200).await;
     let second = Uuid::new_v4();
     edit(&c, runner.envelope(&initial, second, None, 1), 200).await;
     let registration = c
@@ -1977,4 +1935,69 @@ async fn a_restored_live_attempt_requires_reconciliation_before_manual_recovery(
         0
     );
     assert_eq!(sends(), 1);
+}
+
+#[tokio::test]
+async fn relay_pricing_removal_preserves_backup_sequence_and_restore() {
+    let mut c = Company::new().await;
+    c.service.stop();
+    let source = tempfile::tempdir().unwrap();
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(source.path().join("hive.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run_to(16, &db).await.unwrap();
+    sqlx::query("ATTACH DATABASE ? AS original")
+        .bind(
+            c.service
+                .directory
+                .path()
+                .join("hive.sqlite3")
+                .to_str()
+                .unwrap(),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql("
+        BEGIN;
+        INSERT INTO owners SELECT * FROM original.owners;
+        INSERT INTO companies SELECT * FROM original.companies;
+        INSERT INTO agents SELECT * FROM original.agents;
+        INSERT INTO boards SELECT * FROM original.boards;
+        INSERT INTO prefixes SELECT * FROM original.prefixes;
+        INSERT INTO provider_connections(id,name,provider,base_url,enabled,revision,destination_revision,protocol)
+            VALUES('fixture','Fixture','claude','https://127.0.0.1:1',1,1,1,'messages');
+        INSERT INTO model_prices VALUES('fixture',1,'alias',2,NULL,json_object('input',1,'output',2));
+        UPDATE provider_connections SET name='Renamed',revision=3;
+        UPDATE hive_runtime SET revision=3;
+        COMMIT;
+    ").execute(&db).await.unwrap();
+    db.close().await;
+    c.service.directory = source;
+    c.service.restart().await;
+    let temp = tempfile::tempdir().unwrap();
+    let snapshot = temp.path().join("snapshot");
+    let digest = backup(c.service.directory.path(), &snapshot);
+    let dest = tempfile::tempdir().unwrap();
+    checked(restore(dest.path(), &snapshot, &digest));
+    let restored = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dest.path().join("hive.sqlite3"))
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT name FROM provider_connections")
+            .fetch_one(&restored)
+            .await
+            .unwrap(),
+        "Renamed"
+    );
 }

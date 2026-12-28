@@ -142,8 +142,7 @@ async fn published_workspace_file_survives_handoff_review_and_verified_backup() 
         json!({"kind":"connection","id":conn,"provider":"openai","protocol":"responses","name":"Company","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":conn,"destinationRevision":2}),
         json!({"kind":"grant","id":key,"agentId":c.ids["Rowan"],"grant":true}),
-        json!({"kind":"price","connectionId":conn,"model":"gpt-5.4","rates":{"input":0,"output":0}}),
-        json!({"kind":"binding","harness":"codex","agentId":c.ids["Rowan"],"connectionId":conn,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":45,"budget":1,"enabled":true}),
+        json!({"kind":"binding","harness":"codex","agentId":c.ids["Rowan"],"connectionId":conn,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":45,"enabled":true}),
     ] {
         edit(&c, change, 200).await;
     }

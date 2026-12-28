@@ -109,7 +109,6 @@ const relayError = z.object({
       'invalid-usage',
       'usage-unconfirmed',
       'envelope-mismatch',
-      'budget-limit',
       'turn-limit',
       'unexpected-retry',
       'unexpected-model',
@@ -129,7 +128,6 @@ const relayError = z.object({
 });
 
 export function providerSession(socket: string, job: Start, vault: Vault, parent: AbortSignal) {
-  let spent = 0;
   let confirmedInputTokens = 0,
     confirmedOutputTokens = 0,
     retryCount = 0;
@@ -190,12 +188,8 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
       streamStage,
       retryCount,
       providerStatus,
-      priceSource: job.price?.source,
-      priceRevision: job.price?.revision,
-      rates: job.price?.rates,
       confirmedInputTokens,
       confirmedOutputTokens,
-      confirmedCostUsd: spent,
     });
     try {
       const body = await read(req, 16 * 1024 * 1024);
@@ -223,7 +217,6 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
         hiveToolCount = hiveTools.length;
         if (!exactTools(hiveTools, job.tools)) throw new RunFailure('unexpected-tools');
       } else throw new RunFailure('invalid-assignment');
-      if (job.budget === null || spent >= job.budget) throw new RunFailure('budget-limit');
       if (inFlight || (terminal && job.actionKind !== 'clarification') || turns >= job.maxTurns)
         throw new RunFailure('unexpected-retry');
       inFlight = true;
@@ -330,8 +323,6 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
               );
               receipt.resume();
               if (receipt.statusCode !== 204) throw new RunFailure('usage-unconfirmed');
-              if (usage.costUsd === null) throw new RunFailure('price-required');
-              spent += usage.costUsd;
               confirmedInputTokens += usage.inputTokens;
               confirmedOutputTokens += usage.outputTokens;
               streamStage = 'confirmed';
@@ -353,7 +344,6 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
                   ...details,
                   providerStatus,
                   durationMs: duration(),
-                  budget: job.budget,
                   admitted: true,
                   outcome: 'accepted',
                 },
@@ -415,9 +405,6 @@ export function providerSession(socket: string, job: Start, vault: Vault, parent
           outcome: 'denied',
           reason,
           effectiveEffort: job.effort ?? 'default',
-          priceSource: job.price?.source,
-          priceRevision: job.price?.revision,
-          budget: job.budget,
           maxTurns: job.maxTurns,
         },
         job,
@@ -462,7 +449,6 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
   const totals = {
     inputTokens: 0,
     outputTokens: 0,
-    costUsd: job.direct ? null : 0,
   };
   let readOnly = job.actionKind === 'clarification';
   let ended = false;
@@ -557,8 +543,6 @@ export async function gateway(socket: string, job: Start, parent: AbortSignal, s
               pending--;
               outstanding = false;
               confirmed = true;
-              if (totals.costUsd !== null && usage.costUsd !== null)
-                totals.costUsd += usage.costUsd;
               totals.inputTokens += usage.inputTokens;
               totals.outputTokens += usage.outputTokens;
             }),

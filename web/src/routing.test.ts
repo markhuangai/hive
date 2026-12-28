@@ -109,3 +109,31 @@ it('keeps the room review address reloadable on the existing owner entry', () =>
   expect(parseRoute('/', '?view=rooms')).toEqual({ kind: 'board', workspace: 'owner' });
   expect(parseRoute('/', '?view=rooms', true)).toEqual(room);
 });
+
+it('round-trips only available owner sections, keeping the bare Settings fallback', () => {
+  for (const portable of [true, false]) {
+    const sections = portable
+      ? [
+          'providers',
+          'mcp-connections',
+          'environment-secrets',
+          'personal-codex-access',
+          'scheduled-tasks',
+          'remote-runners',
+        ]
+      : ['connections', 'session-secrets', 'organization-keys', 'remote-runners'];
+    const read = (search: string) => parseRoute('/owner/settings/', search, false, portable);
+    for (const section of sections) {
+      const search = '?section=' + section;
+      expect(read(search)).toEqual({ kind: 'settings', workspace: 'owner', section });
+      expect(formatRoute(read(search))).toBe('/owner/settings' + search);
+    }
+    for (const search of [
+      '?section=wrong',
+      '?section=remote-runners&section=remote-runners',
+      portable ? '?section=organization-keys' : '?section=providers',
+    ]) {
+      expect(read(search)).toEqual(read(''));
+    }
+  }
+});

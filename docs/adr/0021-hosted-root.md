@@ -1,5 +1,7 @@
 # 0021 · Keep one Root conversation and schedule team work
 
+[ADR 0022](0022-provider-usage.md) supersedes the pricing and spending controls described here.
+
 ## Context
 
 The owner wants to ask a question, delegate a task and later say “do that every Monday” in the same conversation. The [original owner workflow](0010-root-conversations.md) issued a Work ticket for each request. It could not represent a conversation without work or a task with its own recurrence and delivery conditions.

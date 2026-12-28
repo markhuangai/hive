@@ -153,7 +153,38 @@ test('a portal approval identifies one share that the owner can refresh and with
   await page.getByText('Share a provider key with owner MCP').click();
   await page.getByRole('button', { name: 'Refresh unused shares' }).click();
   await expect(share).toHaveText(reference);
-  await page.getByRole('button', { name: 'Revoke share' }).click();
+  const revoke = page.getByRole('button', { name: 'Revoke share' });
+  const back = page.getByRole('link', { name: 'Return to Providers', exact: true });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    '**/api/providers/shares',
+    async (route) => {
+      await held;
+      await route.abort('failed');
+    },
+    { times: 1 },
+  );
+  try {
+    await revoke.click();
+    await page.getByRole('link', { name: 'MCP connections', exact: true }).click();
+    await expect(back).toBeVisible();
+  } finally {
+    release();
+  }
+  const error = page.getByText(/Could not confirm the current shares/);
+  await expect(error).toBeAttached();
+  await back.click();
+  await expect(error).toBeVisible();
+  await page.getByRole('button', { name: 'Refresh unused shares' }).click();
+  await expect(share).toHaveText(reference);
+  await expect(error).toHaveCount(0);
+  await page.getByRole('link', { name: 'MCP connections', exact: true }).click();
+  await expect(back).toHaveCount(0);
+  await page.getByRole('link', { name: 'Providers', exact: true }).click();
+  await revoke.click();
   await expect(share).toHaveCount(0);
   await expect(page.getByText('Unused share revoked.')).toBeVisible();
   expect(
@@ -205,7 +236,8 @@ for (const outcome of ['confirmed', 'lost response', 'interrupted publication'] 
           await add.click();
         }
         if (outcome === 'confirmed') {
-          await expect(page.getByText('Provider added.')).toBeVisible();
+          await expect(page.locator('.control-notice')).toHaveText(/Confirmed revision/);
+          await expect(page.getByText('Provider added.')).toHaveCount(0);
         } else {
           const check = page.getByRole('button', { name: 'Check operation' });
           await expect(check).toBeVisible();
@@ -223,8 +255,20 @@ for (const outcome of ['confirmed', 'lost response', 'interrupted publication'] 
         expect(
           await (await page.request.get(portable.url + '/api/providers/shares')).json(),
         ).toMatchObject({ items: [] });
+        const name = outcome === 'confirmed' ? 'Renamed research' : 'Shared research';
+        if (outcome === 'confirmed') {
+          const receipt = page.locator('.control-notice');
+          const first = await receipt.innerText();
+          await combo(page, 'Provider').selectOption({ label: 'Shared research' });
+          await page.getByLabel('Provider name', { exact: true }).fill(name);
+          await page.getByRole('button', { name: 'Save provider', exact: true }).click();
+          await expect(combo(page, 'Provider').getByRole('option', { name })).toHaveCount(1);
+          await expect(receipt).toHaveText(/Confirmed revision/);
+          await expect(receipt).not.toHaveText(first);
+          await expect(page.getByText('Provider added.')).toHaveCount(0);
+        }
         await page.reload();
-        await inspectAgent(page, 'Shared research', model);
+        await inspectAgent(page, name, model);
         expect(target.calls).toEqual([
           { method: 'GET', path, auth: 'x-api-key', keyMatched: true },
         ]);

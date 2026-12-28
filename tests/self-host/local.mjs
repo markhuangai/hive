@@ -452,6 +452,8 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
   up('-d', '--wait', 'hive-server');
   assert.equal((await api('runners')).runners[0].revoked, true);
   await page.goto(url + '/owner/settings');
+  await page.getByRole('button', { name: 'Operations', exact: true }).click();
+  await page.getByRole('link', { name: 'Remote runners', exact: true }).click();
   await page.getByRole('button', { name: 'Replace local pairing' }).click();
   await until(async () => !(await api('runners')).runners[0].revoked, 'explicit local pairing');
   up('-d', 'hive-runner');
@@ -544,7 +546,7 @@ CMD ["sh","-ec","install -m 0600 /client.pub /authorized_keys && ssh-keygen -A &
         return false;
       assert.equal(runs[0].status, 'completed', harness + ' ' + runs[0].reason);
       assert.equal(runs[0].tool, 'ticket_message_append');
-      assert.equal(runs[0].costUsd, null);
+      assert.ok(!("costUsd" in runs[0]));
       return true;
     }, harness + ' completion');
     const last = requests().at(-1);

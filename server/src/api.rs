@@ -224,7 +224,6 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/providers/model", post(model))
         .route("/api/providers/models", post(models))
-        .route("/api/providers/pricing", post(pricing))
         .route(
             "/api/providers/operations/{id}",
             get(provider_receipt).post(settle_write),
@@ -1486,23 +1485,6 @@ async fn models(c: TicketCaller, Json(input): Json<providers::CatalogRequest>) -
 async fn model(c: TicketCaller, Json(input): Json<providers::Lookup>) -> ApiResult {
     c.settings(
         providers::lookup(&c.pool, &c.principal, input, &c.operation).await,
-        false,
-    )
-}
-async fn pricing(
-    State(app): State<AppState>,
-    c: TicketCaller,
-    Json(input): Json<crate::pricing::Lookup>,
-) -> ApiResult {
-    c.settings(
-        crate::pricing::lookup(
-            &c.pool,
-            app.portable.as_deref(),
-            &c.principal,
-            input,
-            &c.operation,
-        )
-        .await,
         false,
     )
 }

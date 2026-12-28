@@ -1081,7 +1081,7 @@ def setup(harness):
         prompt = json.loads(job["prompt"])
         assert prompt["maxTurns"] == job["maxTurns"] == 3
         assert "remainingTurns" in prompt["instructions"] and "ticket_submit" in prompt["instructions"]
-    assert job["direct"] and job["budget"] is None and job["price"] is None
+    assert job["direct"] and "budget" not in job and "price" not in job
     assert any(r["assignedAgents"] and "Rowan" in r["assignedAgents"][0] for r in call("/api/runners")["runners"])
     if mode == "registry":
         access = registry.owner_tool("agent_effective_access", {
@@ -1681,7 +1681,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert len(calls)==(2 if mode=="retry" else 1)
                 assert all(valid and path==("/prefix/responses" if mode.endswith("responses") else "/prefix/v1/messages") for path,valid in calls)
                 with sqlite3.connect(data/"hive.sqlite3") as db:
-                    assert db.execute("SELECT json_extract(detail,'$.usage.inputTokens'),json_extract(detail,'$.usage.costUsd') FROM runtime_events WHERE kind='provider.usage'").fetchall()==[(4,None)]
+                    assert db.execute("SELECT json_extract(detail,'$.usage.inputTokens'),json_type(detail,'$.usage.costUsd') FROM runtime_events WHERE kind='provider.usage'").fetchall()==[(4,None)]
         if mode == "tool-effort":
             with serve():
                 call("/api/sign-in", {"password": password})
@@ -1689,12 +1689,12 @@ with tempfile.TemporaryDirectory() as tmp:
         if mode == "retry":
             with sqlite3.connect(data/"hive.sqlite3") as db:
                 assert db.execute("SELECT json_extract(detail,'$.status') FROM runtime_events WHERE kind='provider.response' AND detail->>'$.reason'!='confirmed'").fetchall() == [(429,)]
-            cli("backup", "--output", root/"unpriced-valid")
+            cli("backup", "--output", root/"revision-valid")
             with sqlite3.connect(data/"hive.sqlite3") as db:
                 assert db.execute("UPDATE runtime_attempts SET config=json_set(config,'$.revision',(SELECT revision+1 FROM hive_runtime))").rowcount
             failed = subprocess.run([binary, "backup", "--config", config, "--data-dir", data,
-                                     "--output", root/"unpriced-invalid"], capture_output=True, timeout=20)
-            assert failed.returncode and b"invalid-model-pricing" in failed.stderr
+                                     "--output", root/"revision-invalid"], capture_output=True, timeout=20)
+            assert failed.returncode and b"invalid-runtime-revision" in failed.stderr
         for file in data.glob("*.sqlite3*"):
             assert key.encode() not in file.read_bytes()
     server.shutdown()

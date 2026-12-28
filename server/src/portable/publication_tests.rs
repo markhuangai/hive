@@ -218,15 +218,12 @@ fn offline_models_and_binding_diagnostics_require_a_safe_published_identity() {
 async fn optional_diagnostics_omit_when_the_file_or_settings_lock_is_unverified() {
     let f = Fixture::new().await;
     let p = f.provider();
-    assert_eq!(
-        f.host.diagnostic_fields([Some(MODEL), Some(EXTRA)]),
-        [Some(MODEL), Some(EXTRA)]
-    );
+    assert_eq!(f.host.diagnostic_text(MODEL, None), Some(MODEL));
     let target = f.host.diagnostic_target(&p, true).unwrap();
     assert_eq!(target.host.as_deref(), Some("127.0.0.1"));
     {
         let _writer = f.host.settings.write().await;
-        assert_eq!(f.host.diagnostic_fields([Some(MODEL)]), [None]);
+        assert_eq!(f.host.diagnostic_text(MODEL, None), None);
         let target = f.host.diagnostic_target(&p, true).unwrap();
         assert!(target.host.is_none());
         assert_eq!(target.omitted, Some("configuration-unverified"));
@@ -237,7 +234,7 @@ async fn optional_diagnostics_omit_when_the_file_or_settings_lock_is_unverified(
         format!("{contents}\n# changed outside this process\n"),
     )
     .unwrap();
-    assert_eq!(f.host.diagnostic_fields([Some(MODEL)]), [None]);
+    assert_eq!(f.host.diagnostic_text(MODEL, None), None);
     assert!(f.host.diagnostic_target(&p, true).unwrap().host.is_none());
 }
 

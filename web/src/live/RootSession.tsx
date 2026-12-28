@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useContext, useCallback, useEffect, useRef, useState } from 'react';
 import { v4 as randomUUID } from 'uuid';
 import { z } from 'zod';
+import { LatestWrite } from './controls';
+import { Confirmation } from './ControlFeedback';
+import { SettingsPanel } from '../features/organization/SettingsPanel';
 import { RootChat, RootReply } from '../features/tickets/root/RootChat';
 import { ScheduleCard, ScheduleEditor } from '../features/tickets/root/ScheduleCard';
 import {
@@ -380,6 +383,7 @@ function canEdit(item: Schedule) {
 }
 
 function SchedulePanel({
+  confirmed,
   item,
   save,
   busy,
@@ -390,6 +394,7 @@ function SchedulePanel({
   navigate,
 }: {
   item: Schedule;
+  confirmed: boolean;
   save: Save;
   busy: boolean;
   onDelivery: (value: Delivery) => void;
@@ -412,6 +417,7 @@ function SchedulePanel({
       next={item.due ? time(item.due, details.zone) : undefined}
       {...(pending ? { onDelivery, deliveryDisabled: busy } : {})}
     >
+      {confirmed && <Confirmation text="Schedule saved." />}
       {expired && <p role="status">Edit the schedule to choose a future time.</p>}
       {pending ? (
         <button
@@ -569,6 +575,16 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
   const [draft, setDraft] = useState('');
   const [failure, setFailure] = useState('');
   const [recovery, setRecovery] = useState(() => pendingRoot(storageKey));
+  const latest = useContext(LatestWrite);
+  const [scheduleSaved, setScheduleSaved] = useState<{
+    id: string;
+    version: number;
+    operationId: string;
+  }>();
+  const [preferenceSaved, setPreferenceSaved] = useState<{
+    automatic: boolean;
+    operationId: string;
+  }>();
   const [saving, setSaving] = useState<Action | null>(null);
   const unsettled = saving ? null : recovery?.command;
   // A proposal moves between its original reply and the top of chat as
@@ -616,6 +632,14 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
     state.reading = false;
     state.generation++;
     setSaving(command);
+    if (command.kind === 'schedule') {
+      latest?.[1](operationId);
+      setScheduleSaved(undefined);
+    }
+    if (command.kind === 'preference') {
+      latest?.[1](operationId);
+      setPreferenceSaved(undefined);
+    }
     try {
       setRecovery(rememberRoot(storageKey, pending));
       const next = await request('/api/root', snapshot, {
@@ -624,12 +648,15 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
         installationId: pending.installationId,
       });
       clearPendingRoot(storageKey, operationId);
+      if (command.kind === 'preference')
+        setPreferenceSaved({ automatic: command.automatic, operationId });
       update(next);
       setFailure('');
       setOffline(false);
       setRecovery(null);
       // The original save and a retry of its receipt settle the same edit.
       if (command.kind === 'schedule' && command.action === 'edit') {
+        setScheduleSaved({ id: command.id, version: command.version + 1, operationId });
         edit((current) =>
           current?.id === command.id && current.version === command.version ? null : current,
         );
@@ -685,23 +712,34 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
     send({ input, operationId: randomUUID(), installationId: data.installationId });
   if (page === 'settings')
     return (
-      <section className="root-preference">
-        <h2>Scheduled tasks</h2>
+      <>
         {error}
-        <label>
-          <input
-            type="checkbox"
-            checked={saving?.kind === 'preference' ? saving.automatic : data.automatic}
-            disabled={busy}
-            onChange={(event) => void save({ kind: 'preference', automatic: event.target.checked })}
-          />
-          Automatically activate clear schedules from chat
-        </label>
-        <p>
-          When off, Root shows a preview and waits for you to confirm. Unclear timing always needs
-          clarification.
-        </p>
-      </section>
+        <SettingsPanel section="scheduled-tasks">
+          <section className="root-preference" aria-busy={saving?.kind === 'preference'}>
+            <h2>Scheduled tasks</h2>
+            <label>
+              <input
+                type="checkbox"
+                checked={saving?.kind === 'preference' ? saving.automatic : data.automatic}
+                disabled={busy}
+                onChange={(event) =>
+                  void save({ kind: 'preference', automatic: event.target.checked })
+                }
+              />
+              Automatically activate clear schedules from chat
+            </label>
+            {preferenceSaved &&
+              preferenceSaved.automatic === data.automatic &&
+              (!latest || latest[0] === preferenceSaved.operationId) && (
+                <Confirmation text="Schedule preference saved." />
+              )}
+            <p>
+              When off, Root shows a preview and waits for you to confirm. Unclear timing always
+              needs clarification.
+            </p>
+          </section>
+        </SettingsPanel>
+      </>
     );
   const boards = data.scheduleTeams;
   const teams = boards.map(({ teamName, ownerAgentId, prefix }) => ({
@@ -732,6 +770,11 @@ export function RootSession({ ownerId, page, organization, navigate }: Props) {
       s.state === 'pending' && delivery ? { ...s, details: { ...s.details, delivery } } : s;
     return (
       <SchedulePanel
+        confirmed={
+          scheduleSaved?.id === s.id &&
+          scheduleSaved.version === s.version &&
+          (!latest || latest[0] === scheduleSaved.operationId)
+        }
         key={key}
         item={item}
         save={save}

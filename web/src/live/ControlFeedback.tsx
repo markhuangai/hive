@@ -1,3 +1,5 @@
+import { ReturnToSection } from '../features/organization/SettingsPanel';
+import { settingsLabels } from '../features/organization/ownerSettings';
 import type { useControls } from './controls';
 
 export function ControlFeedback({
@@ -18,7 +20,13 @@ export function ControlFeedback({
         >
           Refresh {label}
         </button>
-        {controls.notice && <span className="control-notice">{controls.notice}</span>}
+        {controls.savingSection && (
+          <span role="status" aria-busy="true">
+            Saving {settingsLabels[controls.savingSection]}…{' '}
+            <ReturnToSection section={controls.savingSection} />
+          </span>
+        )}
+        {controls.notice && <Confirmation text={controls.notice} />}
       </div>
       {controls.error && (
         <p role="alert" className="failure">
@@ -55,5 +63,26 @@ export function ControlFeedback({
         </div>
       )}
     </div>
+  );
+}
+
+export function Confirmation({ text }: { text: string }) {
+  return (
+    <span className="control-notice" role="status">
+      <svg
+        aria-hidden="true"
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path pathLength="1" d="m4 12 5 5L20 6" />
+      </svg>
+      {text}
+    </span>
   );
 }

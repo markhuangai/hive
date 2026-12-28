@@ -394,6 +394,7 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await expect.soft(saveEdit).toBeDisabled({ timeout: 1000 });
     await retryEdit.click();
     await expect(editor).toHaveCount(0);
+    await expect(card.getByText('Schedule saved.')).toBeVisible();
     await expect(card).toContainText('10:00 AM');
     await card.getByRole('button', { name: 'Edit' }).click();
     await editor.getByLabel('Time', { exact: true }).fill('11:00');
@@ -407,6 +408,8 @@ test('one Root chat keeps context, proposes tasks inline and remembers confirmat
     await expect(editor.getByLabel('Start date')).toHaveValue('2099-01-12');
     await editor.getByRole('button', { name: 'Cancel' }).click();
     await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('button', { name: 'Operations', exact: true }).click();
+    await page.getByRole('link', { name: 'Scheduled tasks', exact: true }).click();
     const preference = page.getByRole('checkbox', { name: /automatically activate/i });
     await preference.check();
     await expect(preference).toBeEnabled();

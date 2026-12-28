@@ -258,7 +258,6 @@ function assignment(): Start {
   return {
     provider: 'claude',
     harness: 'claude',
-    price: { source: 'manual', revision: 1, rates: { input: 1, output: 1, tiers: [] } },
     toolPolicy: { files: 'off', web: 'off', hosts: [], shell: 'off', commands: [] },
     attemptId: randomUUID(),
     operationId: randomUUID(),
@@ -274,7 +273,6 @@ function assignment(): Start {
     effort: 'high',
     maxTurns: 2,
     seconds: 20,
-    budget: 1,
     tools: ['ticket_read'],
     prompt: randomUUID(),
     token: randomBytes(32).toString('base64url'),
@@ -294,11 +292,7 @@ test('the host reserves a native ticket prompt larger than one MiB', async (t) =
     instance: randomUUID(),
     runnerId: randomUUID(),
   };
-  assert.equal(
-    (await call('/v1/reserve', { ...job, direct: true, price: null, budget: null })).status,
-    422,
-  );
-  assert.equal((await call('/v1/reserve', { ...job, price: null })).status, 422);
+  assert.equal((await call('/v1/reserve', { ...job, direct: true })).status, 422);
   assert.equal((await call('/v1/reserve', { ...job, model: '-bad' })).status, 422);
   assert.equal((await call('/v1/reserve', job)).status, 200);
 });
@@ -363,7 +357,8 @@ test('runner retains an exit until its report is acknowledged', async (t) => {
       ],
       { timeout: 20000 },
     );
-    const reason = (ran.error as NodeJS.ErrnoException | undefined)?.code ?? ran.signal ?? ran.status;
+    const reason =
+      (ran.error as NodeJS.ErrnoException | undefined)?.code ?? ran.signal ?? ran.status;
     assert.equal(ran.status, 0, 'isolated slot receipt test failed (' + String(reason) + ')');
     return;
   }

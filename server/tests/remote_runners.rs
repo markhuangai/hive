@@ -291,7 +291,6 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
         runner.envelope(&state(&company).await, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":provider,"protocol":protocol,"name":"Shared","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
-        json!({"kind":"price","connectionId":connection,"model":model,"rates":{"input":1,"output":2}}),
     ] {
         edit(&company, change, 200).await;
     }
@@ -304,7 +303,7 @@ async fn exercise_slots(capacity: u16, outcome: &str) {
         )
         .await;
         edit(&company,json!({"kind":"binding","harness":harness,"agentId":id,"connectionId":connection,"keyId":key,
-             "model":model,"maxTurns":4,"seconds":if name==older && outcome=="timeout"{12}else{60},"budget":1,"enabled":true}),200).await;
+             "model":model,"maxTurns":4,"seconds":if name==older && outcome=="timeout"{12}else{60},"enabled":true}),200).await;
     }
     let registration = company
         .service
@@ -753,8 +752,7 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
         relay.envelope(&state(&c).await, key, Some(agent), 1),
         json!({"kind":"connection","id":connection,"provider":provider,"protocol":protocol,"name":"Gateway","baseUrl":ready["url"],"enabled":true}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
-        json!({"kind":"price","connectionId":connection,"model":model,"rates":{"input":1,"output":2}}),
-        json!({"kind":"binding","harness":harness,"agentId":agent,"connectionId":connection,"keyId":key,"model":model,"maxTurns":5,"seconds":45,"budget":1,"enabled":true}),
+        json!({"kind":"binding","harness":harness,"agentId":agent,"connectionId":connection,"keyId":key,"model":model,"maxTurns":5,"seconds":45,"enabled":true}),
     ] {
         edit(&c, change, 200).await;
     }
@@ -996,7 +994,8 @@ async fn enrolled_execution(quarantine: bool, cleanup_fault: bool) {
             .any(|line| serde_json::from_str::<Value>(line).unwrap()["sessionVerified"] == true),
         "approved variable unavailable in the native shell"
     );
-    assert!(row["costUsd"].as_f64().is_some_and(|v| v > 0.));
+    assert!(row["inputTokens"].as_u64().is_some_and(|v| v > 0));
+    assert!(row.get("costUsd").is_none());
     let calls = std::fs::read_to_string(host.join("requests.jsonl")).unwrap();
     let suffix = if harness == "claude" {
         "/v1/messages"

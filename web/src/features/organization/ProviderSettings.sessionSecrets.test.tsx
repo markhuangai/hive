@@ -47,7 +47,6 @@ const base = CatalogSchema.parse({
   paused: false,
   capabilities: [],
   bindings: [],
-  prices: [],
   connections: [],
   keys: [],
   environment: [secret],

@@ -72,7 +72,12 @@ function SecretForm({
     }
   }
   return (
-    <form className="agent-form" autoComplete="off" onSubmit={(event) => void submit(event)}>
+    <form
+      className="agent-form"
+      aria-busy={reading}
+      autoComplete="off"
+      onSubmit={(event) => void submit(event)}
+    >
       <label className="field">
         Secret name
         <input name="name" required maxLength={100} defaultValue={existing?.name} />

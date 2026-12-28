@@ -417,16 +417,6 @@ impl Host {
         .unwrap_or(false)
         .then_some(text)
     }
-    pub(crate) fn diagnostic_fields<'a, const N: usize>(
-        &self,
-        values: [Option<&'a str>; N],
-    ) -> [Option<&'a str>; N] {
-        self.verified_document(|doc| {
-            let secrets = doc.known_secrets(None);
-            values.map(|value| value.filter(|text| secrets.permits_text(text)))
-        })
-        .unwrap_or([None; N])
-    }
     pub(crate) fn diagnostic_target(&self, p: &Upstream, models: bool) -> Result<ProviderTarget> {
         let mut target = p.target(models)?;
         self.review_target(p, &mut target);

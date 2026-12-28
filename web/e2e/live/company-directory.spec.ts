@@ -9,9 +9,18 @@ test('an owner sets up a persistent company in the embedded browser', async ({
   browser,
 }) => {
   await openBen(page, live);
-  await page.getByLabel('Scale', { exact: true }).fill('2');
+  await page.getByLabel('Scale', { exact: true }).fill('3');
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByRole('status')).toHaveText('Changes saved.');
+  const receipt = page.locator('.control-notice');
+  await expect(receipt).toHaveText('Changes saved.');
+  await page.getByRole('combobox', { name: 'Start mode', exact: true }).selectOption('manual');
+  await page.getByRole('button', { name: 'Save start mode only' }).click();
+  await expect(receipt).toHaveText('Start mode saved.');
+  await expect(page.getByText('Changes saved.')).toHaveCount(0);
+  await page.getByLabel('Scale', { exact: true }).fill('2');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(receipt).toHaveText('Changes saved.');
   await page.reload();
   await expect(page.getByLabel('Scale', { exact: true })).toHaveValue('2');
   await page

@@ -1,7 +1,7 @@
 :root {
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --t-press: 140ms;
-  --t-hover: 180ms;
+  --t-press: 120ms;
+  --t-hover: 150ms;
 
   --font-body: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-mono:
@@ -134,6 +134,7 @@ button,
     background-color var(--t-hover) ease,
     border-color var(--t-hover) ease,
     color var(--t-hover) ease,
+    translate var(--t-hover) var(--ease-out),
     transform var(--t-press) var(--ease-out);
 }
 
@@ -144,7 +145,7 @@ button:hover:not(:disabled),
 }
 
 button:active:not(:disabled),
-.btn:active {
+.btn:active:not(:disabled) {
   transform: scale(0.97);
 }
 
@@ -210,10 +211,10 @@ button.primary:hover:not(:disabled),
    APP SHELL — Framed Sheet (Light) & Obsidian Control Room (Dark)
    ========================================================== */
 .app {
-  min-height: 100dvh;
+  height: 100dvh;
   grid-template-columns: minmax(0, 1fr);
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto minmax(0, 1fr);
   background: var(--chrome);
   color: var(--ink);
   transition:
@@ -405,6 +406,10 @@ button.primary:hover:not(:disabled),
 }
 
 .sidebar {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 0.35rem 0.65rem 0.9rem 0.75rem;
   display: flex;
   flex-direction: column;
@@ -425,6 +430,9 @@ button.primary:hover:not(:disabled),
 }
 
 .nav-item {
+  transition:
+    color var(--t-hover) ease,
+    background-color var(--t-hover) ease;
   text-decoration: none;
   display: flex;
   align-items: center;
@@ -513,6 +521,9 @@ button.primary:hover:not(:disabled),
 
 /* Inset Sheet */
 .sheet-wrap {
+  min-height: 0;
+  overflow: auto;
+  scroll-padding-block: 12px;
   padding: 0 0.7rem 0.7rem 0.7rem;
   min-width: 0;
   display: flex;
@@ -538,6 +549,7 @@ button.primary:hover:not(:disabled),
 }
 
 .sheet.main-detail {
+  flex: 1 0 auto;
   overflow: visible;
 }
 
@@ -584,6 +596,7 @@ button.primary:hover:not(:disabled),
 }
 
 .app-content {
+  min-height: 0;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -668,6 +681,8 @@ button.primary:hover:not(:disabled),
   overflow-wrap: anywhere;
 }
 .app-content > .access-feedback:not(:empty) {
+  max-height: 35dvh;
+  overflow: auto;
   margin: 0 8px 8px;
   background: var(--sheet);
   border-radius: var(--radius-card);
@@ -682,8 +697,9 @@ button.primary:hover:not(:disabled),
 }
 .welcome {
   display: grid;
+  overflow: auto;
   justify-items: center;
-  align-content: center;
+  align-content: safe center;
   padding: 24px 16px max(64px, 10vh);
 }
 .setup {
@@ -759,7 +775,6 @@ button.primary:hover:not(:disabled),
   }
   .app-body.has-sidebar .sheet-wrap {
     padding-inline: 8px;
-    min-height: 100%;
   }
   .topbar .topbar-breadcrumb {
     display: none;
@@ -1494,14 +1509,16 @@ button.primary:hover:not(:disabled),
   overflow: hidden;
   animation: card-arrive 200ms var(--ease-out);
   transition:
-    border-color 160ms ease,
-    transform 180ms var(--ease-out),
-    background-color 160ms ease;
+    border-color var(--t-hover) ease,
+    background-color var(--t-hover) ease,
+    translate var(--t-hover) var(--ease-out),
+    transform var(--t-press) var(--ease-out);
 }
 
-.ticket-card:hover {
-  border-color: var(--accent);
-  transform: translateY(-2px);
+@media (hover: hover) and (pointer: fine) {
+  .ticket-card:hover {
+    border-color: var(--accent);
+  }
 }
 
 .ticket-card.is-selected {
@@ -1574,8 +1591,8 @@ button.primary:hover:not(:disabled),
   text-decoration-color: transparent;
   text-underline-offset: 3px;
   transition:
-    text-decoration-color 160ms ease,
-    background-color 160ms ease;
+    text-decoration-color var(--t-hover) ease,
+    background-color var(--t-hover) ease;
 }
 
 .ticket-key-link:hover {
@@ -2144,7 +2161,7 @@ button.primary:hover:not(:disabled),
 .ticket-inspector {
   position: sticky;
   top: 16px;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 96px);
   overflow-y: auto;
 }
 .ticket-inspector > section,
@@ -3826,5 +3843,204 @@ button.primary:hover:not(:disabled),
   .app .field textarea,
   .app .checkbox-field {
     min-height: 44px;
+  }
+}
+
+/* One workspace navigation, shared by the desktop rail and the Menu dialog. */
+.settings-nav {
+  padding-top: 0.55rem;
+  margin-top: 0.3rem;
+  border-top: 1px solid var(--control);
+}
+.settings-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border-radius: 7px;
+}
+.settings-entry.is-active {
+  background: var(--active);
+}
+.settings-entry.is-active .nav-item {
+  font-weight: 600;
+  color: var(--ink);
+}
+.settings-nav button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  min-height: 34px;
+  padding: 0.4rem 0.65rem;
+}
+.settings-nav button[aria-expanded] svg {
+  transition: transform 160ms var(--ease-out);
+}
+.settings-nav button[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.settings-group {
+  width: 100%;
+  justify-content: flex-start;
+  font-weight: 600;
+}
+.settings-children {
+  margin-top: 0.25rem;
+}
+.settings-links {
+  border-left: 1px solid var(--control);
+  margin-inline-start: 1.1rem;
+  padding-inline-start: 0.5rem;
+}
+.settings-link {
+  padding: 0.45rem 0.5rem;
+  white-space: normal;
+}
+.settings-link.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.nav-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  inset-block: 0.45rem;
+  width: 3px;
+  border-radius: 3px;
+  background: currentColor;
+}
+.settings-link.is-active::before {
+  left: calc(-0.5rem - 2px);
+}
+.menu-trigger,
+.mobile-menu form button,
+.mobile-menu .settings-nav button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 1rem;
+}
+.settings-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  margin-bottom: 1.1rem;
+}
+.settings-heading span {
+  color: var(--muted);
+  border-left: 1px solid var(--control);
+  padding-left: 0.7rem;
+}
+.owner-panel {
+  min-width: 0;
+}
+.owner-panel > .settings-section {
+  padding-top: 0;
+  border-top: 0;
+}
+.panel-attention {
+  display: none;
+  color: var(--amber);
+}
+.owner-panel[hidden]:has(
+    [role='alert'],
+    .notice[role='status'],
+    .credential-reveal,
+    [aria-busy='true']
+  )
+  + .panel-attention {
+  display: block;
+}
+.owner-panel:not(:has([aria-busy='true'])) + .panel-attention .progress-label {
+  display: none;
+}
+.settings-page
+  > .settings-fieldset:not(
+    :has(.owner-panel:not([hidden]), .notice, [role='alert'], [aria-busy='true'])
+  ),
+.settings-page
+  > .registry:not(
+    :has(
+      .owner-panel:not([hidden]),
+      [role='alert'],
+      .live-alert-row,
+      .control-notice,
+      [aria-busy='true']
+    )
+  ) {
+  display: none;
+}
+.settings-page:has(.registry .owner-panel:not([hidden]))
+  > .control-feedback:not(:has(.failure, .control-notice, [aria-busy='true'])) {
+  display: none;
+}
+.control-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--green);
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .ticket-card:hover:not(:active) {
+    translate: 0 -2px;
+  }
+  .nav-item > svg {
+    transition:
+      translate var(--t-hover) var(--ease-out),
+      transform var(--t-press) var(--ease-out);
+  }
+  .nav-item:hover:not(:active) > svg,
+  .btn-primary:hover:not(:disabled, :active),
+  button.primary:hover:not(:disabled, :active) {
+    translate: 0 -1px;
+  }
+  .nav-item:active > svg {
+    transform: scale(0.92);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .setup {
+    animation: card-arrive 180ms var(--ease-out);
+  }
+  .settings-children,
+  .settings-links,
+  .account[open] .account-panel,
+  .mobile-menu[open],
+  .root-editor[open] {
+    animation: card-arrive 160ms var(--ease-out);
+  }
+  .nav-item.is-active::before {
+    animation: section-marker 190ms var(--ease-out);
+  }
+  .live-drawer[open] .right-drawer {
+    animation: drawer-enter 220ms var(--ease-out);
+  }
+  .control-notice path {
+    stroke-dasharray: 1;
+    animation: confirmed 220ms var(--ease-out);
+  }
+}
+@keyframes section-marker {
+  from {
+    transform: translateY(-4px) scaleY(0.45);
+    opacity: 0;
+  }
+}
+@keyframes drawer-enter {
+  from {
+    transform: translateX(20px);
+    opacity: 0;
+  }
+}
+@keyframes confirmed {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button:active:not(:disabled),
+  .btn:active:not(:disabled),
+  .ticket-card:hover,
+  .ticket-card:active {
+    transform: none;
   }
 }

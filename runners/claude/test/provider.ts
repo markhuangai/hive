@@ -77,7 +77,7 @@ execFileSync(
     '-addext',
     'basicConstraints=critical,CA:FALSE',
     '-addext',
-    'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:models.dev,DNS:' + name,
+    'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:' + name,
   ],
   { stdio: 'ignore' },
 );
@@ -290,51 +290,6 @@ const server = createServer(
   { cert: readFileSync(cert), key: readFileSync(key) },
   async (req, res) => {
     const path = new URL(req.url!, 'https://fixture').pathname;
-    if (req.headers.host === 'models.dev') {
-      if (
-        req.method !== 'GET' ||
-        req.url !== '/api.json' ||
-        req.headers.authorization ||
-        req.headers['x-api-key']
-      ) {
-        res.writeHead(403).end();
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json' }).end(
-        JSON.stringify({
-          vendor: {
-            id: 'vendor',
-            models: {
-              legacy: {
-                id: 'legacy',
-                cost: {
-                  input: 1,
-                  output: 2,
-                  context_over_200k: { input: 3, output: 6 },
-                },
-              },
-              'actual-model': {
-                id: 'actual-model',
-                cost: {
-                  input: 2,
-                  output: 15,
-                  cache_read: 0.3,
-                  context_over_200k: { input: 5, output: 23 },
-                  tiers: [
-                    {
-                      tier: { type: 'context', size: 272000 },
-                      input: 5,
-                      output: 23,
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        }),
-      );
-      return;
-    }
     const responses = path.endsWith('/responses');
     const chat = path.endsWith('/chat/completions');
     const modelsRoute = path.endsWith('/models');
