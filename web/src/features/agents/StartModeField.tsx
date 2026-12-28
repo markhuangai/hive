@@ -1,3 +1,4 @@
+import { Confirmation } from '../../live/ControlFeedback';
 import { StartMode, type useAgentStartMode } from '../../live/start';
 
 export function StartModeField({
@@ -42,6 +43,7 @@ export function StartModeField({
         </p>
       )}
       <div className="provider-actions">
+        {mode.confirmed && <Confirmation text="Start mode saved." />}
         {mode.read.failed && (
           <button type="button" className="btn btn-sm" onClick={mode.read.refresh}>
             Refresh start mode

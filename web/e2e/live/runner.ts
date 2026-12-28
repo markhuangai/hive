@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -171,7 +171,6 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
     HIVE_RECOVERY_KEY_ID: fingerprint,
   };
   const key = randomUUID();
-  let catalogPort = '';
   let runner: MonitoredProcess | null = null;
   let provider: MonitoredProcess | null = null;
 
@@ -179,14 +178,13 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
   async function start() {
     const child = spawn(
       process.execPath,
-      ['--import', join(import.meta.dirname, 'catalog-https.mjs'), join(root, 'src/main.ts')],
+      ['--import', join(import.meta.dirname, 'no-price-lookup.mjs'), join(root, 'src/main.ts')],
       {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: {
           ...env,
           ...environment,
 
-          CATALOG_FIXTURE_PORT: catalogPort,
           HIVE_RECOVERY_KEY_FILE: recovery,
           NODE_EXTRA_CA_CERTS: join(path, 'ca.pem'),
         },
@@ -428,7 +426,9 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
     proxy?.close();
     await worker.remove();
     const closed = await Promise.allSettled([pause(), stop(provider)]);
+    const lookup = existsSync(join(path, 'unexpected-catalog-request'));
     await directory.remove();
+    if (lookup) throw new Error('Unexpected external catalog request');
     const failures = closed.filter((result) => result.status === 'rejected');
     if (failures.length)
       throw new AggregateError(
@@ -451,7 +451,6 @@ export async function startRunner({ startRelay = true, debug = false } = {}) {
     const url = await ready(provider, 'stdout');
     if (!/^https:\/\/127\.0\.0\.1:\d+$/u.test(url))
       throw new Error('Expected a loopback HTTPS provider');
-    catalogPort = new URL(url).port;
     if (startRelay) await start();
     return {
       url,

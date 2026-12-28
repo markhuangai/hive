@@ -20,7 +20,6 @@ const catalog = CatalogSchema.parse({
   keys: [],
   bindings: [],
   capabilities: [],
-  prices: [],
   connections: [
     {
       id,
@@ -306,7 +305,6 @@ test('discarding stale automation limits restores the saved limit and distinguis
     enabled: true,
     maxTurns: 10,
     seconds: 120,
-    budget: null,
     reason: null,
   };
   const capability = { connectionId: id, destinationRevision: 1, model: 'core', verified: false };

@@ -358,7 +358,7 @@ async fn denials(pool: &SqlitePool, report: &Report, disable: bool) -> Result<u6
               WHERE id=? AND (policy->>'files'<>'off' OR policy->>'shell'<>'off' OR policy->>'web'<>'off')"#)
                 .bind(&change.subject).execute(&mut *tx).await?.rows_affected();
         }
-        if change.kind.starts_with("model_prices.") || change.kind.starts_with("capabilities.") {
+        if change.kind.starts_with("capabilities.") {
             count += sqlx::query(
                 "UPDATE agent_bindings SET enabled=0 WHERE connection_id=? AND enabled",
             )

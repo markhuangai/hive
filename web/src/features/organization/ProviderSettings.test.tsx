@@ -72,7 +72,6 @@ test('legacy settings refresh pristine fields and keep dirty connection and key 
     paused: false,
     capabilities: [],
     bindings: [],
-    prices: [],
     connections: [connection],
     keys: [key],
   };

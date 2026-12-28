@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { v4 as randomUUID } from 'uuid';
+import { LatestWrite } from '../../live/controls';
+import { Confirmation } from '../../live/ControlFeedback';
+import { useContext, useEffect, useRef, useState, type SubmitEvent } from 'react';
 import type { WorkspaceStore } from '../../workspace/store';
 import {
   OrganizationChangeSchema,
@@ -70,7 +73,8 @@ export function AgentForm({
   const [team, setTeam] = useState('');
   const [prefix, setPrefix] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const latest = useContext(LatestWrite);
+  const [saved, setSaved] = useState<string>();
   const [error, setError] = useState<{ message: string; field?: string; stale?: boolean } | null>(
     null,
   );
@@ -109,7 +113,7 @@ export function AgentForm({
             ...(target === 'team' ? { teamName: team.trim(), prefix: text('prefix') } : {}),
           },
     );
-    setSaved(false);
+    setSaved(undefined);
     if (!change.success) {
       const field = String(change.error.issues[0]?.path[0] ?? 'name');
       const messages: Record<string, string> = {
@@ -123,6 +127,8 @@ export function AgentForm({
       return;
     }
     setError(null);
+    const submission = randomUUID();
+    latest?.[1](submission);
     setSaving(true);
     const result = await store.saveOrganization({
       actor: owner,
@@ -132,7 +138,7 @@ export function AgentForm({
     setSaving(false);
     if (result.status === 'saved') {
       setRevision(result.organization.orgRevision);
-      setSaved(true);
+      setSaved(submission);
       onSaved(result.organization);
     } else if (result.status === 'failed') {
       setError({
@@ -162,7 +168,7 @@ export function AgentForm({
       ref={form}
       noValidate
       onChange={() => {
-        setSaved(false);
+        setSaved(undefined);
         setError((current) => (current?.stale ? current : null));
       }}
       onSubmit={(event) => {
@@ -378,7 +384,7 @@ export function AgentForm({
             Cancel
           </button>
         )}
-        {saved && <span role="status">Changes saved.</span>}
+        {saved && (!latest || latest[0] === saved) && <Confirmation text="Changes saved." />}
       </div>
     </form>
   );

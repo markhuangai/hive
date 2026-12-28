@@ -11,52 +11,8 @@ import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { assignment, start } from '../src/contract.ts';
 import { nativeStream } from '../src/native-stream.ts';
 import { send, ResponseCapture, ProviderFailure } from '../src/provider.ts';
-import { estimate, priceSchema, pricingLookupEvidence } from '../src/pricing.ts';
-
-const price = priceSchema.parse({
-  source: 'manual',
-  revision: 3,
-  rates: {
-    input: 2,
-    output: 4,
-    cacheRead: 0,
-    cacheWrite: 3,
-    reasoning: 8,
-    tiers: [
-      { size: 200_000, input: 3, output: 8 },
-      { size: 300_000, input: 6, output: 15 },
-    ],
-  },
-});
-
-test('relay pricing diagnostics retain no unverified catalog labels on success or failure', () => {
-  const labels = {
-    operationId: randomUUID(),
-    catalogProvider: 'private-fixture-provider-marker',
-    catalogModel: 'private-fixture-model-marker',
-  };
-  const result = { providerStatus: 200, durationMs: 9 };
-  const found = pricingLookupEvidence(labels, { ...result, outcome: 'found', rates: price.rates });
-  const failed = pricingLookupEvidence(labels, {
-    ...result,
-    outcome: 'failed',
-    reason: 'no-catalog-price',
-  });
-  for (const event of [found, failed]) {
-    assert.equal(event.operationId, labels.operationId);
-    assert.equal(event.adapter, 'openai');
-    assert.equal(event.providerStatus, result.providerStatus);
-    assert.equal(event.durationMs, result.durationMs);
-    assert.equal(event.omittedModelCount, 1);
-    assert.equal('catalogProvider' in event, false);
-    assert.equal('catalogModel' in event, false);
-    assert.equal(JSON.stringify(event).includes('private-fixture-'), false);
-  }
-  assert.deepEqual(found.outcome === 'found' && found.rates, price.rates);
-  assert.equal(failed.outcome === 'failed' && failed.reason, 'no-catalog-price');
-});
-
-test('estimates charge reported subsets once, use inclusive context tiers and reject inconsistent counts', () => {
+import { parseUsage } from '../src/usage.ts';
+test('token accounting retains reported subsets and rejects inconsistent counts', () => {
   const sample = (input: number) => ({
     prompt_tokens: input,
     completion_tokens: 10,
@@ -64,9 +20,10 @@ test('estimates charge reported subsets once, use inclusive context tiers and re
     prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 2 },
     completion_tokens_details: { reasoning_tokens: 6 },
   });
-  assert.equal(estimate(price, sample(10)).usage.costUsd, (6 + 6 + 16 + 48) / 1e6);
-  assert.equal(estimate(price, sample(200_000)).usage.costUsd, (200_000 * 3 + 80) / 1e6);
-  assert.equal(estimate(price, sample(300_000)).usage.costUsd, (300_000 * 6 + 150) / 1e6);
+  assert.deepEqual(parseUsage(sample(10)), {
+    usage: { inputTokens: 10, outputTokens: 10 },
+    details: { cacheRead: 5, cacheWrite: 2, reasoningTokens: 6 },
+  });
   for (const usage of [
     sample(5),
     { ...sample(10), total_tokens: 10 },
@@ -75,18 +32,9 @@ test('estimates charge reported subsets once, use inclusive context tiers and re
     {},
     sample(Number.MAX_SAFE_INTEGER),
   ]) {
-    assert.throws(() => estimate(price, usage), /invalid-usage/);
+    assert.throws(() => parseUsage(usage), /invalid-usage/);
   }
-  assert.throws(() => estimate(price, null), /missing-usage/);
-});
-
-test('estimates avoid overflow from finite per-million rates', () => {
-  const high = priceSchema.parse({ ...price, rates: { input: 1e307, output: 0 } });
-  assert.equal(estimate(high, { prompt_tokens: 100, completion_tokens: 0 }).usage.costUsd, 1e303);
-  assert.throws(
-    () => estimate(high, { prompt_tokens: 100_000_000, completion_tokens: 0 }),
-    /invalid-usage/,
-  );
+  assert.throws(() => parseUsage(null), /missing-usage/);
 });
 
 async function endpoint(t: TestContext) {
@@ -148,7 +96,6 @@ test('only reviewed installer IDs cross the assignment boundary', () => {
 const job = assignment.parse({
   provider: 'openai',
   harness: 'codex',
-  price,
   attemptId: randomUUID(),
   operationId: randomUUID(),
   installationId: randomUUID(),
@@ -163,7 +110,6 @@ const job = assignment.parse({
   generation: 1,
   maxTurns: 3,
   seconds: 10,
-  budget: 1,
   tools: ['ticket_read'],
   prompt: 'Read the ticket',
   token: randomUUID(),
@@ -199,12 +145,10 @@ test('Responses keeps the HTTPS prefix and records usage only after completion',
   const response = await call();
   await buffer(
     nativeStream(response, job, ({ usage }) => {
-      assert.notEqual(usage.costUsd, null);
-      if (usage.costUsd === null) throw new Error('Expected priced usage');
-      recorded.push(usage.costUsd);
+      recorded.push(usage.inputTokens);
     }),
   );
-  assert.deepEqual(recorded, [62 / 1e6]);
+  assert.deepEqual(recorded, [15]);
   const [request] = await provider.calls();
   assert.equal(request.path, '/prefix/responses');
   assert.equal(request.keyMatched, true);
@@ -629,7 +573,7 @@ test('a plain-text upstream rejection leaves a terminal relay reason', async () 
   }
 });
 
-test('direct native jobs use only the matching Hive endpoint and record unpriced usage', async (t) => {
+test('direct native jobs use only the matching Hive endpoint and record token usage', async (t) => {
   const { gateway } = await import('../src/gateway.ts');
   const { createServer } = await import('node:http');
   const directory = await mkdtempDisposable(join(tmpdir(), 'hive-direct-'));
@@ -663,8 +607,6 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
     socket.close();
     socket.closeAllConnections();
   });
-  assert.throws(() => assignment.parse({ ...job, price: null, budget: null }));
-  assert.equal(estimate(null, { prompt_tokens: 3, completion_tokens: 4 }).usage.costUsd, null);
   for (const harness of ['claude', 'codex']) {
     const codex = harness === 'codex';
     const direct = assignment.parse({
@@ -672,8 +614,6 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
       harness,
       provider: codex ? 'openai' : 'claude',
       direct: true,
-      price: null,
-      budget: null,
     });
     const bridge = await gateway(path, direct, new AbortController().signal);
     try {
@@ -694,7 +634,7 @@ test('direct native jobs use only the matching Hive endpoint and record unpriced
       assert.equal(denied.status, 400);
       await denied.text();
       assert.equal(bridge.failure(), 'turn-limit');
-      assert.deepEqual(bridge.totals, { inputTokens: 3, outputTokens: 4, costUsd: null });
+      assert.deepEqual(bridge.totals, { inputTokens: 3, outputTokens: 4 });
     } finally {
       bridge.close();
     }

@@ -1,7 +1,7 @@
 import { createParser } from 'eventsource-parser';
 import type { ResponseCapture } from './provider.ts';
 import { z } from 'zod';
-import { estimate } from './pricing.ts';
+import { parseUsage } from './usage.ts';
 import { RunFailure, type Start } from './contract.ts';
 
 const count = z.int().nonnegative();
@@ -18,7 +18,7 @@ const responses = z.object({
   output_tokens_details: z.object({ reasoning_tokens: count.nullish() }).nullish(),
 });
 
-function parseUsage<T>(schema: z.ZodType<T>, value: unknown): T {
+function parseField<T>(schema: z.ZodType<T>, value: unknown): T {
   if (value == null) throw new RunFailure('missing-usage');
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new RunFailure('invalid-usage');
@@ -29,14 +29,12 @@ export async function* nativeStream(
   source: AsyncIterable<Buffer>,
   job: Start,
   record: (
-    cost: ReturnType<typeof estimate>,
+    receipt: ReturnType<typeof parseUsage>,
     terminal: boolean,
     readOnly: boolean,
   ) => void | Promise<void>,
   capture?: ResponseCapture,
 ) {
-  if (!job.price && !job.direct) throw new RunFailure('price-required');
-  const price = job.price;
   let bytes = 0;
   let start: z.infer<typeof messages> | undefined;
   let complete = false;
@@ -55,7 +53,7 @@ export async function* nativeStream(
       read = true;
     else readOnly = false;
   }
-  let usage: ReturnType<typeof estimate> | undefined;
+  let usage: ReturnType<typeof parseUsage> | undefined;
   const parser = createParser({
     maxBufferSize: 1024 * 1024,
     onError() {
@@ -80,8 +78,8 @@ export async function* nativeStream(
         if (data.type === 'response.output_item.added' || data.type === 'response.output_item.done')
           inspect(data.item);
         if (data.type !== 'response.completed' && data.type !== 'response.incomplete') return;
-        const v = parseUsage(responses, data.response?.usage);
-        usage = estimate(price, {
+        const v = parseField(responses, data.response?.usage);
+        usage = parseUsage({
           prompt_tokens: v.input_tokens,
           completion_tokens: v.output_tokens,
           total_tokens: v.total_tokens,
@@ -102,14 +100,14 @@ export async function* nativeStream(
           !output.some((item) => item.type.endsWith('_call'));
         complete = true;
       } else if (data.type === 'message_start') {
-        start = parseUsage(messages, data.message?.usage);
+        start = parseField(messages, data.message?.usage);
       } else if (data.type === 'content_block_start') {
         const block = data.content_block;
         if (block?.type === 'tool_use' && block.name === 'mcp__hive__ticket_read') read = true;
         else if (!['text', 'thinking', 'redacted_thinking'].includes(block?.type)) readOnly = false;
       } else if (data.type === 'message_delta' && start && data.delta?.stop_reason) {
         readOnly &&= data.delta.stop_reason === 'end_turn' || data.delta.stop_reason === 'tool_use';
-        const v = parseUsage(messages, {
+        const v = parseField(messages, {
           input_tokens: data.usage?.input_tokens ?? start.input_tokens,
           cache_read_input_tokens:
             data.usage?.cache_read_input_tokens ?? start.cache_read_input_tokens,
@@ -118,9 +116,9 @@ export async function* nativeStream(
         });
         const cache = v.cache_read_input_tokens,
           write = v.cache_creation_input_tokens;
-        usage = estimate(price, {
+        usage = parseUsage({
           prompt_tokens: v.input_tokens + cache + write,
-          completion_tokens: parseUsage(count, data.usage?.output_tokens),
+          completion_tokens: parseField(count, data.usage?.output_tokens),
           prompt_tokens_details: {
             cached_tokens: cache,
             cache_write_tokens: write,

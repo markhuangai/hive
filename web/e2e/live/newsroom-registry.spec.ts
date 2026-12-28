@@ -117,6 +117,7 @@ for (const harness of ['codex', 'claude'] as const) {
         await c.act('Avery', 'dispatch', 'NS-1', { assistanceRequestId: q.assistanceRequestId });
         await c.handoff('Maya', 'Ben', 'FIN-1');
         await page.goto(live.url + '/owner/settings');
+        await page.getByRole('link', { name: 'MCP connections', exact: true }).click();
         const registry = page.getByRole('region', { name: 'MCP connections', exact: true });
         await registry.getByRole('button', { name: 'Add connection' }).click();
         await registry.getByLabel('Connection name').fill('Search');
@@ -126,6 +127,8 @@ for (const harness of ['codex', 'claude'] as const) {
         await registry.getByRole('button', { name: 'Disable publish' }).click();
         await expect(registry.getByRole('button', { name: 'Enable publish' })).toBeEnabled();
         await expect(registry.getByText('66 of 67 tools enabled')).toBeVisible();
+        await page.getByRole('button', { name: 'Access', exact: true }).click();
+        await page.getByRole('link', { name: 'Environment secrets', exact: true }).click();
         const secrets = page.getByRole('region', { name: 'Environment secrets' });
         await secrets.getByRole('button', { name: 'Add secret' }).click();
         await secrets.getByLabel('Secret name').fill('Edition');

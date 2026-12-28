@@ -22,14 +22,7 @@ test('an empty handoff stays hidden and a failed file lookup can be retried', as
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { startRunner } from './runner';
-import {
-  approveNative,
-  enrollNative,
-  priceClaude,
-  createShared,
-  grant,
-  profile,
-} from './providers';
+import { approveNative, enrollNative, createShared, grant, profile } from './providers';
 
 test('the owner downloads only the selected handoff after delegation and restart', async ({
   page,
@@ -66,7 +59,6 @@ test('the owner downloads only the selected handoff after delegation and restart
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
-    await priceClaude(page);
     const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
     await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');

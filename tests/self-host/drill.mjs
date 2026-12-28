@@ -42,9 +42,8 @@ const limits = paid
       model: operator.HIVE_MODEL,
       seconds: Number(operator.HIVE_SECONDS),
       maxTurns: Number(operator.HIVE_MAX_TURNS),
-      budget: Number(operator.HIVE_BUDGET_USD),
     }
-  : { model: codex ? 'gpt-5.4' : 'claude-sonnet-4-6', seconds: 30, maxTurns: 3, budget: 1 };
+  : { model: codex ? 'gpt-5.4' : 'claude-sonnet-4-6', seconds: 30, maxTurns: 3 };
 if (paid) {
   assert.ok(operator.HIVE_TRUSTED_SHA && operator.HIVE_TRUSTED_SHA === process.argv[3]);
   assert.equal(operator.HIVE_PROVIDER_RETRIES, '0');
@@ -53,9 +52,7 @@ if (paid) {
     limits.model &&
       Number.isInteger(limits.seconds) &&
       limits.seconds > 0 &&
-      limits.seconds <= 86400 &&
-      Number.isFinite(limits.budget) &&
-      limits.budget > 0,
+      limits.seconds <= 86400,
   );
   const path = realpathSync(operator.HIVE_CLAUDE_KEY_FILE);
   assert.ok(
@@ -357,13 +354,6 @@ async function configure(call, agentId, destination) {
     effort: paid ? null : 'high',
   };
   if (!paid) await save({ kind: 'support', connectionId, model: limits.model, levels: ['high'] });
-  if (!paid)
-    await save({
-      kind: 'price',
-      connectionId,
-      model: limits.model,
-      rates: { input: 1, output: 2 },
-    });
   await save(profile);
   if (paid) return { agentId };
   const ben = 'agent-' + randomUUID(),

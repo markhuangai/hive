@@ -17,19 +17,15 @@ runtimeTest(
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await createShared(page, runner);
     await grant(page, 'Rowan');
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await button('New connection').click();
     await page.getByLabel('Connection name').fill('Gateway');
     await page.getByLabel('API protocol').selectOption('responses');
     await page.getByLabel('Base URL').fill(runner.url + '/routing/v1');
     await button('Save connection').click();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Approve Gateway').click();
     await expect(page.getByText('Approved', { exact: true })).toBeVisible();
-    await button('Model pricing for Gateway').click();
-    await page.getByLabel('Model ID or alias').fill('custom-model');
-    await page.getByLabel('Input price', { exact: true }).fill('1');
-    await page.getByLabel('Output price', { exact: true }).fill('2');
-    await button('Save custom price').click();
-    await expect(page.getByText(/custom-model · manual/)).toBeVisible();
     await runner.script([
       { status: 201, tool: 'ticket_read', input: { ticketKey: '$ticketKey' } },
       {
@@ -87,7 +83,7 @@ runtimeTest(
     await expect(restored).toContainText('OpenAI-compatible · custom-model');
     await expect(restored).toContainText('30 input tokens · 16 output tokens');
     await expect(restored).toContainText('HTTP 201');
-    await expect(restored).toContainText('Estimated spend · $0.000062 · manual');
+    await expect(restored).not.toContainText('Estimated spend');
     await expect(page.getByTestId('ticket-state')).toContainText('In Review');
     expect(await runner.calls()).toHaveLength(2);
   },

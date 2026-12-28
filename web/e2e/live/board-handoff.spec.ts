@@ -1,3 +1,4 @@
+import { checkPointerFeedback } from './motion';
 import { test, expect } from './service';
 import { company, ticketResult } from './workflow';
 test('a delegated quote retains its brief and appears on the receiving board after restart', async ({
@@ -96,4 +97,17 @@ test('peer Work has independent links and brief questions return to the author',
   await expect(page.getByTestId('ticket-state')).toHaveText('To Do');
   await page.getByRole('link', { name: 'Parent NS-1' }).click();
   await expect(page.getByTestId('ticket-assignee')).toHaveText('Ada');
+});
+
+test('board cards lift on hover and compress on press unless motion is reduced', async ({
+  page,
+  live,
+}) => {
+  await company(page, live);
+  await page.goto(live.url + '/owner/tickets');
+  const card = page.locator('.ticket-card').filter({ hasText: 'NS-1' }).first();
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await checkPointerFeedback(page, card, 2, 0.985, false);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await checkPointerFeedback(page, card, 2, 0.985, true);
 });

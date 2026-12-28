@@ -68,20 +68,12 @@ test('legacy model discovery retains last-known choices on failure and keeps the
         effort: null,
         maxTurns: 10,
         seconds: 120,
-        budget: 1,
         enabled: true,
         levels: ['low'],
         reason: null,
       },
     ],
     capabilities: [{ ...match, levels: ['low'], verified: true }],
-    prices: [
-      {
-        ...match,
-        catalog: null,
-        price: { source: 'manual', revision: 1, rates: { input: 1, output: 2, tiers: [] } },
-      },
-    ],
   });
   const replies = [
     { path: '/api/providers/models', response: Response.json({ models: [model, 'studio-audio'] }) },
@@ -134,12 +126,8 @@ test('legacy model discovery retains last-known choices on failure and keeps the
   await effort.selectOptions('xhigh');
   await field('Maximum turns').fill('17');
   await field('Time limit (seconds)').fill('210');
-  await field('Estimated spend (USD)').fill('0');
+  await expect.element(field('Estimated spend (USD)')).not.toBeInTheDocument();
   const submit = button('Save provider settings');
-  await submit.click();
-  await expect.element(page.getByText('Estimated spend must be greater than zero.')).toBeVisible();
-  expect(save).not.toHaveBeenCalled();
-  await field('Estimated spend (USD)').fill('2.5');
   await view.rerender(editor({ ...catalog, revision: 8 }));
   await expect.element(submit).toBeDisabled();
   await expect.element(list).toBeDisabled();
@@ -159,7 +147,6 @@ test('legacy model discovery retains last-known choices on failure and keeps the
         enabled: true,
         maxTurns: 17,
         seconds: 210,
-        budget: 2.5,
       },
       8,
     ],

@@ -21,7 +21,6 @@ import {
   createShared,
   enrollNative,
   grant,
-  priceClaude,
   profile,
   runtimeTest,
 } from './providers';
@@ -756,7 +755,6 @@ runtimeTest(
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await button('Approve Company Claude').click();
     await grant(page, 'Rowan');
-    await priceClaude(page);
     const runnerId = await enrollNative(page, live, runner, 'claude');
     await profile(page, 'Rowan');
     await approveNative(page, live, runnerId, c.ids.Rowan, 'claude');

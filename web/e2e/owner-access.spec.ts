@@ -862,3 +862,30 @@ test('Hive #79 keeps a manual theme for the session when storage writes fail', a
   await page.reload();
   await expect(html).toHaveAttribute('data-theme', 'dark');
 });
+
+test('setup and sign-in each reveal the workspace once', async ({ page, live }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.addInitScript(() => {
+    const seen = new Set<Animation>();
+    new MutationObserver(() => {
+      for (const animation of document.getAnimations()) {
+        if (animation.id !== 'workspace-scene' || seen.has(animation)) continue;
+        seen.add(animation);
+        document.body.dataset.entry =
+          (document.body.dataset.entry ?? '') +
+          String(animation.effect?.getTiming().duration) +
+          ' ';
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  await submitSignIn(page, live);
+  await page.getByLabel('Company name').fill('Garden Studio');
+  await page.getByLabel('Root manager name').fill('Rowan');
+  await page.getByRole('button', { name: 'Create company' }).click();
+  await expect(page.locator('body')).toHaveAttribute('data-entry', '180 ');
+  await openAccount(page);
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.locator('body')).toHaveAttribute('data-entry', '180 180 ');
+});

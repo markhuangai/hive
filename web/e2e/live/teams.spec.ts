@@ -37,6 +37,7 @@ test('Teams and the agent board agree on active work across clients', async ({ p
   await c.handoff('Rowan', 'Maya');
   await c.handoff('Maya', 'Ben');
   await c.act('Ben', 'claim', 'NS-1');
+  await page.setViewportSize({ width: 1280, height: 320 });
   await page.getByRole('button', { name: 'Reporting lines' }).click();
   const ben = page.getByRole('group', { name: 'Ben', exact: true });
   await expect(ben.getByRole('link', { name: /1 active ticket$/ })).toHaveText('1', {
@@ -51,6 +52,13 @@ test('Teams and the agent board agree on active work across clients', async ({ p
   await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible();
   await page.goBack();
   await expect(link).toBeFocused();
+  await expect(link).toBeInViewport();
+  const last = page.locator('.org-list .agent-name').last();
+  await last.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(last).toBeFocused();
+  await expect(last).toBeInViewport();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(ben).toBeVisible();
   await expect(page.getByRole('combobox', { name: /acting as/i })).toHaveCount(0);

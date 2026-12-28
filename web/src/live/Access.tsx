@@ -12,6 +12,7 @@ import monoLicense from '@fontsource/ibm-plex-mono/LICENSE?url';
 import { createThemeSession } from '../theme';
 import { clearPendingTicket } from './tickets';
 import { clearPendingRoot, rootCommandKey } from './rootCommands';
+import { LatestWrite } from './controls';
 import { LiveWorkspace } from './Workspace';
 import {
   AccessFailure,
@@ -53,6 +54,7 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
   const [session, setSession] = useState<LiveSession | null>(null);
   const [credential, setCredential] = useState<Credential | undefined>(undefined);
   const [issued, setIssued] = useState<MintedCredential | null>(null);
+  const latestWrite = useState<string>();
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -432,7 +434,7 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
         }}
       >
         {owner ? (
-          <>
+          <LatestWrite value={latestWrite}>
             {feedback}
             <LiveWorkspace
               menu={menu}
@@ -448,7 +450,7 @@ export function Access({ themeSession }: { themeSession?: ReturnType<typeof crea
                 );
               }}
             />
-          </>
+          </LatestWrite>
         ) : (
           <main className="welcome">
             <section className="setup" aria-label="Owner access">

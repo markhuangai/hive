@@ -204,8 +204,8 @@ async fn upgrade_from(version: i64) {
                 2,
             ),
             (
-                "SELECT count(*) FROM model_prices WHERE revision=3 AND json_extract(custom,'$.output')=2",
-                2,
+                "SELECT count(*) FROM sqlite_schema WHERE name='model_prices'",
+                0,
             ),
             (
                 "SELECT count(*) FROM tool_policies WHERE json_extract(policy,'$.shell')='off'",
@@ -256,7 +256,7 @@ async fn upgrade_from(version: i64) {
         );
         assert_eq!(profile["maxTurns"], 8);
         assert_eq!(profile["seconds"], 75);
-        assert_eq!(profile["budget"], 2.5);
+        assert!(profile.get("budget").is_none());
         if version == 8 {
             continue;
         }
@@ -338,7 +338,6 @@ async fn automation_for(
         runner.envelope(&initial, key, None, 1),
         json!({"kind":"connection","id":connection,"provider":"openai","protocol":"responses","name":"Gateway","baseUrl":ready["url"],"enabled":true,"sharedKeyId":key}),
         json!({"kind":"approve","id":key,"connectionId":connection,"destinationRevision":2}),
-        json!({"kind":"price","connectionId":connection,"model":"gpt-5.4","rates":{"input":1,"output":2}}),
     ] {
         edit(c, change, 200).await;
     }
@@ -346,7 +345,7 @@ async fn automation_for(
         let agent = &c.ids[who];
         for change in [
             json!({"kind":"grant","id":key,"agentId":agent,"grant":true}),
-            json!({"kind":"binding","harness":"codex","agentId":agent,"connectionId":connection,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true}),
+            json!({"kind":"binding","harness":"codex","agentId":agent,"connectionId":connection,"keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"enabled":true}),
         ] {
             edit(c, change, 200).await;
         }
@@ -1460,7 +1459,7 @@ fn relay_evidence(dir: &std::path::Path, reason: &str) -> Value {
         .find(|e| e["event"] == "provider.use" && e["reason"] == reason)
         .expect("relay decision missing");
     assert_eq!(entry["routeFamily"], "responses");
-    assert!(entry["priceRevision"].is_number() && entry["rates"]["input"] == 1);
+    assert!(entry.get("rates").is_none());
     assert!(entry["toolCount"].as_u64().is_some_and(|v| v > 0));
     assert!(
         entry["confirmedInputTokens"].is_number() && entry["confirmedOutputTokens"].is_number()
@@ -1469,23 +1468,22 @@ fn relay_evidence(dir: &std::path::Path, reason: &str) -> Value {
 }
 
 #[tokio::test]
-async fn relay_limits_stop_the_cli_and_preserve_confirmed_spend() {
+async fn relay_continues_after_large_usage_and_preserves_token_counts() {
     let mut c = Company::new().await;
     c.assign("Ben").await;
     let (_runner,_,dir)=automation(&mut c,"Ben",json!([{"status":429},{"tool":"exec_command","input":{"cmd":"echo ready"},"usage":{"input_tokens":150000,"output_tokens":8,"total_tokens":150008}}])).await;
     let attempt = settled(&c).await;
-    assert_eq!(attempt["reason"], "budget-limit");
+    assert_eq!(attempt["inputTokens"], 150015);
+    assert_eq!(attempt["outputTokens"], 16);
     assert_eq!(
         std::fs::read_to_string(dir.join("requests.jsonl"))
             .unwrap()
             .lines()
             .count(),
-        2
+        3
     );
-    assert_eq!(attempt["costUsd"], 0.150016);
-    let stopped = relay_evidence(&dir, "budget-limit");
-    assert_eq!(stopped["confirmedCostUsd"], attempt["costUsd"]);
-    assert_eq!(stopped["retryCount"], 1);
+    assert!(attempt.get("costUsd").is_none());
+    assert!(attempt.get("price").is_none());
     assert!(
         std::fs::read_to_string(dir.join("relay.jsonl"))
             .unwrap()
@@ -1782,7 +1780,7 @@ async fn hive_84_legacy_binding_and_initial_mode_commit_together_and_stale_edit_
     .await
     .unwrap();
     let mut tx = db.begin().await.unwrap();
-    // Setup only a disposable provider/key/price record at an unreachable HTTPS
+    // Setup only a disposable provider/key record at an unreachable HTTPS
     // destination. No relay, worker, usable key, or provider is present.
     sqlx::query("UPDATE hive_runtime SET recovery_key_id=?")
         .bind(&fingerprint)
@@ -1814,17 +1812,10 @@ async fn hive_84_legacy_binding_and_initial_mode_commit_together_and_stale_edit_
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO model_prices VALUES(?,1,'gpt-5.4',1,NULL,json_object('input',1,'output',2))",
-    )
-    .bind(&connection)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
     tx.commit().await.unwrap();
 
     let mut binding = json!({"kind":"binding","harness":"codex","agentId":root,"connectionId":connection,
-        "keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"budget":0.1,"enabled":true,
+        "keyId":key,"model":"gpt-5.4","maxTurns":6,"seconds":30,"enabled":true,
         "startMode":"manual","expectedStartModeRevision":0});
     edit(&c, binding.clone(), 200).await;
     binding["seconds"] = json!(31);

@@ -282,7 +282,6 @@ export function attempts(socket: string, capacity: number) {
       {
         outcome: 'received',
         seconds: input.seconds,
-        budget: input.budget,
         maxTurns: input.maxTurns,
       },
       input,

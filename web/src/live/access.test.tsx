@@ -133,7 +133,9 @@ test(
     expect((await readTicket('NS-1')).messages).toHaveLength(2);
     const settings = page.getByRole('link', { name: 'Settings' });
     await settings.click();
+    await page.getByRole('link', { name: 'Remote runners', exact: true }).click();
     await exerciseRunnerSettings();
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await page.getByRole('button', { name: 'New connection' }).click();
     await page.getByLabelText('Connection name').fill('Company Claude');
     await page.getByLabelText('Base URL').fill('http://example.org');
@@ -148,11 +150,13 @@ test(
     await page.getByLabelText('Connection name').fill('Internal gateway');
     await page.getByRole('button', { name: 'Save connection' }).click();
     await expect.element(page.getByRole('button', { name: 'Edit Internal gateway' })).toBeVisible();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await page.getByRole('button', { name: 'Approve Internal gateway' }).click();
     await page.getByRole('button', { name: 'Grant Rowan' }).click();
     await expect
       .element(page.getByRole('button', { name: 'Remove grant for Rowan' }))
       .toBeVisible();
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await exerciseModelSettings();
     await page.getByRole('link', { name: 'Agents', exact: true }).click();
     await page.getByRole('link', { name: 'Rowan', exact: true }).click();
@@ -293,42 +297,7 @@ async function exerciseModelSettings() {
   await page.getByLabelText('high', { exact: true }).click();
   await button('Save model support').click();
   await expect.element(id).not.toBeInTheDocument();
-  await button('Model pricing for Internal gateway').click();
-  await id.fill('model-b');
-  await page.getByLabelText('Input price', { exact: true }).fill('1');
-  await page.getByLabelText('Output price', { exact: true }).fill('2');
-  await button('Save custom price').click();
-  await expect.element(page.getByText(/model-b · manual/)).toBeVisible();
-  await button('New connection').click();
-  await page.getByLabelText('Connection name').fill('Pricing');
-  await page.getByRole('combobox', { name: 'API protocol' }).selectOptions('responses');
-  await page.getByLabelText('Base URL').fill(inject('providerUrl') + '/v1');
-  await button('Save connection').click();
-  const open = async () => {
-    await button('Model pricing for Pricing').click();
-    await id.fill('budget-alias');
-  };
-  await open();
-  await page.getByLabelText('Catalog provider ID').fill('vendor');
-  await page.getByLabelText('Catalog model ID').fill('actual-model');
-  await button('Look up price').click();
-  await expect.element(page.getByText(/Preview · vendor/)).toBeVisible();
-  await button('Save catalog price').click();
-  await expect.element(page.getByText(/budget-alias · models.dev/)).toBeVisible();
-  await open();
-  await page.getByLabelText('Input price').fill('1.5');
-  await page.getByLabelText('Output price').fill('4');
-  await page.getByLabelText('Cache read price').fill('0');
-  await page.getByLabelText('Cache write price').fill('0.1');
-  await page.getByLabelText('Reasoning price').fill('5');
-  await button('Save custom price').click();
-  await expect.element(page.getByText(/budget-alias · override/)).toBeVisible();
-  await open();
-  await page.getByLabelText('Catalog model ID').fill('unknown');
-  await button('Look up price').click();
-  await expect.element(page.getByText(/No catalog price/)).toBeVisible();
-  await button('Restore catalog price').click();
-  await expect.element(page.getByText(/budget-alias · models.dev/)).toBeVisible();
+  await expect.element(page.getByRole('button', { name: /Model pricing/ })).not.toBeInTheDocument();
 }
 
 async function exerciseRuntime(root: Agent) {
@@ -348,6 +317,8 @@ async function exerciseRuntime(root: Agent) {
   await button('Check operation').click();
   await expect.element(page.getByText(/Confirmed revision/)).toBeVisible();
   expect(sessionStorage.getItem(key)).toBeNull();
+  await link('Remote runners').click();
+  await expect.element(page.getByText(/Confirmed revision/)).not.toBeInTheDocument();
   await link('Agents').click();
   sessionStorage.setItem(
     key,

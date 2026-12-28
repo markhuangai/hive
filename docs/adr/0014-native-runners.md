@@ -4,6 +4,8 @@ status: accepted
 
 # Run fresh CLI sessions on enrolled workers
 
+[ADR 0022](0022-provider-usage.md) supersedes the pricing and spending controls described here.
+
 This decision supersedes the execution paths in [0012](0012-live-runtime.md) and [0013](0013-agent-execution.md). It preserves [ticket scheduling](0011-ticket-workflow.md), [Question privacy](0002-conversation-tickets.md) and [direct-manager approval](0003-direct-manager-approval.md).
 
 ## Execution and authority

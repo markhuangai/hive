@@ -1,8 +1,21 @@
 import { v4 as randomUUID } from 'uuid';
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
+import {
+  ActiveSettings,
+  settingsLabels,
+  portableSections,
+  relaySections,
+  type SettingsSection,
+} from '../features/organization/ownerSettings';
 import { z } from 'zod';
 import type { CompanyId } from '../features/organization/company';
 import { AccessFailure, request, unconfirmedWrite } from './api';
+
+// Separate API clients share one visible success. Keep revision attribution
+// local to each client so superseding a notice never changes draft validation.
+export const LatestWrite = createContext<
+  readonly [string | undefined, (id: string) => void] | null
+>(null);
 
 const messages: Readonly<Record<string, string>> = {
   'stale-revision': 'Settings changed elsewhere. Refresh before editing again.',
@@ -23,12 +36,7 @@ const messages: Readonly<Record<string, string>> = {
   'invalid-url': 'Enter an HTTPS base URL without credentials, a query or a fragment.',
   paused: 'Execution is paused for recovery. Review access before resuming on the host.',
   'attempt-uncertain': 'Check for work already performed and record the outcome before retrying.',
-  'price-required': 'Set a price for this exact model in Settings before running it.',
   'verified-model': 'This provider supplied model metadata. Look it up again to refresh it.',
-  'invalid-price': 'Use nonnegative prices per million tokens.',
-  'no-catalog-price':
-    'No catalog price for this provider and model. Check the IDs or enter custom prices.',
-  'catalog-unavailable': 'The pricing catalog is unavailable. Try again or enter custom prices.',
   'tools-with-reasoning':
     'This provider route cannot combine function tools with reasoning. Configure a compatible gateway route or model.',
   'connection-disabled': 'Enable the connection or choose another provider.',
@@ -75,7 +83,6 @@ const messages: Readonly<Record<string, string>> = {
     'The provider returned inconsistent token counts. Check charges before retrying.',
   'provider-transport': 'Could not reach the provider. Check the connection and TLS.',
   'provider-redirect': 'The provider returned a redirect. Verify the saved destination.',
-  'budget-limit': 'The estimated spend limit was reached.',
   'turn-limit':
     'The run reached its turn limit. Check saved progress and the agent’s Maximum turns setting before retrying.',
   'pending-write': 'Hive is still checking this change. Check its status again.',
@@ -154,6 +161,7 @@ const Pending = z.object({
   operationId: z.uuid(),
   expectedRevision: z.int().nonnegative().nullable(),
   runtimeTarget: RuntimeTarget.optional(),
+  section: z.enum([...portableSections, ...relaySections]).optional(),
 });
 type Pending = z.infer<typeof Pending> & { onRecovered?: () => void };
 
@@ -175,9 +183,18 @@ export function useControls<T>(
 ) {
   const key = 'hive.operation.' + companyId + path;
   const [pending, setPending] = useState(() => readPending(key));
-  const [busy, setBusy] = useState(false);
+  const activeSettings = useContext(ActiveSettings);
+  const latest = useContext(LatestWrite);
+  // A save can outlive navigation to another section. Record its section alongside the operation ID.
+  const [writing, setWriting] = useState<boolean | SettingsSection>(false);
+  const busy = writing !== false;
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [confirmed, setConfirmed] = useState<{
+    operationId: string;
+    revision: number;
+    section: SettingsSection | undefined;
+    displaySection: SettingsSection | undefined;
+  }>();
   const [generation, setGeneration] = useState(0);
   const readKey = path + '?' + readQuery;
   const [snapshot, setSnapshot] = useState<{ key: string; value: T }>();
@@ -258,7 +275,14 @@ export function useControls<T>(
       setPending(null);
       if (!keepData) setSnapshot(undefined);
       setConfirming(true);
-      setNotice('Confirmed revision ' + String(receipt.revision) + '.');
+      // Legacy recoveries lack an origin. Display the receipt where checked,
+      // without treating that editor as the author of the revision.
+      setConfirmed({
+        operationId,
+        revision: receipt.revision,
+        section: operation.section,
+        displaySection: activeSettings ? (operation.section ?? activeSettings.section) : undefined,
+      });
       if (path === '/api/runtime') {
         window.dispatchEvent(
           new CustomEvent('hive:runtime-confirmed', {
@@ -309,12 +333,13 @@ export function useControls<T>(
     onRecovered?: () => void,
   ) {
     if (busy || pending || confirming) return false;
-    setBusy(true);
+    setWriting(activeSettings?.section ?? true);
     setError('');
-    setNotice('');
+    setConfirmed(undefined);
     try {
       if (unconfirmedWrite()) throw new AccessFailure('reconciliation-required', false);
       const operationId = randomUUID();
+      latest?.[1](operationId);
       const payload = await build(operationId);
       const runtimeTarget =
         path === '/api/runtime'
@@ -326,6 +351,7 @@ export function useControls<T>(
       const operation = {
         operationId,
         expectedRevision,
+        ...(activeSettings ? { section: activeSettings.section } : {}),
         ...(runtimeTarget?.success ? { runtimeTarget: runtimeTarget.data } : {}),
       };
       if (readPending(key) !== null) throw new AccessFailure('recovery-storage', false);
@@ -340,18 +366,19 @@ export function useControls<T>(
       );
       return false;
     } finally {
-      setBusy(false);
+      setWriting(false);
     }
   }
   async function check(cancel = false) {
     if (!pending || pending === 'unavailable' || busy) return;
-    setBusy(true);
+    latest?.[1](pending.operationId);
+    setWriting(true);
     setError('');
-    setNotice('');
+    setConfirmed(undefined);
     try {
       if (await run(pending, undefined, cancel)) pending.onRecovered?.();
     } finally {
-      setBusy(false);
+      setWriting(false);
     }
   }
   return {
@@ -359,9 +386,19 @@ export function useControls<T>(
     save,
     refresh,
     busy,
+    savingSection: typeof writing === 'string' ? writing : null,
     locked: busy || !!pending || confirming,
     error: pending === 'unavailable' ? explain('recovery-storage') : error,
-    notice,
+    confirmed,
+    notice:
+      confirmed &&
+      confirmed.displaySection === activeSettings?.section &&
+      (!latest || latest[0] === confirmed.operationId)
+        ? (!activeSettings && confirmed.section ? settingsLabels[confirmed.section] + ' · ' : '') +
+          'Confirmed revision ' +
+          String(confirmed.revision) +
+          '.'
+        : '',
     pending: pending && pending !== 'unavailable' ? pending.operationId : null,
     pendingRuntimeTarget: pending && pending !== 'unavailable' ? pending.runtimeTarget : undefined,
     check,

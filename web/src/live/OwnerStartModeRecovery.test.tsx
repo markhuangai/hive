@@ -246,6 +246,7 @@ test('an unconfirmed save restores its original mode operation after remount', a
   await expect.element(check()).toBeEnabled();
   await expect.element(chooser()).toBeDisabled();
   await check().click();
+  await expect.element(page.getByText('Start mode saved.')).toBeVisible();
   // The read still returns revision 3. Only the exact matching receipt can advance the UI.
   await expect.element(chooser()).toHaveValue('manual');
   await expect.element(chooser()).toBeEnabled();

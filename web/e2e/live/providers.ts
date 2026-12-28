@@ -53,7 +53,6 @@ const catalog = z.object({
       effort: z.string().nullable(),
       model: z.string(),
       seconds: z.number(),
-      budget: z.number(),
       maxTurns: z.number(),
       enabled: z.boolean(),
       reason: z.string().nullable(),
@@ -75,6 +74,7 @@ export async function createShared(page: Page, runner: Runner) {
   await page.getByLabel('Key name').fill('Company key');
   await page.getByLabel('Provider key value').fill(runner.key);
   await page.getByRole('button', { name: 'Save connection' }).click();
+  await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Approve Company Claude' })).toBeVisible();
 }
 export async function grant(page: Page, name: string) {
@@ -86,12 +86,13 @@ export async function profile(page: Page, name: string) {
   await page.getByRole('link', { name, exact: true }).click();
   await expect(page.getByLabel('Saved connection')).toBeVisible();
 }
-export async function dropResponse(page: Page, path: string) {
+export async function dropResponse(page: Page, path: string, hold?: Promise<void>) {
   await page.route(
     '**/api/' + path,
     async (route) => {
       const result = await route.fetch();
       expect(result.status()).toBe(200);
+      if (hold) await hold;
       await route.abort('failed');
     },
     { times: 1 },
@@ -177,13 +178,4 @@ export async function approveNative(
     })
     .parse(await (await page.request.get(url)).json());
   expect(stored.authorizations).toContainEqual({ runnerId, agentId, harness, approved: true });
-}
-
-export async function priceClaude(page: Page) {
-  await page.getByRole('button', { name: 'Model pricing for Company Claude' }).click();
-  await page.getByLabel('Model ID or alias').fill('claude-sonnet-4-6');
-  await page.getByLabel('Input price', { exact: true }).fill('1');
-  await page.getByLabel('Output price', { exact: true }).fill('2');
-  await page.getByRole('button', { name: 'Save custom price' }).click();
-  await expect(page.getByText(/claude-sonnet-4-6 · manual/)).toBeVisible();
 }

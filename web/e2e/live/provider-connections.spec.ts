@@ -76,6 +76,14 @@ test('invalid destinations remain local and stale edits never replace a newer co
   await expect(second.getByRole('alert')).toContainText('Settings changed elsewhere');
   await second.getByRole('button', { name: 'Refresh settings' }).click();
   await expect(second.getByRole('button', { name: 'Edit New name' })).toBeVisible();
+  await second.getByRole('link', { name: 'Organization keys' }).click();
+  await second.getByRole('link', { name: 'Return to Connections', exact: true }).click();
+  await expect(second.getByLabel('Connection name')).toHaveValue('Outdated');
+  await second.getByRole('button', { name: 'Discard draft' }).click();
+  await second.getByRole('link', { name: 'Organization keys' }).click();
+  await expect(
+    second.getByRole('link', { name: 'Return to Connections', exact: true }),
+  ).toHaveCount(0);
   await second.close();
 
   await button('Edit New name').click();
@@ -99,6 +107,7 @@ runtimeTest(
     const base = runner.url + '/openai/v1';
     await createShared(page, runner);
     await grant(page, 'Rowan');
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await button('New connection').click();
     await page.getByLabel('Connection name').fill('Planning');
     await page.getByLabel('API protocol').selectOption('responses');
@@ -110,12 +119,7 @@ runtimeTest(
     await page.getByLabel('none', { exact: true }).check();
     await button('Save model support').click();
     await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
-    await button('Model pricing for Planning').click();
-    await page.getByLabel('Model ID or alias').fill('planning-model');
-    await page.getByLabel('Input price', { exact: true }).fill('1');
-    await page.getByLabel('Output price', { exact: true }).fill('2');
-    await button('Save custom price').click();
-    await expect(page.getByText(/planning-model · manual/)).toBeVisible();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Approve Planning').click();
     await expect(page.getByText('Approved', { exact: true })).toBeVisible();
     await profile(page, 'Rowan');
@@ -128,7 +132,7 @@ runtimeTest(
     await page.getByLabel('Enable automation').check();
     await button('Save provider settings').click();
     await expect(page.getByText('Automation enabled', { exact: true })).toBeVisible();
-    await page.getByLabel('Model ID').fill('unpriced-model');
+    await page.getByLabel('Model ID').fill('another-model');
     await expect(page.getByLabel('Enable automation')).not.toBeChecked();
     await page.getByLabel('Model ID').fill('planning-model');
     await expect(page.getByLabel('Enable automation')).not.toBeChecked();
@@ -152,7 +156,7 @@ runtimeTest(
     await button('Save model support').click();
     await expect(page.getByLabel('Model ID or alias')).toHaveCount(0);
     await profile(page, 'Rowan');
-    await page.getByLabel('Estimated spend (USD)').fill('2');
+    await expect(page.getByLabel('Estimated spend (USD)')).toHaveCount(0);
     await expect(page.getByLabel('Thinking level')).toHaveValue('none');
     await expect(button('Save provider settings')).toBeEnabled();
     await runner.script([{ text: 'Hi' }]);
@@ -172,7 +176,6 @@ runtimeTest(
     await expect(page.getByText(/Confirmed revision/)).toBeVisible();
     expect((await settings(page, live)).bindings[0]).toMatchObject({
       effort: 'none',
-      budget: 2,
       reason: null,
     });
     await page.getByRole('link', { name: 'Settings' }).click();
@@ -180,10 +183,12 @@ runtimeTest(
       await button('Edit Analysis').click();
       await page.getByLabel('Base URL').fill(url);
       await button('Save connection').click();
+      await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
       await expect(button('Approve Analysis')).toBeVisible();
       expect((await settings(page, live)).bindings[0]?.reason).toBe('destination-unapproved');
       await button('Approve Analysis').click();
       await expect(page.getByText('Approved', { exact: true })).toBeVisible();
+      await page.getByRole('link', { name: 'Connections', exact: true }).click();
     }
     await profile(page, 'Rowan');
     await expect(page.getByLabel('Agent key')).toHaveValue('');

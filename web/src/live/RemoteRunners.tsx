@@ -119,7 +119,11 @@ export function RemoteRunners() {
   }
 
   return (
-    <section className="provider-area settings-section" aria-label="Remote runners">
+    <section
+      className="provider-area settings-section"
+      aria-label="Remote runners"
+      aria-busy={busy}
+    >
       <div className="settings-aside">
         <h2>Remote runners</h2>
         <p className="muted-note">

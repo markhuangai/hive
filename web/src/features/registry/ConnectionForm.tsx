@@ -297,6 +297,7 @@ export function ConnectionForm({
     <form
       className="agent-form"
       ref={form}
+      aria-busy={testing || login.waiting}
       autoComplete="off"
       onSubmit={(event) => void submit(event)}
       onChange={(event) => {

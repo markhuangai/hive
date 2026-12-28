@@ -100,8 +100,6 @@ function run(organization: Organization) {
     startedAt: 0,
     inputTokens: 12,
     outputTokens: 4,
-    costUsd: 0.25,
-    price: { source: 'manual', revision: 2 },
     effort: null,
     tool: null,
   };
@@ -178,10 +176,8 @@ test('a linked run scopes tool history, reconciliation and recovery to its exact
     const article = region.getByRole('article');
     const check = region.getByRole('button', { name: 'Check operation' });
     await expect.element(article).toMatchTextContent(`Attempt ${source.id} · Generation 3 ·`);
-    await expect.element(article).toMatchTextContent('Total spend unknown.');
-    await expect
-      .element(article)
-      .toMatchTextContent('Confirmed spend only · $0.25 · manual · revision 2');
+    await expect.element(article).toMatchTextContent('Usage could not be confirmed.');
+    await expect.element(article).not.toMatchTextContent('Estimated spend');
     await expect.element(article).toMatchTextContent('12 input tokens · 4 output tokens');
     await article.getByText('Tool activity (2)', { exact: true }).click();
     await expect.element(article.getByText('file read · brief.txt', { exact: true })).toBeVisible();

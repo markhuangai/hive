@@ -52,7 +52,6 @@ async fn ready(db: &mut SqliteConnection, worker_id: &str) -> sqlx::Result<Vec<C
               WHERE s.action_id=a.id AND s.agent_id=a.actor AND s.occurrence=a.start_occurrence AND s.mode_revision=m.revision))
            AND (EXISTS(SELECT 1 FROM eligible_models m WHERE m.connection_id=c.id AND m.model=b.model)
            OR EXISTS(SELECT 1 FROM provider_keys k JOIN provider_approvals p ON p.key_id=k.id
-             JOIN model_prices m ON m.connection_id=c.id AND m.destination_revision=c.destination_revision AND m.model=b.model
              WHERE k.id=b.key_id AND NOT k.revoked AND k.recovery_key_id=h.recovery_key_id
                AND p.connection_id=c.id AND p.destination_revision=c.destination_revision
                AND (k.private_owner=a.actor OR (k.private_owner IS NULL AND EXISTS(
@@ -275,7 +274,6 @@ pub async fn reserve(
         config["toolPolicy"] = json!(policy);
         config["runtimeAuthority"] = json!(authority);
         config["provider"] = json!(access.provider);
-        config["price"] = json!(access.price);
         config["keyVersion"] = json!(access.version);
         config["revision"] = json!(state.revision);
         config["connectionRevision"] = json!(access.revision);
@@ -383,7 +381,7 @@ pub async fn reserve(
                     instructions.push_str(" For revision work use ticket.latestReviewFeedback and ticket.returnedWork.attachmentIds matched by id to ticket.attachments, never filename alone. This workspace is fresh. Use attachment_copy with the submitted ID and a new relative path. Inspect, edit and check that local file with workspace tools. attachment_read only reads stored bytes, never local edits. Publish the revised file with attachment_publish before ticket_submit. Use the new submissionFields, never prior IDs.");
                 }
                 instructions.push_str(" maxTurns limits provider requests for this attempt. Each model continuation after a tool costs another turn. Validate files before publishing and reserve separate turns for attachment_publish and ticket_submit. A complete current brief or approved answer does not require a redundant read or progress update.");
-                if binding.budget.is_none() {
+                if portable.is_some() {
                     instructions.push_str(" Nested web requests also consume turns. ticket_read and ticket_progress report remainingTurns at the time of the call.");
                 }
                 instructions.push_str(" A hold is not completed Work. ticket_progress records a blocker but does not end the turn. If a manager decision is needed, ask on this ticket with ticket_clarify, routeKind escalation, blocking true and expectedAttemptId from claimId. Stop after the blocking request commits. ticket_submit needs confirmed files for all requiredFiles on the current claim, including after resumption. An attachment-unconfirmed rejection leaves the claim active.");
@@ -445,12 +443,11 @@ pub async fn reserve(
         actionOccurrence=%choice.occurrence,startMode=choice.mode.label(),modeRevision=choice.mode_revision,
         parentSelectionId=choice.selection_operation.as_deref(),sourceMessageId=choice.source_message.as_deref(),expectedAttemptId=%claim,
         outcome="admitted",reason=if choice.selection_operation.is_some() {"owner-selected"} else {"automatic"},
-        expectedRevision=binding.destination_revision,observedRevision=access.destination_revision,connectionRevision=access.revision,compatible=true,admitted=true,runnerInstance=instance,leaseUntil=now+binding.seconds,installationId=%state.installation_id,companyId=%state.company_id,actionKind=%action.kind,maxTurns=binding.max_turns,seconds=binding.seconds,budget=binding.budget,executionAttemptId=%attempt,operationId=%op.id,agentId=agent_id,ticketKey=%action.ticket_key,actionId=%action.id,slot,generation,committed=true);
+        expectedRevision=binding.destination_revision,observedRevision=access.destination_revision,connectionRevision=access.revision,compatible=true,admitted=true,runnerInstance=instance,leaseUntil=now+binding.seconds,installationId=%state.installation_id,companyId=%state.company_id,actionKind=%action.kind,maxTurns=binding.max_turns,seconds=binding.seconds,executionAttemptId=%attempt,operationId=%op.id,agentId=agent_id,ticketKey=%action.ticket_key,actionId=%action.id,slot,generation,committed=true);
         let mut job = start(
             &binding,
             json!({
                 "provider":access.provider,
-                "price":access.price,
                 "toolPolicy":policy,
                 "connectionRevision":access.revision,
                 "leaseUntil":now+binding.seconds,
@@ -469,7 +466,7 @@ pub async fn reserve(
                 "keyVersion":access.version,
             }),
         );
-        if binding.budget.is_none() {
+        if portable.is_some() {
             job["direct"] = json!(true);
         }
         if let Some(pin) = registry {
@@ -492,7 +489,6 @@ fn start(binding: &Binding, mut payload: Value) -> Value {
         "effort",
         "maxTurns",
         "seconds",
-        "budget",
         "connectionId",
         "destinationRevision",
         "keyId",

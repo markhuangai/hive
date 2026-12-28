@@ -29,8 +29,19 @@ test('Overview renders submitted Markdown in the drawer and full page without lo
   const review = page.getByRole('region', { name: 'Submissions and review' });
   const citation = review.getByRole('link', { name: 'quarterly report' });
   for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme });
+    await page.emulateMedia({ colorScheme, reducedMotion: 'no-preference' });
     await page.goto(live.url);
+    const main = page.locator('main.sheet');
+    await main.evaluate((node) => {
+      const animate = node.animate.bind(node);
+      node.animate = (frames, options) => {
+        const animation = animate(frames, options);
+        if (animation.id === 'workspace-scene')
+          node.dataset.scenes =
+            (node.dataset.scenes ?? '') + String(animation.effect?.getTiming().duration) + ' ';
+        return animation;
+      };
+    });
     await page.getByRole('link', { name: /Preview NS-1/ }).click();
     await page.getByRole('tab', { name: 'Overview' }).click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
@@ -41,7 +52,9 @@ test('Overview renders submitted Markdown in the drawer and full page without lo
     const drawer = page.locator('.drawer-scroll');
     expect(await drawer.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
 
+    expect(await page.locator('main').getAttribute('data-scenes')).toBeNull();
     await page.getByRole('link', { name: /Full page/ }).click();
+    await expect(main).toHaveAttribute('data-scenes', '180 ');
     await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
     await expect(review.getByRole('heading', { name: 'Assumptions', level: 3 })).toBeVisible();
     await expect(citation).toHaveAttribute('href', url);
@@ -52,6 +65,8 @@ test('Overview renders submitted Markdown in the drawer and full page without lo
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
       390,
     );
+    await page.goBack();
+    await expect(main).toHaveAttribute('data-scenes', '180 180 ');
   }
   expect(images).toEqual([]);
 });
@@ -312,7 +327,12 @@ test('run history is lazy and the inspector stacks without page overflow', async
     }
   }
   expect(reads).toEqual([]);
-  await rail.getByRole('button', { name: 'View run history' }).click();
+  const historyAction = rail.getByRole('button', { name: 'View run history' });
+  await page.setViewportSize({ width: 1440, height: 390 });
+  await historyAction.focus();
+  await expect(historyAction).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await historyAction.click();
   const runs = page.getByRole('tab', { name: 'Run history', exact: true });
   await expect(runs).toBeFocused();
   await expect(runs).toHaveAttribute('aria-selected', 'true');

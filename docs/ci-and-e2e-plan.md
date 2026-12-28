@@ -91,7 +91,7 @@ At the planning baseline, the [Playwright suite](../web/e2e/) contains 125 tests
 | Reviews | Start review, request changes, resubmit and approve |
 | Attachments | Publish, transfer, inspect and download files |
 | Automation | Automatic and Manual modes, start, retry, cancel and resolve |
-| Providers | Connections, keys, models, pricing and limits |
+| Providers | Connections, keys, models, token counts and limits |
 | Runners | Enrollment, capacity, authorization and revocation |
 | History | Ticket history, run history and diagnostics |
 | Navigation | Mobile, keyboard, themes, reload and persistent state |

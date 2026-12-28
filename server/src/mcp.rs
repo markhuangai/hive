@@ -111,7 +111,7 @@ impl ServerHandler for Identity {
             ),
             tool(
                 "provider_configure",
-                "Set model support or USD per million token prices, save a binding, or turn automation off",
+                "Set model support, save a binding, or turn automation off",
                 provider_schema(),
             ),
             typed_tool::<crate::tickets::Dispatch>(
@@ -417,7 +417,7 @@ impl ServerHandler for Identity {
                 let args = request.arguments.unwrap_or_default();
                 if !matches!(
                     args.get("kind").and_then(|v| v.as_str()),
-                    Some("binding" | "direct" | "off" | "support" | "price")
+                    Some("binding" | "direct" | "off" | "support")
                 ) {
                     return Err(ErrorData::invalid_params("invalid-input", None));
                 }
@@ -765,26 +765,17 @@ fn delegation_schema() -> serde_json::Value {
 
 fn provider_schema() -> serde_json::Value {
     use serde_json::json;
-    let rate = json!({"type":"number","minimum":0});
-    let mut rates = json!({"type":"object","properties":{"input":rate,"output":rate,"cacheRead":rate,"cacheWrite":rate,"reasoning":rate},
-        "required":["input","output"],"additionalProperties":false});
-    let mut tier = rates.clone();
-    tier["properties"]["size"] = json!({"type":"integer","minimum":0});
-    tier["required"] = json!(["input", "output", "size"]);
-    rates["properties"]["tiers"] = json!({"type":"array","items":tier,"maxItems":64});
     json!({"type":"object","properties":{
-        "kind":{"enum":["binding","direct","off","support","price"]},"agentId":{"type":"string"},
+        "kind":{"enum":["binding","direct","off","support"]},"agentId":{"type":"string"},
         "operationId":{"type":"string","format":"uuid"},"expectedRevision":{"type":"integer"},
         "harness":{"enum":["claude","codex"]},"connectionId":{"type":"string","format":"uuid"},"keyId":{"type":"string","format":"uuid"},
         "effort":{"type":["string","null"]},"levels":{"type":"array","items":{"type":"string"}},
         "model":{"type":"string"},"maxTurns":{"type":"integer"},"seconds":{"type":"integer"},
-        "budget":{"type":"number"},"enabled":{"type":"boolean"},"rates":rates,"reset":{"type":"boolean"},
+        "enabled":{"type":"boolean"},
         "startMode":{"enum":["automatic","manual"]},"expectedStartModeRevision":{"type":"integer","minimum":0}
         },"required":["kind","operationId","expectedRevision"],"oneOf":[
             {"required":["agentId","model","connectionId","maxTurns","seconds"],"properties":{"kind":{"const":"direct"},"agentId":{},"model":{},"connectionId":{},"maxTurns":{},"seconds":{},"enabled":{},"effort":{},"operationId":{},"expectedRevision":{},"startMode":{},"expectedStartModeRevision":{}},"additionalProperties":false},
             {"required":["agentId"],"properties":{"kind":{"enum":["binding","off"]}}},
-            {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}},
-            {"required":["connectionId","model"],"properties":{"kind":{"const":"price"}},
-             "oneOf":[{"required":["rates"]},{"required":["reset"]}]}
+            {"required":["connectionId","model","levels"],"properties":{"kind":{"const":"support"}}}
         ],"additionalProperties":false})
 }

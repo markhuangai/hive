@@ -2,6 +2,7 @@ import { v4 as randomUUID } from 'uuid';
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { z } from 'zod';
 import type { Agent, AgentId } from '../agents/agent';
+import { SettingsPanel } from './SettingsPanel';
 import { PortableSettings } from './PortableSettings';
 import { ModelSettings } from './ModelSettings';
 import { RegistrySettings } from '../registry/RegistrySettings';
@@ -888,14 +889,16 @@ export function ProviderSettings({
           }
         >
           {catalog.paused && <p className="notice">{explain('paused')}</p>}
-          <PortableSettings
-            catalog={catalog}
-            agent={agent}
-            save={save}
-            refresh={controls.refresh}
-            protocolAvailability={protocolAvailability}
-            inventoryFailed={inventoryFailed}
-          />
+          <SettingsPanel savingSection={controls.savingSection} section="providers">
+            <PortableSettings
+              catalog={catalog}
+              agent={agent}
+              save={save}
+              refresh={controls.refresh}
+              protocolAvailability={protocolAvailability}
+              inventoryFailed={inventoryFailed}
+            />
+          </SettingsPanel>
         </fieldset>
       )}
       {catalog && !catalog.portable && catalog.companyId === organization.companyId && (
@@ -926,15 +929,21 @@ export function ProviderSettings({
                 inventoryFailed={inventoryFailed}
               />
             ) : (
-              <Connections catalog={catalog} save={save} />
+              <SettingsPanel savingSection={controls.savingSection} section="connections">
+                <Connections catalog={catalog} save={save} />
+              </SettingsPanel>
             )}
-            <SessionSecrets agent={agent} catalog={catalog} save={save} />
-            <KeyInventory
-              catalog={catalog}
-              save={save}
-              agents={organization.agents}
-              privateOwner={agent?.id ?? null}
-            />
+            <SettingsPanel savingSection={controls.savingSection} section="session-secrets">
+              <SessionSecrets agent={agent} catalog={catalog} save={save} />
+            </SettingsPanel>
+            <SettingsPanel savingSection={controls.savingSection} section="organization-keys">
+              <KeyInventory
+                catalog={catalog}
+                save={save}
+                agents={organization.agents}
+                privateOwner={agent?.id ?? null}
+              />
+            </SettingsPanel>
           </fieldset>
         </>
       )}
@@ -967,13 +976,7 @@ export function ProviderSettings({
   }
   return (
     <section className="settings-page" aria-label="Settings">
-      <header className="sheet-header">
-        <div>
-          <h1>Settings</h1>
-          <span className="org-kind">Providers, keys, and worker status</span>
-        </div>
-        <ControlFeedback controls={controls} label="settings" />
-      </header>
+      <ControlFeedback controls={controls} label="settings" />
       {body}
       {registry}
     </section>

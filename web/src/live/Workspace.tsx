@@ -9,6 +9,11 @@ import {
   useState,
   type RefObject,
 } from 'react';
+import { ActiveSettings } from '../features/organization/ownerSettings';
+import { SettingsPanel } from '../features/organization/SettingsPanel';
+import { SettingsNavigation } from './SettingsNavigation';
+import { useSettingsMenu } from './settingsMenu';
+import { useScene, workspaceSection } from './useScene';
 import { SetupForm } from '../features/organization/SetupForm';
 import type { Company } from '../features/organization/company';
 import { ProviderSettings } from '../features/organization/ProviderSettings';
@@ -81,6 +86,8 @@ export function LiveWorkspace({
   const [route, setRoute] = useState<Route>(() =>
     parseRoute(window.location.pathname, window.location.search, !!RoomPreview, hostedRoot),
   );
+  const settings = useSettingsMenu(route, hostedRoot);
+  const sheet = useScene(route, !!company && !!snapshot);
   const workers = useRunnerInventory(route.kind === 'agent' && !!company);
 
   const store = useMemo<Pick<WorkspaceStore, 'saveOrganization'>>(
@@ -126,7 +133,8 @@ export function LiveWorkspace({
 
   function navigate(next: Route, focus: TicketKey | null = null) {
     menu.current?.close();
-    window.history.pushState({}, '', formatRoute(next));
+    if (next.kind !== 'settings' || route.kind !== 'settings' || next.section !== route.section)
+      window.history.pushState({}, '', formatRoute(next));
     setFocus(focus);
     setRoute(next);
   }
@@ -215,38 +223,44 @@ export function LiveWorkspace({
       ? organization.boards.find((item) => item.id === route.boardId)
       : rootBoard;
   const manager = organization.agents.find((agent) => agent.id === board?.ownerAgentId);
-  const section =
-    route.kind === 'ticket' || route.kind === 'team'
-      ? 'board'
-      : route.kind === 'agent'
-        ? 'agents'
-        : route.kind;
+  const section = workspaceSection(route);
   const navigation = (
     <nav className="nav-group" aria-label="Workspace">
-      {[...(hostedRoot ? rootDestinations : []), ...destinations].map(([kind, label, path]) => (
-        <WorkspaceLink
-          key={kind}
-          to={{ kind, workspace: 'owner' }}
-          navigate={navigate}
-          current={section === kind}
-          className={section === kind ? 'nav-item is-active' : 'nav-item'}
-        >
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinejoin="round"
-            strokeLinecap="round"
+      {[...(hostedRoot ? rootDestinations : []), ...destinations].map(([kind, label, path]) =>
+        kind === 'settings' ? (
+          <SettingsNavigation
+            key={kind}
+            route={route}
+            navigate={navigate}
+            portable={hostedRoot}
+            menu={settings}
+            icon={path}
+          />
+        ) : (
+          <WorkspaceLink
+            key={kind}
+            to={{ kind, workspace: 'owner' }}
+            navigate={navigate}
+            current={section === kind}
+            className={section === kind ? 'nav-item is-active' : 'nav-item'}
           >
-            <path d={path} />
-          </svg>
-          {hostedRoot && kind === 'board' ? 'Tickets' : label}
-        </WorkspaceLink>
-      ))}
+            <svg
+              aria-hidden="true"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            >
+              <path d={path} />
+            </svg>
+            {hostedRoot && kind === 'board' ? 'Tickets' : label}
+          </WorkspaceLink>
+        ),
+      )}
     </nav>
   );
   return (
@@ -264,88 +278,101 @@ export function LiveWorkspace({
             <RoomPreview key={company.id} companyId={company.id} />
           </Suspense>
         ) : (
-          <main className={route.kind === 'chat' ? 'sheet root-session' : 'sheet main-detail'}>
-            {hostedRoot &&
-              (route.kind === 'chat' ||
-                route.kind === 'schedules' ||
-                route.kind === 'settings') && (
-                <RootSession
-                  key={ownerId + company.id}
-                  ownerId={ownerId}
-                  page={route.kind}
+          <main
+            ref={sheet}
+            className={route.kind === 'chat' ? 'sheet root-session' : 'sheet main-detail'}
+          >
+            <ActiveSettings value={settings.active ? { section: settings.active, navigate } : null}>
+              {settings.active && (
+                <header className="settings-heading">
+                  <h1>Settings</h1>
+                  {settings.group && <span>{settings.group}</span>}
+                </header>
+              )}
+              {hostedRoot &&
+                (route.kind === 'chat' ||
+                  route.kind === 'schedules' ||
+                  route.kind === 'settings') && (
+                  <RootSession
+                    key={ownerId + company.id}
+                    ownerId={ownerId}
+                    page={route.kind}
+                    organization={organization}
+                    navigate={navigate}
+                  />
+                )}
+              {route.kind === 'chat' || route.kind === 'schedules' ? null : route.kind ===
+                'settings' ? (
+                <>
+                  <ProviderSettings organization={organization} />
+                  <SettingsPanel section="remote-runners">
+                    <RemoteRunners />
+                  </SettingsPanel>
+                </>
+              ) : route.kind === 'reviews' ? (
+                <section>
+                  <div className="sheet-header">
+                    <h1>Reviews</h1>
+                  </div>
+                  <OwnerReviews navigate={navigate} />
+                </section>
+              ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
+                <OrganizationView
+                  key={formatRoute(route)}
+                  hostedRoot={hostedRoot}
+                  store={store}
+                  route={route}
                   organization={organization}
+                  agentPanel={(agent) => (
+                    <>
+                      <ProviderSettings
+                        organization={organization}
+                        agent={agent}
+                        protocolAvailability={workers.data?.protocolAvailability}
+                        inventoryFailed={workers.failed}
+                      />
+                      <ToolPermissions
+                        companyId={organization.companyId}
+                        agentId={agent.id}
+                        runners={workers.data?.runners}
+                        inventoryFailed={workers.failed}
+                      />
+                      <AgentAccess agentId={agent.id} />
+                    </>
+                  )}
+                  actor={{ kind: 'owner' }}
+                  navigate={navigate}
+                  onSaved={(updated) => {
+                    setSnapshot((current) =>
+                      current &&
+                      current.organization.companyId === updated.companyId &&
+                      current.organization.orgRevision <= updated.orgRevision
+                        ? { ...current, organization: updated }
+                        : current,
+                    );
+                  }}
+                />
+              ) : board && manager ? (
+                <RootTickets
+                  key={
+                    ownerId +
+                    company.id +
+                    board.id +
+                    (route.kind === 'board' ? (route.agentId ?? '') : '')
+                  }
+                  hostedRoot={hostedRoot}
+                  selectedBoard={board}
+                  refreshOrganization={refreshOrganization}
+                  delivery={delivery}
+                  workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
+                  organization={organization}
+                  route={route}
                   navigate={navigate}
                 />
+              ) : (
+                <h1>The selected board is unavailable.</h1>
               )}
-            {route.kind === 'chat' || route.kind === 'schedules' ? null : route.kind ===
-              'settings' ? (
-              <>
-                <ProviderSettings organization={organization} />
-                <RemoteRunners />
-              </>
-            ) : route.kind === 'reviews' ? (
-              <section>
-                <div className="sheet-header">
-                  <h1>Reviews</h1>
-                </div>
-                <OwnerReviews navigate={navigate} />
-              </section>
-            ) : route.kind === 'teams' || route.kind === 'agents' || route.kind === 'agent' ? (
-              <OrganizationView
-                key={formatRoute(route)}
-                hostedRoot={hostedRoot}
-                store={store}
-                route={route}
-                organization={organization}
-                agentPanel={(agent) => (
-                  <>
-                    <ProviderSettings
-                      organization={organization}
-                      agent={agent}
-                      protocolAvailability={workers.data?.protocolAvailability}
-                      inventoryFailed={workers.failed}
-                    />
-                    <ToolPermissions
-                      companyId={organization.companyId}
-                      agentId={agent.id}
-                      runners={workers.data?.runners}
-                      inventoryFailed={workers.failed}
-                    />
-                    <AgentAccess agentId={agent.id} />
-                  </>
-                )}
-                actor={{ kind: 'owner' }}
-                navigate={navigate}
-                onSaved={(updated) => {
-                  setSnapshot((current) =>
-                    current &&
-                    current.organization.companyId === updated.companyId &&
-                    current.organization.orgRevision <= updated.orgRevision
-                      ? { ...current, organization: updated }
-                      : current,
-                  );
-                }}
-              />
-            ) : board && manager ? (
-              <RootTickets
-                key={
-                  ownerId +
-                  company.id +
-                  board.id +
-                  (route.kind === 'board' ? (route.agentId ?? '') : '')
-                }
-                hostedRoot={hostedRoot}
-                selectedBoard={board}
-                refreshOrganization={refreshOrganization}
-                delivery={delivery}
-                workspace={{ company: snapshot.company, rootAgent: root, board: rootBoard }}
-                organization={organization}
-                route={route}
-                navigate={navigate}
-              />
-            ) : (
-              <h1>The selected board is unavailable.</h1>
-            )}
+            </ActiveSettings>
           </main>
         )}
       </div>

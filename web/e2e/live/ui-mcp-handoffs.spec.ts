@@ -398,19 +398,15 @@ runtimeTest(
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await createShared(page, runner);
     await grant(page, 'Rowan');
+    await page.getByRole('link', { name: 'Connections', exact: true }).click();
     await button('New connection').click();
     await page.getByLabel('Connection name').fill('Newsroom Gateway');
     await page.getByLabel('API protocol').selectOption('responses');
     await page.getByLabel('Base URL').fill(runner.url + '/routing/v1');
     await button('Save connection').click();
+    await page.getByRole('link', { name: 'Organization keys', exact: true }).click();
     await button('Approve Newsroom Gateway').click();
     await expect(page.getByText('Approved', { exact: true })).toBeVisible();
-    await button('Model pricing for Newsroom Gateway').click();
-    await page.getByLabel('Model ID or alias').fill('synthetic-editor');
-    await page.getByLabel('Input price', { exact: true }).fill('1');
-    await page.getByLabel('Output price', { exact: true }).fill('2');
-    await button('Save custom price').click();
-    await expect(page.getByText(/synthetic-editor · manual/)).toBeVisible();
     await runner.script([
       {
         tool: 'ticket_submit',

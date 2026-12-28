@@ -4,6 +4,8 @@ Rust serves the React app on the same origin as the API. Run the [packaged servi
 
 Use **Account** for identity, credential management and sign-out. **Reconnect** appears with recovery notices and is otherwise available in **Account**. On narrow screens, **Menu** opens workspace navigation. IBM Plex Sans and Mono ship with the embedded build. Their licenses are in **Account**.
 
+The header and main sidebar stay in view while the active page scrolls. Expand **Settings** and open any combination of **Connections**, **Access** and **Operations**. On relay installations, Settings lists the editors directly. Each editor has its own link. Back and Forward restore the selected editor, and switching editors keeps unsaved fields in memory until you leave Settings. The portal respects reduced motion.
+
 ## Root chat
 
 [Set up the hosted manager](../docs/self-hosting.md#talk-to-root) to use the live [conversation](src/live/RootSession.tsx). The production [browser test](e2e/live/hosted-root.spec.ts) uses a temporary company and a local provider.

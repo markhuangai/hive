@@ -151,9 +151,7 @@ export async function request<T>(
           path === '/api/registry' ||
           path === '/api/oauth/sign-in'
           ? 25_000
-          : path === '/api/providers/pricing'
-            ? 20_000
-            : 10_000,
+          : 10_000,
       ),
       headers: {
         'content-type': 'application/json',
